@@ -470,8 +470,28 @@ function createLanServerManager({
           return;
         }
         if (urlPath === '/api/health') {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-          res.end(JSON.stringify({ ok: true, mode: 'local_embedded_signaling', version: appVersion, port: localSignalingPort, lanFileTransfer: true }));
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          let inputDiag = null;
+          try {
+            const router = require('./input-router.cjs');
+            if (router && typeof router.getInputDiagnostics === 'function') {
+              inputDiag = router.getInputDiagnostics();
+            }
+          } catch {
+            inputDiag = null;
+          }
+          res.end(
+            JSON.stringify({
+              ok: true,
+              mode: 'local_embedded_signaling',
+              version: appVersion,
+              port: localSignalingPort,
+              lanFileTransfer: true,
+              controlEnabled: getAuthoritativeControl(),
+              hasActiveSession: getHasActiveSession(),
+              input: inputDiag,
+            })
+          );
           return;
         }
         if (urlPath === '/api/discover') {

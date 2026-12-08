@@ -13,6 +13,29 @@ const ALLOWED_INPUT_TYPES = new Set([
 const ALLOWED_BUTTONS = new Set(['left', 'right', 'middle']);
 const ALLOWED_BTN_STATES = new Set(['down', 'up']);
 
+// --- 输入链路诊断计数器（排障用，零外部依赖）---
+// 目的：光标不动时，一条 /api/health 就能看出是"根本没收到"、"被权限拦"、
+// 还是"发下去了但 helper 没执行"。计数只在内存里，重启归零。
+const inputDiagnostics = {
+  rxTotal: 0, // 收到的输入事件总数
+  okSent: 0, // 成功转给 helper
+  droppedInvalid: 0, // payload 校验失败
+  droppedViewOnly: 0, // 只读模式丢弃（最常见的"光标不动"原因）
+  droppedNoSession: 0, // 无活跃会话
+  droppedPhysicalOverride: 0, // 物理鼠标让权窗口内丢弃
+  lastAt: null, // 最后一次收到输入的时间
+  lastType: null, // 最后一次输入类型
+  lastDropReason: null, // 最后一次被丢弃的原因
+};
+
+function bumpDiag(key) {
+  if (typeof inputDiagnostics[key] === 'number') inputDiagnostics[key] += 1;
+}
+
+function getInputDiagnostics() {
+  return Object.assign({}, inputDiagnostics);
+}
+
 function createInputRouter({
   screen,
   getMainWindow,
@@ -120,7 +143,13 @@ function createInputRouter({
   }
 
   function handleValidatedInput(msg) {
+    bumpDiag('rxTotal');
+    inputDiagnostics.lastAt = Date.now();
+    inputDiagnostics.lastType = msg && msg.t ? String(msg.t) : null;
+
     if (!validateInputPayload(msg)) {
+      bumpDiag('droppedInvalid');
+      inputDiagnostics.lastDropReason = 'invalid_payload';
       return { dropped: true, reason: 'invalid_payload' };
     }
 
@@ -129,6 +158,8 @@ function createInputRouter({
       (msg.t === 'm:btn' && msg.state === 'up') || msg.t === 'k:up' || msg.t === 'k:release_all';
 
     if (!getAuthoritativeControl() && !isReleaseEvent) {
+      bumpDiag('droppedViewOnly');
+      inputDiagnostics.lastDropReason = 'view_only';
       return { dropped: true, reason: 'view_only' };
     }
 
@@ -139,6 +170,8 @@ function createInputRouter({
       (msg.t === 'm:rel' || msg.t === 'm:abs' || (msg.t === 'm:btn' && msg.state === 'down')) &&
       Date.now() < getPhysicalMouseSilencedUntil()
     ) {
+      bumpDiag('droppedPhysicalOverride');
+      inputDiagnostics.lastDropReason = 'physical_mouse_priority';
       return { dropped: true, reason: 'physical_mouse_priority' };
     }
 
@@ -170,6 +203,7 @@ function createInputRouter({
         sendToHelper({ t: 'm:abs', px: dipPoint.x, py: dipPoint.y });
       }
       scheduleCursorPosSync();
+      bumpDiag('okSent');
       return { ok: true };
     }
 
@@ -177,6 +211,7 @@ function createInputRouter({
     if (msg.t === 'm:rel') {
       scheduleCursorPosSync();
     }
+    bumpDiag('okSent');
     return { ok: true };
   }
 
@@ -188,9 +223,11 @@ function createInputRouter({
     scheduleCursorPosSync,
     clearCursorSyncTimer,
     handleValidatedInput,
+    getInputDiagnostics,
   };
 }
 
 module.exports = {
   createInputRouter,
+  getInputDiagnostics,
 };
