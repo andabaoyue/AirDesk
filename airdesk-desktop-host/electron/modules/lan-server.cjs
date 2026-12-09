@@ -863,7 +863,8 @@ function createLanServerManager({
 
       server.keepAliveTimeout = 5000;
       server.headersTimeout = 10000;
-      server.requestTimeout = 15000;
+      // requestTimeout 保持 Node 默认（不设）：局域网大文件上传/下载是单请求
+      // 长时间传输，设成 15s 会把超过 15 秒的传输直接掐断。
       const wss = new WebSocketServer({ server, path: '/ws/signaling', maxPayload: 256 * 1024 });
 
       const ttlTimer = setInterval(() => {

@@ -209,13 +209,15 @@ function createMainLoopWatchdog({
 
   async function traceAsync(ipcName, fn) {
     const id = resolveIpcId(ipcName);
-    const prev = Atomics.load(view, IDX_ACTIVE_IPC);
     Atomics.store(view, IDX_ACTIVE_IPC, id);
     Atomics.store(view, IDX_LAST_IPC, id);
     try {
       return await fn();
     } finally {
-      Atomics.store(view, IDX_ACTIVE_IPC, prev);
+      // 异步 IPC 会交错：A 进入 → B 进入 → A 退出 → B 退出。退出时若把进入前
+      // 记下的 prev 写回去，A 退出会把正在跑的 B 抹成 A 的 prev（过期值）。
+      // 只在 activeIpc 仍是自己时才清空，否则说明已有别的 IPC 接手，不要动它。
+      Atomics.compareExchange(view, IDX_ACTIVE_IPC, id, 0);
     }
   }
 

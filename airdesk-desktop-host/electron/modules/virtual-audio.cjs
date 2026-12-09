@@ -7,6 +7,19 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
   let virtualAudioSavedDefaultId = null;
   let virtualAudioActiveDeviceId = null;
   let virtualAudioActiveDeviceName = '';
+  // 串行链：切换/恢复默认音频设备是「读当前默认 → 写新默认 → 记住旧默认」
+  // 的多步过程，并发跑会互相覆盖（快速连点开关时旧默认被记成虚拟设备，
+  // 恢复时回不去）。所有对外入口排队执行，一次只跑一个。
+  let audioOpChain = Promise.resolve();
+  function serializeAudioOp(op) {
+    const run = audioOpChain.then(op, op);
+    // 让链本身不因单次失败而断掉，同时不吞掉调用方看到的错误。
+    audioOpChain = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
 
   function runWinHelperAudioCli(args) {
     if (process.platform !== 'win32') {
@@ -69,7 +82,7 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
     };
   }
 
-  async function restoreVirtualAudioOutput() {
+  async function restoreVirtualAudioOutputImpl() {
     const savedId = virtualAudioSavedDefaultId;
     virtualAudioSavedDefaultId = null;
     virtualAudioActiveDeviceId = null;
@@ -85,12 +98,12 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
     }
   }
 
-  async function setVirtualAudioRoute(enable, requestedDeviceId = '') {
+  async function setVirtualAudioRouteImpl(enable, requestedDeviceId = '') {
     if (process.platform !== 'win32') {
       return { ok: false, active: false, switched: false, reason: '仅支持 Windows 系统' };
     }
     if (!enable) {
-      const res = await restoreVirtualAudioOutput();
+      const res = await restoreVirtualAudioOutputImpl();
       return { ok: Boolean(res.ok), active: false, switched: false, restored: Boolean(res.restored) };
     }
     if (virtualAudioActiveDeviceId) {
@@ -155,6 +168,15 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
       deviceId: virtualAudioActiveDeviceId,
       deviceName: virtualAudioActiveDeviceName,
     };
+  }
+
+  // 对外入口：排队执行，避免并发的 set/restore 交错覆盖默认设备。
+  function restoreVirtualAudioOutput() {
+    return serializeAudioOp(() => restoreVirtualAudioOutputImpl());
+  }
+
+  function setVirtualAudioRoute(enable, requestedDeviceId = '') {
+    return serializeAudioOp(() => setVirtualAudioRouteImpl(enable, requestedDeviceId));
   }
 
   return {
