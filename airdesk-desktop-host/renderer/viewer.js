@@ -475,10 +475,11 @@ function prioritizeOfferSdp(sdp) {
   return (ext && typeof ext.sdp === 'string') ? ext.sdp : out;
 }
 
-async function startRtc(iceServers = []) {
+async function startRtc(iceServers = [], { initialControlEnabled = false } = {}) {
   const myRtcGen = ++rtcGen;
   await cleanupRtc();
   if (manualDisconnect || rtcGen !== myRtcGen) return;
+  controlEnabled = Boolean(initialControlEnabled);
 
   const peer = new RTCPeerConnection({
     iceServers: Array.isArray(iceServers) ? iceServers : [],
@@ -528,7 +529,20 @@ async function startRtc(iceServers = []) {
     });
   };
 
-  peer.addTransceiver('video', { direction: 'recvonly' });
+  const videoTransceiver = peer.addTransceiver('video', { direction: 'recvonly' });
+  try {
+    if (
+      typeof RTCRtpReceiver !== 'undefined' &&
+      typeof RTCRtpReceiver.getCapabilities === 'function' &&
+      typeof videoTransceiver.setCodecPreferences === 'function'
+    ) {
+      const caps = RTCRtpReceiver.getCapabilities('video');
+      if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
+        const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
+        if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
+      }
+    }
+  } catch {}
   peer.addTransceiver('audio', { direction: 'recvonly' });
 
   reliableDc = peer.createDataChannel(VIEWER_DC_LABELS.reliable, { ordered: true });
@@ -834,7 +848,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       const iceServers = Array.isArray(msg.iceServers)
         ? msg.iceServers
         : parseIceServerInput('');
-      await startRtc(iceServers);
+      await startRtc(iceServers, { initialControlEnabled: msg.mode === 'full_control' });
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
       for (const cand of pendingRemoteIce) {

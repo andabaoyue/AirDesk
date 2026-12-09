@@ -1992,7 +1992,7 @@ async function handleOffer(remoteSdp) {
     }
     if (dc.label === 'ctrl-reliable') {
       reliableDc = dc;
-      dc.onopen = () => {
+      const onReliableOpen = () => {
         pushDisplaysListToClient();
         pushUiConfigToClient();
         if (dc.readyState === 'open') {
@@ -2002,6 +2002,11 @@ async function handleOffer(remoteSdp) {
           }
         }
       };
+      if (dc.readyState === 'open') {
+        onReliableOpen();
+      } else {
+        dc.onopen = onReliableOpen;
+      }
     } else if (dc.label === 'input-unreliable') {
       unreliableDc = dc;
     }
