@@ -1,0 +1,302 @@
+const fs = require('fs');
+const path = require('path');
+
+function normalizeHostId(raw) {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function normalizeEndpointIp(raw) {
+  return typeof raw === 'string' ? raw.trim() : '';
+}
+
+function normalizePort(raw) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n > 0 && n <= 65535 ? n : 47820;
+}
+
+function normalizeRelayUrl(raw) {
+  return typeof raw === 'string' ? raw.trim().replace(/\/+$/, '') : '';
+}
+
+function hostTokenKey(hostId) {
+  const clean = normalizeHostId(hostId);
+  return clean ? `host:${clean}` : '';
+}
+
+function endpointTokenKey({ ip, port, signalingUrl, hostId } = {}) {
+  const cleanRelay = normalizeRelayUrl(signalingUrl);
+  const cleanHostId = normalizeHostId(hostId);
+  if (cleanRelay) {
+    return cleanHostId ? `relay:${cleanRelay}:${cleanHostId}` : `relay:${cleanRelay}`;
+  }
+  const cleanIp = normalizeEndpointIp(ip);
+  if (!cleanIp) return '';
+  return `${cleanIp}:${normalizePort(port)}`;
+}
+
+function createViewerStore({ userDataDir }) {
+  const storePath = path.join(userDataDir, 'viewer-state.json');
+  let cached = null;
+
+  function defaultState() {
+    return {
+      hosts: [],
+      tokens: {},
+      prefs: {
+        preset: 'office',
+        preferHevc: false,
+      },
+    };
+  }
+
+  function ensureLoaded() {
+    if (cached) return cached;
+    try {
+      if (fs.existsSync(storePath)) {
+        const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+        cached = {
+          hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
+          tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
+          prefs: {
+            preset:
+              parsed.prefs && typeof parsed.prefs.preset === 'string'
+                ? parsed.prefs.preset
+                : 'office',
+            preferHevc: Boolean(parsed.prefs && parsed.prefs.preferHevc),
+          },
+        };
+        return cached;
+      }
+    } catch {
+      // Corrupt store falls back cleanly
+    }
+    cached = defaultState();
+    return cached;
+  }
+
+  function persist() {
+    const state = ensureLoaded();
+    try {
+      fs.mkdirSync(userDataDir, { recursive: true });
+      const tmp = `${storePath}.tmp.${process.pid}`;
+      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+      fs.renameSync(tmp, storePath);
+    } catch (err) {
+      console.warn('[AirDesk ViewerStore] Failed to persist:', err.message);
+    }
+  }
+
+  function listHosts() {
+    const state = ensureLoaded();
+    return state.hosts
+      .slice()
+      .sort((a, b) => (Number(b.lastUsedMs) || 0) - (Number(a.lastUsedMs) || 0));
+  }
+
+  function upsertHost(profile) {
+    if (!profile || typeof profile !== 'object') return listHosts();
+    const state = ensureLoaded();
+    const hostId = normalizeHostId(profile.hostId);
+    const lastLanIp = normalizeEndpointIp(profile.lastLanIp);
+    const lastLanPort = normalizePort(profile.lastLanPort);
+    const lastSignalingUrl = normalizeRelayUrl(profile.lastSignalingUrl);
+    const hostLabel =
+      typeof profile.hostLabel === 'string' && profile.hostLabel.trim()
+        ? profile.hostLabel.trim().slice(0, 64)
+        : hostId || lastLanIp || '远程电脑';
+
+    const matchIdx = state.hosts.findIndex((h) => {
+      if (hostId && h.hostId === hostId) return true;
+      if (!hostId && !h.hostId && lastLanIp && h.lastLanIp === lastLanIp && h.lastLanPort === lastLanPort) {
+        return true;
+      }
+      return false;
+    });
+
+    const existing = matchIdx >= 0 ? state.hosts[matchIdx] : {};
+    const merged = {
+      hostId: hostId || existing.hostId || '',
+      hostLabel,
+      lastLanIp: lastLanIp || existing.lastLanIp || '',
+      lastLanPort: lastLanIp ? lastLanPort : (existing.lastLanPort || 47820),
+      lastSignalingUrl: lastSignalingUrl || existing.lastSignalingUrl || '',
+      lastMode: profile.lastMode === 'relay' ? 'relay' : (profile.lastMode === 'direct' ? 'direct' : (existing.lastMode || 'direct')),
+      lastUsedMs: Number(profile.lastUsedMs) || Date.now(),
+    };
+
+    if (matchIdx >= 0) {
+      state.hosts[matchIdx] = merged;
+    } else {
+      state.hosts.unshift(merged);
+      if (state.hosts.length > 32) state.hosts.length = 32;
+    }
+    persist();
+    return listHosts();
+  }
+
+  // A host can own several token keys at once: `host:<hostId>`, the endpoint key
+  // it was first saved under, and (in relay mode) `relay:<url>:<hostId>`.
+  // Dropping only the key the caller happened to pass in leaves the others
+  // behind, and getToken()'s fallbacks then resurrect a token the user just
+  // asked us to forget. Always purge every key the host is known under.
+  function purgeHostTokens(state, { hostId, ip, port, signalingUrl } = {}) {
+    const cleanHostId = normalizeHostId(hostId);
+    const cleanRelay = normalizeRelayUrl(signalingUrl);
+    const keys = new Set();
+    const hk = hostTokenKey(cleanHostId);
+    if (hk) keys.add(hk);
+    const ek = endpointTokenKey({ ip, port });
+    if (ek) keys.add(ek);
+    if (cleanRelay) {
+      const rk = endpointTokenKey({ signalingUrl: cleanRelay, hostId: cleanHostId });
+      if (rk) keys.add(rk);
+    }
+    if (cleanHostId) {
+      const profile = state.hosts.find((h) => h.hostId === cleanHostId);
+      if (profile) {
+        if (profile.lastLanIp) {
+          const pk = endpointTokenKey({ ip: profile.lastLanIp, port: profile.lastLanPort || 47820 });
+          if (pk) keys.add(pk);
+        }
+        if (profile.lastSignalingUrl) {
+          const rk = endpointTokenKey({
+            signalingUrl: profile.lastSignalingUrl,
+            hostId: cleanHostId,
+          });
+          if (rk) keys.add(rk);
+        }
+      }
+    }
+    for (const key of keys) delete state.tokens[key];
+    return keys;
+  }
+
+  function removeHost({ hostId, lastLanIp, lastLanPort } = {}) {
+    const state = ensureLoaded();
+    const cleanId = normalizeHostId(hostId);
+    const cleanIp = normalizeEndpointIp(lastLanIp);
+    const cleanPort = normalizePort(lastLanPort);
+    // Capture the profile before filtering so its endpoint/relay keys are known.
+    const removed = state.hosts.filter((h) => {
+      if (cleanId && h.hostId === cleanId) return true;
+      if (!cleanId && cleanIp && h.lastLanIp === cleanIp && Number(h.lastLanPort || 47820) === cleanPort) {
+        return true;
+      }
+      return false;
+    });
+    state.hosts = state.hosts.filter((h) => !removed.includes(h));
+    for (const profile of removed) {
+      purgeHostTokens(state, {
+        hostId: profile.hostId,
+        ip: profile.lastLanIp,
+        port: profile.lastLanPort || 47820,
+        signalingUrl: profile.lastSignalingUrl,
+      });
+    }
+    // Fallback for a caller that only knew the id (profile already gone).
+    purgeHostTokens(state, { hostId: cleanId, ip: cleanIp, port: cleanPort });
+    persist();
+    return listHosts();
+  }
+
+  function getToken({ hostId, ip, port, signalingUrl } = {}) {
+    const state = ensureLoaded();
+    const cleanRelay = normalizeRelayUrl(signalingUrl);
+    const cleanHostId = normalizeHostId(hostId);
+    if (cleanRelay) {
+      const k = endpointTokenKey({ signalingUrl: cleanRelay, hostId: cleanHostId });
+      if (k && typeof state.tokens[k] === 'string' && state.tokens[k]) {
+        return state.tokens[k];
+      }
+      return null;
+    }
+    const hk = hostTokenKey(cleanHostId);
+    if (hk && typeof state.tokens[hk] === 'string' && state.tokens[hk]) {
+      return state.tokens[hk];
+    }
+    const ek = endpointTokenKey({ ip, port });
+    if (ek && typeof state.tokens[ek] === 'string' && state.tokens[ek]) {
+      if (hk) {
+        state.tokens[hk] = state.tokens[ek];
+        persist();
+      }
+      return state.tokens[ek];
+    }
+    if (cleanHostId) {
+      const profile = state.hosts.find((h) => h.hostId === cleanHostId);
+      if (profile && profile.lastLanIp) {
+        const legacyKey = endpointTokenKey({
+          ip: profile.lastLanIp,
+          port: profile.lastLanPort || 47820,
+        });
+        if (legacyKey && typeof state.tokens[legacyKey] === 'string' && state.tokens[legacyKey]) {
+          state.tokens[hk] = state.tokens[legacyKey];
+          persist();
+          return state.tokens[hk];
+        }
+      }
+    }
+    return null;
+  }
+
+  function saveToken({ hostId, ip, port, signalingUrl, sessionToken } = {}) {
+    const token = typeof sessionToken === 'string' ? sessionToken.trim() : '';
+    if (!token) return false;
+    const state = ensureLoaded();
+    const cleanRelay = normalizeRelayUrl(signalingUrl);
+    const cleanHostId = normalizeHostId(hostId);
+    if (cleanRelay) {
+      const k = endpointTokenKey({ signalingUrl: cleanRelay, hostId: cleanHostId });
+      if (k) state.tokens[k] = token;
+    } else {
+      const ek = endpointTokenKey({ ip, port });
+      if (ek) state.tokens[ek] = token;
+      const hk = hostTokenKey(cleanHostId);
+      if (hk) state.tokens[hk] = token;
+    }
+    persist();
+    return true;
+  }
+
+  function removeToken({ hostId, ip, port, signalingUrl } = {}) {
+    const state = ensureLoaded();
+    purgeHostTokens(state, { hostId, ip, port, signalingUrl });
+    persist();
+    return true;
+  }
+
+  function getPrefs() {
+    return Object.assign({}, ensureLoaded().prefs);
+  }
+
+  function updatePrefs(patch) {
+    const state = ensureLoaded();
+    if (patch && typeof patch === 'object') {
+      if (typeof patch.preset === 'string' && patch.preset.trim()) {
+        state.prefs.preset = patch.preset.trim();
+      }
+      if (typeof patch.preferHevc === 'boolean') {
+        state.prefs.preferHevc = patch.preferHevc;
+      }
+    }
+    persist();
+    return getPrefs();
+  }
+
+  return {
+    listHosts,
+    upsertHost,
+    removeHost,
+    getToken,
+    saveToken,
+    removeToken,
+    getPrefs,
+    updatePrefs,
+  };
+}
+
+module.exports = {
+  hostTokenKey,
+  endpointTokenKey,
+  createViewerStore,
+};

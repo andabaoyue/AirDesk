@@ -2076,6 +2076,186 @@ await runLanSilentReattachTests();
 await runElevatedPipeReconnectTests();
 
 
+
+async function runViewerPhase1Tests() {
+  const { createViewerStore, hostTokenKey } = require('../electron/modules/viewer-store.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const viewerProto = await import('../renderer/modules/viewer-protocol.mjs');
+
+  // 1. viewer-store: hostId-scoped token reuse across LAN & Tailscale + prefs
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-viewer-store-'));
+  try {
+    const store1 = createViewerStore({ userDataDir: tmpDir });
+    store1.upsertHost({
+      hostId: 'm7yea4wu18zw',
+      hostLabel: 'QIHAIDENGZI',
+      lastLanIp: '192.168.0.172',
+      lastLanPort: 47820,
+      lastMode: 'direct',
+      lastUsedMs: 1000,
+    });
+    store1.saveToken({
+      hostId: 'm7yea4wu18zw',
+      ip: '192.168.0.172',
+      port: 47820,
+      sessionToken: 'tok_v12_abc',
+    });
+    store1.updatePrefs({ preset: 'smooth', preferHevc: true });
+
+    const store2 = createViewerStore({ userDataDir: tmpDir });
+    assert.equal(store2.listHosts().length, 1);
+    assert.equal(store2.listHosts()[0].hostLabel, 'QIHAIDENGZI');
+    assert.equal(
+      store2.getToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 }),
+      'tok_v12_abc',
+      'same hostId must reuse token across LAN and Tailscale IPs'
+    );
+    assert.equal(hostTokenKey(' m7yea4wu18zw '), 'host:m7yea4wu18zw');
+    assert.deepEqual(store2.getPrefs(), { preset: 'smooth', preferHevc: true });
+
+    store2.removeToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 });
+    assert.equal(store2.getToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 }), null);
+    // Regression: the token was saved under the LAN endpoint key. Removing it
+    // via the Tailscale endpoint must not leave that key behind for the
+    // getToken() legacy fallback to resurrect on the next connect.
+    assert.equal(
+      store2.getToken({ hostId: 'm7yea4wu18zw', ip: '192.168.0.172', port: 47820 }),
+      null,
+      'forgetting a host must purge every endpoint key it was saved under'
+    );
+    store2.removeHost({ hostId: 'm7yea4wu18zw' });
+    assert.equal(store2.listHosts().length, 0);
+
+    // removeHost() ("删除" in the saved-hosts list) must likewise drop the token
+    // so a later manual connect to the same IP cannot silently auto-login.
+    const store3 = createViewerStore({ userDataDir: tmpDir });
+    store3.upsertHost({
+      hostId: 'm7yea4wu18zw',
+      hostLabel: 'QIHAIDENGZI',
+      lastLanIp: '192.168.0.172',
+      lastLanPort: 47820,
+    });
+    store3.saveToken({
+      hostId: 'm7yea4wu18zw',
+      ip: '192.168.0.172',
+      port: 47820,
+      sessionToken: 'tok_v12_abc',
+    });
+    store3.removeHost({ hostId: 'm7yea4wu18zw' });
+    assert.equal(
+      store3.getToken({ hostId: 'm7yea4wu18zw', ip: '192.168.0.172', port: 47820 }),
+      null,
+      'removeHost must purge the remembered token, not just the profile row'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. viewer-protocol: URL normalization, join payloads, letterbox coordinate mapping
+  assert.equal(
+    viewerProto.normalizeSignalingWsUrl({ mode: 'direct', ip: '100.127.63.64', port: 47820 }),
+    'ws://100.127.63.64:47820/ws/signaling'
+  );
+  assert.equal(
+    viewerProto.normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://relay.example.com/' }),
+    'wss://relay.example.com'
+  );
+
+  const pwJoin = viewerProto.buildViewerJoinPayload({
+    deviceLabel: 'Laptop',
+    hostId: 'm7yea4wu18zw',
+    authMode: 'password',
+  });
+  assert.equal(pwJoin.authMode, 'password');
+  assert.equal(pwJoin.hostId, 'm7yea4wu18zw');
+  assert.equal(pwJoin.platformHint, 'Desktop Viewer');
+
+  const reattachJoin = viewerProto.buildViewerJoinPayload({
+    deviceLabel: 'Laptop',
+    sessionToken: 'tok_123',
+    hostId: 'm7yea4wu18zw',
+    attachExisting: true,
+  });
+  assert.equal(reattachJoin.sessionToken, 'tok_123');
+  assert.equal(reattachJoin.attachExisting, true);
+
+  // Letterboxed 16:9 video inside 1000x1000 square container -> video renders at y=[218.75..781.25]
+  const centerPt = viewerProto.computeNormalizedPoint({
+    clientX: 500,
+    clientY: 500,
+    rect: { left: 0, top: 0, width: 1000, height: 1000 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+  });
+  assert.deepEqual(centerPt, { x: 0.5, y: 0.5 });
+
+  const topLetterboxPt = viewerProto.computeNormalizedPoint({
+    clientX: 500,
+    clientY: 100,
+    rect: { left: 0, top: 0, width: 1000, height: 1000 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+  });
+  assert.equal(topLetterboxPt.y, 0, 'top black bar clamps cleanly to y=0');
+  assert.equal(viewerProto.mapMouseButton(0), 'left');
+  assert.equal(viewerProto.mapMouseButton(2), 'right');
+  assert.equal(viewerProto.clampWheelDelta(999), 500);
+  assert.ok(viewerProto.VIEWER_SCENE_PRESETS.lan_ultra.maxBitrateKbps === 35000);
+
+  // The viewer and the host must agree on the diagnostics channel name. host.js
+  // dispatches on `diag:rx` and sends anything else to injectInput(), which
+  // rejects it as an invalid payload — so a mismatched name fails silently and
+  // the whole RTT/FPS/jitter readback never arrives.
+  const viewerSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'renderer', 'viewer.js'),
+    'utf8'
+  );
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    viewerSrc.includes("t: 'diag:rx'"),
+    "viewer must send the `diag:rx` message type the host actually handles"
+  );
+  assert.ok(
+    !/t:\s*'rx_diag'/.test(viewerSrc),
+    'rx_diag is not a host-recognised message type'
+  );
+  assert.ok(hostSrc.includes("data.t === 'diag:rx'"), 'host must dispatch on diag:rx');
+
+  // 3. scrypt + HMAC proof compatibility with trustStore.verifyPasswordChallenge
+  const pwDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-viewer-pw-'));
+  try {
+    const ts = createTrustStore({ userDataDir: pwDir });
+    const identity = ts.getOrCreateHostIdentity();
+    ts.setUnattendedPassword('MySecretPass123');
+    const chal = ts.createPasswordChallenge({});
+    assert.equal(chal.ok, true);
+    const derived = crypto.scryptSync(
+      Buffer.from('MySecretPass123', 'utf8'),
+      Buffer.from(chal.salt, 'hex'),
+      chal.dkLen,
+      { N: chal.n, r: chal.r, p: chal.p, maxmem: 64 * 1024 * 1024 }
+    );
+    const proof = crypto
+      .createHmac('sha256', derived)
+      .update(`airdesk-pw-v1:${identity.hostId}:${chal.challengeId}:${chal.nonce}`)
+      .digest('hex');
+    const verified = ts.verifyPasswordChallenge({
+      challengeId: chal.challengeId,
+      proof,
+      deviceLabel: 'Laptop',
+      platformHint: 'Desktop Viewer',
+      ipMasked: '100.x.x.x',
+      source: 'lan',
+    });
+    assert.equal(verified.ok, true);
+    assert.ok(verified.sessionToken.length > 10);
+  } finally {
+    fs.rmSync(pwDir, { recursive: true, force: true });
+  }
+}
+
+await runViewerPhase1Tests();
+
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
 );

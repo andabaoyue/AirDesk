@@ -27,6 +27,7 @@ const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
 const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
+const { createViewerStore } = require('./modules/viewer-store.cjs');
 
 // Prevent uncaught EPIPE if parent terminal/pipe closes before Electron exits
 if (process.stdout && typeof process.stdout.on === 'function') {
@@ -185,6 +186,8 @@ const trustStore = createTrustStore({
     }
   },
 });
+
+const viewerStore = createViewerStore({ userDataDir: app.getPath('userData') });
 
 const lanServerManager = createLanServerManager({
   appVersion: APP_VERSION,
@@ -1013,3 +1016,81 @@ ipcMain.handle('airdesk:open-downloads-folder', async (event) => {
   await shell.openPath(dir);
   return { ok: true, dir };
 });
+
+ipcMain.handle('airdesk:viewer-get-state', (event) => {
+  validateIpcSender(event);
+  return {
+    hosts: viewerStore.listHosts(),
+    prefs: viewerStore.getPrefs(),
+    localHostname: os.hostname(),
+  };
+});
+
+ipcMain.handle('airdesk:viewer-upsert-host', (event, profile) => {
+  validateIpcSender(event);
+  return viewerStore.upsertHost(profile);
+});
+
+ipcMain.handle('airdesk:viewer-remove-host', (event, target) => {
+  validateIpcSender(event);
+  return viewerStore.removeHost(target);
+});
+
+ipcMain.handle('airdesk:viewer-get-token', (event, opts) => {
+  validateIpcSender(event);
+  return viewerStore.getToken(opts);
+});
+
+ipcMain.handle('airdesk:viewer-save-token', (event, opts) => {
+  validateIpcSender(event);
+  return viewerStore.saveToken(opts);
+});
+
+ipcMain.handle('airdesk:viewer-remove-token', (event, opts) => {
+  validateIpcSender(event);
+  return viewerStore.removeToken(opts);
+});
+
+ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
+  validateIpcSender(event);
+  return viewerStore.updatePrefs(patch);
+});
+
+ipcMain.handle('airdesk:viewer-compute-password-proof', async (event, opts) => {
+  validateIpcSender(event);
+  try {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const password = typeof o.password === 'string' ? o.password : '';
+    const saltHex = typeof o.saltHex === 'string' ? o.saltHex.trim() : '';
+    const hostId = typeof o.hostId === 'string' ? o.hostId.trim() : '';
+    const challengeId = typeof o.challengeId === 'string' ? o.challengeId.trim() : '';
+    const nonce = typeof o.nonce === 'string' ? o.nonce.trim() : '';
+    const n = Number.isInteger(o.n) ? o.n : 16384;
+    const r = Number.isInteger(o.r) ? o.r : 8;
+    const p = Number.isInteger(o.p) ? o.p : 1;
+    const dkLen = Number.isInteger(o.dkLen) ? o.dkLen : 32;
+    if (!password || !/^[0-9a-f]+$/i.test(saltHex) || !hostId || !challengeId || !nonce) {
+      return { ok: false, error: 'invalid_challenge_params' };
+    }
+    if (n < 1024 || n > 65536 || (n & (n - 1)) !== 0 || r < 1 || r > 32 || p < 1 || p > 8 || dkLen < 16 || dkLen > 64) {
+      return { ok: false, error: 'unsafe_scrypt_params' };
+    }
+    const derivedKey = await new Promise((resolve, reject) => {
+      crypto.scrypt(
+        Buffer.from(password, 'utf8'),
+        Buffer.from(saltHex, 'hex'),
+        dkLen,
+        { N: n, r, p, maxmem: 64 * 1024 * 1024 },
+        (err, key) => (err ? reject(err) : resolve(key))
+      );
+    });
+    const proof = crypto
+      .createHmac('sha256', derivedKey)
+      .update(`airdesk-pw-v1:${hostId}:${challengeId}:${nonce}`)
+      .digest('hex');
+    return { ok: true, proof };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : 'scrypt_failed' };
+  }
+});
+

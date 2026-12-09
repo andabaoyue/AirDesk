@@ -100,9 +100,24 @@
 
     /* Segmented Tabs */
     .tabs {
-      display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px;
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px;
       padding: 4px; background: #0B101A; border: 1px solid var(--border); border-radius: 12px;
     }
+    .viewer-stage {
+      position: relative; background: #020408; border: 1px solid var(--border);
+      border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;
+      outline: none;
+    }
+    .viewer-hud {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 8px 12px; background: rgba(11, 16, 26, 0.94);
+      border-bottom: 1px solid var(--border);
+    }
+    .viewer-video-wrap {
+      position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
+      display: flex; align-items: center; justify-content: center; flex: 1;
+    }
+    #viewerVideo { width: 100%; height: 100%; object-fit: contain; display: block; }
     .tab-btn {
       background: transparent; border: 0; color: var(--muted);
       padding: 8px 12px; border-radius: 9px; font-size: 13px; font-weight: 600;
@@ -213,9 +228,10 @@
       </div>
     </div>
 
-    <!-- 3-Tab Switcher -->
+    <!-- 4-Tab Switcher -->
     <nav class="tabs" aria-label="功能分区">
       <button type="button" class="tab-btn active" data-tab="overview">连接与监控</button>
+      <button type="button" class="tab-btn" data-tab="viewer">控制其他电脑</button>
       <button type="button" class="tab-btn" data-tab="settings">画质与网络</button>
       <button type="button" class="tab-btn" data-tab="devices">设备与快捷键</button>
     </nav>
@@ -467,6 +483,97 @@
     </section>
   </div>
 
+
+    <!-- TAB: Viewer (Desktop-to-Desktop) -->
+    <section id="tab-viewer" class="tab-panel">
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">远程控制其他电脑（笔记本连台式机 · Electron 硬解直通）</div>
+          <div class="row" style="margin-top:0;">
+            <button id="vModeDirectBtn" type="button" class="tab-btn active" style="padding:5px 10px; font-size:12px;">局域网 / Tailscale 直连</button>
+            <button id="vModeRelayBtn" type="button" class="tab-btn" style="padding:5px 10px; font-size:12px;">公网中继</button>
+          </div>
+        </div>
+
+        <div id="vDirectFields" class="grid-2col" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="vHostIpInput">目标电脑 IP（局域网或 Tailscale IP）</label>
+            <input id="vHostIpInput" type="text" placeholder="例如 100.127.63.64 或 192.168.0.172" />
+          </div>
+          <div class="field">
+            <label for="vHostPortInput">信令端口（默认 47820）</label>
+            <input id="vHostPortInput" type="text" value="47820" />
+          </div>
+        </div>
+
+        <div id="vRelayFields" class="grid-2col" style="display:none; margin-bottom:10px;">
+          <div class="field">
+            <label for="vRelayUrlInput">公网中继地址</label>
+            <input id="vRelayUrlInput" type="text" placeholder="例如 wss://relay.example.com" />
+          </div>
+          <div class="field">
+            <label for="vHostIdInput">目标主机 ID（12 位）</label>
+            <input id="vHostIdInput" type="text" placeholder="例如 m7yea4wu18zw" />
+          </div>
+        </div>
+
+        <div class="grid-2col" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="vAuthModeSelect">接入验证方式</label>
+            <select id="vAuthModeSelect">
+              <option value="auto" selected>自动免密（已信任设备）</option>
+              <option value="password">无人值守固定密码（scrypt）</option>
+              <option value="pin">6 位临时配对码</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>操作</label>
+            <div class="row" style="margin-top:0;">
+              <button id="vBtnConnect" type="button">连接远程桌面</button>
+              <button id="vBtnDisconnect" type="button" class="danger" disabled>断开连接</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="vPasswordRow" class="row" style="display:none; margin-bottom:10px;">
+          <input id="vPasswordInput" type="password" style="flex:1; background:#080C13; color:var(--text); border:1px solid #2A374C; border-radius:9px; padding:8px 11px; font-size:12.5px; outline:none;" placeholder="输入目标电脑的无人值守固定访问密码" />
+        </div>
+        <div id="vPinRow" class="row" style="display:none; margin-bottom:10px;">
+          <input id="vPinInput" type="text" maxlength="6" placeholder="输入目标电脑屏幕上的 6 位配对码" />
+        </div>
+
+        <div id="vStatusLine" class="mono">待连接；支持局域网 / Tailscale 直连与无人值守固定密码秒连。</div>
+      </div>
+
+      <div id="viewerStageCard" class="card" style="display:none; flex-direction:column; gap:10px; padding:12px;">
+        <div id="viewerStage" class="viewer-stage" tabindex="0">
+          <div class="viewer-hud">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+              <span id="vHudModeBadge" class="pill waiting">只读观看</span>
+              <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <select id="vHudPresetSelect" style="width:auto; padding:5px 8px; font-size:11.5px;"></select>
+              <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
+              <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
+              <button id="vHudFullscreenBtn" type="button" class="secondary sm">全屏</button>
+              <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>
+            </div>
+          </div>
+          <div class="viewer-video-wrap">
+            <video id="viewerVideo" autoplay playsinline></video>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">常用远程电脑（点击「秒连」自动复用免密凭证）</div>
+        </div>
+        <div id="vSavedHostsList" class="hk-grid">暂无常用电脑；成功连接一次后会自动保存在这里。</div>
+      </div>
+    </section>
   <script type="module" src="./host.js"></script>
+  <script type="module" src="./viewer.js"></script>
 </body>
 </html>
