@@ -2461,6 +2461,67 @@ async function runViewerPhase3Tests() {
 
 await runViewerPhase3Tests();
 
+// Regression guard for "mouse does nothing" (fixed 2026-12-10).
+// viewer.js sets controlEnabled from client:approved, then immediately calls
+// startRtc(), whose first act is cleanupRtc() — which reset controlEnabled to
+// false. Every input handler starts with `if (!controlEnabled) return;`, so
+// every pointer and key event was dropped silently: the session looked healthy
+// (video flowing, HUD updating) while nothing the user did reached the host.
+// No existing test covered this path, which is why it shipped.
+// These assertions pin the contract structurally: the reset inside cleanupRtc
+// must be followed by a restore in startRtc fed from an initialControlEnabled
+// argument, and the approved branch must pass it through.
+async function runViewerControlRegressionTests() {
+  const viewerSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'renderer', 'viewer.js'),
+    'utf8'
+  );
+
+  // startRtc must accept the initial control state and restore it after cleanup.
+  assert.ok(
+    /async function startRtc\(\s*iceServers[^)]*\{\s*initialControlEnabled/.test(viewerSrc),
+    'startRtc must accept an initialControlEnabled option'
+  );
+  assert.ok(
+    /await cleanupRtc\(\);\s*\n\s*if \(manualDisconnect \|\| rtcGen !== myRtcGen\) return;\s*\n\s*controlEnabled = Boolean\(initialControlEnabled\);/.test(
+      viewerSrc
+    ),
+    'startRtc must restore controlEnabled right after cleanupRtc(), not leave it false'
+  );
+
+  // cleanupRtc genuinely resets it — if that ever changes, the restore above
+  // becomes dead code and this guard should be revisited deliberately.
+  assert.ok(
+    /cleanupRtc[\s\S]{0,2000}?controlEnabled = false;/.test(viewerSrc),
+    'cleanupRtc is expected to reset controlEnabled; startRtc compensates for it'
+  );
+
+  // The approved branch must actually pass the mode through.
+  assert.ok(
+    /startRtc\(iceServers, \{ initialControlEnabled: msg\.mode === 'full_control' \}\)/.test(
+      viewerSrc
+    ),
+    "client:approved must forward full_control into startRtc's initialControlEnabled"
+  );
+
+  // Codec preference: the helper was imported but never called, so the viewer
+  // negotiated VP8 software encode instead of H.264.
+  assert.ok(
+    /videoTransceiver\.setCodecPreferences\(sorted\)/.test(viewerSrc),
+    'viewer must apply sortPreferredVideoCodecs to the video transceiver'
+  );
+
+  // host.js must not rely solely on dc.onopen, which never fires when the
+  // channel is already open at ondatachannel time.
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    /if \(dc\.readyState === 'open'\) \{\s*\n\s*onReliableOpen\(\);/.test(hostSrc),
+    'host.js must invoke the reliable-open handler immediately when the channel is already open'
+  );
+}
+
+await runViewerControlRegressionTests();
+
 
 
 console.log(
