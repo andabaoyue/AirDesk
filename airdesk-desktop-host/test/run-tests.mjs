@@ -1508,6 +1508,159 @@ async function runTrustedReconnectTests() {
 }
 
 await runTrustedReconnectTests();
+// 11. Direct LAN/Tailscale unattended fixed-password login (with wake-on-auth)
+async function runDirectUnattendedPasswordTests() {
+  const crypto = require('crypto');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-lan-pw-test-'));
+  const store = createTrustStore({ userDataDir: tmpDir });
+  const identity = store.getOrCreateHostIdentity();
+
+  let wakeCount = 0;
+  const lanMgr = createLanServerManager({
+    appVersion: '0.11.0-test',
+    trustStore: store,
+    getMainWindow: () => null,
+    getHasActiveSession: () => false,
+    getAuthoritativeControl: () => false,
+    getAirDeskDownloadsDir: () => tmpDir,
+    sanitizeFileName: (n) => n,
+    allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+    onWakeHostForReconnect: () => {
+      wakeCount += 1;
+    },
+    reconnectWaitMs: 300,
+  });
+
+  const freePort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close((err) => (err ? reject(err) : resolve(addr.port)));
+    });
+  });
+
+  const wsUrl = `ws://127.0.0.1:${freePort}/ws/signaling`;
+  function openWs() {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+  }
+  function nextMessage(ws, pred, timeoutMs = 4000, label = 'message') {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timed out waiting for ' + label)), timeoutMs);
+      const onMsg = (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(raw.toString('utf8'));
+        } catch {
+          return;
+        }
+        if (pred(msg)) {
+          clearTimeout(timer);
+          ws.off('message', onMsg);
+          resolve(msg);
+        }
+      };
+      ws.on('message', onMsg);
+    });
+  }
+  function computeProof(password, chal) {
+    const derived = crypto.scryptSync(password, Buffer.from(chal.salt, 'hex'), chal.dkLen, {
+      N: chal.n,
+      r: chal.r,
+      p: chal.p,
+    });
+    return crypto
+      .createHmac('sha256', derived)
+      .update(`airdesk-pw-v1:${chal.hostId}:${chal.challengeId}:${chal.nonce}`)
+      .digest('hex');
+  }
+
+  await lanMgr.startLocalSignalingServer(freePort);
+  const opened = [];
+  try {
+    // 11a. Password not enabled -> PASSWORD_DISABLED
+    {
+      const c = await openWs();
+      opened.push(c);
+      c.send(JSON.stringify({ type: 'client:join', authMode: 'password', deviceLabel: 'Phone' }));
+      const err = await nextMessage(c, (m) => m.type === 'error', 4000, 'PASSWORD_DISABLED');
+      assert.equal(err.code, 'PASSWORD_DISABLED');
+      assert.equal(wakeCount, 0);
+      c.close();
+    }
+
+    // Enable unattended password
+    const setRes = store.setUnattendedPassword('MySecretPass123');
+    assert.equal(setRes.ok, true);
+
+    // /api/discover advertises unattendedPasswordEnabled = true
+    {
+      const res = await fetch(`http://127.0.0.1:${freePort}/api/discover`);
+      const body = await res.json();
+      assert.equal(body.unattendedPasswordEnabled, true);
+      assert.equal(body.hostId, identity.hostId);
+    }
+
+    // 11b. Wrong password -> PASSWORD_INVALID, does not wake host
+    {
+      const c = await openWs();
+      opened.push(c);
+      c.send(JSON.stringify({ type: 'client:join', authMode: 'password', deviceLabel: 'Phone' }));
+      const chal = await nextMessage(c, (m) => m.type === 'client:password_challenge', 4000, 'challenge');
+      const badProof = computeProof('WrongPassword999', chal);
+      c.send(JSON.stringify({ type: 'client:password_response', challengeId: chal.challengeId, proof: badProof }));
+      const err = await nextMessage(c, (m) => m.type === 'error', 4000, 'PASSWORD_INVALID');
+      assert.equal(err.code, 'PASSWORD_INVALID');
+      assert.equal(wakeCount, 0);
+      c.close();
+    }
+
+    // 11c. Valid password + NO room yet -> wakes host, issues full_control token, attaches on host:create
+    {
+      const c = await openWs();
+      opened.push(c);
+      c.send(JSON.stringify({ type: 'client:join', authMode: 'password', deviceLabel: 'Travel Phone' }));
+      const chal = await nextMessage(c, (m) => m.type === 'client:password_challenge', 4000, 'challenge');
+      const goodProof = computeProof('MySecretPass123', chal);
+      c.send(JSON.stringify({ type: 'client:password_response', challengeId: chal.challengeId, proof: goodProof }));
+
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(wakeCount, 1, 'verified password login must wake host when no room exists');
+
+      const hostWs = await openWs();
+      opened.push(hostWs);
+      const createdP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
+      const reconnectedP = nextMessage(hostWs, (m) => m.type === 'host:client_reconnected', 4000, 'reconnected');
+      const approvedP = nextMessage(c, (m) => m.type === 'client:approved', 4000, 'approved');
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'HomeDesktop' }));
+      await createdP;
+
+      const approved = await approvedP;
+      assert.equal(approved.mode, 'full_control');
+      assert.equal(approved.hostId, identity.hostId);
+      assert.ok(typeof approved.sessionToken === 'string' && approved.sessionToken.length >= 16);
+      assert.ok(store.getValidTokenRecord(approved.sessionToken) !== null);
+      const rec = await reconnectedP;
+      assert.equal(rec.mode, 'full_control');
+
+      c.close();
+      hostWs.close();
+    }
+  } finally {
+    for (const ws of opened) {
+      try {
+        ws.close();
+      } catch {}
+    }
+    lanMgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
 
 // 11. Main-loop freeze watchdog (worker_threads) & /api/health CloseWait hardening
 async function runMainLoopWatchdogAndHealthTests() {
@@ -1591,6 +1744,8 @@ async function runMainLoopWatchdogAndHealthTests() {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }
+
+await runDirectUnattendedPasswordTests();
 
 await runMainLoopWatchdogAndHealthTests();
 

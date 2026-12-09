@@ -13,7 +13,7 @@ void main() {
   testWidgets('AirDeskApp renders home connect title', (WidgetTester tester) async {
     await tester.pumpWidget(const AirDeskApp());
     expect(find.text('AirDesk'), findsOneWidget);
-    expect(find.text('v0.7.5'), findsOneWidget);
+    expect(find.text('v0.11.0'), findsOneWidget);
   });
 
   test('StorageService persists and clears relay hostId per endpoint', () async {
@@ -130,6 +130,23 @@ void main() {
       ),
       isFalse,
     );
+  });
+
+  test('WebRtcSessionService password is hashed verbatim (no trimming)', () {
+    // 桌面端 setUnattendedPassword 直接对原样字符串算 scrypt，不做 trim。
+    // 客户端若 trim 掉首尾空格，同一串密码两端算出的 proof 就不一样，
+    // 表现为「密码明明是对的却一直报错」。
+    String proof(String pw) => ScryptHelper.computeChallengeProofSync(
+          password: pw,
+          saltHex: '000102030405060708090a0b0c0d0e0f',
+          hostId: 'k7m2p9x4q1w8',
+          challengeId: 'chal-1',
+          nonce: 'nonce-1',
+        );
+    // 完全相同输入必须稳定
+    expect(proof(' secret pw '), equals(proof(' secret pw ')));
+    // 首尾空格必须参与计算，不能被丢掉
+    expect(proof(' secret pw '), isNot(equals(proof('secret pw'))));
   });
 
   test('ScryptHelper rejects out-of-bounds KDF parameters before allocation', () async {

@@ -474,6 +474,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
     deviceLabel = '远程移动设备',
     platformHint = 'Mobile',
     ipMasked = 'WAN',
+    source = 'relay',
     nowTs = Date.now(),
   } = {}) {
     const id = typeof challengeId === 'string' ? challengeId : '';
@@ -526,12 +527,13 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
         deviceLabel,
         platformHint,
         ipMasked,
-        source: 'relay',
+        source: source === 'lan' ? 'lan' : 'relay',
       });
       return {
         ok: true,
         sessionToken: issued.sessionToken,
         mode: 'full_control',
+        record: issued.record,
       };
     }
 

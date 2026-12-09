@@ -306,9 +306,11 @@ class WebRtcSessionService extends ChangeNotifier {
     };
     final cleanToken = sessionToken?.trim() ?? '';
     final cleanHostId = hostId?.trim() ?? '';
-    if (authMode == 'password' && cleanHostId.isNotEmpty) {
+    if (authMode == 'password') {
       payload['authMode'] = 'password';
-      payload['hostId'] = cleanHostId;
+      if (cleanHostId.isNotEmpty) {
+        payload['hostId'] = cleanHostId;
+      }
     } else if (cleanToken.isNotEmpty) {
       payload['sessionToken'] = cleanToken;
       if (cleanHostId.isNotEmpty) {
@@ -615,11 +617,9 @@ class WebRtcSessionService extends ChangeNotifier {
       _startWsHeartbeat(sock, myWsGen);
     }
 
-    final usePasswordAuth = isRelayMode &&
-        _pendingAuthPassword != null &&
+    final usePasswordAuth = _pendingAuthPassword != null &&
         _pendingAuthPassword!.isNotEmpty &&
-        hostId != null &&
-        hostId.trim().isNotEmpty;
+        (!isRelayMode || (hostId != null && hostId.trim().isNotEmpty));
 
     _attachRelayOrLanSocket(
       sock: sock,
@@ -638,7 +638,7 @@ class WebRtcSessionService extends ChangeNotifier {
       deviceLabel: deviceLabel,
       pinCode: pinCode,
       sessionToken: usePasswordAuth ? null : sessionToken,
-      hostId: isRelayMode ? hostId : null,
+      hostId: hostId,
       authMode: usePasswordAuth ? 'password' : null,
     );
     _sendWs(joinPayload);
