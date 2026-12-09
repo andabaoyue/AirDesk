@@ -259,6 +259,28 @@ namespace AirDeskElevatedService
 
         [DllImport("user32.dll")]
         public static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct CURSORPOINT
+        {
+            public int x;
+            public int y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct CURSORINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hCursor;
+            public CURSORPOINT ptScreenPos;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
     }
 
     sealed class AirDeskSessionService : ServiceBase
@@ -873,9 +895,47 @@ namespace AirDeskElevatedService
 
                 bool? pendingSecure = null;
                 int pendingCount = 0;
+                Dictionary<IntPtr, string> stdCursorMap = new Dictionary<IntPtr, string>();
+                try
+                {
+                    int[] ids = new int[] { 32512, 32513, 32514, 32515, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650 };
+                    string[] names = new string[] { "default", "text", "wait", "crosshair", "nwse-resize", "nesw-resize", "ew-resize", "ns-resize", "move", "not-allowed", "pointer", "progress" };
+                    for (int i = 0; i < ids.Length; i++)
+                    {
+                        IntPtr h = NativeApi.LoadCursor(IntPtr.Zero, ids[i]);
+                        if (h != IntPtr.Zero && !stdCursorMap.ContainsKey(h)) stdCursorMap[h] = names[i];
+                    }
+                }
+                catch { }
+                string lastCursorShape = "";
+                int tickCount = 0;
                 while (!_secureDesktopStopping)
                 {
-                    if (_secureDesktopStopEvent.WaitOne(400) || _secureDesktopStopping) break;
+                    if (_secureDesktopStopEvent.WaitOne(80) || _secureDesktopStopping) break;
+                    try
+                    {
+                        NativeApi.CURSORINFO ci = new NativeApi.CURSORINFO();
+                        ci.cbSize = Marshal.SizeOf(typeof(NativeApi.CURSORINFO));
+                        string curShape = "default";
+                        if (NativeApi.GetCursorInfo(ref ci))
+                        {
+                            if ((ci.flags & 0x00000001) == 0 || ci.hCursor == IntPtr.Zero) curShape = "none";
+                            else
+                            {
+                                string mapped;
+                                if (stdCursorMap.TryGetValue(ci.hCursor, out mapped)) curShape = mapped;
+                            }
+                        }
+                        if (curShape != lastCursorShape)
+                        {
+                            lastCursorShape = curShape;
+                            EmitPipeEvent("{\"event\":\"cursor_shape\",\"shape\":\"" + curShape + "\"}");
+                        }
+                    }
+                    catch { }
+                    tickCount++;
+                    if (tickCount < 5) continue;
+                    tickCount = 0;
                     string sampleName;
                     bool? sampleSecure = SampleSecureDesktop(out sampleName);
 

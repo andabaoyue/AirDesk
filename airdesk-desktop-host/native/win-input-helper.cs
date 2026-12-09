@@ -170,6 +170,60 @@ namespace AirDeskWinHelper
         [DllImport("user32.dll")]
         static extern bool PostThreadMessage(uint idThread, uint Msg, IntPtr wParam, IntPtr lParam);
 
+        [StructLayout(LayoutKind.Sequential)]
+        struct CURSORPOINT
+        {
+            public int x;
+            public int y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct CURSORINFO
+        {
+            public int cbSize;
+            public int flags;
+            public IntPtr hCursor;
+            public CURSORPOINT ptScreenPos;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetCursorInfo(ref CURSORINFO pci);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr LoadCursor(IntPtr hInstance, int lpCursorName);
+
+        private static Dictionary<IntPtr, string> _stdCursorMap = null;
+
+        static string SampleCursorShape()
+        {
+            try
+            {
+                if (_stdCursorMap == null)
+                {
+                    Dictionary<IntPtr, string> m = new Dictionary<IntPtr, string>();
+                    int[] ids = new int[] { 32512, 32513, 32514, 32515, 32642, 32643, 32644, 32645, 32646, 32648, 32649, 32650 };
+                    string[] names = new string[] { "default", "text", "wait", "crosshair", "nwse-resize", "nesw-resize", "ew-resize", "ns-resize", "move", "not-allowed", "pointer", "progress" };
+                    for (int i = 0; i < ids.Length; i++)
+                    {
+                        IntPtr h = LoadCursor(IntPtr.Zero, ids[i]);
+                        if (h != IntPtr.Zero && !m.ContainsKey(h)) m[h] = names[i];
+                    }
+                    _stdCursorMap = m;
+                }
+                CURSORINFO ci = new CURSORINFO();
+                ci.cbSize = Marshal.SizeOf(typeof(CURSORINFO));
+                if (!GetCursorInfo(ref ci)) return "default";
+                if ((ci.flags & 0x00000001) == 0 || ci.hCursor == IntPtr.Zero) return "none";
+                string mapped;
+                if (_stdCursorMap.TryGetValue(ci.hCursor, out mapped)) return mapped;
+                return "default";
+            }
+            catch
+            {
+                return "default";
+            }
+        }
+
         private const uint WM_QUIT = 0x0012;
         private static readonly Dictionary<ushort, bool> _activeKeys = new Dictionary<ushort, bool>();
         private static bool _leftDown = false;
@@ -318,9 +372,20 @@ namespace AirDeskWinHelper
 
                 bool? pendingSecure = null;
                 int pendingCount = 0;
+                string lastCursorShape = "";
+                int tickCount = 0;
                 while (!_secureDesktopStopping)
                 {
-                    if (_secureDesktopStopEvent.WaitOne(400) || _secureDesktopStopping) break;
+                    if (_secureDesktopStopEvent.WaitOne(80) || _secureDesktopStopping) break;
+                    string curShape = SampleCursorShape();
+                    if (curShape != lastCursorShape)
+                    {
+                        lastCursorShape = curShape;
+                        EmitJsonLine("{\"event\":\"cursor_shape\",\"shape\":\"" + curShape + "\"}");
+                    }
+                    tickCount++;
+                    if (tickCount < 5) continue;
+                    tickCount = 0;
                     bool? sampleSecure = SampleSecureDesktop();
 
                     if (!sampleSecure.HasValue) continue;

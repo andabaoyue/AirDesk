@@ -2263,6 +2263,12 @@ function rejectRequest() {
 
 async function init() {
   const info = await window.airdeskAPI.getSystemInfo();
+  if (info && typeof info.appVersion === 'string' && info.appVersion.trim()) {
+    const verLabel = 'v' + info.appVersion.trim();
+    const badgeEl = document.getElementById('appVersionBadge');
+    if (badgeEl) badgeEl.textContent = verLabel;
+    document.title = 'AirDesk Desktop ' + verLabel;
+  }
   cachedHostname = typeof info.hostname === 'string' ? info.hostname.trim() : '';
   hostIdentity = info.hostIdentity || null;
   if (hostIdTextEl) {
@@ -2874,6 +2880,17 @@ async function init() {
       if (dc && dc.readyState === 'open') {
         try {
           dc.send(JSON.stringify({ t: 'cursor:pos', x: pos.x, y: pos.y }));
+        } catch {}
+      }
+    });
+  }
+  if (window.airdeskAPI.onCursorShape) {
+    window.airdeskAPI.onCursorShape((evt) => {
+      if (!evt || typeof evt.shape !== 'string') return;
+      const dc = unreliableDc && unreliableDc.readyState === 'open' ? unreliableDc : reliableDc;
+      if (dc && dc.readyState === 'open') {
+        try {
+          dc.send(JSON.stringify({ t: 'cursor:shape', shape: evt.shape }));
         } catch {}
       }
     });

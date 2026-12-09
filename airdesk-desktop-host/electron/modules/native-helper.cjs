@@ -9,6 +9,11 @@ const ELEVATED_SERVICE_NAME = 'AirDeskElevatedInput';
 const ELEVATED_PIPE_PATH = '\\\\.\\pipe\\AirDeskElevatedInput';
 const ELEVATED_INSTALL_EXE = 'C:\\ProgramData\\AirDesk\\airdesk-elevated-service.exe';
 const ELEVATED_SECRET_PATH = 'C:\\ProgramData\\AirDesk\\pipe.secret';
+const VALID_CURSOR_SHAPES = new Set([
+  'default', 'text', 'pointer', 'wait', 'progress', 'crosshair',
+  'move', 'not-allowed', 'ew-resize', 'ns-resize', 'nesw-resize',
+  'nwse-resize', 'none',
+]);
 
 function createNativeHelperManager({
   app,
@@ -216,6 +221,14 @@ function createNativeHelperManager({
       return;
     }
     const win = getMainWindow();
+    if (evt.event === 'cursor_shape') {
+      if (!getHasActiveSession()) return;
+      const shape = typeof evt.shape === 'string' && VALID_CURSOR_SHAPES.has(evt.shape) ? evt.shape : 'default';
+      if (win && !win.isDestroyed()) {
+        win.webContents.send('airdesk:cursor-shape', { shape });
+      }
+      return;
+    }
     if (evt.event === 'secure_desktop') {
       const active = Boolean(evt.active);
       lastSecureDesktopActive = active;
