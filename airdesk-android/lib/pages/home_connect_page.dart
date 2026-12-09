@@ -783,7 +783,9 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         hostId: resolvedHostId.isEmpty ? null : resolvedHostId,
       );
     }
-    final cleanPassword = (passwordOverride ?? '').trim();
+    // 密码不做 trim：桌面端存的就是用户原样输入的内容（含首尾空格），
+    // 这里 trim 会导致同一串密码在两端算出的 scrypt 结果不一致。
+    final cleanPassword = passwordOverride ?? '';
     final pin = (pinOverride ?? _pinCtrl.text).replaceAll(RegExp(r'\D'), '');
     // Only prompt when there is no token, no unattended password, and no 6-digit PIN.
     if ((token == null || token.isEmpty) && cleanPassword.isEmpty && pin.length != 6) {
@@ -864,7 +866,8 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
             FilledButton(
               onPressed: () {
                 if (usePassword) {
-                  final pw = pwCtrl.text.trim();
+                  // 与桌面端保持一致：原样提交，不 trim（trim 会改变 scrypt 结果）
+                  final pw = pwCtrl.text;
                   if (pw.length >= 6) {
                     Navigator.of(ctx).pop();
                     _connectHost(ip, port, tryToken: false, passwordOverride: pw, hostId: hostId);
