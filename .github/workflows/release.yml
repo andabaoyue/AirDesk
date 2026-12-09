@@ -89,7 +89,10 @@ jobs:
         run: |
           mkdir -p dist-apk
           TAG_NAME="${GITHUB_REF_NAME:-dev}"
-          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist-apk/airdesk-${TAG_NAME}-arm64-v8a.apk"
+          # Branch names contain slashes (fix/foo), which would be read as a
+          # subdirectory and make cp fail with "No such file or directory".
+          SAFE_NAME="$(printf '%s' "$TAG_NAME" | tr '/' '-')"
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist-apk/airdesk-${SAFE_NAME}-arm64-v8a.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: airdesk-android-apk
