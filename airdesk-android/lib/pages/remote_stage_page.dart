@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/airdesk_models.dart';
+import '../services/double_tap_snap.dart';
 import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
@@ -72,6 +73,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   bool _longPressTriggered = false;
   Timer? _longPressTimer;
   int _maxPointerCount = 0;
+
+  // Direct-touch double-click snapping: the second tap of a fast, near pair is
+  // pinned to the first tap's exact host pixel, otherwise Windows sees two
+  // separate single clicks (and the second one renames a selected desktop icon).
+  final DoubleTapSnapper _doubleTapSnap = DoubleTapSnapper();
 
   // Touchpad local 120Hz zero-latency crosshair feedback
   final ValueNotifier<Offset?> _localCursorNorm = ValueNotifier<Offset?>(null);
@@ -161,6 +167,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       }
       _dragSent = false;
       _activePointers.clear();
+      _doubleTapSnap.reset();
       _resetGestureState();
       if (widget.session.controlEnabled) {
         widget.session.sendReliable({'t': 'k:release_all', 'reason': 'android_background'});
@@ -305,6 +312,25 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     return Offset(nx, ny);
   }
 
+  /// Applies double-click snapping to a direct-touch tap that is about to be sent.
+  ///
+  /// Returns [norm] unchanged unless it qualifies as the second tap of a
+  /// double-click, in which case the first tap's exact position is returned so
+  /// both clicks land on the same host pixel.
+  Offset _snapDirectTap(Offset norm) {
+    final eff = effectiveStageVideoSize(
+      renderer: widget.session.remoteRenderer,
+      fallbackTxW: widget.session.telemetry.txW,
+      fallbackTxH: widget.session.telemetry.txH,
+      rotation: widget.session.remoteRenderer.value.rotation,
+    );
+    return _doubleTapSnap.snap(
+      norm,
+      videoWidthPx: eff.width,
+      videoHeightPx: eff.height,
+    );
+  }
+
   void _handlePointerDown(PointerDownEvent ev, Size stageSize) {
     _activePointers.add(ev.pointer);
     _maxPointerCount = math.max(_maxPointerCount, _activePointers.length);
@@ -312,6 +338,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
     if (_activePointers.length > 1) {
       _longPressTimer?.cancel();
+      _doubleTapSnap.reset();
       if (_dragSent) {
         widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'up'});
         _dragSent = false;
@@ -342,6 +369,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         return;
       }
       _longPressTriggered = true;
+      _doubleTapSnap.reset();
       HapticFeedback.mediumImpact();
       final norm = _screenToNormalizedDesktop(_downFocal!, stageSize);
       if (norm != null) {
@@ -359,6 +387,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final totalMove = _downFocal != null ? (ev.localPosition - _downFocal!).distance : 0.0;
     if (totalMove > 8.0) {
       _longPressTimer?.cancel();
+      _doubleTapSnap.reset();
       final norm = _screenToNormalizedDesktop(ev.localPosition, stageSize);
       if (norm != null) {
         if (!_dragSent) {
@@ -389,8 +418,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
           ? DateTime.now().difference(_downAt!).inMilliseconds
           : 999;
       if (elapsedMs < 350) {
-        final norm = _screenToNormalizedDesktop(_downFocal!, stageSize);
-        if (norm != null) {
+        final rawNorm = _screenToNormalizedDesktop(_downFocal!, stageSize);
+        if (rawNorm != null) {
+          final norm = _snapDirectTap(rawNorm);
           widget.session.sendReliable({'t': 'm:abs', 'x': norm.dx, 'y': norm.dy});
         }
         widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'down'});
@@ -405,6 +435,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _activePointers.remove(ev.pointer);
     if (_inputMode != InputControlMode.direct) return;
     _longPressTimer?.cancel();
+    _doubleTapSnap.reset();
     if (_dragSent && widget.session.controlEnabled) {
       widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'up'});
     }
@@ -503,6 +534,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _dragSent = false;
     _longPressTriggered = false;
     _maxPointerCount = 0;
+    // Deliberately does NOT clear the double-tap anchor: this runs at the end of
+    // every pointer-up, and the anchor must survive until the next tap so a
+    // second tap can still be snapped. Drag / long press / multi-touch / cancel
+    // clear it at their own call sites instead.
   }
 
   Future<void> _applyPreset(ScenePreset preset) async {
@@ -851,6 +886,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       onChangeInputMode: (m) async {
                         await widget.storage.setInputControlMode(m);
                         if (mounted) setState(() => _inputMode = m);
+                        _doubleTapSnap.reset();
                       },
                       onChangeContentHint: (hint) {
                         setState(() => _contentHint = hint);
