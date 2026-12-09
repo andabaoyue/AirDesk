@@ -2111,7 +2111,8 @@ async function runViewerPhase1Tests() {
       'same hostId must reuse token across LAN and Tailscale IPs'
     );
     assert.equal(hostTokenKey(' m7yea4wu18zw '), 'host:m7yea4wu18zw');
-    assert.deepEqual(store2.getPrefs(), { preset: 'smooth', preferHevc: true });
+    assert.equal(store2.getPrefs().preset, 'smooth');
+    assert.equal(store2.getPrefs().preferHevc, true);
 
     store2.removeToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 });
     assert.equal(store2.getToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 }), null);
@@ -2255,6 +2256,139 @@ async function runViewerPhase1Tests() {
 }
 
 await runViewerPhase1Tests();
+
+async function runViewerPhase2Tests() {
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const viewerProto = await import('../renderer/modules/viewer-protocol.mjs');
+
+  // 1. DataChannel labels must match host.js verbatim
+  assert.equal(viewerProto.VIEWER_DC_LABELS.reliable, 'ctrl-reliable');
+  assert.equal(viewerProto.VIEWER_DC_LABELS.unreliable, 'input-unreliable');
+  assert.equal(viewerProto.VIEWER_DC_LABELS.file, 'file-transfer');
+
+  // Asserting the constants alone is not enough: the constants could be right
+  // while viewer.js hardcodes something else, or host.js could change its
+  // dispatch labels and only the host side would move. Phase 1 shipped exactly
+  // that mismatch (`reliable-ctrl` vs `ctrl-reliable`), which left host.js's
+  // reliableDc null and silently killed perm / displays:list / policy. Check
+  // both real sources agree.
+  const hostJsSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerJsSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  for (const label of ['ctrl-reliable', 'input-unreliable', 'file-transfer']) {
+    assert.ok(
+      hostJsSrc.includes(`dc.label === '${label}'`),
+      `host.js must dispatch on the DataChannel label '${label}'`
+    );
+  }
+  assert.ok(
+    !/createDataChannel\(\s*'/.test(viewerJsSrc),
+    'viewer.js must create channels from VIEWER_DC_LABELS, not hardcoded strings'
+  );
+  for (const stale of ['reliable-ctrl', 'unreliable-input']) {
+    assert.ok(
+      !viewerJsSrc.includes(stale) && !hostJsSrc.includes(stale),
+      `stale Phase 1 channel label '${stale}' must not linger in either side`
+    );
+  }
+
+  // 2. Policy payload builder for custom resolution / FPS / bitrate / latencyMode
+  const ultra = viewerProto.buildViewerPolicyPayload({
+    preset: 'office',
+    resolution: 'native',
+    fps: 60,
+    maxBitrateKbps: 25000,
+    latencyMode: 'ultra_low',
+  });
+  assert.equal(ultra.t, 'policy');
+  assert.equal(ultra.resolution, 'native');
+  assert.equal(ultra.fps, 60);
+  assert.equal(ultra.maxBitrateKbps, 25000);
+  assert.equal(ultra.contentHint, 'motion');
+  assert.equal(ultra.playoutDelayHintSec, 0);
+
+  const sharp = viewerProto.buildViewerPolicyPayload({
+    preset: 'smooth',
+    resolution: '1080p',
+    fps: 30,
+    maxBitrateKbps: 8000,
+    latencyMode: 'sharp_text',
+  });
+  assert.equal(sharp.contentHint, 'detail');
+  assert.equal(sharp.playoutDelayHintSec, 0.05);
+
+  // 3. Fullscreen hotkey capture rules + Ctrl+Alt+Shift+F escape hatch
+  assert.equal(viewerProto.shouldCaptureViewerHotkey({ alt: true, code: 'Tab' }, true), true);
+  assert.equal(viewerProto.shouldCaptureViewerHotkey({ code: 'MetaLeft' }, true), true);
+  assert.equal(viewerProto.shouldCaptureViewerHotkey({ control: true, code: 'KeyW' }, true), true);
+  assert.equal(viewerProto.shouldCaptureViewerHotkey({ alt: true, code: 'Tab' }, false), false);
+  assert.equal(
+    viewerProto.shouldCaptureViewerHotkey(
+      { control: true, alt: true, shift: true, code: 'KeyF' },
+      true
+    ),
+    false,
+    'Ctrl+Alt+Shift+F must never be captured to remote host'
+  );
+  assert.equal(
+    viewerProto.isViewerEscapeCombo({ control: true, alt: true, shift: true, code: 'KeyF' }),
+    true
+  );
+
+  // The main process cannot import the renderer ES module, so it re-implements
+  // the same interception rules in before-input-event. Two hand-maintained
+  // copies of one rule set drift silently: the unit tests above only exercise
+  // the protocol copy, so a change to main.cjs alone would stay green while the
+  // escape hatch or an intercepted key quietly stopped working. Pin the main
+  // process source to the same rule set.
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  const captureBlock = mainSrc.slice(
+    mainSrc.indexOf("on('before-input-event'"),
+    mainSrc.indexOf("mainWindow.on('blur'")
+  );
+  assert.ok(captureBlock.length > 0, 'before-input-event block not found in main.cjs');
+  for (const token of ['MetaLeft', 'MetaRight', 'F11', 'KeyW', 'KeyR']) {
+    assert.ok(
+      captureBlock.includes(token),
+      `main.cjs before-input-event must still intercept ${token}`
+    );
+  }
+  assert.ok(
+    /input\.control && input\.alt && input\.shift && code === 'KeyF'/.test(captureBlock),
+    'main.cjs must keep the Ctrl+Alt+Shift+F escape hatch'
+  );
+  assert.ok(
+    captureBlock.includes('event.preventDefault()'),
+    'main.cjs must call preventDefault so intercepted keys never reach the local window'
+  );
+  assert.ok(
+    captureBlock.includes('viewerHotkeyCaptureActive'),
+    'main.cjs must gate interception on the capture flag'
+  );
+
+  // 4. viewer-store persists custom tuning prefs across reloads
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-viewer-p2-'));
+  try {
+    const s1 = createViewerStore({ userDataDir: tmpDir });
+    s1.updatePrefs({
+      preset: 'lan_ultra',
+      resolution: 'native',
+      fps: 60,
+      maxBitrateKbps: 35000,
+      latencyMode: 'ultra_low',
+    });
+    const s2 = createViewerStore({ userDataDir: tmpDir });
+    const p = s2.getPrefs();
+    assert.equal(p.resolution, 'native');
+    assert.equal(p.fps, 60);
+    assert.equal(p.maxBitrateKbps, 35000);
+    assert.equal(p.latencyMode, 'ultra_low');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runViewerPhase2Tests();
+
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`

@@ -188,6 +188,7 @@ const trustStore = createTrustStore({
 });
 
 const viewerStore = createViewerStore({ userDataDir: app.getPath('userData') });
+let viewerHotkeyCaptureActive = false;
 
 const lanServerManager = createLanServerManager({
   appVersion: APP_VERSION,
@@ -408,6 +409,48 @@ function createWindow(startHidden = false) {
 
   mainWindow.webContents.on('will-navigate', (e, url) => {
     if (url !== EXPECTED_RENDERER_URL) e.preventDefault();
+  });
+
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (!viewerHotkeyCaptureActive) return;
+    if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
+    const code = String(input.code || '');
+    if (!code) return;
+    // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
+    if (input.control && input.alt && input.shift && code === 'KeyF') {
+      if (input.type === 'keyDown') {
+        viewerHotkeyCaptureActive = false;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('airdesk:viewer-captured-key', {
+            type: 'escape',
+            code,
+          });
+        }
+      }
+      event.preventDefault();
+      return;
+    }
+    const shouldIntercept =
+      code === 'MetaLeft' ||
+      code === 'MetaRight' ||
+      code === 'F11' ||
+      (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) ||
+      (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab'));
+    if (!shouldIntercept) return;
+    event.preventDefault();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:viewer-captured-key', {
+        type: input.type,
+        code,
+      });
+    }
+  });
+
+  mainWindow.on('blur', () => {
+    viewerHotkeyCaptureActive = false;
+  });
+  mainWindow.on('leave-full-screen', () => {
+    viewerHotkeyCaptureActive = false;
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
@@ -1054,6 +1097,12 @@ ipcMain.handle('airdesk:viewer-remove-token', (event, opts) => {
 ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
   validateIpcSender(event);
   return viewerStore.updatePrefs(patch);
+});
+
+ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
+  validateIpcSender(event);
+  viewerHotkeyCaptureActive = Boolean(active);
+  return { ok: true, active: viewerHotkeyCaptureActive };
 });
 
 ipcMain.handle('airdesk:viewer-compute-password-proof', async (event, opts) => {

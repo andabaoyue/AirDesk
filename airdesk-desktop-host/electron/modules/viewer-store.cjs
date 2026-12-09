@@ -45,6 +45,10 @@ function createViewerStore({ userDataDir }) {
       prefs: {
         preset: 'office',
         preferHevc: false,
+        resolution: '1080p',
+        fps: 30,
+        maxBitrateKbps: 8000,
+        latencyMode: 'balanced',
       },
     };
   }
@@ -63,6 +67,22 @@ function createViewerStore({ userDataDir }) {
                 ? parsed.prefs.preset
                 : 'office',
             preferHevc: Boolean(parsed.prefs && parsed.prefs.preferHevc),
+            resolution:
+              parsed.prefs && ['720p', '900p', '1080p', 'native'].includes(parsed.prefs.resolution)
+                ? parsed.prefs.resolution
+                : '1080p',
+            fps: parsed.prefs && Number(parsed.prefs.fps) === 60 ? 60 : 30,
+            maxBitrateKbps:
+              parsed.prefs &&
+              Number.isFinite(Number(parsed.prefs.maxBitrateKbps)) &&
+              Number(parsed.prefs.maxBitrateKbps) >= 1000 &&
+              Number(parsed.prefs.maxBitrateKbps) <= 35000
+                ? Math.round(Number(parsed.prefs.maxBitrateKbps))
+                : 8000,
+            latencyMode:
+              parsed.prefs && ['ultra_low', 'balanced', 'sharp_text'].includes(parsed.prefs.latencyMode)
+                ? parsed.prefs.latencyMode
+                : 'balanced',
           },
         };
         return cached;
@@ -277,6 +297,22 @@ function createViewerStore({ userDataDir }) {
       }
       if (typeof patch.preferHevc === 'boolean') {
         state.prefs.preferHevc = patch.preferHevc;
+      }
+      if (['720p', '900p', '1080p', 'native'].includes(patch.resolution)) {
+        state.prefs.resolution = patch.resolution;
+      }
+      if (Number(patch.fps) === 30 || Number(patch.fps) === 60) {
+        state.prefs.fps = Number(patch.fps);
+      }
+      if (
+        Number.isFinite(Number(patch.maxBitrateKbps)) &&
+        Number(patch.maxBitrateKbps) >= 1000 &&
+        Number(patch.maxBitrateKbps) <= 35000
+      ) {
+        state.prefs.maxBitrateKbps = Math.round(Number(patch.maxBitrateKbps));
+      }
+      if (['ultra_low', 'balanced', 'sharp_text'].includes(patch.latencyMode)) {
+        state.prefs.latencyMode = patch.latencyMode;
       }
     }
     persist();

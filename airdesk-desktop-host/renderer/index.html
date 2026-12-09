@@ -553,13 +553,40 @@
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
             </div>
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <select id="vHudDisplaySelect" style="display:none; width:auto; padding:5px 8px; font-size:11.5px;"></select>
               <select id="vHudPresetSelect" style="width:auto; padding:5px 8px; font-size:11.5px;"></select>
+              <select id="vHudResSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="分辨率">
+                <option value="720p">720p</option>
+                <option value="900p">900p</option>
+                <option value="1080p" selected>1080p</option>
+                <option value="native">原生</option>
+              </select>
+              <select id="vHudFpsSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="帧率">
+                <option value="30" selected>30 fps</option>
+                <option value="60">60 fps</option>
+              </select>
+              <select id="vHudBitrateSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="码率上限">
+                <option value="2500">2.5M</option>
+                <option value="4000">4M</option>
+                <option value="8000" selected>8M</option>
+                <option value="16000">16M</option>
+                <option value="25000">25M</option>
+                <option value="35000">35M</option>
+              </select>
+              <select id="vHudLatencySelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="延迟与画面策略">
+                <option value="ultra_low">极速低延迟</option>
+                <option value="balanced" selected>均衡流畅</option>
+                <option value="sharp_text">文字锐利</option>
+              </select>
+              <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板到远端">推送剪贴板</button>
+              <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板到本机">拉取剪贴板</button>
               <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
               <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
-              <button id="vHudFullscreenBtn" type="button" class="secondary sm">全屏</button>
+              <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>
               <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>
             </div>
           </div>
+          <div id="vHudTransferBar" class="mono" style="display:none; padding:5px 12px; background:#0F172A; border-bottom:1px solid var(--border); color:#93C5FD;"></div>
           <div class="viewer-video-wrap">
             <video id="viewerVideo" autoplay playsinline></video>
           </div>

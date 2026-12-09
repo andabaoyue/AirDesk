@@ -197,6 +197,13 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:viewer-update-prefs', patch && typeof patch === 'object' ? patch : {}),
   viewerComputePasswordProof: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
+  viewerSetHotkeyCapture: (active) =>
+    ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
+  onViewerCapturedKey: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:viewer-captured-key', listener);
+    return () => ipcRenderer.removeListener('airdesk:viewer-captured-key', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);
