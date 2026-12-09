@@ -1361,6 +1361,79 @@ async function runTrustedReconnectTests() {
       assert.equal(reconnects.length, 0, 'a disconnected waiter must not attach');
       hostWs.close();
     }
+
+    // 10e. Two valid waiters parked, then host:create: the first is approved,
+    // the second is told the host is taken - and neither keeps a dangling timer
+    // (stopLocalSignalingServer would otherwise have work left to clean up).
+    {
+      const secondToken = store.issueToken({
+        mode: 'view_only',
+        deviceLabel: 'Second Phone',
+        platformHint: 'Android App',
+        ipMasked: '100.93.120.13',
+        source: 'lan',
+      });
+
+      const clientA = await openWs();
+      const clientB = await openWs();
+      opened.push(clientA, clientB);
+
+      clientA.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: issued.sessionToken,
+          deviceLabel: 'Test Phone',
+        })
+      );
+      // Give A a head start so it is unambiguously first in the waiter set.
+      await new Promise((r) => setTimeout(r, 60));
+      clientB.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: secondToken.sessionToken,
+          deviceLabel: 'Second Phone',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+
+      const approvedAP = nextMessage(clientA, (m) => m.type === 'client:approved', 4000, 'approved A');
+      const busyBP = nextMessage(
+        clientB,
+        (m) => m.type === 'error' && /已有设备正在连接/.test(String(m.message || '')),
+        4000,
+        'busy B'
+      );
+
+      const hostWs = await openWs();
+      opened.push(hostWs);
+      const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TwoWaiterHost' }));
+      await hostCreatedP;
+
+      const approvedA = await approvedAP;
+      assert.equal(approvedA.reconnected, true);
+      assert.equal(approvedA.sessionToken, issued.sessionToken);
+
+      const busyB = await busyBP;
+      assert.ok(
+        !busyB.code || busyB.code !== 'TOKEN_INVALID',
+        'the loser must not be told its token is invalid'
+      );
+
+      // B's token must survive: it was never invalid, the host was just busy.
+      assert.ok(
+        store.getValidTokenRecord(secondToken.sessionToken) !== null,
+        'the second device keeps its valid token'
+      );
+
+      // No dangling waiters or timers left behind.
+      const pendingAfter = lanMgr.getPendingTrustedWaiterCount();
+      assert.equal(pendingAfter, 0, 'no waiter may be left parked after a drain');
+
+      clientA.close();
+      clientB.close();
+      hostWs.close();
+    }
   } finally {
     for (const ws of opened) {
       try {

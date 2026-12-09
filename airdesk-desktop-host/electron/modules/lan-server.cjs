@@ -378,6 +378,18 @@ function createLanServerManager({
       // Park a verified client until a room exists. The token has already been
       // checked, so this only waits for transport, never for authorization.
       function parkWaiter(ws, msg, tokenRecord, maskedIp, isOverlayPeer) {
+        // A retrying client can send client:join more than once on the same
+        // socket. Drop its previous waiter first so it does not hold two timers
+        // or get picked twice by drainTrustedWaiters.
+        for (const existing of Array.from(pendingTrustedWaiters)) {
+          if (existing.ws === ws) {
+            if (existing.timer) {
+              clearTimeout(existing.timer);
+              existing.timer = null;
+            }
+            pendingTrustedWaiters.delete(existing);
+          }
+        }
         const waiter = {
           ws,
           msg,
@@ -419,6 +431,7 @@ function createLanServerManager({
       // Called right after a room is created so parked clients attach at once.
       function drainTrustedWaiters(room) {
         if (!room || pendingTrustedWaiters.size === 0) return;
+        let bound = false;
         for (const waiter of Array.from(pendingTrustedWaiters)) {
           if (waiter.timer) {
             clearTimeout(waiter.timer);
@@ -427,6 +440,15 @@ function createLanServerManager({
           pendingTrustedWaiters.delete(waiter);
           const w = waiter.ws;
           if (!w || w.readyState !== WebSocket.OPEN) continue;
+
+          // Only one client can own the room's slot. Every remaining waiter is
+          // still cleaned up above (timer cleared, removed from the set) - do
+          // not `break` out, or the rest keep dangling timers.
+          if (bound) {
+            sendWs(w, { type: 'error', message: '该电脑当前已有设备正在连接' });
+            continue;
+          }
+
           // Re-verify: the token may have been revoked while it waited.
           const touched = trustStore.verifyAndTouchToken(waiter.msg.sessionToken, {
             ipMasked: waiter.maskedIp,
@@ -449,8 +471,7 @@ function createLanServerManager({
             waiter.maskedIp,
             waiter.isOverlayPeer
           );
-          // Only the first waiter can own the room's client slot.
-          break;
+          bound = true;
         }
       }
 
@@ -1278,6 +1299,13 @@ function createLanServerManager({
     return localSignalingPort;
   }
 
+  // Diagnostics: how many verified clients are currently parked waiting for a
+  // room. Exposed so tests can assert no waiter (and therefore no timer) is
+  // left behind after a drain.
+  function getPendingTrustedWaiterCount() {
+    return pendingTrustedWaiters.size;
+  }
+
   return {
     getLocalNetworkInterfaces,
     getLocalSignalingInfo,
@@ -1291,6 +1319,7 @@ function createLanServerManager({
     revokeAllTrustedTokens,
     revokeTrustedToken,
     updateActiveTrustedTokenMode,
+    getPendingTrustedWaiterCount,
   };
 }
 

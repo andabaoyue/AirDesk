@@ -173,6 +173,12 @@ let isHosting = false;
 // check before either flips it - the wake-for-reconnect path can race with the
 // autoHostOnStartup path.
 let isStartingHost = false;
+// Cold-start IPC race: main may send airdesk:wake-host-for-reconnect before
+// init() has finished (init is async and registers its listeners near the end).
+// The listener below is registered synchronously at load time so nothing is
+// missed; a wake that arrives early is remembered and consumed by init().
+let isInitDone = false;
+let pendingWakeAfterInit = false;
 let hasActivePeer = false;
 let currentControlEnabled = false;
 let audioRenegotiatePreserveCtrlUntil = 0;
@@ -2861,21 +2867,19 @@ async function init() {
     };
   }
 
-  if (hostSettings.autoHostOnStartup) {
+  // A trusted device tried to reconnect while no room existed (typically right
+  // after a host restart). Start hosting so it can attach without a pairing
+  // code. The listener itself is registered at load time (see the bottom of
+  // this file) to avoid missing a cold-start wake; here we only consume any
+  // wake that arrived before init() completed.
+  if (hostSettings.autoHostOnStartup || pendingWakeAfterInit) {
+    pendingWakeAfterInit = false;
     setTimeout(() => {
       startHost().catch(() => {});
     }, 0);
   }
 
-  // A trusted device tried to reconnect while no room existed (typically right
-  // after a host restart). Start hosting so it can attach without a pairing
-  // code. startHost() is a no-op when already hosting or starting.
-  if (window.airdeskAPI && typeof window.airdeskAPI.onWakeHostForReconnect === 'function') {
-    window.airdeskAPI.onWakeHostForReconnect(() => {
-      if (isHosting || isStartingHost) return;
-      startHost().catch(() => {});
-    });
-  }
+  isInitDone = true;
 }
 
 document.getElementById('btnAllowFull').onclick = () => approveRequest('full_control');
@@ -2910,5 +2914,18 @@ btnToggleCtrl.onclick = async () => {
     );
   }
 };
+
+// Registered synchronously, before init() runs, so a cold-start wake from the
+// main process cannot be missed while init() is still awaiting.
+if (window.airdeskAPI && typeof window.airdeskAPI.onWakeHostForReconnect === 'function') {
+  window.airdeskAPI.onWakeHostForReconnect(() => {
+    if (!isInitDone) {
+      pendingWakeAfterInit = true;
+      return;
+    }
+    if (isHosting || isStartingHost) return;
+    startHost().catch(() => {});
+  });
+}
 
 init();

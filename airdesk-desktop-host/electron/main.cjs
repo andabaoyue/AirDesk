@@ -205,7 +205,8 @@ function dispatchHotkeyAction(action, extra) {
 // A client presented a still-valid trusted token but the host has no room yet
 // (typically right after a restart). Ask the renderer to start hosting so the
 // waiting client can attach without re-entering a pairing code.
-// Set once if the window is not ready yet, consumed when it finishes loading.
+// Set once if the window is not ready yet, consumed by the single
+// did-finish-load listener installed in createWindow().
 let pendingWakeHostOnLoad = false;
 
 function wakeHostForReconnect() {
@@ -214,15 +215,11 @@ function wakeHostForReconnect() {
     return;
   }
   try {
+    // Do not bind a listener here: createWindow() already installs one that
+    // consumes pendingWakeHostOnLoad, and binding per call would stack handlers
+    // when several clients reconnect during startup.
     if (mainWindow.webContents.isLoading()) {
       pendingWakeHostOnLoad = true;
-      mainWindow.webContents.once('did-finish-load', () => {
-        if (!pendingWakeHostOnLoad) return;
-        pendingWakeHostOnLoad = false;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
-        }
-      });
       return;
     }
     mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
