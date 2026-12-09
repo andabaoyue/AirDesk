@@ -1375,7 +1375,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                       border: Border.all(color: const Color(0xFF2563EB)),
                     ),
                     child: const Text(
-                      'v0.11.0',
+                      'v0.12.0',
                       style: TextStyle(fontSize: 10, color: Color(0xFF93C5FD), fontWeight: FontWeight.w600),
                     ),
                   ),

@@ -13,6 +13,7 @@ import {
   clampWheelDelta,
   computeNormalizedPoint,
   mapMouseButton,
+  normalizeCursorShape,
   normalizeSignalingWsUrl,
 } from './modules/viewer-protocol.mjs';
 
@@ -33,7 +34,9 @@ const vPinInput = el('vPinInput');
 const vPasswordInput = el('vPasswordInput');
 const vBtnConnect = el('vBtnConnect');
 const vBtnDisconnect = el('vBtnDisconnect');
+const vBtnScanLan = el('vBtnScanLan');
 const vStatusLine = el('vStatusLine');
+const vDiscoveredHostsList = el('vDiscoveredHostsList');
 const vSavedHostsList = el('vSavedHostsList');
 
 const viewerStageCard = el('viewerStageCard');
@@ -383,6 +386,7 @@ async function cleanupRtc() {
   }
   if (viewerVideo) {
     viewerVideo.srcObject = null;
+    viewerVideo.style.cursor = 'default';
   }
   remoteAudioTrack = null;
   pendingRemoteIce = [];
@@ -527,6 +531,15 @@ async function startRtc(iceServers = []) {
     ordered: false,
     maxRetransmits: 0,
   });
+  unreliableDc.onmessage = (evt) => {
+    if (isStale() || typeof evt.data !== 'string') return;
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
+        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
+      }
+    } catch {}
+  };
   fileDc = peer.createDataChannel(VIEWER_DC_LABELS.file, { ordered: true });
   fileDc.binaryType = 'arraybuffer';
   fileDc.onmessage = (evt) => {
@@ -568,6 +581,8 @@ async function startRtc(iceServers = []) {
       } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
         remoteDisplays = msg.displays;
         renderRemoteDisplays();
+      } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
+        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
         await window.airdeskAPI.writeClipboard(msg.text);
         setViewerStatus(`已拉取远端剪贴板 (${msg.text.length} 字符)`);
@@ -1203,6 +1218,61 @@ async function initViewer() {
   }
   if (vBtnDisconnect) {
     vBtnDisconnect.onclick = () => disconnectViewer('已主动断开远程连接');
+  }
+  if (vBtnScanLan && window.airdeskAPI.viewerDiscoverLan) {
+    vBtnScanLan.onclick = async () => {
+      vBtnScanLan.disabled = true;
+      vBtnScanLan.textContent = '扫描中...';
+      setViewerStatus('正在扫描局域网内在线的 AirDesk 电脑 (UDP 47820)...');
+      try {
+        const list = await window.airdeskAPI.viewerDiscoverLan({ port: 47820, timeoutMs: 1200 });
+        if (!vDiscoveredHostsList) return;
+        vDiscoveredHostsList.innerHTML = '';
+        if (!Array.isArray(list) || list.length === 0) {
+          vDiscoveredHostsList.style.display = 'none';
+          setViewerStatus('未扫描到局域网在线电脑；如跨网段请直接填写 Tailscale IP。');
+          return;
+        }
+        vDiscoveredHostsList.style.display = 'grid';
+        setViewerStatus(`发现 ${list.length} 台局域网在线电脑，点击即可填入连接`);
+        for (const item of list) {
+          const card = document.createElement('div');
+          card.className = 'hk-item';
+          const info = document.createElement('div');
+          info.style.display = 'flex';
+          info.style.flexDirection = 'column';
+          const title = document.createElement('strong');
+          title.style.color = '#E2E8F0';
+          title.textContent = item.hostname || item.ip;
+          const sub = document.createElement('span');
+          sub.className = 'mono';
+          sub.textContent = `${item.ip}:${item.port}${item.version ? ' · v' + item.version : ''}`;
+          info.appendChild(title);
+          info.appendChild(sub);
+
+          const btnUse = document.createElement('button');
+          btnUse.type = 'button';
+          btnUse.className = 'sm';
+          btnUse.textContent = '填入并连接';
+          btnUse.onclick = () => {
+            connectMode = 'direct';
+            updateModeUi();
+            if (vHostIpInput) vHostIpInput.value = item.ip;
+            if (vHostPortInput) vHostPortInput.value = String(item.port || 47820);
+            if (vHostIdInput && item.hostId) vHostIdInput.value = item.hostId;
+            startViewerConnect().catch((e) => setViewerStatus(e.message, true));
+          };
+          card.appendChild(info);
+          card.appendChild(btnUse);
+          vDiscoveredHostsList.appendChild(card);
+        }
+      } catch (err) {
+        setViewerStatus(`局域网扫描失败：${err.message}`, true);
+      } finally {
+        vBtnScanLan.disabled = false;
+        vBtnScanLan.textContent = '扫描局域网';
+      }
+    };
   }
   if (vHudDisconnectBtn) {
     vHudDisconnectBtn.onclick = () => disconnectViewer('已主动断开远程连接');

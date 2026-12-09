@@ -28,6 +28,7 @@ const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
 const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
+const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
 
 // Prevent uncaught EPIPE if parent terminal/pipe closes before Electron exits
 if (process.stdout && typeof process.stdout.on === 'function') {
@@ -614,6 +615,7 @@ ipcMain.handle('airdesk:get-system-info', async (event) => {
       lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort()),
     ]);
     return {
+      appVersion: APP_VERSION,
       hostname: os.hostname(),
       platform: process.platform,
       interfaces: lanServerManager.getLocalNetworkInterfaces(),
@@ -1103,6 +1105,17 @@ ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event);
   viewerHotkeyCaptureActive = Boolean(active);
   return { ok: true, active: viewerHotkeyCaptureActive };
+});
+
+ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {
+  validateIpcSender(event);
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const selfIdentity = trustStore.getOrCreateHostIdentity();
+  return discoverLanHosts({
+    port: Number(o.port) || 47820,
+    timeoutMs: Number(o.timeoutMs) || 1200,
+    excludeHostId: selfIdentity && selfIdentity.hostId ? selfIdentity.hostId : '',
+  });
 });
 
 ipcMain.handle('airdesk:viewer-compute-password-proof', async (event, opts) => {

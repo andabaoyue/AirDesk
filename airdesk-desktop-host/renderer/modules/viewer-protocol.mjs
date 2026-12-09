@@ -197,3 +197,26 @@ export function shouldCaptureViewerHotkey(input, captureActive = false) {
   if (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab')) return true;
   return false;
 }
+
+export const VALID_CURSOR_SHAPES = Object.freeze([
+  'default',
+  'text',
+  'pointer',
+  'wait',
+  'progress',
+  'crosshair',
+  'move',
+  'not-allowed',
+  'ew-resize',
+  'ns-resize',
+  'nesw-resize',
+  'nwse-resize',
+  'none',
+]);
+
+const CURSOR_SHAPE_SET = new Set(VALID_CURSOR_SHAPES);
+
+export function normalizeCursorShape(raw) {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  return CURSOR_SHAPE_SET.has(s) ? s : 'default';
+}

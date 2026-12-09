@@ -172,6 +172,11 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:cursor-pos', listener);
     return () => ipcRenderer.removeListener('airdesk:cursor-pos', listener);
   },
+  onCursorShape: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:cursor-shape', listener);
+    return () => ipcRenderer.removeListener('airdesk:cursor-shape', listener);
+  },
   onSecureDesktop: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:secure-desktop', listener);
@@ -199,6 +204,8 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
   viewerSetHotkeyCapture: (active) =>
     ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
+  viewerDiscoverLan: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-discover-lan', opts && typeof opts === 'object' ? opts : {}),
   onViewerCapturedKey: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:viewer-captured-key', listener);

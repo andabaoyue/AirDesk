@@ -2389,6 +2389,67 @@ async function runViewerPhase2Tests() {
 
 await runViewerPhase2Tests();
 
+async function runViewerPhase3Tests() {
+  const { discoverLanHosts, computeSubnetBroadcast } = require('../electron/modules/lan-discovery.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const { createLanServerManager } = require('../electron/modules/lan-server.cjs');
+  const viewerProto = await import('../renderer/modules/viewer-protocol.mjs');
+
+  // 1. Cursor shape allowlist normalization
+  assert.equal(viewerProto.normalizeCursorShape('text'), 'text');
+  assert.equal(viewerProto.normalizeCursorShape('ew-resize'), 'ew-resize');
+  assert.equal(viewerProto.normalizeCursorShape('none'), 'none');
+  assert.equal(viewerProto.normalizeCursorShape('url(javascript:alert(1))'), 'default');
+  assert.equal(viewerProto.normalizeCursorShape(''), 'default');
+
+  // 2. Subnet broadcast calculation
+  assert.equal(computeSubnetBroadcast('192.168.1.42', '255.255.255.0'), '192.168.1.255');
+  assert.equal(computeSubnetBroadcast('10.0.5.9', '255.255.0.0'), '10.0.255.255');
+
+  // 3. Live UDP loopback discovery against real lan-server.cjs + excludeHostId self-filter
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-discover-test-'));
+  const trustStore = createTrustStore({ userDataDir: tmpDir });
+  const identity = trustStore.getOrCreateHostIdentity();
+  const mgr = createLanServerManager({
+    appVersion: '0.12.0',
+    trustStore,
+    getMainWindow: () => null,
+    getHasActiveSession: () => false,
+    getAuthoritativeControl: () => false,
+    getAirDeskDownloadsDir: () => tmpDir,
+    sanitizeFileName: (n) => n,
+    allocateUniqueFilePath: (d, n) => path.join(d, n),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+  });
+  try {
+    const info = await mgr.startLocalSignalingServer(0);
+    const found = await discoverLanHosts({
+      port: info.port,
+      timeoutMs: 250,
+      broadcastAddresses: ['127.0.0.1'],
+    });
+    assert.equal(found.length, 1, 'must discover live local signaling server over UDP');
+    assert.equal(found[0].hostId, identity.hostId);
+    assert.equal(found[0].port, info.port);
+    assert.equal(found[0].version, '0.12.0');
+
+    const filtered = await discoverLanHosts({
+      port: info.port,
+      timeoutMs: 200,
+      excludeHostId: identity.hostId,
+      broadcastAddresses: ['127.0.0.1'],
+    });
+    assert.equal(filtered.length, 0, 'excludeHostId must filter out self');
+  } finally {
+    mgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runViewerPhase3Tests();
+
+
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`

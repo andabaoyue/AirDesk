@@ -6,7 +6,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: http: https:; img-src 'self' data:;"
   />
-  <title>AirDesk Desktop Host v0.9.0</title>
+  <title>AirDesk Desktop v0.12.0</title>
   <style>
     * { box-sizing: border-box; }
     :root {
@@ -202,7 +202,7 @@
         <div>
           <div class="brand-title">
             <span>AirDesk Host</span>
-            <span class="badge-ver">v0.5.15</span>
+            <span id="appVersionBadge" class="badge-ver">v0.12.0</span>
             <span id="livePill" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
           </div>
           <div class="brand-sub">局域网热点 0 流量直连 · Tailscale 异地组网 · 公网 WSS 中继</div>
@@ -531,6 +531,7 @@
             <div class="row" style="margin-top:0;">
               <button id="vBtnConnect" type="button">连接远程桌面</button>
               <button id="vBtnDisconnect" type="button" class="danger" disabled>断开连接</button>
+              <button id="vBtnScanLan" type="button" class="secondary">扫描局域网</button>
             </div>
           </div>
         </div>
@@ -543,6 +544,7 @@
         </div>
 
         <div id="vStatusLine" class="mono">待连接；支持局域网 / Tailscale 直连与无人值守固定密码秒连。</div>
+        <div id="vDiscoveredHostsList" class="hk-grid" style="display:none; margin-top:10px;"></div>
       </div>
 
       <div id="viewerStageCard" class="card" style="display:none; flex-direction:column; gap:10px; padding:12px;">
