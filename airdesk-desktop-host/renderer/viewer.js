@@ -5,8 +5,11 @@ import {
   sortPreferredVideoCodecs,
 } from './modules/sdp-codec.mjs';
 import {
+  VIEWER_DC_LABELS,
+  VIEWER_LATENCY_MODES,
   VIEWER_SCENE_PRESETS,
   buildViewerJoinPayload,
+  buildViewerPolicyPayload,
   clampWheelDelta,
   computeNormalizedPoint,
   mapMouseButton,
@@ -38,7 +41,15 @@ const viewerStage = el('viewerStage');
 const viewerVideo = el('viewerVideo');
 const vHudModeBadge = el('vHudModeBadge');
 const vHudStats = el('vHudStats');
+const vHudDisplaySelect = el('vHudDisplaySelect');
 const vHudPresetSelect = el('vHudPresetSelect');
+const vHudResSelect = el('vHudResSelect');
+const vHudFpsSelect = el('vHudFpsSelect');
+const vHudBitrateSelect = el('vHudBitrateSelect');
+const vHudLatencySelect = el('vHudLatencySelect');
+const vHudClipPushBtn = el('vHudClipPushBtn');
+const vHudClipPullBtn = el('vHudClipPullBtn');
+const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
 const vHudFullscreenBtn = el('vHudFullscreenBtn');
@@ -47,7 +58,14 @@ const vHudDisconnectBtn = el('vHudDisconnectBtn');
 let connectMode = 'direct'; // 'direct' | 'relay'
 let localDeviceLabel = 'AirDesk Desktop';
 let savedHosts = [];
-let viewerPrefs = { preset: 'office', preferHevc: false };
+let viewerPrefs = {
+  preset: 'office',
+  preferHevc: false,
+  resolution: '1080p',
+  fps: 30,
+  maxBitrateKbps: 8000,
+  latencyMode: 'balanced',
+};
 
 let ws = null;
 let wsGen = 0;
@@ -55,6 +73,14 @@ let pc = null;
 let rtcGen = 0;
 let reliableDc = null;
 let unreliableDc = null;
+let fileDc = null;
+let videoReceiver = null;
+let remoteDisplays = [];
+let pendingFileOffer = null;
+let pendingFileAck = null;
+let fileSending = false;
+let latestDecodeMs = null;
+let latestJbMs = null;
 let pingTimer = null;
 let statsTimer = null;
 let wsReconnectTimer = null;
@@ -114,8 +140,10 @@ function updateHudUi() {
   if (vHudStats) {
     const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
     const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
+    const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
+    const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
-    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
+    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText} · ${kbpsText}`;
   }
 }
 
@@ -151,16 +179,73 @@ function sendUnreliable(obj) {
   return sendReliable(obj);
 }
 
+function syncTuningSelectsFromPrefs() {
+  if (vHudPresetSelect) vHudPresetSelect.value = viewerPrefs.preset || 'office';
+  if (vHudResSelect) vHudResSelect.value = viewerPrefs.resolution || '1080p';
+  if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 30);
+  if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 8000);
+  if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'balanced';
+}
+
+function applyReceiverLatencyHint() {
+  if (!videoReceiver) return;
+  const lat = VIEWER_LATENCY_MODES[viewerPrefs.latencyMode] || VIEWER_LATENCY_MODES.balanced;
+  try {
+    if ('playoutDelayHint' in videoReceiver) {
+      videoReceiver.playoutDelayHint = lat.playoutDelayHintSec;
+    }
+    if ('jitterBufferTarget' in videoReceiver) {
+      videoReceiver.jitterBufferTarget = Math.round(lat.playoutDelayHintSec * 1000);
+    }
+  } catch {}
+}
+
 function sendCurrentPolicy() {
-  const preset = VIEWER_SCENE_PRESETS[viewerPrefs.preset] || VIEWER_SCENE_PRESETS.office;
+  const payload = buildViewerPolicyPayload(viewerPrefs);
+  applyReceiverLatencyHint();
   sendReliable({
-    t: 'policy',
-    preset: preset.id,
-    resolution: preset.resolution,
-    fps: preset.fps,
-    maxBitrateKbps: preset.maxBitrateKbps,
-    contentHint: preset.contentHint,
+    t: payload.t,
+    preset: payload.preset,
+    resolution: payload.resolution,
+    fps: payload.fps,
+    maxBitrateKbps: payload.maxBitrateKbps,
+    contentHint: payload.contentHint,
   });
+}
+
+function renderRemoteDisplays() {
+  if (!vHudDisplaySelect) return;
+  if (!remoteDisplays.length || remoteDisplays.length === 1) {
+    vHudDisplaySelect.style.display = 'none';
+    return;
+  }
+  vHudDisplaySelect.innerHTML = '';
+  for (const d of remoteDisplays) {
+    const opt = document.createElement('option');
+    opt.value = String(d.id);
+    opt.textContent = `${d.label || '显示器'}${d.isPrimary ? ' (主)' : ''}`;
+    vHudDisplaySelect.appendChild(opt);
+  }
+  vHudDisplaySelect.style.display = 'inline-block';
+}
+
+function setTransferBanner(text) {
+  if (!vHudTransferBar) return;
+  if (!text) {
+    vHudTransferBar.style.display = 'none';
+    vHudTransferBar.textContent = '';
+  } else {
+    vHudTransferBar.style.display = 'block';
+    vHudTransferBar.textContent = text;
+  }
+}
+
+function syncHotkeyCaptureState() {
+  if (!window.airdeskAPI || !window.airdeskAPI.viewerSetHotkeyCapture) return;
+  const shouldCapture = Boolean(
+    pc && controlEnabled && viewerStage && document.fullscreenElement === viewerStage
+  );
+  window.airdeskAPI.viewerSetHotkeyCapture(shouldCapture).catch(() => {});
 }
 
 function releaseAllRemoteKeys(reason = 'viewer_blur') {
@@ -266,6 +351,29 @@ async function cleanupRtc() {
       unreliableDc.close();
     } catch {}
     unreliableDc = null;
+  }
+  if (fileDc) {
+    try {
+      fileDc.close();
+    } catch {}
+    fileDc = null;
+  }
+  videoReceiver = null;
+  remoteDisplays = [];
+  renderRemoteDisplays();
+  setTransferBanner('');
+  latestDecodeMs = null;
+  latestJbMs = null;
+  if (pendingFileOffer) {
+    pendingFileOffer.reject(new Error('会话已断开'));
+    pendingFileOffer = null;
+  }
+  if (pendingFileAck) {
+    pendingFileAck.reject(new Error('会话已断开'));
+    pendingFileAck = null;
+  }
+  if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
+    window.airdeskAPI.viewerSetHotkeyCapture(false).catch(() => {});
   }
   if (pc) {
     try {
@@ -391,6 +499,8 @@ async function startRtc(iceServers = []) {
       return;
     }
     if (evt.track.kind === 'video' && viewerVideo) {
+      videoReceiver = evt.receiver || null;
+      applyReceiverLatencyHint();
       if (evt.streams && evt.streams[0]) {
         viewerVideo.srcObject = evt.streams[0];
       } else {
@@ -412,24 +522,55 @@ async function startRtc(iceServers = []) {
   peer.addTransceiver('video', { direction: 'recvonly' });
   peer.addTransceiver('audio', { direction: 'recvonly' });
 
-  reliableDc = peer.createDataChannel('reliable-ctrl', { ordered: true });
-  unreliableDc = peer.createDataChannel('unreliable-input', { ordered: false, maxRetransmits: 0 });
+  reliableDc = peer.createDataChannel(VIEWER_DC_LABELS.reliable, { ordered: true });
+  unreliableDc = peer.createDataChannel(VIEWER_DC_LABELS.unreliable, {
+    ordered: false,
+    maxRetransmits: 0,
+  });
+  fileDc = peer.createDataChannel(VIEWER_DC_LABELS.file, { ordered: true });
+  fileDc.binaryType = 'arraybuffer';
+  fileDc.onmessage = (evt) => {
+    if (isStale() || typeof evt.data !== 'string') return;
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.t === 'file:accept' && pendingFileOffer && pendingFileOffer.id === msg.id) {
+        const p = pendingFileOffer;
+        pendingFileOffer = null;
+        p.resolve(msg);
+      } else if (msg.t === 'file:reject' && pendingFileOffer && pendingFileOffer.id === msg.id) {
+        const p = pendingFileOffer;
+        pendingFileOffer = null;
+        p.reject(new Error(msg.reason || '远端拒绝接收文件'));
+      } else if (msg.t === 'file:ack' && pendingFileAck && pendingFileAck.id === msg.id) {
+        const p = pendingFileAck;
+        pendingFileAck = null;
+        p.resolve(msg);
+      }
+    } catch {}
+  };
 
   reliableDc.onopen = () => {
     if (isStale()) return;
     sendCurrentPolicy();
     updateHudUi();
   };
-  reliableDc.onmessage = (evt) => {
+  reliableDc.onmessage = async (evt) => {
     if (isStale() || typeof evt.data !== 'string') return;
     try {
       const msg = JSON.parse(evt.data);
       if (msg.t === 'perm') {
         controlEnabled = Boolean(msg.controlEnabled);
+        syncHotkeyCaptureState();
         updateHudUi();
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
         latestRttMs = Math.max(0, Date.now() - msg.ts);
         updateHudUi();
+      } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
+        remoteDisplays = msg.displays;
+        renderRemoteDisplays();
+      } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
+        await window.airdeskAPI.writeClipboard(msg.text);
+        setViewerStatus(`已拉取远端剪贴板 (${msg.text.length} 字符)`);
       }
     } catch {}
   };
@@ -514,6 +655,8 @@ async function startRtc(iceServers = []) {
       lastRxBytes = bytesNow;
       lastRxStatsAt = now;
       if (fpsNow !== null) latestFps = fpsNow;
+      if (decodeMs !== null) latestDecodeMs = decodeMs;
+      if (jbMs !== null) latestJbMs = jbMs;
       updateHudUi();
 
       // The host only understands `diag:rx` (see renderer/host.js); sending any
@@ -883,6 +1026,110 @@ function wireStageInputHandlers() {
     if (pc) releaseAllRemoteKeys('window_blur');
   });
   document.addEventListener('pointerlockchange', updateHudUi);
+  document.addEventListener('fullscreenchange', () => {
+    syncHotkeyCaptureState();
+    updateHudUi();
+  });
+
+  // Drag-and-drop local files directly onto remote screen -> file-transfer DataChannel
+  viewerStage.addEventListener('dragover', (e) => {
+    if (!pc || !fileDc || fileDc.readyState !== 'open') return;
+    e.preventDefault();
+  });
+  viewerStage.addEventListener('drop', (e) => {
+    if (!pc || !fileDc || fileDc.readyState !== 'open') return;
+    e.preventDefault();
+    const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (files.length > 0) {
+      sendFilesToHost(files).catch((err) => setTransferBanner(`传文件失败：${err.message}`));
+    }
+  });
+}
+
+async function waitFileChannelDrain(dc) {
+  if (!dc || dc.bufferedAmount <= 524288) return;
+  await new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      dc.onbufferedamountlow = null;
+      clearInterval(poll);
+      resolve();
+    };
+    dc.onbufferedamountlow = () => {
+      if (dc.bufferedAmount <= 524288) finish();
+    };
+    const poll = setInterval(() => {
+      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 524288) finish();
+    }, 30);
+  });
+}
+
+async function sendFilesToHost(files) {
+  if (fileSending || !fileDc || fileDc.readyState !== 'open') return;
+  fileSending = true;
+  const CHUNK_SIZE = 64 * 1024;
+  try {
+    for (const file of files) {
+      if (!fileDc || fileDc.readyState !== 'open') break;
+      const transferId = 'vtx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      setTransferBanner(`正在发送文件到远端：${file.name} (0%)`);
+      const offerPromise = new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          pendingFileOffer = null;
+          reject(new Error('远端响应文件传输超时'));
+        }, 15000);
+        pendingFileOffer = {
+          id: transferId,
+          resolve: (v) => { clearTimeout(t); resolve(v); },
+          reject: (e) => { clearTimeout(t); reject(e); },
+        };
+      });
+      fileDc.send(
+        JSON.stringify({
+          t: 'file:offer',
+          id: transferId,
+          name: file.name,
+          size: file.size,
+          mime: file.type || 'application/octet-stream',
+        })
+      );
+      await offerPromise;
+
+      let offset = 0;
+      while (offset < file.size) {
+        if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+        await waitFileChannelDrain(fileDc);
+        const end = Math.min(file.size, offset + CHUNK_SIZE);
+        const buf = await file.slice(offset, end).arrayBuffer();
+        fileDc.send(buf);
+        offset = end;
+        const pct = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
+        setTransferBanner(`正在发送文件到远端：${file.name} (${pct}%)`);
+      }
+
+      const ackPromise = new Promise((resolve, reject) => {
+        const t = setTimeout(() => {
+          pendingFileAck = null;
+          reject(new Error('等待远端保存确认超时'));
+        }, 15000);
+        pendingFileAck = {
+          id: transferId,
+          resolve: (v) => { clearTimeout(t); resolve(v); },
+          reject: (e) => { clearTimeout(t); reject(e); },
+        };
+      });
+      fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
+      await ackPromise;
+      setTransferBanner(`文件已发送到远端下载目录：${file.name}`);
+      setTimeout(() => {
+        if (!fileSending) setTransferBanner('');
+      }, 4000);
+    }
+  } finally {
+    fileSending = false;
+  }
 }
 
 async function initViewer() {
@@ -890,12 +1137,47 @@ async function initViewer() {
   try {
     const state = await window.airdeskAPI.viewerGetState();
     savedHosts = Array.isArray(state.hosts) ? state.hosts : [];
-    viewerPrefs = Object.assign({ preset: 'office', preferHevc: false }, state.prefs || {});
+    viewerPrefs = Object.assign(
+      {
+        preset: 'office',
+        preferHevc: false,
+        resolution: '1080p',
+        fps: 30,
+        maxBitrateKbps: 8000,
+        latencyMode: 'balanced',
+      },
+      state.prefs || {}
+    );
     if (state.localHostname) localDeviceLabel = state.localHostname;
   } catch {}
 
   populatePresetSelect();
+  syncTuningSelectsFromPrefs();
   renderSavedHosts();
+
+  if (window.airdeskAPI.onViewerCapturedKey) {
+    window.airdeskAPI.onViewerCapturedKey((evt) => {
+      if (!evt || !pc) return;
+      if (evt.type === 'escape') {
+        releaseAllRemoteKeys('escape_hotkey');
+        if (document.fullscreenElement === viewerStage) {
+          document.exitFullscreen().catch(() => {});
+        }
+        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏与快捷键透传');
+        return;
+      }
+      if (!controlEnabled || !evt.code) return;
+      if (evt.type === 'keyDown') {
+        if (!pressedCodes.has(evt.code)) {
+          pressedCodes.add(evt.code);
+          sendReliable({ t: 'k:down', code: evt.code });
+        }
+      } else if (evt.type === 'keyUp') {
+        pressedCodes.delete(evt.code);
+        sendReliable({ t: 'k:up', code: evt.code });
+      }
+    });
+  }
   updateModeUi();
   updateAuthUi();
   updateHudUi();
@@ -927,8 +1209,56 @@ async function initViewer() {
   }
   if (vHudPresetSelect) {
     vHudPresetSelect.onchange = async () => {
-      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ preset: vHudPresetSelect.value });
+      const p = VIEWER_SCENE_PRESETS[vHudPresetSelect.value] || VIEWER_SCENE_PRESETS.office;
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
+        preset: p.id,
+        resolution: p.resolution,
+        fps: p.fps,
+        maxBitrateKbps: p.maxBitrateKbps,
+        latencyMode: p.contentHint === 'detail' ? 'sharp_text' : 'ultra_low',
+      });
+      syncTuningSelectsFromPrefs();
       sendCurrentPolicy();
+    };
+  }
+  const onCustomTuningChange = async () => {
+    viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
+      resolution: vHudResSelect ? vHudResSelect.value : viewerPrefs.resolution,
+      fps: vHudFpsSelect ? Number(vHudFpsSelect.value) : viewerPrefs.fps,
+      maxBitrateKbps: vHudBitrateSelect ? Number(vHudBitrateSelect.value) : viewerPrefs.maxBitrateKbps,
+      latencyMode: vHudLatencySelect ? vHudLatencySelect.value : viewerPrefs.latencyMode,
+    });
+    sendCurrentPolicy();
+  };
+  if (vHudResSelect) vHudResSelect.onchange = onCustomTuningChange;
+  if (vHudFpsSelect) vHudFpsSelect.onchange = onCustomTuningChange;
+  if (vHudBitrateSelect) vHudBitrateSelect.onchange = onCustomTuningChange;
+  if (vHudLatencySelect) vHudLatencySelect.onchange = onCustomTuningChange;
+
+  if (vHudDisplaySelect) {
+    vHudDisplaySelect.onchange = () => {
+      if (vHudDisplaySelect.value) {
+        sendReliable({ t: 'display:switch', displayId: vHudDisplaySelect.value });
+      }
+    };
+  }
+  if (vHudClipPushBtn) {
+    vHudClipPushBtn.onclick = async () => {
+      if (!pc) return;
+      const res = await window.airdeskAPI.readClipboard();
+      const text = (res && typeof res.text === 'string') ? res.text : '';
+      if (!text) {
+        setViewerStatus('本机剪贴板为空');
+        return;
+      }
+      sendReliable({ t: 'clip:push', text });
+      setViewerStatus(`已推送本机剪贴板到远端 (${text.length} 字符)`);
+    };
+  }
+  if (vHudClipPullBtn) {
+    vHudClipPullBtn.onclick = () => {
+      if (!pc) return;
+      sendReliable({ t: 'clip:pull' });
     };
   }
   if (vHudAudioBtn) {

@@ -123,3 +123,77 @@ export function clampWheelDelta(v) {
   if (!Number.isFinite(n) || n === 0) return 0;
   return Math.max(-500, Math.min(500, Math.round(n)));
 }
+
+export const VIEWER_DC_LABELS = Object.freeze({
+  reliable: 'ctrl-reliable',
+  unreliable: 'input-unreliable',
+  file: 'file-transfer',
+});
+
+export const VIEWER_LATENCY_MODES = Object.freeze({
+  ultra_low: {
+    id: 'ultra_low',
+    label: '极速低延迟 (0ms 缓冲)',
+    contentHint: 'motion',
+    playoutDelayHintSec: 0,
+  },
+  balanced: {
+    id: 'balanced',
+    label: '均衡流畅 (30ms 缓冲)',
+    contentHint: 'motion',
+    playoutDelayHintSec: 0.03,
+  },
+  sharp_text: {
+    id: 'sharp_text',
+    label: '文字锐利 (50ms 缓冲)',
+    contentHint: 'detail',
+    playoutDelayHintSec: 0.05,
+  },
+});
+
+const VALID_RESOLUTIONS = new Set(['720p', '900p', '1080p', 'native']);
+
+export function buildViewerPolicyPayload({
+  preset = 'office',
+  resolution = '',
+  fps = 0,
+  maxBitrateKbps = 0,
+  latencyMode = 'balanced',
+} = {}) {
+  const base = VIEWER_SCENE_PRESETS[preset] || VIEWER_SCENE_PRESETS.office;
+  const lat = VIEWER_LATENCY_MODES[latencyMode] || VIEWER_LATENCY_MODES.balanced;
+  const finalRes = VALID_RESOLUTIONS.has(resolution) ? resolution : base.resolution;
+  const parsedFps = Number(fps);
+  const finalFps = parsedFps === 60 || parsedFps === 30 ? parsedFps : base.fps;
+  const parsedBitrate = Number(maxBitrateKbps);
+  const finalBitrate =
+    Number.isFinite(parsedBitrate) && parsedBitrate >= 1000 && parsedBitrate <= 35000
+      ? Math.round(parsedBitrate)
+      : base.maxBitrateKbps;
+
+  return {
+    t: 'policy',
+    preset: base.id,
+    resolution: finalRes,
+    fps: finalFps,
+    maxBitrateKbps: finalBitrate,
+    contentHint: lat.contentHint,
+    playoutDelayHintSec: lat.playoutDelayHintSec,
+  };
+}
+
+export function isViewerEscapeCombo(input) {
+  if (!input || typeof input !== 'object') return false;
+  return Boolean(input.control && input.alt && input.shift && input.code === 'KeyF');
+}
+
+export function shouldCaptureViewerHotkey(input, captureActive = false) {
+  if (!captureActive || !input || typeof input !== 'object') return false;
+  if (isViewerEscapeCombo(input)) return false;
+  const code = String(input.code || '');
+  if (!code) return false;
+  if (code === 'MetaLeft' || code === 'MetaRight' || code === 'F11') return true;
+  if (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) return true;
+  if (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab')) return true;
+  return false;
+}
