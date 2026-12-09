@@ -1173,6 +1173,280 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   assert.ok(hostSrc.includes('enableLocalLanAlongsideRelay'));
 }
 
+// 10. Trusted reconnect: a valid token must never be answered with TOKEN_INVALID
+// merely because the host has no room yet (e.g. right after a restart).
+async function runTrustedReconnectTests() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-reconnect-test-'));
+  const store = createTrustStore({ userDataDir: tmpDir });
+  store.getOrCreateHostIdentity();
+
+  let wakeCount = 0;
+  const lanMgr = createLanServerManager({
+    appVersion: '0.10.2-test',
+    trustStore: store,
+    getMainWindow: () => null,
+    getHasActiveSession: () => false,
+    getAuthoritativeControl: () => false,
+    getAirDeskDownloadsDir: () => tmpDir,
+    sanitizeFileName: (n) => n,
+    allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+    onWakeHostForReconnect: () => {
+      wakeCount += 1;
+    },
+    reconnectWaitMs: 250,
+  });
+
+  const freePort = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close((err) => (err ? reject(err) : resolve(addr.port)));
+    });
+  });
+
+  const wsUrl = `ws://127.0.0.1:${freePort}/ws/signaling`;
+
+  function openWs() {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl);
+      ws.once('open', () => resolve(ws));
+      ws.once('error', reject);
+    });
+  }
+
+  // Resolves with the first message matching pred, or rejects on timeout.
+  function nextMessage(ws, pred, timeoutMs = 4000, label = 'message') {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error('timed out waiting for ' + label)),
+        timeoutMs
+      );
+      const onMsg = (raw) => {
+        let msg;
+        try {
+          msg = JSON.parse(raw.toString('utf8'));
+        } catch {
+          return;
+        }
+        if (pred(msg)) {
+          clearTimeout(timer);
+          ws.off('message', onMsg);
+          resolve(msg);
+        }
+      };
+      ws.on('message', onMsg);
+    });
+  }
+
+  await lanMgr.startLocalSignalingServer(freePort);
+  const opened = [];
+  try {
+    const issued = store.issueToken({
+      mode: 'full_control',
+      deviceLabel: 'Test Phone',
+      platformHint: 'Android App',
+      ipMasked: '100.93.120.12',
+      source: 'lan',
+    });
+
+    // 10a. Valid token + no room + wake succeeds: client attaches without a code.
+    {
+      const before = wakeCount;
+      const clientWs = await openWs();
+      opened.push(clientWs);
+      clientWs.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: issued.sessionToken,
+          deviceLabel: 'Test Phone',
+          platformHint: 'Android App',
+        })
+      );
+
+      // Wait for the host to be woken, then create the room like startHost() would.
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(wakeCount, before + 1, 'a valid token must wake the host');
+
+      const hostWs = await openWs();
+      opened.push(hostWs);
+      const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'RestartedHost' }));
+      await hostCreatedP;
+
+      const approved = await nextMessage(clientWs, (m) => m.type === 'client:approved', 4000, 'client:approved');
+      assert.equal(approved.reconnected, true);
+      assert.equal(approved.mode, 'full_control');
+      assert.equal(approved.sessionToken, issued.sessionToken);
+      assert.equal(approved.hostLabel, 'RestartedHost');
+      hostWs.close();
+    }
+
+    // 10b. Valid token + no room + wake times out: HOST_OFFLINE/retryable, never
+    // TOKEN_INVALID, so the Android client keeps its token.
+    {
+      const before = wakeCount;
+      const clientWs = await openWs();
+      opened.push(clientWs);
+      clientWs.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: issued.sessionToken,
+          deviceLabel: 'Test Phone',
+        })
+      );
+      const err = await nextMessage(clientWs, (m) => m.type === 'error', 4000, 'error');
+      assert.equal(err.code, 'HOST_OFFLINE', 'must not be TOKEN_INVALID');
+      assert.equal(err.retryable, true);
+      assert.ok(wakeCount > before, 'still wakes the host before giving up');
+      assert.equal(store.getValidTokenRecord(issued.sessionToken) !== null, true);
+      clientWs.close();
+    }
+
+    // 10c. Invalid token: TOKEN_INVALID immediately, and never wakes the host.
+    {
+      const before = wakeCount;
+      const clientWs = await openWs();
+      opened.push(clientWs);
+      clientWs.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: 'f'.repeat(32),
+          deviceLabel: 'Attacker',
+        })
+      );
+      const err = await nextMessage(clientWs, (m) => m.type === 'error', 4000, 'error');
+      assert.equal(err.code, 'TOKEN_INVALID');
+      assert.equal(err.retryable, undefined, 'invalid token is not retryable');
+      assert.equal(wakeCount, before, 'an invalid token must not wake the host');
+      clientWs.close();
+    }
+
+    // 10d. Client disconnects while parked: no throw, and a later host:create
+    // must not write to the dead socket.
+    {
+      const clientWs = await openWs();
+      opened.push(clientWs);
+      clientWs.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: issued.sessionToken,
+          deviceLabel: 'Test Phone',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      clientWs.close();
+      await new Promise((r) => setTimeout(r, 60));
+
+      const hostWs = await openWs();
+      opened.push(hostWs);
+      const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'LateHost' }));
+      await hostCreatedP;
+
+      // The host must NOT receive a reconnect for the vanished client.
+      // Collect any reconnect message that arrives during a short window; a
+      // plain timer is used so the "nothing arrived" case is not an error.
+      const reconnects = [];
+      const onHostMsg = (raw) => {
+        try {
+          const m = JSON.parse(raw.toString('utf8'));
+          if (m.type === 'host:client_reconnected') reconnects.push(m);
+        } catch {}
+      };
+      hostWs.on('message', onHostMsg);
+      await new Promise((r) => setTimeout(r, 500));
+      hostWs.off('message', onHostMsg);
+      assert.equal(reconnects.length, 0, 'a disconnected waiter must not attach');
+      hostWs.close();
+    }
+
+    // 10e. Two valid waiters parked, then host:create: the first is approved,
+    // the second is told the host is taken - and neither keeps a dangling timer
+    // (stopLocalSignalingServer would otherwise have work left to clean up).
+    {
+      const secondToken = store.issueToken({
+        mode: 'view_only',
+        deviceLabel: 'Second Phone',
+        platformHint: 'Android App',
+        ipMasked: '100.93.120.13',
+        source: 'lan',
+      });
+
+      const clientA = await openWs();
+      const clientB = await openWs();
+      opened.push(clientA, clientB);
+
+      clientA.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: issued.sessionToken,
+          deviceLabel: 'Test Phone',
+        })
+      );
+      // Give A a head start so it is unambiguously first in the waiter set.
+      await new Promise((r) => setTimeout(r, 60));
+      clientB.send(
+        JSON.stringify({
+          type: 'client:join',
+          sessionToken: secondToken.sessionToken,
+          deviceLabel: 'Second Phone',
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+
+      const approvedAP = nextMessage(clientA, (m) => m.type === 'client:approved', 4000, 'approved A');
+      const busyBP = nextMessage(
+        clientB,
+        (m) => m.type === 'error' && /已有设备正在连接/.test(String(m.message || '')),
+        4000,
+        'busy B'
+      );
+
+      const hostWs = await openWs();
+      opened.push(hostWs);
+      const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TwoWaiterHost' }));
+      await hostCreatedP;
+
+      const approvedA = await approvedAP;
+      assert.equal(approvedA.reconnected, true);
+      assert.equal(approvedA.sessionToken, issued.sessionToken);
+
+      const busyB = await busyBP;
+      assert.ok(
+        !busyB.code || busyB.code !== 'TOKEN_INVALID',
+        'the loser must not be told its token is invalid'
+      );
+
+      // B's token must survive: it was never invalid, the host was just busy.
+      assert.ok(
+        store.getValidTokenRecord(secondToken.sessionToken) !== null,
+        'the second device keeps its valid token'
+      );
+
+      // No dangling waiters or timers left behind.
+      const pendingAfter = lanMgr.getPendingTrustedWaiterCount();
+      assert.equal(pendingAfter, 0, 'no waiter may be left parked after a drain');
+
+      clientA.close();
+      clientB.close();
+      hostWs.close();
+    }
+  } finally {
+    for (const ws of opened) {
+      try {
+        ws.close();
+      } catch {}
+    }
+    lanMgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runTrustedReconnectTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
 );

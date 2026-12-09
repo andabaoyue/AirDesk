@@ -25,6 +25,14 @@ function createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes,
   buildEmbeddedMobileClientHtml,
+  // Called when a client presents a still-valid trusted token but no room is
+  // available yet (host just restarted, or auto-host has not run). The main
+  // process uses this to wake the renderer into startHost(). Never called for
+  // invalid or expired tokens.
+  onWakeHostForReconnect = null,
+  // How long a verified client waits for the room to appear before being told
+  // the host is not ready yet. Overridable so tests do not have to sleep.
+  reconnectWaitMs = 5000,
   wsPingIntervalMs = 30000,
   wsStaleTimeoutMs = 75000,
 }) {
@@ -39,6 +47,11 @@ function createLanServerManager({
   let revokeAllTrustedTokensCallback = null;
   let revokeOneTrustedTokenCallback = null;
   let updateActiveTrustedTokenModeCallback = null;
+
+  // Verified-but-waiting reconnects: token already checked against the trust
+  // store, socket still open, waiting for a room to attach to. Each entry keeps
+  // its own timer so a late host:create can attach it without re-verifying.
+  const pendingTrustedWaiters = new Set();
 
   function getPublicHostId() {
     try {
@@ -319,6 +332,148 @@ function createLanServerManager({
           ws.send(JSON.stringify(obj));
         }
       };
+
+      // A room counts as live only if its host socket is still open. After a
+      // host restart roomsByCode is empty; a room whose host socket died would
+      // otherwise be picked and the client would attach to nothing.
+      function findLiveRoom() {
+        for (const room of roomsByCode.values()) {
+          if (room && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+            return room;
+          }
+        }
+        return null;
+      }
+
+      function bindClientToRoom(room, ws, sessionToken, tokenRecord, maskedIp, isOverlayPeer) {
+        if (room.activeClientWs && room.activeClientWs !== ws) {
+          const staleWs = room.activeClientWs;
+          room.activeClientWs = null;
+          socketRoom.delete(staleWs);
+          try {
+            staleWs.close();
+          } catch {}
+        }
+        room.activeClientWs = ws;
+        room.activeSessionToken = sessionToken;
+        socketRoom.set(ws, { room, role: 'client' });
+        sendWs(ws, {
+          type: 'client:approved',
+          mode: tokenRecord.mode,
+          hostId: getPublicHostId(),
+          hostLabel: room.hostLabel,
+          audioEnabled: Boolean(room.audioEnabled),
+          sessionToken,
+          reconnected: true,
+        });
+        sendWs(room.hostWs, {
+          type: 'host:client_reconnected',
+          mode: tokenRecord.mode,
+          deviceLabel: tokenRecord.deviceLabel,
+          ipMasked: maskedIp,
+          isOverlayPeer,
+        });
+      }
+
+      // Park a verified client until a room exists. The token has already been
+      // checked, so this only waits for transport, never for authorization.
+      function parkWaiter(ws, msg, tokenRecord, maskedIp, isOverlayPeer) {
+        // A retrying client can send client:join more than once on the same
+        // socket. Drop its previous waiter first so it does not hold two timers
+        // or get picked twice by drainTrustedWaiters.
+        for (const existing of Array.from(pendingTrustedWaiters)) {
+          if (existing.ws === ws) {
+            if (existing.timer) {
+              clearTimeout(existing.timer);
+              existing.timer = null;
+            }
+            pendingTrustedWaiters.delete(existing);
+          }
+        }
+        const waiter = {
+          ws,
+          msg,
+          tokenRecord,
+          maskedIp,
+          isOverlayPeer,
+          timer: null,
+        };
+        const cleanup = () => {
+          if (waiter.timer) {
+            clearTimeout(waiter.timer);
+            waiter.timer = null;
+          }
+          pendingTrustedWaiters.delete(waiter);
+        };
+        waiter.timer = setTimeout(() => {
+          cleanup();
+          // The host is reachable but not serving yet. retryable + HOST_OFFLINE
+          // tells the Android client to keep the token and try again.
+          sendWs(ws, {
+            type: 'error',
+            code: 'HOST_OFFLINE',
+            retryable: true,
+            message: '电脑端共享尚未就绪，请稍后重试',
+          });
+        }, reconnectWaitMs);
+        if (typeof waiter.timer.unref === 'function') waiter.timer.unref();
+        try {
+          ws.once('close', cleanup);
+        } catch {}
+        pendingTrustedWaiters.add(waiter);
+        if (typeof onWakeHostForReconnect === 'function') {
+          try {
+            onWakeHostForReconnect();
+          } catch {}
+        }
+      }
+
+      // Called right after a room is created so parked clients attach at once.
+      function drainTrustedWaiters(room) {
+        if (!room || pendingTrustedWaiters.size === 0) return;
+        let bound = false;
+        for (const waiter of Array.from(pendingTrustedWaiters)) {
+          if (waiter.timer) {
+            clearTimeout(waiter.timer);
+            waiter.timer = null;
+          }
+          pendingTrustedWaiters.delete(waiter);
+          const w = waiter.ws;
+          if (!w || w.readyState !== WebSocket.OPEN) continue;
+
+          // Only one client can own the room's slot. Every remaining waiter is
+          // still cleaned up above (timer cleared, removed from the set) - do
+          // not `break` out, or the rest keep dangling timers.
+          if (bound) {
+            sendWs(w, { type: 'error', message: '该电脑当前已有设备正在连接' });
+            continue;
+          }
+
+          // Re-verify: the token may have been revoked while it waited.
+          const touched = trustStore.verifyAndTouchToken(waiter.msg.sessionToken, {
+            ipMasked: waiter.maskedIp,
+            deviceLabel: waiter.msg.deviceLabel,
+            platformHint: waiter.msg.platformHint,
+          });
+          if (!touched.ok) {
+            sendWs(w, {
+              type: 'error',
+              code: 'TOKEN_INVALID',
+              message: '自动重连凭证已过期，请重新扫码或输入 6 位配对码',
+            });
+            continue;
+          }
+          bindClientToRoom(
+            room,
+            w,
+            waiter.msg.sessionToken,
+            touched.record,
+            waiter.maskedIp,
+            waiter.isOverlayPeer
+          );
+          bound = true;
+        }
+      }
 
       revokeAllTrustedTokensCallback = () => {
         for (const room of new Set(roomsByCode.values())) {
@@ -784,50 +939,49 @@ function createLanServerManager({
             roomsByCode.set(code, room);
             socketRoom.set(ws, { room, role: 'host' });
             sendWs(ws, { type: 'host:created', code, expiresAt: room.expiresAt, hostId: getPublicHostId() });
+            // A trusted client may have been parked waiting for exactly this.
+            drainTrustedWaiters(room);
             return;
           }
           if (msg.type === 'client:join') {
             const isOverlayPeer = isOverlayIp(maskedIp);
             if (typeof msg.sessionToken === 'string' && msg.sessionToken.length >= 16) {
-              const firstRoom = roomsByCode.values().next().value || null;
-              const verify = firstRoom
-                ? trustStore.verifyAndTouchToken(msg.sessionToken, {
-                    ipMasked: maskedIp,
-                    deviceLabel: msg.deviceLabel,
-                    platformHint: msg.platformHint,
-                  })
-                : { ok: false };
-              if (!firstRoom || !verify.ok) {
+              // Step 1: is the token itself still good? This is the only
+              // authorization question; room availability is a separate concern.
+              // Use the read-only lookup first so a host that merely restarted
+              // does not get its client's token deleted by a failed verify.
+              const tokenRecord = trustStore.getValidTokenRecord(msg.sessionToken);
+              if (!tokenRecord) {
+                // Genuinely invalid or expired: clearing it on the client is correct.
+                trustStore.verifyAndTouchToken(msg.sessionToken, {
+                  ipMasked: maskedIp,
+                  deviceLabel: msg.deviceLabel,
+                  platformHint: msg.platformHint,
+                });
                 sendWs(ws, { type: 'error', code: 'TOKEN_INVALID', message: '自动重连凭证已过期，请重新扫码或输入 6 位配对码' });
                 return;
               }
-              const matchedRoom = firstRoom;
-              const tokenRecord = verify.record;
-              if (matchedRoom.activeClientWs && matchedRoom.activeClientWs !== ws) {
-                const staleWs = matchedRoom.activeClientWs;
-                matchedRoom.activeClientWs = null;
-                socketRoom.delete(staleWs);
-                try { staleWs.close(); } catch {}
+
+              // Step 2: attach to a room that is actually serving right now.
+              const liveRoom = findLiveRoom();
+              if (liveRoom) {
+                const touched = trustStore.verifyAndTouchToken(msg.sessionToken, {
+                  ipMasked: maskedIp,
+                  deviceLabel: msg.deviceLabel,
+                  platformHint: msg.platformHint,
+                });
+                if (touched.ok) {
+                  bindClientToRoom(liveRoom, ws, msg.sessionToken, touched.record, maskedIp, isOverlayPeer);
+                  return;
+                }
               }
-              matchedRoom.activeClientWs = ws;
-              matchedRoom.activeSessionToken = msg.sessionToken;
-              socketRoom.set(ws, { room: matchedRoom, role: 'client' });
-              sendWs(ws, {
-                type: 'client:approved',
-                mode: tokenRecord.mode,
-                hostId: getPublicHostId(),
-                hostLabel: matchedRoom.hostLabel,
-                audioEnabled: Boolean(matchedRoom.audioEnabled),
-                sessionToken: msg.sessionToken,
-                reconnected: true,
-              });
-              sendWs(matchedRoom.hostWs, {
-                type: 'host:client_reconnected',
-                mode: tokenRecord.mode,
-                deviceLabel: tokenRecord.deviceLabel,
-                ipMasked: maskedIp,
-                isOverlayPeer,
-              });
+
+              // Step 3: valid token, but the host has no room yet. Ask the main
+              // process to wake the renderer, and keep the socket parked so the
+              // client attaches the moment host:create lands. Never answer
+              // TOKEN_INVALID here - that would make the client discard a token
+              // that is still perfectly valid.
+              parkWaiter(ws, msg, tokenRecord, maskedIp, isOverlayPeer);
               return;
             }
             const clean = String(msg.code || '').replace(/\D/g, '');
@@ -1079,6 +1233,15 @@ function createLanServerManager({
     revokeAllTrustedTokensCallback = null;
     revokeOneTrustedTokenCallback = null;
     updateActiveTrustedTokenModeCallback = null;
+    for (const waiter of pendingTrustedWaiters) {
+      if (waiter.timer) {
+        try {
+          clearTimeout(waiter.timer);
+        } catch {}
+        waiter.timer = null;
+      }
+    }
+    pendingTrustedWaiters.clear();
     if (localUdpDiscoverySocket) {
       try {
         localUdpDiscoverySocket.close();
@@ -1136,6 +1299,13 @@ function createLanServerManager({
     return localSignalingPort;
   }
 
+  // Diagnostics: how many verified clients are currently parked waiting for a
+  // room. Exposed so tests can assert no waiter (and therefore no timer) is
+  // left behind after a drain.
+  function getPendingTrustedWaiterCount() {
+    return pendingTrustedWaiters.size;
+  }
+
   return {
     getLocalNetworkInterfaces,
     getLocalSignalingInfo,
@@ -1149,6 +1319,7 @@ function createLanServerManager({
     revokeAllTrustedTokens,
     revokeTrustedToken,
     updateActiveTrustedTokenMode,
+    getPendingTrustedWaiterCount,
   };
 }
 

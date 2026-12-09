@@ -176,6 +176,11 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:secure-desktop', listener);
     return () => ipcRenderer.removeListener('airdesk:secure-desktop', listener);
   },
+  onWakeHostForReconnect: (cb) => {
+    const listener = () => cb();
+    ipcRenderer.on('airdesk:wake-host-for-reconnect', listener);
+    return () => ipcRenderer.removeListener('airdesk:wake-host-for-reconnect', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);
