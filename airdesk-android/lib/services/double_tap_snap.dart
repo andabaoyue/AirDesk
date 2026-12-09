@@ -66,16 +66,23 @@ class DoubleTapSnapper {
     if (anchor != null && anchorAt != null && !at.isBefore(anchorAt)) {
       final gap = at.difference(anchorAt);
       if (gap <= maxGap) {
-        final width = (videoWidthPx.isFinite && videoWidthPx > 0) ? videoWidthPx : 0.0;
-        final height = (videoHeightPx.isFinite && videoHeightPx > 0)
-            ? videoHeightPx
-            : width;
-        final dx = (position.dx - anchor.dx) * width;
-        final dy = (position.dy - anchor.dy) * height;
-        final distance = math.sqrt(dx * dx + dy * dy);
-        if (distance <= radiusFor(width)) {
-          reset();
-          return anchor;
+        final widthValid = videoWidthPx.isFinite && videoWidthPx > 0;
+        // Without a usable width there is no way to turn a normalized offset
+        // into host pixels, and a zero scale would make every pair measure 0 px
+        // apart — i.e. taps at opposite corners of the screen would be snapped
+        // onto each other. Skip snapping entirely rather than guess a scale;
+        // the tap below simply becomes the new anchor.
+        if (widthValid) {
+          final height = (videoHeightPx.isFinite && videoHeightPx > 0)
+              ? videoHeightPx
+              : videoWidthPx;
+          final dx = (position.dx - anchor.dx) * videoWidthPx;
+          final dy = (position.dy - anchor.dy) * height;
+          final distance = math.sqrt(dx * dx + dy * dy);
+          if (distance <= radiusFor(videoWidthPx)) {
+            reset();
+            return anchor;
+          }
         }
       }
     }

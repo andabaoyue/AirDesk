@@ -154,4 +154,84 @@ void main() {
       expect(b, first, reason: 'y distance must still be computed from a valid scale');
     });
   });
+
+  // A width that is zero or non-finite carries no distance information at all.
+  // Treating it as a 0 px scale collapses every pair to distance 0, which is
+  // always inside the radius, so two taps at opposite corners of the screen get
+  // snapped together. This is what a first frame looks like: neither dimension
+  // has been reported yet, so both scales are unusable.
+  group('DoubleTapSnapper with an unusable video size', () {
+    const first = Offset(0.1, 0.1);
+    const second = Offset(0.9, 0.9);
+
+    void expectNoSnapAcrossScreen(double badWidth, double badHeight) {
+      final snap = DoubleTapSnapper();
+      final t0 = DateTime(2026, 12, 9, 12, 0, 0);
+
+      final a = snap.snap(first, videoWidthPx: badWidth, videoHeightPx: badHeight, now: t0);
+      expect(a, first);
+
+      final b = snap.snap(
+        second,
+        videoWidthPx: badWidth,
+        videoHeightPx: badHeight,
+        now: t0.add(const Duration(milliseconds: 100)),
+      );
+      expect(
+        b,
+        second,
+        reason: 'w=$badWidth h=$badHeight must not snap opposite corners together',
+      );
+    }
+
+    test('both dimensions 0 does not snap opposite corners', () {
+      expectNoSnapAcrossScreen(0, 0);
+    });
+
+    test('negative width and height do not snap opposite corners', () {
+      expectNoSnapAcrossScreen(-1, -1);
+    });
+
+    test('NaN width and height do not snap opposite corners', () {
+      expectNoSnapAcrossScreen(double.nan, double.nan);
+    });
+
+    test('infinite width and height do not snap opposite corners', () {
+      expectNoSnapAcrossScreen(double.infinity, double.infinity);
+    });
+
+    test('a valid width with an unusable height still snaps', () {
+      final snap = DoubleTapSnapper();
+      final t0 = DateTime(2026, 12, 9, 12, 0, 0);
+      const near = Offset(0.105, 0.1);
+
+      snap.snap(first, videoWidthPx: _hostW, videoHeightPx: double.nan, now: t0);
+      final b = snap.snap(
+        near,
+        videoWidthPx: _hostW,
+        videoHeightPx: double.nan,
+        now: t0.add(const Duration(milliseconds: 90)),
+      );
+      expect(b, first, reason: 'height must fall back to the valid width');
+    });
+
+    test('an unusable size still records the new anchor', () {
+      final snap = DoubleTapSnapper();
+      final t0 = DateTime(2026, 12, 9, 12, 0, 0);
+
+      snap.snap(first, videoWidthPx: 0, videoHeightPx: 0, now: t0);
+      expect(snap.hasPendingAnchor, isTrue);
+
+      // Once a real size arrives, a near tap must snap back to the anchor that
+      // the unusable-size tap recorded — proving that tap was not swallowed.
+      final near = const Offset(0.105, 0.105);
+      final b = snap.snap(
+        near,
+        videoWidthPx: _hostW,
+        videoHeightPx: _hostH,
+        now: t0.add(const Duration(milliseconds: 100)),
+      );
+      expect(b, first, reason: 'the unusable-size tap became the anchor at (0.1,0.1)');
+    });
+  });
 }
