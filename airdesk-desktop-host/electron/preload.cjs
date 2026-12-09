@@ -19,6 +19,7 @@ const airdeskAPI = Object.freeze({
   setControlPermission: (enabled) =>
     ipcRenderer.invoke('airdesk:set-control-permission', Boolean(enabled)),
   sendHeartbeat: () => ipcRenderer.invoke('airdesk:heartbeat'),
+  reportEncoderDiag: (payload) => ipcRenderer.invoke('airdesk:report-encoder-diag', payload),
 
   // Fire-and-forget one-way IPC for 60-120Hz mouse moves & wheel (zero Promise overhead)
   sendPointerFast: (payload) => {

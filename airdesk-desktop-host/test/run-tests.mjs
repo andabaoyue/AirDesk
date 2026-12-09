@@ -1171,6 +1171,61 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   assert.ok(hostSrc.includes('resolvePolicyBitrateCapKbps'));
   assert.ok(hostSrc.includes('resolveChannelIceServers'));
   assert.ok(hostSrc.includes('enableLocalLanAlongsideRelay'));
+
+  // 9d. Encoder diagnostics: the snapshot must record facts only, never decide.
+  const encoderDiagPath = path.join(rootDir, 'electron', 'modules', 'encoder-diagnostics.cjs');
+  assert.ok(fs.existsSync(encoderDiagPath), 'encoder-diagnostics.cjs should exist');
+  delete require.cache[require.resolve(encoderDiagPath)];
+  const encoderDiag = require(encoderDiagPath);
+
+  const empty = encoderDiag.getEncoderDiagnostics();
+  assert.equal(empty.encoder, null);
+  assert.equal(empty.powerEfficientEncoder, null);
+  assert.equal(empty.at, null);
+
+  const stored = encoderDiag.updateEncoderDiagnostics({
+    encoder: 'OpenH264',
+    hw: false,
+    codec: 'H264',
+    profile: '42e01f',
+    txFps: 30,
+    encodeMs: 12.4,
+    w: 1440,
+    h: 900,
+    txKbps: 176,
+    limit: 'bandwidth',
+    contentHint: 'detail',
+  });
+  assert.equal(stored.encoder, 'OpenH264');
+  assert.equal(stored.powerEfficientEncoder, false);
+  assert.equal(stored.codec, 'H264');
+  assert.equal(stored.frameWidth, 1440);
+  assert.equal(stored.frameHeight, 900);
+  assert.equal(stored.fps, 30);
+  assert.equal(stored.encodeMs, 12.4);
+  assert.equal(stored.txKbps, 176);
+  assert.equal(stored.qualityLimitationReason, 'bandwidth');
+  assert.equal(stored.contentHint, 'detail');
+  assert.ok(typeof stored.at === 'number' && stored.at > 0);
+
+  // Rejected / malformed input must not corrupt the snapshot or throw.
+  encoderDiag.updateEncoderDiagnostics(null);
+  assert.equal(encoderDiag.getEncoderDiagnostics().encoder, 'OpenH264');
+  encoderDiag.updateEncoderDiagnostics({ encoder: '   ', w: Number.NaN, h: 'x' });
+  const cleaned = encoderDiag.getEncoderDiagnostics();
+  assert.equal(cleaned.encoder, null, 'blank strings become null');
+  assert.equal(cleaned.frameWidth, null, 'NaN dimensions become null');
+  assert.equal(cleaned.frameHeight, null);
+
+  encoderDiag.clearEncoderDiagnostics();
+  assert.equal(encoderDiag.getEncoderDiagnostics().encoder, null);
+
+  // The health endpoint must expose it, and the renderer must feed it.
+  const lanSrc = fs.readFileSync(path.join(rootDir, 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  assert.ok(lanSrc.includes('encoder-diagnostics.cjs'), 'health endpoint reads encoder diagnostics');
+  assert.ok(lanSrc.includes('encoder: encoderDiag'), 'health payload carries encoder section');
+  assert.ok(hostSrc.includes('reportEncoderDiag'), 'renderer reports encoder diagnostics');
+  assert.ok(hostSrc.includes('lastEncoderDiagAt'), 'renderer throttles encoder reports');
 }
 
 // 10. Trusted reconnect: a valid token must never be answered with TOKEN_INVALID
