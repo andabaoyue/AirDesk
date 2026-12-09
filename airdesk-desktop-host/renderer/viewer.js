@@ -1,0 +1,963 @@
+import {
+  enhanceAudioOpusSdp,
+  ensurePlayoutDelayExtInSdp,
+  parseIceServerInput,
+  sortPreferredVideoCodecs,
+} from './modules/sdp-codec.mjs';
+import {
+  VIEWER_SCENE_PRESETS,
+  buildViewerJoinPayload,
+  clampWheelDelta,
+  computeNormalizedPoint,
+  mapMouseButton,
+  normalizeSignalingWsUrl,
+} from './modules/viewer-protocol.mjs';
+
+const el = (id) => document.getElementById(id);
+
+const vModeDirectBtn = el('vModeDirectBtn');
+const vModeRelayBtn = el('vModeRelayBtn');
+const vDirectFields = el('vDirectFields');
+const vRelayFields = el('vRelayFields');
+const vHostIpInput = el('vHostIpInput');
+const vHostPortInput = el('vHostPortInput');
+const vRelayUrlInput = el('vRelayUrlInput');
+const vHostIdInput = el('vHostIdInput');
+const vAuthModeSelect = el('vAuthModeSelect');
+const vPinRow = el('vPinRow');
+const vPasswordRow = el('vPasswordRow');
+const vPinInput = el('vPinInput');
+const vPasswordInput = el('vPasswordInput');
+const vBtnConnect = el('vBtnConnect');
+const vBtnDisconnect = el('vBtnDisconnect');
+const vStatusLine = el('vStatusLine');
+const vSavedHostsList = el('vSavedHostsList');
+
+const viewerStageCard = el('viewerStageCard');
+const viewerStage = el('viewerStage');
+const viewerVideo = el('viewerVideo');
+const vHudModeBadge = el('vHudModeBadge');
+const vHudStats = el('vHudStats');
+const vHudPresetSelect = el('vHudPresetSelect');
+const vHudPointerLockBtn = el('vHudPointerLockBtn');
+const vHudAudioBtn = el('vHudAudioBtn');
+const vHudFullscreenBtn = el('vHudFullscreenBtn');
+const vHudDisconnectBtn = el('vHudDisconnectBtn');
+
+let connectMode = 'direct'; // 'direct' | 'relay'
+let localDeviceLabel = 'AirDesk Desktop';
+let savedHosts = [];
+let viewerPrefs = { preset: 'office', preferHevc: false };
+
+let ws = null;
+let wsGen = 0;
+let pc = null;
+let rtcGen = 0;
+let reliableDc = null;
+let unreliableDc = null;
+let pingTimer = null;
+let statsTimer = null;
+let wsReconnectTimer = null;
+let wsReconnectAttempt = 0;
+let manualDisconnect = false;
+let controlEnabled = false;
+let audioMuted = false;
+let remoteAudioTrack = null;
+
+let activeEndpoint = null; // { mode, ip, port, relayUrl, hostId, sessionToken, iceServers }
+let pendingRemoteIce = [];
+let lastRxBytes = 0;
+let lastRxStatsAt = 0;
+let prevInSnap = null;
+let latestRttMs = null;
+let latestFps = null;
+let latestKbps = null;
+let iceRestartAttempts = 0;
+let iceRestartInFlight = false;
+const pressedCodes = new Set();
+
+function setViewerStatus(text, isError = false) {
+  if (!vStatusLine) return;
+  vStatusLine.textContent = text;
+  vStatusLine.style.color = isError ? '#FCA5A5' : '#94A3B8';
+}
+
+function updateModeUi() {
+  if (vModeDirectBtn) vModeDirectBtn.classList.toggle('active', connectMode === 'direct');
+  if (vModeRelayBtn) vModeRelayBtn.classList.toggle('active', connectMode === 'relay');
+  if (vDirectFields) vDirectFields.style.display = connectMode === 'direct' ? 'grid' : 'none';
+  if (vRelayFields) vRelayFields.style.display = connectMode === 'relay' ? 'grid' : 'none';
+}
+
+function updateAuthUi() {
+  const mode = vAuthModeSelect ? vAuthModeSelect.value : 'auto';
+  if (vPinRow) vPinRow.style.display = mode === 'pin' ? 'flex' : 'none';
+  if (vPasswordRow) vPasswordRow.style.display = mode === 'password' ? 'flex' : 'none';
+}
+
+function updateHudUi() {
+  const active = Boolean(ws || pc);
+  if (vBtnConnect) vBtnConnect.disabled = active;
+  if (vBtnDisconnect) vBtnDisconnect.disabled = !active;
+  if (viewerStageCard) viewerStageCard.style.display = pc ? 'flex' : 'none';
+  if (vHudModeBadge) {
+    vHudModeBadge.textContent = controlEnabled ? '操控中' : '只读观看';
+    vHudModeBadge.className = 'pill ' + (controlEnabled ? 'live' : 'waiting');
+  }
+  if (vHudAudioBtn) {
+    vHudAudioBtn.textContent = audioMuted ? '声音：静音' : '声音：开启';
+  }
+  if (vHudPointerLockBtn) {
+    const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+    vHudPointerLockBtn.textContent = locked ? '相对指针 (ESC退出)' : '锁定指针 (FPS)';
+  }
+  if (vHudStats) {
+    const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
+    const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
+    const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
+    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
+  }
+}
+
+function populatePresetSelect() {
+  if (!vHudPresetSelect) return;
+  vHudPresetSelect.innerHTML = '';
+  for (const preset of Object.values(VIEWER_SCENE_PRESETS)) {
+    const opt = document.createElement('option');
+    opt.value = preset.id;
+    opt.textContent = preset.label;
+    if (preset.id === viewerPrefs.preset) opt.selected = true;
+    vHudPresetSelect.appendChild(opt);
+  }
+}
+
+function sendReliable(obj) {
+  if (reliableDc && reliableDc.readyState === 'open') {
+    try {
+      reliableDc.send(JSON.stringify(obj));
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+function sendUnreliable(obj) {
+  if (unreliableDc && unreliableDc.readyState === 'open') {
+    try {
+      unreliableDc.send(JSON.stringify(obj));
+      return true;
+    } catch {}
+  }
+  return sendReliable(obj);
+}
+
+function sendCurrentPolicy() {
+  const preset = VIEWER_SCENE_PRESETS[viewerPrefs.preset] || VIEWER_SCENE_PRESETS.office;
+  sendReliable({
+    t: 'policy',
+    preset: preset.id,
+    resolution: preset.resolution,
+    fps: preset.fps,
+    maxBitrateKbps: preset.maxBitrateKbps,
+    contentHint: preset.contentHint,
+  });
+}
+
+function releaseAllRemoteKeys(reason = 'viewer_blur') {
+  if (pressedCodes.size > 0) {
+    for (const code of Array.from(pressedCodes)) {
+      sendReliable({ t: 'k:up', code });
+    }
+    pressedCodes.clear();
+  }
+  sendReliable({ t: 'k:release_all', reason });
+}
+
+function renderSavedHosts() {
+  if (!vSavedHostsList) return;
+  vSavedHostsList.innerHTML = '';
+  if (!savedHosts.length) {
+    vSavedHostsList.textContent = '暂无常用电脑；成功连接一次后会自动保存在这里。';
+    return;
+  }
+  for (const h of savedHosts) {
+    const row = document.createElement('div');
+    row.className = 'hk-item';
+    row.style.gap = '10px';
+
+    const info = document.createElement('div');
+    info.style.display = 'flex';
+    info.style.flexDirection = 'column';
+    info.style.gap = '2px';
+    const title = document.createElement('strong');
+    title.style.color = '#E2E8F0';
+    title.textContent = h.hostLabel || h.hostId || h.lastLanIp;
+    const sub = document.createElement('span');
+    sub.className = 'mono';
+    sub.textContent = [
+      h.lastLanIp ? `${h.lastLanIp}:${h.lastLanPort || 47820}` : '',
+      h.hostId ? `ID:${h.hostId}` : '',
+      h.lastSignalingUrl || '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+    info.appendChild(title);
+    info.appendChild(sub);
+
+    const btns = document.createElement('div');
+    btns.style.display = 'flex';
+    btns.style.gap = '6px';
+
+    const btnGo = document.createElement('button');
+    btnGo.type = 'button';
+    btnGo.className = 'sm';
+    btnGo.textContent = '秒连';
+    btnGo.onclick = () => {
+      connectMode = h.lastMode === 'relay' && h.lastSignalingUrl ? 'relay' : 'direct';
+      updateModeUi();
+      if (vHostIpInput && h.lastLanIp) vHostIpInput.value = h.lastLanIp;
+      if (vHostPortInput && h.lastLanPort) vHostPortInput.value = String(h.lastLanPort);
+      if (vRelayUrlInput && h.lastSignalingUrl) vRelayUrlInput.value = h.lastSignalingUrl;
+      if (vHostIdInput && h.hostId) vHostIdInput.value = h.hostId;
+      if (vAuthModeSelect) vAuthModeSelect.value = 'auto';
+      updateAuthUi();
+      startViewerConnect().catch(() => {});
+    };
+
+    const btnDel = document.createElement('button');
+    btnDel.type = 'button';
+    btnDel.className = 'danger sm';
+    btnDel.textContent = '删除';
+    btnDel.onclick = async () => {
+      savedHosts = await window.airdeskAPI.viewerRemoveHost({
+        hostId: h.hostId,
+        lastLanIp: h.lastLanIp,
+        lastLanPort: h.lastLanPort,
+      });
+      renderSavedHosts();
+    };
+
+    btns.appendChild(btnGo);
+    btns.appendChild(btnDel);
+    row.appendChild(info);
+    row.appendChild(btns);
+    vSavedHostsList.appendChild(row);
+  }
+}
+
+async function cleanupRtc() {
+  releaseAllRemoteKeys('cleanup');
+  if (pingTimer) {
+    clearInterval(pingTimer);
+    pingTimer = null;
+  }
+  if (statsTimer) {
+    clearInterval(statsTimer);
+    statsTimer = null;
+  }
+  if (reliableDc) {
+    try {
+      reliableDc.close();
+    } catch {}
+    reliableDc = null;
+  }
+  if (unreliableDc) {
+    try {
+      unreliableDc.close();
+    } catch {}
+    unreliableDc = null;
+  }
+  if (pc) {
+    try {
+      pc.close();
+    } catch {}
+    pc = null;
+  }
+  if (viewerVideo) {
+    viewerVideo.srcObject = null;
+  }
+  remoteAudioTrack = null;
+  pendingRemoteIce = [];
+  controlEnabled = false;
+  latestRttMs = null;
+  latestFps = null;
+  latestKbps = null;
+  lastRxBytes = 0;
+  lastRxStatsAt = 0;
+  prevInSnap = null;
+  iceRestartAttempts = 0;
+  iceRestartInFlight = false;
+  if (document.pointerLockElement === viewerVideo) {
+    try {
+      document.exitPointerLock();
+    } catch {}
+  }
+  if (document.fullscreenElement === viewerStage) {
+    try {
+      await document.exitFullscreen();
+    } catch {}
+  }
+  updateHudUi();
+}
+
+async function disconnectViewer(reasonText = '已断开远程连接') {
+  manualDisconnect = true;
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  wsReconnectAttempt = 0;
+  wsGen += 1;
+  rtcGen += 1;
+  if (ws) {
+    try {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'session:close', reason: 'viewer_exit' }));
+      }
+      ws.close();
+    } catch {}
+    ws = null;
+  }
+  await cleanupRtc();
+  activeEndpoint = null;
+  setViewerStatus(reasonText);
+  updateHudUi();
+}
+
+function sendWs(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(obj));
+  }
+}
+
+async function tryIceRestart(targetPc, myRtcGen) {
+  if (manualDisconnect || rtcGen !== myRtcGen || pc !== targetPc || iceRestartInFlight) return;
+  if (!ws || ws.readyState !== WebSocket.OPEN || iceRestartAttempts >= 2) return;
+  iceRestartInFlight = true;
+  iceRestartAttempts += 1;
+  try {
+    setViewerStatus(`检测到网络波动，正在尝试无缝重建通道 (${iceRestartAttempts}/2)...`);
+    const offer = await targetPc.createOffer({ iceRestart: true });
+    if (manualDisconnect || rtcGen !== myRtcGen || pc !== targetPc) return;
+    await targetPc.setLocalDescription(offer);
+    sendWs({ type: 'rtc:offer', sdp: offer.sdp, iceRestart: true });
+  } catch {
+    // Wait for WS reconnect fallback
+  } finally {
+    iceRestartInFlight = false;
+  }
+}
+
+function prioritizeOfferSdp(sdp) {
+  let out = sdp || '';
+  if (viewerPrefs.preferHevc) {
+    // Keep existing SDP structure and boost audio + playout-delay
+  }
+  out = enhanceAudioOpusSdp(out);
+  out = ensurePlayoutDelayExtInSdp(out);
+  return out;
+}
+
+async function startRtc(iceServers = []) {
+  const myRtcGen = ++rtcGen;
+  await cleanupRtc();
+  if (manualDisconnect || rtcGen !== myRtcGen) return;
+
+  const peer = new RTCPeerConnection({
+    iceServers: Array.isArray(iceServers) ? iceServers : [],
+    iceCandidatePoolSize: Array.isArray(iceServers) && iceServers.length > 0 ? 2 : 0,
+  });
+  pc = peer;
+  const isStale = () => manualDisconnect || rtcGen !== myRtcGen || pc !== peer;
+
+  peer.oniceconnectionstatechange = () => {
+    if (isStale()) return;
+    const st = peer.iceConnectionState;
+    if (st === 'connected' || st === 'completed') {
+      iceRestartAttempts = 0;
+      iceRestartInFlight = false;
+      setViewerStatus('已建立超低延迟画面通道');
+      updateHudUi();
+    } else if (st === 'disconnected' || st === 'failed') {
+      tryIceRestart(peer, myRtcGen).catch(() => {});
+    }
+  };
+
+  peer.ontrack = (evt) => {
+    if (isStale()) return;
+    if (evt.track.kind === 'audio') {
+      remoteAudioTrack = evt.track;
+      evt.track.enabled = !audioMuted;
+      return;
+    }
+    if (evt.track.kind === 'video' && viewerVideo) {
+      if (evt.streams && evt.streams[0]) {
+        viewerVideo.srcObject = evt.streams[0];
+      } else {
+        viewerVideo.srcObject = new MediaStream([evt.track]);
+      }
+      viewerVideo.play().catch(() => {});
+      updateHudUi();
+    }
+  };
+
+  peer.onicecandidate = (evt) => {
+    if (isStale() || !evt.candidate) return;
+    sendWs({
+      type: 'rtc:ice',
+      candidate: evt.candidate.toJSON ? evt.candidate.toJSON() : evt.candidate,
+    });
+  };
+
+  peer.addTransceiver('video', { direction: 'recvonly' });
+  peer.addTransceiver('audio', { direction: 'recvonly' });
+
+  reliableDc = peer.createDataChannel('reliable-ctrl', { ordered: true });
+  unreliableDc = peer.createDataChannel('unreliable-input', { ordered: false, maxRetransmits: 0 });
+
+  reliableDc.onopen = () => {
+    if (isStale()) return;
+    sendCurrentPolicy();
+    updateHudUi();
+  };
+  reliableDc.onmessage = (evt) => {
+    if (isStale() || typeof evt.data !== 'string') return;
+    try {
+      const msg = JSON.parse(evt.data);
+      if (msg.t === 'perm') {
+        controlEnabled = Boolean(msg.controlEnabled);
+        updateHudUi();
+      } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
+        latestRttMs = Math.max(0, Date.now() - msg.ts);
+        updateHudUi();
+      }
+    } catch {}
+  };
+
+  const rawOffer = await peer.createOffer();
+  if (isStale()) return;
+  const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
+  await peer.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
+  if (isStale()) return;
+  sendWs({ type: 'rtc:offer', sdp: peer.localDescription.sdp });
+
+  pingTimer = setInterval(() => {
+    if (!isStale()) sendReliable({ t: 'ping', ts: Date.now() });
+  }, 1000);
+
+  lastRxBytes = 0;
+  lastRxStatsAt = Date.now();
+  prevInSnap = null;
+  statsTimer = setInterval(async () => {
+    if (isStale()) return;
+    try {
+      const report = await peer.getStats();
+      let inStat = null;
+      report.forEach((stat) => {
+        if (stat.type === 'inbound-rtp' && stat.kind === 'video') inStat = stat;
+      });
+      if (!inStat) return;
+
+      let bytesNow = Number(inStat.bytesReceived || 0);
+      let fpsNow = null;
+      let decodeMs = null;
+      let jbMs = null;
+      let jbTargetMs = null;
+      let jbMinMs = null;
+
+      const framesDec = typeof inStat.framesDecoded === 'number' ? inStat.framesDecoded : 0;
+      const totDec = typeof inStat.totalDecodeTime === 'number' ? inStat.totalDecodeTime : 0;
+      const jbEmit = typeof inStat.jitterBufferEmittedCount === 'number' ? inStat.jitterBufferEmittedCount : 0;
+      const jbDel = typeof inStat.jitterBufferDelay === 'number' ? inStat.jitterBufferDelay : 0;
+      const jbTDel =
+        typeof inStat.jitterBufferTargetDelay === 'number' ? inStat.jitterBufferTargetDelay : null;
+      const jbMDel =
+        typeof inStat.jitterBufferMinimumDelay === 'number' ? inStat.jitterBufferMinimumDelay : null;
+
+      if (prevInSnap) {
+        const dt = (inStat.timestamp - prevInSnap.ts) / 1000;
+        const dF = framesDec - prevInSnap.framesDecoded;
+        const dDecT = totDec - prevInSnap.totalDecodeTime;
+        const dEmit = jbEmit - prevInSnap.jbEmit;
+        if (dt > 0 && dF >= 0) {
+          fpsNow = Math.round(dF / dt);
+          if (dF > 0 && dDecT >= 0) decodeMs = Number(((dDecT / dF) * 1000).toFixed(2));
+        }
+        if (dEmit >= 5) {
+          const dJb = jbDel - prevInSnap.jbDelay;
+          if (dJb >= 0) jbMs = Math.round((dJb / dEmit) * 1000);
+          if (jbTDel !== null && prevInSnap.jbTargetDelay !== null) {
+            const dT = jbTDel - prevInSnap.jbTargetDelay;
+            if (dT >= 0) jbTargetMs = Math.round((dT / dEmit) * 1000);
+          }
+          if (jbMDel !== null && prevInSnap.jbMinDelay !== null) {
+            const dM = jbMDel - prevInSnap.jbMinDelay;
+            if (dM >= 0) jbMinMs = Math.round((dM / dEmit) * 1000);
+          }
+        }
+      }
+      prevInSnap = {
+        ts: inStat.timestamp,
+        framesDecoded: framesDec,
+        totalDecodeTime: totDec,
+        jbEmit,
+        jbDelay: jbDel,
+        jbTargetDelay: jbTDel,
+        jbMinDelay: jbMDel,
+      };
+
+      const now = Date.now();
+      const dtSec = Math.max(0.5, (now - lastRxStatsAt) / 1000);
+      if (lastRxBytes > 0 && bytesNow >= lastRxBytes) {
+        latestKbps = Math.round(((bytesNow - lastRxBytes) * 8) / dtSec / 1000);
+      }
+      lastRxBytes = bytesNow;
+      lastRxStatsAt = now;
+      if (fpsNow !== null) latestFps = fpsNow;
+      updateHudUi();
+
+      // The host only understands `diag:rx` (see renderer/host.js); sending any
+      // other type falls through to injectInput() and is dropped as an invalid
+      // payload, so the whole diagnostics channel would silently never arrive.
+      sendReliable({
+        t: 'diag:rx',
+        rxFps: fpsNow !== null ? fpsNow : 0,
+        decodeMs,
+        decoder: inStat.decoderImplementation || null,
+        hw: typeof inStat.powerEfficientDecoder === 'boolean' ? inStat.powerEfficientDecoder : null,
+        jbMs,
+        jbTargetMs,
+        jbMinMs,
+        dropped: inStat.framesDropped || 0,
+        freezes: inStat.freezeCount || 0,
+        w: inStat.frameWidth || (viewerVideo ? viewerVideo.videoWidth : 0) || 0,
+        h: inStat.frameHeight || (viewerVideo ? viewerVideo.videoHeight : 0) || 0,
+        rttMs: latestRttMs,
+        rxKbps: latestKbps,
+      });
+    } catch {}
+  }, 2000);
+
+  updateHudUi();
+}
+
+function scheduleSilentWsReconnect() {
+  if (manualDisconnect || !pc || !activeEndpoint || !activeEndpoint.sessionToken) return;
+  if (wsReconnectTimer || wsReconnectAttempt >= 4) return;
+  const delays = [1000, 2000, 4000, 8000];
+  const delayMs = delays[Math.min(wsReconnectAttempt, delays.length - 1)];
+  wsReconnectAttempt += 1;
+  wsReconnectTimer = setTimeout(() => {
+    wsReconnectTimer = null;
+    if (!manualDisconnect && pc && activeEndpoint) {
+      openSignalingSocket({ attachExisting: true }).catch(() => {});
+    }
+  }, delayMs);
+}
+
+async function openSignalingSocket({ attachExisting = false } = {}) {
+  const ep = activeEndpoint;
+  if (!ep) return;
+  const wsUrl = normalizeSignalingWsUrl(ep);
+  if (!wsUrl) {
+    setViewerStatus('请填写有效的目标地址或中继地址', true);
+    return;
+  }
+
+  const myWsGen = ++wsGen;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {}
+  }
+
+  setViewerStatus(attachExisting ? '正在静默重连信令...' : `正在连接 ${wsUrl}...`);
+  const sock = new WebSocket(wsUrl);
+  ws = sock;
+  updateHudUi();
+
+  sock.onopen = () => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
+    wsReconnectAttempt = 0;
+    const joinPayload = buildViewerJoinPayload({
+      deviceLabel: localDeviceLabel,
+      platformHint: 'Desktop Viewer',
+      pinCode: ep.pinCode,
+      sessionToken: ep.sessionToken,
+      hostId: ep.hostId,
+      authMode: ep.authMode,
+      attachExisting,
+    });
+    sock.send(JSON.stringify(joinPayload));
+  };
+
+  sock.onmessage = async (evt) => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
+    let msg;
+    try {
+      msg = JSON.parse(String(evt.data));
+    } catch {
+      return;
+    }
+
+    if (msg.type === 'client:waiting_approval') {
+      setViewerStatus(`已发送连接请求，等待「${msg.hostLabel || '目标电脑'}」确认...`);
+    } else if (msg.type === 'host:password_challenge') {
+      if (!ep.password) {
+        setViewerStatus('请输入无人值守访问密码', true);
+        await disconnectViewer('需要访问密码');
+        return;
+      }
+      setViewerStatus('正在本地 scrypt 计算密码凭证...');
+      try {
+        const res = await window.airdeskAPI.viewerComputePasswordProof({
+          password: ep.password,
+          saltHex: msg.salt,
+          hostId: msg.hostId || ep.hostId || '',
+          challengeId: msg.challengeId,
+          nonce: msg.nonce,
+          n: msg.n,
+          r: msg.r,
+          p: msg.p,
+          dkLen: msg.dkLen,
+        });
+        if (!res || !res.ok) {
+          throw new Error((res && res.error) || '密码计算失败');
+        }
+        if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
+        sock.send(
+          JSON.stringify({
+            type: 'client:password_response',
+            challengeId: msg.challengeId,
+            proof: res.proof,
+            deviceLabel: localDeviceLabel,
+            platformHint: 'Desktop Viewer',
+          })
+        );
+      } catch (err) {
+        setViewerStatus(`密码校验异常：${err.message}`, true);
+        await disconnectViewer(`密码校验异常：${err.message}`);
+      }
+    } else if (msg.type === 'client:approved') {
+      controlEnabled = msg.mode === 'full_control';
+      if (msg.hostId) ep.hostId = msg.hostId;
+      if (msg.sessionToken) {
+        ep.sessionToken = msg.sessionToken;
+        await window.airdeskAPI.viewerSaveToken({
+          hostId: ep.hostId,
+          ip: ep.ip,
+          port: ep.port,
+          signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+          sessionToken: msg.sessionToken,
+        });
+      }
+      savedHosts = await window.airdeskAPI.viewerUpsertHost({
+        hostId: ep.hostId,
+        hostLabel: msg.hostLabel || ep.hostId || ep.ip,
+        lastLanIp: ep.mode === 'direct' ? ep.ip : '',
+        lastLanPort: ep.mode === 'direct' ? ep.port : 47820,
+        lastSignalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+        lastMode: ep.mode,
+        lastUsedMs: Date.now(),
+      });
+      renderSavedHosts();
+
+      if (msg.reattached === true && pc) {
+        setViewerStatus('信令已静默重连，画面保持中');
+        updateHudUi();
+        return;
+      }
+
+      const iceServers = Array.isArray(msg.iceServers)
+        ? msg.iceServers
+        : parseIceServerInput('');
+      await startRtc(iceServers);
+    } else if (msg.type === 'rtc:answer' && pc) {
+      await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+      for (const cand of pendingRemoteIce) {
+        await pc.addCandidate(cand).catch(() => {});
+      }
+      pendingRemoteIce = [];
+    } else if (msg.type === 'rtc:ice' && msg.candidate) {
+      if (pc && pc.remoteDescription) {
+        await pc.addCandidate(msg.candidate).catch(() => {});
+      } else {
+        pendingRemoteIce.push(msg.candidate);
+      }
+    } else if (msg.type === 'session:permission_updated') {
+      controlEnabled = msg.controlEnabled === true;
+      setViewerStatus(controlEnabled ? '远端已开启操控权' : '已切换为只读观看');
+      updateHudUi();
+    } else if (msg.type === 'session:closed' || msg.type === 'client:rejected') {
+      if (msg.type === 'client:rejected' && ep.sessionToken) {
+        await window.airdeskAPI.viewerRemoveToken({
+          hostId: ep.hostId,
+          ip: ep.ip,
+          port: ep.port,
+          signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+        });
+      }
+      await disconnectViewer(msg.reason || '远端已关闭会话');
+    } else if (msg.type === 'error') {
+      const code = String(msg.code || '');
+      if (code === 'TOKEN_INVALID' && ep.sessionToken) {
+        await window.airdeskAPI.viewerRemoveToken({
+          hostId: ep.hostId,
+          ip: ep.ip,
+          port: ep.port,
+          signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+        });
+        ep.sessionToken = '';
+      }
+      const errText = msg.message || msg.reason || '连接失败';
+      await disconnectViewer(errText);
+      setViewerStatus(errText, true);
+    }
+  };
+
+  sock.onerror = () => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
+    if (pc && ep.sessionToken) {
+      ws = null;
+      scheduleSilentWsReconnect();
+    } else {
+      setViewerStatus('无法连接到目标电脑信令端口，请确认对方已启动 AirDesk', true);
+    }
+  };
+
+  sock.onclose = () => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
+    ws = null;
+    if (pc && ep.sessionToken) {
+      scheduleSilentWsReconnect();
+    } else {
+      cleanupRtc().catch(() => {});
+      updateHudUi();
+    }
+  };
+}
+
+async function startViewerConnect() {
+  const mode = connectMode;
+  const ip = vHostIpInput ? vHostIpInput.value.trim() : '';
+  const port = Number(vHostPortInput ? vHostPortInput.value : 47820) || 47820;
+  const relayUrl = vRelayUrlInput ? vRelayUrlInput.value.trim() : '';
+  const hostId = vHostIdInput ? vHostIdInput.value.trim() : '';
+  const authChoice = vAuthModeSelect ? vAuthModeSelect.value : 'auto';
+  const pinCode = vPinInput ? vPinInput.value.trim() : '';
+  const password = vPasswordInput ? vPasswordInput.value : '';
+
+  if (mode === 'direct' && !ip) {
+    setViewerStatus('请填写目标电脑的局域网或 Tailscale IP', true);
+    return;
+  }
+  if (mode === 'relay' && (!relayUrl || !hostId)) {
+    setViewerStatus('公网中继模式需要填写中继地址和目标主机 ID', true);
+    return;
+  }
+
+  let sessionToken = '';
+  let authMode = '';
+  if (authChoice === 'password') {
+    if (!password) {
+      setViewerStatus('请输入无人值守访问密码', true);
+      return;
+    }
+    authMode = 'password';
+  } else if (authChoice === 'auto') {
+    sessionToken =
+      (await window.airdeskAPI.viewerGetToken({
+        hostId,
+        ip,
+        port,
+        signalingUrl: mode === 'relay' ? relayUrl : '',
+      })) || '';
+    if (!sessionToken && !pinCode && !password) {
+      setViewerStatus('尚未保存该电脑的免密凭证，请选择「固定密码」或「6 位配对码」完成首次验证', true);
+      return;
+    }
+  } else if (authChoice === 'pin' && pinCode.replace(/\D/g, '').length !== 6) {
+    setViewerStatus('请输入 6 位配对码', true);
+    return;
+  }
+
+  manualDisconnect = false;
+  activeEndpoint = {
+    mode,
+    ip,
+    port,
+    relayUrl,
+    hostId,
+    pinCode,
+    password,
+    authMode,
+    sessionToken,
+  };
+  await openSignalingSocket({ attachExisting: false });
+}
+
+function wireStageInputHandlers() {
+  if (!viewerVideo || !viewerStage) return;
+
+  viewerVideo.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  viewerVideo.addEventListener('pointermove', (e) => {
+    if (!controlEnabled || !pc) return;
+    if (document.pointerLockElement === viewerVideo) {
+      if (e.movementX !== 0 || e.movementY !== 0) {
+        sendUnreliable({ t: 'm:rel', dx: e.movementX, dy: e.movementY });
+      }
+      return;
+    }
+    const pt = computeNormalizedPoint({
+      clientX: e.clientX,
+      clientY: e.clientY,
+      rect: viewerVideo.getBoundingClientRect(),
+      videoWidth: viewerVideo.videoWidth,
+      videoHeight: viewerVideo.videoHeight,
+    });
+    if (pt) {
+      sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
+    }
+  });
+
+  viewerVideo.addEventListener('pointerdown', (e) => {
+    if (!controlEnabled || !pc) return;
+    viewerStage.focus();
+    const button = mapMouseButton(e.button);
+    if (!button) return;
+    if (document.pointerLockElement !== viewerVideo) {
+      const pt = computeNormalizedPoint({
+        clientX: e.clientX,
+        clientY: e.clientY,
+        rect: viewerVideo.getBoundingClientRect(),
+        videoWidth: viewerVideo.videoWidth,
+        videoHeight: viewerVideo.videoHeight,
+      });
+      if (pt) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
+    }
+    sendReliable({ t: 'm:btn', button, state: 'down' });
+  });
+
+  viewerVideo.addEventListener('pointerup', (e) => {
+    if (!controlEnabled || !pc) return;
+    const button = mapMouseButton(e.button);
+    if (!button) return;
+    sendReliable({ t: 'm:btn', button, state: 'up' });
+  });
+
+  viewerVideo.addEventListener(
+    'wheel',
+    (e) => {
+      if (!controlEnabled || !pc) return;
+      e.preventDefault();
+      const dx = clampWheelDelta(-e.deltaX);
+      const dy = clampWheelDelta(-e.deltaY);
+      if (dx !== 0 || dy !== 0) {
+        sendUnreliable({ t: 'm:whl', dx, dy });
+      }
+    },
+    { passive: false }
+  );
+
+  viewerStage.addEventListener('keydown', (e) => {
+    if (!controlEnabled || !pc || !e.code) return;
+    e.preventDefault();
+    if (!pressedCodes.has(e.code)) {
+      pressedCodes.add(e.code);
+      sendReliable({ t: 'k:down', code: e.code });
+    }
+  });
+
+  viewerStage.addEventListener('keyup', (e) => {
+    if (!controlEnabled || !pc || !e.code) return;
+    e.preventDefault();
+    pressedCodes.delete(e.code);
+    sendReliable({ t: 'k:up', code: e.code });
+  });
+
+  viewerStage.addEventListener('blur', () => {
+    if (pc) releaseAllRemoteKeys('stage_blur');
+  });
+  window.addEventListener('blur', () => {
+    if (pc) releaseAllRemoteKeys('window_blur');
+  });
+  document.addEventListener('pointerlockchange', updateHudUi);
+}
+
+async function initViewer() {
+  if (!window.airdeskAPI || !window.airdeskAPI.viewerGetState) return;
+  try {
+    const state = await window.airdeskAPI.viewerGetState();
+    savedHosts = Array.isArray(state.hosts) ? state.hosts : [];
+    viewerPrefs = Object.assign({ preset: 'office', preferHevc: false }, state.prefs || {});
+    if (state.localHostname) localDeviceLabel = state.localHostname;
+  } catch {}
+
+  populatePresetSelect();
+  renderSavedHosts();
+  updateModeUi();
+  updateAuthUi();
+  updateHudUi();
+  wireStageInputHandlers();
+
+  if (vModeDirectBtn) {
+    vModeDirectBtn.onclick = () => {
+      connectMode = 'direct';
+      updateModeUi();
+    };
+  }
+  if (vModeRelayBtn) {
+    vModeRelayBtn.onclick = () => {
+      connectMode = 'relay';
+      updateModeUi();
+    };
+  }
+  if (vAuthModeSelect) {
+    vAuthModeSelect.onchange = updateAuthUi;
+  }
+  if (vBtnConnect) {
+    vBtnConnect.onclick = () => startViewerConnect().catch((e) => setViewerStatus(e.message, true));
+  }
+  if (vBtnDisconnect) {
+    vBtnDisconnect.onclick = () => disconnectViewer('已主动断开远程连接');
+  }
+  if (vHudDisconnectBtn) {
+    vHudDisconnectBtn.onclick = () => disconnectViewer('已主动断开远程连接');
+  }
+  if (vHudPresetSelect) {
+    vHudPresetSelect.onchange = async () => {
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ preset: vHudPresetSelect.value });
+      sendCurrentPolicy();
+    };
+  }
+  if (vHudAudioBtn) {
+    vHudAudioBtn.onclick = () => {
+      audioMuted = !audioMuted;
+      if (remoteAudioTrack) remoteAudioTrack.enabled = !audioMuted;
+      updateHudUi();
+    };
+  }
+  if (vHudPointerLockBtn) {
+    vHudPointerLockBtn.onclick = () => {
+      if (!viewerVideo) return;
+      if (document.pointerLockElement === viewerVideo) {
+        document.exitPointerLock();
+      } else {
+        viewerVideo.requestPointerLock?.();
+      }
+    };
+  }
+  if (vHudFullscreenBtn) {
+    vHudFullscreenBtn.onclick = () => {
+      if (!viewerStage) return;
+      if (document.fullscreenElement === viewerStage) {
+        document.exitFullscreen().catch(() => {});
+      } else {
+        viewerStage.requestFullscreen?.().catch(() => {});
+      }
+    };
+  }
+}
+
+initViewer();

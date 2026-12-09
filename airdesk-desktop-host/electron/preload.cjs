@@ -182,6 +182,21 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:wake-host-for-reconnect', listener);
     return () => ipcRenderer.removeListener('airdesk:wake-host-for-reconnect', listener);
   },
+  viewerGetState: () => ipcRenderer.invoke('airdesk:viewer-get-state'),
+  viewerUpsertHost: (profile) =>
+    ipcRenderer.invoke('airdesk:viewer-upsert-host', profile && typeof profile === 'object' ? profile : {}),
+  viewerRemoveHost: (target) =>
+    ipcRenderer.invoke('airdesk:viewer-remove-host', target && typeof target === 'object' ? target : {}),
+  viewerGetToken: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-get-token', opts && typeof opts === 'object' ? opts : {}),
+  viewerSaveToken: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-save-token', opts && typeof opts === 'object' ? opts : {}),
+  viewerRemoveToken: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-remove-token', opts && typeof opts === 'object' ? opts : {}),
+  viewerUpdatePrefs: (patch) =>
+    ipcRenderer.invoke('airdesk:viewer-update-prefs', patch && typeof patch === 'object' ? patch : {}),
+  viewerComputePasswordProof: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);
