@@ -124,14 +124,106 @@ class StorageService {
     }
   }
 
-  Future<String?> getTokenForHost(String ip, int port) =>
-      getTokenForKey('$ip:$port');
+  /// Key for a direct-connection token scoped to the host's stable identity.
+  ///
+  /// Direct connections used to key tokens on `ip:port` alone, so moving
+  /// between LAN and Tailscale (a different address for the same machine) lost
+  /// the token and forced a fresh pairing code. The `host:` prefix keeps this
+  /// namespace disjoint from relay keys (`relay:...:<hostId>`).
+  static String hostTokenKey(String hostId) => 'host:${hostId.trim()}';
 
-  Future<void> saveTokenForHost(String ip, int port, String token) =>
-      saveTokenForKey('$ip:$port', token);
+  /// Look up a direct-connection token, preferring the stable [hostId].
+  ///
+  /// Resolution order:
+  ///   1. `host:<hostId>` when a hostId is known;
+  ///   2. legacy `<ip>:<port>`, backfilled into `host:<hostId>` on a hit;
+  ///   3. the legacy key of whatever address a saved profile last recorded for
+  ///      this hostId, migrated forward into `host:<hostId>`.
+  Future<String?> getTokenForHost(String ip, int port, {String? hostId}) async {
+    final cleanHostId = hostId?.trim() ?? '';
+    final tokensMap = await _getTokensMap();
 
-  Future<void> removeTokenForHost(String ip, int port) =>
-      removeTokenForKey('$ip:$port');
+    if (cleanHostId.isNotEmpty) {
+      final scoped = tokensMap[hostTokenKey(cleanHostId)];
+      if (scoped != null && scoped.isNotEmpty) return scoped;
+    }
+
+    final directKey = '$ip:$port';
+    final direct = tokensMap[directKey];
+    if (direct != null && direct.isNotEmpty) {
+      if (cleanHostId.isNotEmpty) {
+        // Backfill so the next connection (possibly on another address) hits.
+        await saveTokenForKey(hostTokenKey(cleanHostId), direct);
+      }
+      return direct;
+    }
+
+    if (cleanHostId.isNotEmpty) {
+      final profiles = await getSavedHostProfiles();
+      for (final p in profiles) {
+        if (p.hostId != cleanHostId) continue;
+        final lastIp = p.lastLanIp.trim();
+        if (lastIp.isEmpty || p.lastLanPort <= 0) continue;
+        final legacy = tokensMap['$lastIp:${p.lastLanPort}'];
+        if (legacy != null && legacy.isNotEmpty) {
+          await saveTokenForKey(hostTokenKey(cleanHostId), legacy);
+          return legacy;
+        }
+      }
+    }
+    return null;
+  }
+
+  /// Persist a direct-connection token under both the address and the hostId.
+  ///
+  /// Writing both keeps older builds (address-only) working while letting this
+  /// build survive an address change.
+  Future<void> saveTokenForHost(
+    String ip,
+    int port,
+    String token, {
+    String? hostId,
+  }) async {
+    await saveTokenForKey('$ip:$port', token);
+    final cleanHostId = hostId?.trim() ?? '';
+    if (cleanHostId.isNotEmpty) {
+      await saveTokenForKey(hostTokenKey(cleanHostId), token);
+    }
+  }
+
+  /// Drop a direct-connection token from every key it could live under.
+  ///
+  /// Both keys must go: leaving `host:<hostId>` behind would resurrect a token
+  /// the host has already rejected, producing a connect/fail loop. Because
+  /// saveTokenForHost() also writes per-address keys, every address key holding
+  /// this exact token is removed too - otherwise the token survives under the
+  /// previous address and the next lookup finds it again.
+  Future<void> removeTokenForHost(String ip, int port, {String? hostId}) async {
+    final cleanHostId = hostId?.trim() ?? '';
+    final prefs = await SharedPreferences.getInstance();
+    final tokensMap = await _getTokensMap();
+    var changed = false;
+
+    final hostKey = cleanHostId.isEmpty ? null : hostTokenKey(cleanHostId);
+    // The token we are about to forget, used to find sibling address keys.
+    final doomed = tokensMap[hostKey] ?? tokensMap['$ip:$port'];
+
+    if (tokensMap.remove('$ip:$port') != null) changed = true;
+    if (hostKey != null && tokensMap.remove(hostKey) != null) changed = true;
+
+    if (doomed != null && doomed.isNotEmpty) {
+      for (final key in tokensMap.keys.toList()) {
+        if (tokensMap[key] == doomed) {
+          tokensMap.remove(key);
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      await prefs.setString(_kTokensMap, jsonEncode(tokensMap));
+    }
+  }
 
   Future<Map<String, String>> _getHostIdsMap() async {
     final prefs = await SharedPreferences.getInstance();

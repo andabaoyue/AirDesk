@@ -100,7 +100,11 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     for (final p in hostProfiles) {
       var hasTok = false;
       if (p.lastLanIp.isNotEmpty) {
-        final lt = await widget.storage.getTokenForHost(p.lastLanIp, p.lastLanPort);
+        final lt = await widget.storage.getTokenForHost(
+          p.lastLanIp,
+          p.lastLanPort,
+          hostId: p.hostId,
+        );
         if (lt != null && lt.isNotEmpty) hasTok = true;
       }
       if (!hasTok && p.relayUrl.isNotEmpty) {
@@ -240,7 +244,11 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     if (profile.preferLanFirst) {
       final usbMatch = _findDiscoveredByHostId(profile.hostId, isUsb: true);
       if (usbMatch != null) {
-        String? tok = await widget.storage.getTokenForHost(usbMatch.ip, usbMatch.port);
+        String? tok = await widget.storage.getTokenForHost(
+          usbMatch.ip,
+          usbMatch.port,
+          hostId: profile.hostId,
+        );
         if ((tok == null || tok.isEmpty) && profile.relayUrl.isNotEmpty) {
           final rk = WebRtcSessionService.tokenKeyForEndpoint(signalingUrl: profile.relayUrl);
           tok = await widget.storage.getTokenForRelay(rk, hostId: profile.hostId);
@@ -268,7 +276,11 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         );
         if (!mounted) return;
         if (probed != null && probed.hostId.isNotEmpty && probed.hostId == profile.hostId) {
-          String? tok = await widget.storage.getTokenForHost(probed.ip, probed.port);
+          String? tok = await widget.storage.getTokenForHost(
+            probed.ip,
+            probed.port,
+            hostId: profile.hostId,
+          );
           if ((tok == null || tok.isEmpty) && profile.relayUrl.isNotEmpty) {
             final rk = WebRtcSessionService.tokenKeyForEndpoint(signalingUrl: profile.relayUrl);
             tok = await widget.storage.getTokenForRelay(rk, hostId: profile.hostId);
@@ -293,7 +305,11 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       final rk = WebRtcSessionService.tokenKeyForEndpoint(signalingUrl: profile.relayUrl);
       String? tok = await widget.storage.getTokenForRelay(rk, hostId: profile.hostId);
       if ((tok == null || tok.isEmpty) && profile.lastLanIp.isNotEmpty) {
-        tok = await widget.storage.getTokenForHost(profile.lastLanIp, profile.lastLanPort);
+        tok = await widget.storage.getTokenForHost(
+          profile.lastLanIp,
+          profile.lastLanPort,
+          hostId: profile.hostId,
+        );
       }
       final customIce = profile.customIceRaw.trim();
       if (tok != null && tok.isNotEmpty) {
@@ -710,18 +726,65 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     );
   }
 
-  Future<void> _connectHost(String ip, int port, {bool tryToken = true, String? pinOverride}) async {
+  /// Resolve the stable hostId for an address we are about to connect to.
+  ///
+  /// Prefers an already-discovered host (no network cost), then falls back to a
+  /// short probe of /api/discover. Returns '' when the host cannot be reached
+  /// in time, in which case callers degrade to address-only behaviour.
+  Future<String> _resolveHostIdFor(String ip, int port) async {
+    final discovered = _findDiscoveredByAddress(ip, port);
+    if (discovered != null && discovered.hostId.isNotEmpty) {
+      return discovered.hostId;
+    }
+    try {
+      final probed = await widget.discovery.probeSingleHttpHost(
+        ip,
+        port: port,
+        timeout: const Duration(milliseconds: 1200),
+      );
+      if (probed != null && probed.hostId.isNotEmpty) return probed.hostId;
+    } catch (_) {}
+    return '';
+  }
+
+  AirDeskHostInfo? _findDiscoveredByAddress(String ip, int port) {
+    for (final h in _discovered) {
+      if (h.ip == ip && h.port == port) return h;
+    }
+    return null;
+  }
+
+  Future<void> _connectHost(
+    String ip,
+    int port, {
+    bool tryToken = true,
+    String? pinOverride,
+    String? hostId,
+  }) async {
     final cleanIp = ip.trim();
     if (cleanIp.isEmpty) {
       _showSnack('请先选择在线电脑，或输入电脑局域网 IP');
       return;
     }
 
+    // Resolve the host's stable identity so a token saved under a different
+    // address for the same machine is still found.
+    var resolvedHostId = (hostId ?? '').trim();
+    if (tryToken && resolvedHostId.isEmpty) {
+      resolvedHostId = await _resolveHostIdFor(cleanIp, port);
+    }
+
     String? token;
     if (tryToken) {
-      token = await widget.storage.getTokenForHost(cleanIp, port);
+      token = await widget.storage.getTokenForHost(
+        cleanIp,
+        port,
+        hostId: resolvedHostId.isEmpty ? null : resolvedHostId,
+      );
     }
     final pin = (pinOverride ?? _pinCtrl.text).replaceAll(RegExp(r'\D'), '');
+    // Only ask for a code when there is genuinely no way in: no stored token
+    // and no code typed. A token found via hostId must be tried first.
     if ((token == null || token.isEmpty) && pin.length != 6) {
       if (!mounted) return;
       _showPinDialog(cleanIp, port);
@@ -733,6 +796,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       port: port,
       pinCode: pin.length == 6 ? pin : null,
       sessionToken: token,
+      hostId: resolvedHostId.isEmpty ? null : resolvedHostId,
     );
   }
 

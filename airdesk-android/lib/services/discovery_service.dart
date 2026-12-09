@@ -50,9 +50,10 @@ class DiscoveryService {
       final body = await utf8.decoder.bind(res).join();
       final json = jsonDecode(body) as Map<String, dynamic>;
       if (json['ok'] != true) return null;
-      final tok = await _storage.getTokenForHost(ip, port);
+      final resolvedHostId = (json['hostId'] ?? '').toString().trim();
+      final tok = await _storage.getTokenForHost(ip, port, hostId: resolvedHostId);
       return AirDeskHostInfo(
-        hostId: (json['hostId'] ?? '').toString().trim(),
+        hostId: resolvedHostId,
         hostname: (json['hostname'] ?? ip).toString(),
         ip: ip,
         port: (json['port'] as num?)?.toInt() ?? port,
@@ -111,9 +112,10 @@ class DiscoveryService {
           if (json['t'] != 'airdesk:here') return;
           final ip = dg.address.address;
           final port = (json['port'] as num?)?.toInt() ?? defaultPort;
-          final tok = await _storage.getTokenForHost(ip, port);
+          final udpHostId = (json['hostId'] ?? '').toString().trim();
+          final tok = await _storage.getTokenForHost(ip, port, hostId: udpHostId);
           found['$ip:$port'] = AirDeskHostInfo(
-            hostId: (json['hostId'] ?? '').toString().trim(),
+            hostId: udpHostId,
             hostname: (json['hostname'] ?? ip).toString(),
             ip: ip,
             port: port,
@@ -205,7 +207,11 @@ class DiscoveryService {
     if (loopbackInfo != null) {
       final matchedIp = _matchSameSubnetIp(localAddrs, loopbackInfo.allAddresses);
       if (matchedIp != null && matchedIp.isNotEmpty) {
-        final tok = await _storage.getTokenForHost(matchedIp, loopbackInfo.port);
+        final tok = await _storage.getTokenForHost(
+          matchedIp,
+          loopbackInfo.port,
+          hostId: loopbackInfo.hostId,
+        );
         return AirDeskHostInfo(
           hostId: loopbackInfo.hostId,
           hostname: '${loopbackInfo.hostname} (USB)',

@@ -814,7 +814,14 @@ class WebRtcSessionService extends ChangeNotifier {
           }
           await storage.removeHostIdForKey(tokenKey);
         } else {
-          await storage.removeTokenForKey(tokenKey);
+          // Direct connection: clear both the address key and the host-scoped
+          // key, otherwise a rejected token stored under host:<hostId> would
+          // be picked up again on the next attempt and loop.
+          await storage.removeTokenForHost(
+            _activeHostIp ?? hostIp,
+            _activeHostPort,
+            hostId: _activeHostId,
+          );
           await storage.removeHostIdForKey(tokenKey);
         }
       }
@@ -853,7 +860,18 @@ class WebRtcSessionService extends ChangeNotifier {
         await storage.saveHostIdForKey(baseRelayKey, approvedHostId);
         await storage.saveHostIdForKey(scopedKey, approvedHostId);
       } else if (newToken.isNotEmpty) {
-        await storage.saveTokenForKey(tokenKey, newToken);
+        // Direct connection: also store under host:<hostId> when we know the
+        // host identity, so switching between LAN and Tailscale (different
+        // addresses, same machine) does not require a new pairing code.
+        if (approvedHostId.isNotEmpty && _activeHostId == null) {
+          _activeHostId = approvedHostId;
+        }
+        await storage.saveTokenForHost(
+          hostIp,
+          port,
+          newToken,
+          hostId: approvedHostId.isNotEmpty ? approvedHostId : _activeHostId,
+        );
       }
       if (!isRelayMode && hostIp.isNotEmpty) {
         await storage.saveRecentHost(hostIp, port, hostLabel);
@@ -1699,12 +1717,17 @@ class WebRtcSessionService extends ChangeNotifier {
       return;
     }
     if (_activeHostIp == null) return;
-    final tok = await storage.getTokenForHost(_activeHostIp!, _activeHostPort);
+    final tok = await storage.getTokenForHost(
+      _activeHostIp!,
+      _activeHostPort,
+      hostId: _activeHostId,
+    );
     if (tok != null && tok.isNotEmpty) {
       await connect(
         hostIp: _activeHostIp!,
         port: _activeHostPort,
         sessionToken: tok,
+        hostId: _activeHostId,
       );
     }
   }
