@@ -3,7 +3,7 @@ const os = require('os');
 const fs = require('fs');
 const net = require('net');
 const crypto = require('crypto');
-const { spawn, execFileSync } = require('child_process');
+const { spawn, execFile, execFileSync } = require('child_process');
 
 const ELEVATED_SERVICE_NAME = 'AirDeskElevatedInput';
 const ELEVATED_PIPE_PATH = '\\\\.\\pipe\\AirDeskElevatedInput';
@@ -333,6 +333,30 @@ function createNativeHelperManager({
     }
   }
 
+  function getElevatedServiceStatusAsync() {
+    if (process.platform !== 'win32') {
+      return Promise.resolve({ supported: false, installed: false, running: false, pipeConnected: false });
+    }
+    const pipeConnected = Boolean(
+      elevatedPipeClient && elevatedPipeAuthenticated && elevatedPipeClient.writable
+    );
+    return new Promise((resolve) => {
+      execFile(
+        'sc.exe',
+        ['query', ELEVATED_SERVICE_NAME],
+        { windowsHide: true, encoding: 'utf8', timeout: 3000 },
+        (err, stdout) => {
+          if (err) {
+            resolve({ supported: true, installed: false, running: false, pipeConnected });
+            return;
+          }
+          const running = /STATE\s*:\s*4\b/i.test(String(stdout || ''));
+          resolve({ supported: true, installed: true, running, pipeConnected });
+        }
+      );
+    });
+  }
+
   function disconnectElevatedPipe() {
     elevatedPipeAuthenticated = false;
     elevatedCompactProto = false;
@@ -628,6 +652,7 @@ function createNativeHelperManager({
     resolveWinHelperExePath,
     spawnNativeHelper,
     getElevatedServiceStatus,
+    getElevatedServiceStatusAsync,
     connectElevatedPipe,
     disconnectElevatedPipe,
     installElevatedService,

@@ -25,6 +25,7 @@ const { createNativeHelperManager } = require('./modules/native-helper.cjs');
 const { createInputRouter } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
+const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 
 // Prevent uncaught EPIPE if parent terminal/pipe closes before Electron exits
@@ -174,6 +175,8 @@ const inputRouter = createInputRouter({
   activePressedMouseButtons,
 });
 
+const mainLoopWatchdog = createMainLoopWatchdog({ userDataDir: app.getPath('userData') });
+
 const trustStore = createTrustStore({
   userDataDir: app.getPath('userData'),
   onTrustedDevicesChanged: () => {
@@ -229,7 +232,7 @@ function wakeHostForReconnect() {
 
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
-  virtualAudioManager.restoreVirtualAudioOutput();
+  virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
   abortAllActiveFileReceives();
   lanServerManager.revokeAllTrustedTokens();
   helperManager.releaseAllInputs(reason || 'emergency_stop_hotkey');
@@ -473,7 +476,8 @@ function stopPowerSaveBlockerIfActive() {
 
 app.whenReady().then(async () => {
   activeDisplayId = String(screen.getPrimaryDisplay().id);
-  const svcStatus = helperManager.getElevatedServiceStatus();
+  mainLoopWatchdog.start();
+  const svcStatus = await helperManager.getElevatedServiceStatusAsync();
   const pipeOk = svcStatus.running ? await helperManager.connectElevatedPipe(1200) : false;
   if (!pipeOk) {
     helperManager.spawnNativeHelper();
@@ -530,70 +534,84 @@ app.on('will-quit', () => {
   inputRouter.clearCursorSyncTimer();
   helperManager.sendToHelper({ t: 'sys:session_state', active: false });
   helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
-  virtualAudioManager.restoreVirtualAudioOutput();
+  virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
   abortAllActiveFileReceives();
   helperManager.releaseAllInputs('app_quit');
   lanServerManager.stopLocalSignalingServer();
   globalShortcut.unregisterAll();
   stopPowerSaveBlockerIfActive();
   helperManager.shutdown();
+  mainLoopWatchdog.stop();
 });
 
 // --- High-Frequency One-Way Pointer Channel (Zero Promise Allocation Churn at 60-120Hz) ---
 ipcMain.on('airdesk:pointer-fast', (event, msg) => {
-  try {
-    validateIpcSender(event);
-    if (msg && (msg.t === 'm:rel' || msg.t === 'm:abs' || msg.t === 'm:whl')) {
-      inputRouter.handleValidatedInput(msg);
+  mainLoopWatchdog.traceSync('airdesk:pointer-fast', () => {
+    try {
+      validateIpcSender(event);
+      if (msg && (msg.t === 'm:rel' || msg.t === 'm:abs' || msg.t === 'm:whl')) {
+        inputRouter.handleValidatedInput(msg);
+      }
+    } catch {
+      // Drop unauthorized frame events silently
     }
-  } catch {
-    // Drop unauthorized frame events silently
-  }
+  });
 });
 
 // --- Reliable Request/Response Control Channels ---
-ipcMain.handle('airdesk:get-system-info', (event) => {
+ipcMain.handle('airdesk:get-system-info', async (event) => {
   validateIpcSender(event);
-  return {
-    hostname: os.hostname(),
-    platform: process.platform,
-    interfaces: lanServerManager.getLocalNetworkInterfaces(),
-    displays: inputRouter.getAllDisplayDescriptors(),
-    helperReady: helperManager.isHelperReady(),
-    elevatedService: helperManager.getElevatedServiceStatus(),
-    secureDesktopActive: helperManager.getLastSecureDesktopActive(),
-    virtualAudio: virtualAudioManager.queryVirtualAudioInfo(),
-    defaultSignalingUrl: process.env.AIRDESK_SIGNALING_URL || '',
-    localSignaling: lanServerManager.getLocalSignalingInfo(),
-    firewall: lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort()),
-    shortcuts: registeredShortcuts,
-    controlEnabled: authoritativeControlEnabled,
-    hostIdentity: trustStore.getOrCreateHostIdentity(),
-    hostSettings: trustStore.getHostSettings(),
-    unattendedPasswordStatus: trustStore.getUnattendedPasswordStatus(),
-  };
+  return mainLoopWatchdog.traceAsync('airdesk:get-system-info', async () => {
+    const [elevatedService, virtualAudio, firewall] = await Promise.all([
+      helperManager.getElevatedServiceStatusAsync(),
+      virtualAudioManager.queryVirtualAudioInfo(),
+      lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort()),
+    ]);
+    return {
+      hostname: os.hostname(),
+      platform: process.platform,
+      interfaces: lanServerManager.getLocalNetworkInterfaces(),
+      displays: inputRouter.getAllDisplayDescriptors(),
+      helperReady: helperManager.isHelperReady(),
+      elevatedService,
+      secureDesktopActive: helperManager.getLastSecureDesktopActive(),
+      virtualAudio,
+      defaultSignalingUrl: process.env.AIRDESK_SIGNALING_URL || '',
+      localSignaling: lanServerManager.getLocalSignalingInfo(),
+      firewall,
+      shortcuts: registeredShortcuts,
+      controlEnabled: authoritativeControlEnabled,
+      hostIdentity: trustStore.getOrCreateHostIdentity(),
+      hostSettings: trustStore.getHostSettings(),
+      unattendedPasswordStatus: trustStore.getUnattendedPasswordStatus(),
+    };
+  });
 });
 
 ipcMain.handle('airdesk:get-elevated-service-status', async (event) => {
   validateIpcSender(event);
-  const st = helperManager.getElevatedServiceStatus();
-  if (st.running && !st.pipeConnected) {
-    await helperManager.connectElevatedPipe(1000);
-    return helperManager.getElevatedServiceStatus();
-  }
-  return st;
+  return mainLoopWatchdog.traceAsync('airdesk:get-elevated-service-status', async () => {
+    const st = await helperManager.getElevatedServiceStatusAsync();
+    if (st.running && !st.pipeConnected) {
+      await helperManager.connectElevatedPipe(1000);
+      return helperManager.getElevatedServiceStatusAsync();
+    }
+    return st;
+  });
 });
 
-ipcMain.handle('airdesk:get-virtual-audio-info', (event) => {
+ipcMain.handle('airdesk:get-virtual-audio-info', async (event) => {
   validateIpcSender(event);
   return virtualAudioManager.queryVirtualAudioInfo();
 });
 
-ipcMain.handle('airdesk:set-virtual-audio-route', (event, opts) => {
+ipcMain.handle('airdesk:set-virtual-audio-route', async (event, opts) => {
   validateIpcSender(event);
   const enable = Boolean(opts && typeof opts === 'object' && opts.enable);
   const deviceId = opts && typeof opts === 'object' && typeof opts.deviceId === 'string' ? opts.deviceId : '';
-  return virtualAudioManager.setVirtualAudioRoute(enable, deviceId);
+  return mainLoopWatchdog.traceAsync('airdesk:set-virtual-audio-route', () =>
+    virtualAudioManager.setVirtualAudioRoute(enable, deviceId)
+  );
 });
 
 ipcMain.handle('airdesk:install-elevated-service', async (event) => {
@@ -606,21 +624,27 @@ ipcMain.handle('airdesk:uninstall-elevated-service', (event) => {
   return helperManager.uninstallElevatedService();
 });
 
-ipcMain.handle('airdesk:check-firewall', (event) => {
+ipcMain.handle('airdesk:check-firewall', async (event) => {
   validateIpcSender(event);
-  return lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort());
+  return mainLoopWatchdog.traceAsync('airdesk:check-firewall', () =>
+    lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort())
+  );
 });
 
-ipcMain.handle('airdesk:ensure-firewall-rule', (event) => {
+ipcMain.handle('airdesk:ensure-firewall-rule', async (event) => {
   validateIpcSender(event);
-  return lanServerManager.ensureFirewallRule(lanServerManager.getLocalSignalingPort());
+  return mainLoopWatchdog.traceAsync('airdesk:ensure-firewall-rule', () =>
+    lanServerManager.ensureFirewallRule(lanServerManager.getLocalSignalingPort())
+  );
 });
 
-ipcMain.handle('airdesk:usb-direct-setup', (event, opts) => {
+ipcMain.handle('airdesk:usb-direct-setup', async (event, opts) => {
   validateIpcSender(event);
-  return lanServerManager.setupUsbDirectConnection(
-    lanServerManager.getLocalSignalingPort(),
-    Boolean(opts && typeof opts === 'object' && opts.openTetherSettings)
+  return mainLoopWatchdog.traceAsync('airdesk:usb-direct-setup', () =>
+    lanServerManager.setupUsbDirectConnection(
+      lanServerManager.getLocalSignalingPort(),
+      Boolean(opts && typeof opts === 'object' && opts.openTetherSettings)
+    )
   );
 });
 
@@ -790,41 +814,46 @@ ipcMain.handle('airdesk:set-hosting-active', (event, active) => {
 
 ipcMain.handle('airdesk:set-session-active', (event, active) => {
   validateIpcSender(event);
-  hasActiveSession = Boolean(active);
-  syncBackgroundThrottling();
-  helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
-  if (!hasActiveSession) {
-    stopHeartbeatWatchdog();
-    stopPowerSaveBlockerIfActive();
-    inputRouter.clearCursorSyncTimer();
-    authoritativeControlEnabled = false;
-    virtualAudioManager.restoreVirtualAudioOutput();
-    abortAllActiveFileReceives();
-    helperManager.releaseAllInputs('session_inactive');
-    helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
-  } else {
-    startHeartbeatWatchdog();
-    startPowerSaveBlockerIfNeeded();
-    helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: true });
-  }
-  return { hasActiveSession, controlEnabled: authoritativeControlEnabled };
+  return mainLoopWatchdog.traceSync('airdesk:set-session-active', () => {
+    hasActiveSession = Boolean(active);
+    mainLoopWatchdog.setSessionActive(hasActiveSession);
+    syncBackgroundThrottling();
+    helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
+    if (!hasActiveSession) {
+      stopHeartbeatWatchdog();
+      stopPowerSaveBlockerIfActive();
+      inputRouter.clearCursorSyncTimer();
+      authoritativeControlEnabled = false;
+      virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
+      abortAllActiveFileReceives();
+      helperManager.releaseAllInputs('session_inactive');
+      helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
+    } else {
+      startHeartbeatWatchdog();
+      startPowerSaveBlockerIfNeeded();
+      helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: true });
+    }
+    return { hasActiveSession, controlEnabled: authoritativeControlEnabled };
+  });
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {
   validateIpcSender(event);
-  if (enabled && !hasActiveSession) {
-    authoritativeControlEnabled = false;
-    return { controlEnabled: false, blocked: true };
-  }
-  authoritativeControlEnabled = Boolean(enabled);
-  if (!authoritativeControlEnabled) {
-    abortAllActiveFileReceives();
-    helperManager.releaseAllInputs('switched_to_view_only');
-  }
-  lanServerManager.updateActiveTrustedTokenMode(
-    authoritativeControlEnabled ? 'full_control' : 'view_only'
-  );
-  return { controlEnabled: authoritativeControlEnabled };
+  return mainLoopWatchdog.traceSync('airdesk:set-control-permission', () => {
+    if (enabled && !hasActiveSession) {
+      authoritativeControlEnabled = false;
+      return { controlEnabled: false, blocked: true };
+    }
+    authoritativeControlEnabled = Boolean(enabled);
+    if (!authoritativeControlEnabled) {
+      abortAllActiveFileReceives();
+      helperManager.releaseAllInputs('switched_to_view_only');
+    }
+    lanServerManager.updateActiveTrustedTokenMode(
+      authoritativeControlEnabled ? 'full_control' : 'view_only'
+    );
+    return { controlEnabled: authoritativeControlEnabled };
+  });
 });
 
 ipcMain.handle('airdesk:heartbeat', (event) => {
@@ -842,7 +871,7 @@ ipcMain.handle('airdesk:report-encoder-diag', (event, payload) => {
 
 ipcMain.handle('airdesk:inject-input', (event, msg) => {
   validateIpcSender(event);
-  return inputRouter.handleValidatedInput(msg);
+  return mainLoopWatchdog.traceSync('airdesk:inject-input', () => inputRouter.handleValidatedInput(msg));
 });
 
 ipcMain.handle('airdesk:clipboard-read', (event) => {

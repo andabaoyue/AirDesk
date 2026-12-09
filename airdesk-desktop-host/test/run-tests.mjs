@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const net = require('node:net');
+const cp = require('node:child_process');
 const { WebSocket } = require('ws');
 const { createTrustStore } = require('../electron/modules/trust-store.cjs');
 const { createLanServerManager } = require('../electron/modules/lan-server.cjs');
@@ -1221,9 +1222,15 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   assert.equal(encoderDiag.getEncoderDiagnostics().encoder, null);
 
   // The health endpoint must expose it, and the renderer must feed it.
+  // The endpoint now calls getEncoderDiagnostics() directly (top-level require)
+  // instead of a per-request require, so assert the behaviour rather than one
+  // exact spelling.
   const lanSrc = fs.readFileSync(path.join(rootDir, 'electron', 'modules', 'lan-server.cjs'), 'utf8');
   assert.ok(lanSrc.includes('encoder-diagnostics.cjs'), 'health endpoint reads encoder diagnostics');
-  assert.ok(lanSrc.includes('encoder: encoderDiag'), 'health payload carries encoder section');
+  assert.ok(
+    lanSrc.includes('encoder: getEncoderDiagnostics()') || lanSrc.includes('encoder: encoderDiag'),
+    'health payload carries encoder section'
+  );
   assert.ok(hostSrc.includes('reportEncoderDiag'), 'renderer reports encoder diagnostics');
   assert.ok(hostSrc.includes('lastEncoderDiagAt'), 'renderer throttles encoder reports');
 }
@@ -1501,7 +1508,6 @@ async function runTrustedReconnectTests() {
 }
 
 await runTrustedReconnectTests();
-
 // 11. Direct LAN/Tailscale unattended fixed-password login (with wake-on-auth)
 async function runDirectUnattendedPasswordTests() {
   const crypto = require('crypto');
@@ -1656,7 +1662,189 @@ async function runDirectUnattendedPasswordTests() {
   }
 }
 
+// 11. Main-loop freeze watchdog (worker_threads) & /api/health CloseWait hardening
+async function runMainLoopWatchdogAndHealthTests() {
+  const { createMainLoopWatchdog } = require('../electron/modules/main-loop-watchdog.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-watchdog-test-'));
+  const watchdog = createMainLoopWatchdog({
+    userDataDir: tmpDir,
+    tickIntervalMs: 40,
+    pollIntervalMs: 40,
+    stallThresholdMs: 120,
+    logThrottleMs: 100,
+    registerSingleton: true,
+  });
+
+  try {
+    watchdog.start();
+    watchdog.setSessionActive(true);
+    // Let the worker thread boot cleanly before inducing a synthetic stall.
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Deliberately block the main event loop inside a traced IPC call.
+    watchdog.traceSync('airdesk:set-session-active', () => {
+      const end = Date.now() + 320;
+      while (Date.now() < end) {}
+    });
+
+    // Give the worker thread a moment to flush the freeze + recovery entries.
+    await new Promise((r) => setTimeout(r, 150));
+
+    const diag = watchdog.getDiagnostics();
+    assert.equal(diag.running, true);
+    assert.ok(diag.freezeCount >= 1, 'worker must detect main-loop freeze');
+    assert.ok(diag.maxLagMs >= 120, 'maxLagMs should capture the blocked duration');
+    assert.equal(diag.activeIpc, 'idle', 'activeIpc must reset after IPC exits');
+    assert.equal(diag.lastIpc, 'airdesk:set-session-active');
+
+    const logContent = fs.readFileSync(diag.logPath, 'utf8');
+    assert.ok(logContent.includes('MAIN_LOOP_FREEZE'), 'freeze entry must be logged to disk');
+    assert.ok(
+      logContent.includes('activeIpc=airdesk:set-session-active'),
+      'freeze log must pinpoint the blocking IPC'
+    );
+    assert.ok(logContent.includes('hasActiveSession=true'));
+
+    // Also verify /api/health exposes mainLoop diagnostics and Connection: close.
+    const store = createTrustStore({ userDataDir: tmpDir });
+    store.getOrCreateHostIdentity();
+    const lanMgr = createLanServerManager({
+      appVersion: '0.10.2-test',
+      trustStore: store,
+      getMainWindow: () => null,
+      getHasActiveSession: () => true,
+      getAuthoritativeControl: () => true,
+      getAirDeskDownloadsDir: () => tmpDir,
+      sanitizeFileName: (n) => n,
+      allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+      maxFileTransferBytes: 1024 * 1024,
+      buildEmbeddedMobileClientHtml: () => '<html></html>',
+    });
+    const freePort = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        srv.close((err) => (err ? reject(err) : resolve(addr.port)));
+      });
+    });
+    await lanMgr.startLocalSignalingServer(freePort);
+    try {
+      const res = await fetch(`http://127.0.0.1:${freePort}/api/health`);
+      assert.equal(res.status, 200);
+      assert.equal((res.headers.get('connection') || '').toLowerCase(), 'close');
+      const body = await res.json();
+      assert.ok(body.mainLoop && typeof body.mainLoop.freezeCount === 'number');
+      assert.ok(body.mainLoop.freezeCount >= 1);
+      assert.equal(body.mainLoop.lastIpc, 'airdesk:set-session-active');
+    } finally {
+      lanMgr.stopLocalSignalingServer();
+    }
+  } finally {
+    watchdog.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
 await runDirectUnattendedPasswordTests();
+
+await runMainLoopWatchdogAndHealthTests();
+
+// 4. traceAsync 并发交错时 activeIpc 不得残留过期值
+async function runTraceAsyncInterleaveTests() {
+  const { createMainLoopWatchdog } = require('../electron/modules/main-loop-watchdog.cjs');
+  const watchdog = createMainLoopWatchdog({ userDataDir: null, registerSingleton: false });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  try {
+    // 场景：A 先进入且先退出，B 后进入且仍在跑。
+    // 旧实现退出时把"进入前的 prev"写回，会把正在跑的 B 抹成 prev，
+    // 并且全部结束后永久残留 A 的名字。
+    const a = watchdog.traceAsync('airdesk:check-firewall', async () => {
+      await sleep(20);
+    });
+    await sleep(5);
+    const b = watchdog.traceAsync('airdesk:usb-direct-setup', async () => {
+      await sleep(120);
+    });
+
+    await sleep(50);
+    const midActive = watchdog.getDiagnostics().activeIpc;
+    assert.equal(midActive, 'airdesk:usb-direct-setup', 'a finished IPC must not clobber the running one');
+
+    await Promise.all([a, b]);
+    assert.equal(watchdog.getDiagnostics().activeIpc, 'idle', 'activeIpc must end at idle');
+  } finally {
+    watchdog.stop();
+  }
+}
+
+await runTraceAsyncInterleaveTests();
+
+// 5. 虚拟音频切换/恢复必须串行，不能并发交错覆盖默认设备
+async function runVirtualAudioSerializationTests() {
+  const events = [];
+  let depth = 0;
+  let maxDepth = 0;
+
+  const orig = cp.execFile;
+  // 打桩必须在 require 之前：virtual-audio.cjs 在模块顶层解构了 execFile，
+  // 先加载再替换 cp.execFile 是无效的（拿到的是旧引用）。
+  // 打桩：列表 120ms、设置 40ms，故意拉大交错窗口
+  cp.execFile = function (file, args, opts, cb) {
+    if (typeof opts === 'function') {
+      cb = opts;
+      opts = {};
+    }
+    const action = args[0];
+    depth += 1;
+    maxDepth = Math.max(maxDepth, depth);
+    events.push('start:' + action);
+    const delay = action === '--audio-list' ? 120 : 40;
+    setTimeout(() => {
+      depth -= 1;
+      events.push('end:' + action);
+      const payload =
+        action === '--audio-list'
+          ? { ok: true, devices: [{ id: 'cable-1', name: 'CABLE Input' }], defaultId: 'speaker-1' }
+          : { ok: true };
+      cb(null, JSON.stringify(payload), '');
+    }, delay);
+  };
+
+  const vaPath = require.resolve('../electron/modules/virtual-audio.cjs');
+  delete require.cache[vaPath];
+  try {
+    const { createVirtualAudioManager } = require('../electron/modules/virtual-audio.cjs');
+    const mgr = createVirtualAudioManager({ resolveWinHelperExePath: () => 'fake-helper.exe' });
+
+    // 两次 enable 同时发起（真机上是快速重复点击"开启虚拟音频"）。
+    // 必须用两个 enable：enable+disable 里的 disable 立即走 restore 分支、
+    // 不 await，天然不会交错，测不出有没有串行。
+    const [on1, on2] = await Promise.all([
+      mgr.setVirtualAudioRoute(true),
+      mgr.setVirtualAudioRoute(true),
+    ]);
+    assert.equal(on1.ok, true);
+    assert.equal(on1.active, true);
+    assert.equal(on1.switched, true, 'first enable must actually switch the device');
+    assert.equal(on2.ok, true);
+    assert.equal(on2.active, true);
+    assert.equal(on2.switched, false, 'second enable must see the already-active device');
+    assert.equal(maxDepth, 1, 'helper invocations must never overlap (got depth ' + maxDepth + ')');
+
+    // 关掉后应恢复到原默认设备
+    const off = await mgr.setVirtualAudioRoute(false);
+    assert.equal(off.ok, true);
+    assert.equal(off.active, false);
+    assert.equal(off.restored, true, 'restore must bring back the original default device');
+    assert.equal(maxDepth, 1);
+  } finally {
+    cp.execFile = orig;
+    delete require.cache[vaPath];
+  }
+}
+
+await runVirtualAudioSerializationTests();
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
