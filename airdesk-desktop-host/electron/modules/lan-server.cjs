@@ -480,6 +480,15 @@ function createLanServerManager({
           } catch {
             inputDiag = null;
           }
+          let encoderDiag = null;
+          try {
+            const enc = require('./encoder-diagnostics.cjs');
+            if (enc && typeof enc.getEncoderDiagnostics === 'function') {
+              encoderDiag = enc.getEncoderDiagnostics();
+            }
+          } catch {
+            encoderDiag = null;
+          }
           res.end(
             JSON.stringify({
               ok: true,
@@ -490,6 +499,7 @@ function createLanServerManager({
               controlEnabled: getAuthoritativeControl(),
               hasActiveSession: getHasActiveSession(),
               input: inputDiag,
+              encoder: encoderDiag,
             })
           );
           return;

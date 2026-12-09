@@ -24,6 +24,7 @@ const { createVirtualAudioManager } = require('./modules/virtual-audio.cjs');
 const { createNativeHelperManager } = require('./modules/native-helper.cjs');
 const { createInputRouter } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
+const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 
 // Prevent uncaught EPIPE if parent terminal/pipe closes before Electron exits
@@ -795,6 +796,13 @@ ipcMain.handle('airdesk:heartbeat', (event) => {
   validateIpcSender(event);
   lastHeartbeatAt = Date.now();
   return { ok: true };
+});
+
+// Read-only encoder observation from the renderer, surfaced via /api/health.
+// Purely diagnostic: the renderer remains the only place that acts on it.
+ipcMain.handle('airdesk:report-encoder-diag', (event, payload) => {
+  validateIpcSender(event);
+  return encoderDiagnostics.updateEncoderDiagnostics(payload);
 });
 
 ipcMain.handle('airdesk:inject-input', (event, msg) => {

@@ -182,6 +182,8 @@ let statsTimer = null;
 let prevOutboundSnap = null;
 let lastClientDiag = null;
 let lastClientDiagAt = 0;
+// Throttle for mirroring the encoder observation into the host process.
+let lastEncoderDiagAt = 0;
 let remoteIceServers = [];
 let activeSignalingUrl = '';
 let isManualStop = false;
@@ -996,6 +998,36 @@ function startRtcStatsMonitor() {
             contentHint: (activeVt && activeVt.contentHint) || '',
           })
         );
+      }
+
+      // Mirror the same observation into the host process so /api/health can
+      // answer "which encoder is actually running, and is it hardware?".
+      // Throttled: this only needs to be fresh enough to read by hand.
+      if (
+        outboundStat &&
+        window.airdeskAPI &&
+        typeof window.airdeskAPI.reportEncoderDiag === 'function' &&
+        Date.now() - lastEncoderDiagAt >= 2000
+      ) {
+        lastEncoderDiagAt = Date.now();
+        const activeVtDiag = localStream && localStream.getVideoTracks()[0];
+        window.airdeskAPI
+          .reportEncoderDiag({
+            encoder: encoderImpl || null,
+            hw: typeof outboundStat.powerEfficientEncoder === 'boolean'
+              ? outboundStat.powerEfficientEncoder
+              : null,
+            codec: codecMime || null,
+            profile: codecProfile || null,
+            txFps: fps,
+            encodeMs,
+            w: frameW,
+            h: frameH,
+            txKbps,
+            limit: limitReason,
+            contentHint: (activeVtDiag && activeVtDiag.contentHint) || '',
+          })
+          .catch(() => {});
       }
 
       if (
