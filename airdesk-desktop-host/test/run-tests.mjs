@@ -1846,6 +1846,236 @@ async function runVirtualAudioSerializationTests() {
 
 await runVirtualAudioSerializationTests();
 
+async function runLanSilentReattachTests() {
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const { createLanServerManager } = require('../electron/modules/lan-server.cjs');
+  const { WebSocket } = require('ws');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-reattach-test-'));
+  const trustStore = createTrustStore({ userDataDir: tmpDir });
+  const issued = trustStore.issueToken({
+    mode: 'full_control',
+    deviceLabel: 'Pixel Test',
+    platformHint: 'Android App',
+    ipMasked: '100.93.120.12',
+    source: 'lan',
+  });
+  const mgr = createLanServerManager({
+    appVersion: '0.11.0',
+    trustStore,
+    getMainWindow: () => null,
+    getHasActiveSession: () => true,
+    getAuthoritativeControl: () => true,
+    getAirDeskDownloadsDir: () => tmpDir,
+    sanitizeFileName: (n) => n,
+    allocateUniqueFilePath: (d, n) => path.join(d, n),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+    clientGracePeriodMs: 180,
+  });
+
+  const info = await mgr.startLocalSignalingServer(0);
+  const port = info.port;
+  const hostSecret = info.localHostSecret;
+  const wsUrl = `ws://127.0.0.1:${port}/ws/signaling`;
+
+  const connectWs = () =>
+    new Promise((resolve, reject) => {
+      const sock = new WebSocket(wsUrl);
+      const queue = [];
+      const waiters = [];
+      sock.on('message', (raw) => {
+        const msg = JSON.parse(String(raw));
+        if (waiters.length > 0) {
+          waiters.shift()(msg);
+        } else {
+          queue.push(msg);
+        }
+      });
+      sock.nextMsg = (timeoutMs = 2000) =>
+        new Promise((res, rej) => {
+          if (queue.length > 0) return res(queue.shift());
+          const t = setTimeout(() => rej(new Error('timeout waiting ws msg')), timeoutMs);
+          waiters.push((m) => {
+            clearTimeout(t);
+            res(m);
+          });
+        });
+      sock.once('open', () => resolve(sock));
+      sock.once('error', reject);
+    });
+
+  let hostWs, client1, client2, client3;
+  try {
+    hostWs = await connectWs();
+    hostWs.send(JSON.stringify({ type: 'host:create', hostSecret, hostLabel: 'DeskTest' }));
+    const created = await hostWs.nextMsg();
+    assert.equal(created.type, 'host:created');
+
+    // 1. Initial trusted join
+    client1 = await connectWs();
+    client1.send(JSON.stringify({
+      type: 'client:join',
+      sessionToken: issued.sessionToken,
+      deviceLabel: 'Pixel Test',
+      platformHint: 'Android App',
+    }));
+    const approved1 = await client1.nextMsg();
+    assert.equal(approved1.type, 'client:approved');
+    assert.equal(approved1.reattached, false);
+    const hostMsg1 = await hostWs.nextMsg();
+    assert.equal(hostMsg1.type, 'host:client_reconnected');
+
+    // 2. Abrupt drop + silent reattach within grace period (180ms)
+    client1.terminate();
+    await new Promise((r) => setTimeout(r, 40));
+    client2 = await connectWs();
+    client2.send(JSON.stringify({
+      type: 'client:join',
+      sessionToken: issued.sessionToken,
+      deviceLabel: 'Pixel Test',
+      platformHint: 'Android App',
+      attachExisting: true,
+    }));
+    const approved2 = await client2.nextMsg();
+    assert.equal(approved2.type, 'client:approved');
+    assert.equal(approved2.reattached, true, 'reattach within grace window must set reattached=true');
+    const hostMsg2 = await hostWs.nextMsg();
+    assert.equal(
+      hostMsg2.type,
+      'host:client_reattached',
+      'host must receive host:client_reattached instead of host:client_disconnected'
+    );
+
+    // 3. Abrupt drop + let grace period expire -> host must receive host:client_disconnected
+    client2.terminate();
+    const hostMsg3 = await hostWs.nextMsg(1000);
+    assert.equal(hostMsg3.type, 'host:client_disconnected');
+
+    // 4. Explicit session:close -> immediate disconnect without waiting grace period
+    client3 = await connectWs();
+    client3.send(JSON.stringify({
+      type: 'client:join',
+      sessionToken: issued.sessionToken,
+      deviceLabel: 'Pixel Test',
+      platformHint: 'Android App',
+    }));
+    await client3.nextMsg();
+    await hostWs.nextMsg();
+    const t0 = Date.now();
+    client3.send(JSON.stringify({ type: 'session:close', reason: 'user_exit' }));
+    const hostMsg4 = await hostWs.nextMsg(500);
+    assert.equal(hostMsg4.type, 'host:client_disconnected');
+    assert.ok(Date.now() - t0 < 140, 'explicit session:close must disconnect immediately');
+  } finally {
+    try { client1 && client1.close(); } catch {}
+    try { client2 && client2.close(); } catch {}
+    try { client3 && client3.close(); } catch {}
+    try { hostWs && hostWs.close(); } catch {}
+    mgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+async function runElevatedPipeReconnectTests() {
+  const net = require('net');
+  const EventEmitter = require('events');
+  const origPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const origCreateConnection = net.createConnection;
+  const origExistsSync = fs.existsSync;
+  const origReadFileSync = fs.readFileSync;
+  const nhPath = require.resolve('../electron/modules/native-helper.cjs');
+  delete require.cache[nhPath];
+
+  let connectCalls = 0;
+  const sockets = [];
+  class FakePipeSocket extends EventEmitter {
+    constructor() {
+      super();
+      this.writable = true;
+      this.destroyed = false;
+      this.writableEnded = false;
+      this.writes = [];
+    }
+    write(chunk, cb) {
+      this.writes.push(String(chunk));
+      if (typeof cb === 'function') cb();
+      return true;
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.writable = false;
+      this.emit('close');
+    }
+  }
+
+  try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    fs.existsSync = (p) => (String(p).includes('pipe.secret') ? true : origExistsSync(p));
+    fs.readFileSync = (p, enc) =>
+      String(p).includes('pipe.secret') ? '0123456789abcdef0123456789abcdef' : origReadFileSync(p, enc);
+    net.createConnection = () => {
+      connectCalls += 1;
+      const sock = new FakePipeSocket();
+      sockets.push(sock);
+      const attempt = connectCalls;
+      setImmediate(() => {
+        if (attempt === 2) {
+          // Simulate transient service restart failure on first reconnect attempt
+          sock.emit('error', new Error('ENOENT'));
+          sock.destroy();
+          return;
+        }
+        sock.emit('connect');
+        setImmediate(() => {
+          sock.emit('data', Buffer.from(JSON.stringify({ event: 'elevated_ready', compactProto: true }) + '\n'));
+        });
+      });
+      return sock;
+    };
+
+    const { createNativeHelperManager } = require('../electron/modules/native-helper.cjs');
+    const mgr = createNativeHelperManager({
+      app: { isPackaged: false, getPath: () => os.tmpdir() },
+      appRootDir: os.tmpdir(),
+      getMainWindow: () => null,
+      getIsQuitting: () => false,
+      getAuthoritativeControl: () => true,
+      getHasActiveSession: () => false,
+      onPhysicalOverride: null,
+      activePressedKeys: new Set(),
+      activePressedMouseButtons: new Set(),
+      elevatedReconnectDelaysMs: [20, 30, 50],
+    });
+
+    const firstOk = await mgr.connectElevatedPipe(500);
+    assert.equal(firstOk, true);
+    assert.equal(connectCalls, 1);
+
+    // Unexpected pipe drop -> attempt #2 fails, attempt #3 succeeds automatically
+    sockets[0].destroy();
+    await new Promise((r) => setTimeout(r, 140));
+    assert.equal(connectCalls, 3, 'elevated pipe must auto-reconnect after transient drop');
+    assert.equal(mgr.isHelperReady(), true, 'elevated pipe must be ready after auto-reconnect');
+
+    // shutdown() must cancel further reconnects
+    mgr.shutdown();
+    const callsAfterShutdown = connectCalls;
+    await new Promise((r) => setTimeout(r, 80));
+    assert.equal(connectCalls, callsAfterShutdown, 'no reconnect attempts after shutdown()');
+  } finally {
+    if (origPlatform) Object.defineProperty(process, 'platform', origPlatform);
+    net.createConnection = origCreateConnection;
+    fs.existsSync = origExistsSync;
+    fs.readFileSync = origReadFileSync;
+    delete require.cache[nhPath];
+  }
+}
+
+await runLanSilentReattachTests();
+await runElevatedPipeReconnectTests();
+
+
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
 );
