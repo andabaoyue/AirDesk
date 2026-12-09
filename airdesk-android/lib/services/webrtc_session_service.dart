@@ -316,7 +316,7 @@ class WebRtcSessionService extends ChangeNotifier {
       if (cleanHostId.isNotEmpty) {
         payload['hostId'] = cleanHostId;
       }
-      if (attachExisting && cleanHostId.isNotEmpty) {
+      if (attachExisting) {
         payload['attachExisting'] = true;
       }
     } else {
@@ -409,7 +409,7 @@ class WebRtcSessionService extends ChangeNotifier {
         _wsHeartbeatTimer?.cancel();
         _wsHeartbeatTimer = null;
         _pendingAuthPassword = null;
-        if (isRelayMode && !_manualDisconnect && _hasLiveMediaSession) {
+        if (!_manualDisconnect && _hasLiveMediaSession && _canSilentReconnectWs(isRelayMode)) {
           _ws = null;
           if (!_wsSilentReconnecting) {
             _scheduleWsSilentReconnect();
@@ -426,7 +426,7 @@ class WebRtcSessionService extends ChangeNotifier {
         _wsHeartbeatTimer?.cancel();
         _wsHeartbeatTimer = null;
         _pendingAuthPassword = null;
-        if (isRelayMode && !_manualDisconnect && _hasLiveMediaSession) {
+        if (!_manualDisconnect && _hasLiveMediaSession && _canSilentReconnectWs(isRelayMode)) {
           _ws = null;
           if (!_wsSilentReconnecting) {
             _scheduleWsSilentReconnect();
@@ -441,16 +441,30 @@ class WebRtcSessionService extends ChangeNotifier {
     );
   }
 
+  bool _canSilentReconnectWs(bool isRelayMode) {
+    final token = _activeSessionToken?.trim() ?? '';
+    if (token.isEmpty) return false;
+    if (isRelayMode) {
+      return (_activeSignalingUrl?.trim() ?? '').isNotEmpty &&
+          (_activeHostId?.trim() ?? '').isNotEmpty;
+    }
+    return (_activeHostIp?.trim() ?? '').isNotEmpty && _activeHostPort > 0;
+  }
+
   void _scheduleWsSilentReconnect() {
     if (_manualDisconnect || !_hasLiveMediaSession) {
       _wsSilentReconnecting = false;
       return;
     }
     final relayUrl = _activeSignalingUrl?.trim() ?? '';
+    final isRelayMode = relayUrl.isNotEmpty;
+    final hostIp = _activeHostIp?.trim() ?? '';
     final hostId = _activeHostId?.trim() ?? '';
     final token = _activeSessionToken?.trim() ?? '';
-    if (relayUrl.isEmpty ||
-        hostId.isEmpty ||
+    final hasEndpoint = isRelayMode
+        ? (relayUrl.isNotEmpty && hostId.isNotEmpty)
+        : (hostIp.isNotEmpty && _activeHostPort > 0);
+    if (!hasEndpoint ||
         token.isEmpty ||
         _wsSilentReconnectAttempt >= _maxWsSilentReconnectAttempts) {
       _wsSilentReconnecting = false;
@@ -479,10 +493,16 @@ class WebRtcSessionService extends ChangeNotifier {
         return;
       }
       final myWsGen = ++_wsGen;
-      final baseRelayKey = tokenKeyForEndpoint(signalingUrl: relayUrl);
-      final tokenKey = tokenKeyForEndpoint(signalingUrl: relayUrl, hostId: hostId);
+      final baseRelayKey = isRelayMode
+          ? tokenKeyForEndpoint(signalingUrl: relayUrl)
+          : '$hostIp:$_activeHostPort';
+      final tokenKey = isRelayMode
+          ? tokenKeyForEndpoint(signalingUrl: relayUrl, hostId: hostId)
+          : tokenKeyForEndpoint(hostIp: hostIp, port: _activeHostPort, hostId: hostId);
       try {
-        final wsUrl = normalizeRelayWsUrl(relayUrl);
+        final wsUrl = isRelayMode
+            ? normalizeRelayWsUrl(relayUrl)
+            : 'ws://$hostIp:$_activeHostPort/ws/signaling';
         final sock = await WebSocket.connect(wsUrl).timeout(const Duration(seconds: 10));
         if (_manualDisconnect || !_hasLiveMediaSession || _wsGen != myWsGen) {
           try {
@@ -495,12 +515,12 @@ class WebRtcSessionService extends ChangeNotifier {
         _attachRelayOrLanSocket(
           sock: sock,
           myWsGen: myWsGen,
-          cleanHostIp: '',
+          cleanHostIp: isRelayMode ? '' : hostIp,
           port: _activeHostPort,
           iceStunUrls: _lastConnectIceStunUrls,
           tokenKey: tokenKey,
           baseRelayKey: baseRelayKey,
-          isRelayMode: true,
+          isRelayMode: isRelayMode,
           customIceRaw: _activeCustomIceRaw,
           hadToken: true,
         );

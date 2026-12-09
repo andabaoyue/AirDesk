@@ -20,6 +20,7 @@ function createNativeHelperManager({
   onPhysicalOverride,
   activePressedKeys,
   activePressedMouseButtons,
+  elevatedReconnectDelaysMs = [2000, 4000, 8000, 15000, 30000, 30000],
 }) {
   let nativeHelper = null;
   let elevatedPipeClient = null;
@@ -29,6 +30,9 @@ function createNativeHelperManager({
   let lastSecureDesktopActive = false;
   let helperRestartTimestamps = [];
   let helperRespawnTimer = null;
+  let elevatedPipeReconnectTimer = null;
+  let elevatedPipeReconnectAttempt = 0;
+  let elevatedPipeManualDisconnect = false;
 
   function resolveNativeAssetPath(filename) {
     const baseDir = app.isPackaged
@@ -357,7 +361,51 @@ function createNativeHelperManager({
     });
   }
 
+  function clearElevatedPipeReconnect() {
+    if (elevatedPipeReconnectTimer) {
+      clearTimeout(elevatedPipeReconnectTimer);
+      elevatedPipeReconnectTimer = null;
+    }
+    elevatedPipeReconnectAttempt = 0;
+  }
+
+  function scheduleElevatedPipeReconnect() {
+    if (
+      process.platform !== 'win32' ||
+      getIsQuitting() ||
+      elevatedPipeManualDisconnect ||
+      elevatedPipeReconnectTimer ||
+      elevatedPipeConnecting
+    ) {
+      return;
+    }
+    if (elevatedPipeClient && elevatedPipeAuthenticated && elevatedPipeClient.writable) {
+      clearElevatedPipeReconnect();
+      return;
+    }
+    if (!Array.isArray(elevatedReconnectDelaysMs) || elevatedPipeReconnectAttempt >= elevatedReconnectDelaysMs.length) {
+      console.warn('[AirDesk Elevated Pipe] Auto-reconnect exhausted; staying on user-mode helper.');
+      return;
+    }
+    const delayMs = elevatedReconnectDelaysMs[elevatedPipeReconnectAttempt];
+    elevatedPipeReconnectAttempt += 1;
+    elevatedPipeReconnectTimer = setTimeout(() => {
+      elevatedPipeReconnectTimer = null;
+      if (getIsQuitting() || elevatedPipeManualDisconnect) return;
+      connectElevatedPipe().then((ok) => {
+        if (!ok && !getIsQuitting() && !elevatedPipeManualDisconnect) {
+          scheduleElevatedPipeReconnect();
+        }
+      });
+    }, delayMs);
+    if (typeof elevatedPipeReconnectTimer.unref === 'function') {
+      elevatedPipeReconnectTimer.unref();
+    }
+  }
+
   function disconnectElevatedPipe() {
+    elevatedPipeManualDisconnect = true;
+    clearElevatedPipeReconnect();
     elevatedPipeAuthenticated = false;
     elevatedCompactProto = false;
     if (elevatedPipeClient) {
@@ -371,7 +419,9 @@ function createNativeHelperManager({
 
   function connectElevatedPipe(timeoutMs = 2500) {
     if (process.platform !== 'win32') return Promise.resolve(false);
+    elevatedPipeManualDisconnect = false;
     if (elevatedPipeClient && elevatedPipeAuthenticated && elevatedPipeClient.writable) {
+      clearElevatedPipeReconnect();
       return Promise.resolve(true);
     }
     if (elevatedPipeConnecting) return Promise.resolve(false);
@@ -433,6 +483,7 @@ function createNativeHelperManager({
             const evt = JSON.parse(line);
             handleHelperJsonEvent(evt);
             if (evt && evt.event === 'elevated_ready') {
+              clearElevatedPipeReconnect();
               if (helperRespawnTimer) {
                 clearTimeout(helperRespawnTimer);
                 helperRespawnTimer = null;
@@ -467,8 +518,11 @@ function createNativeHelperManager({
           elevatedCompactProto = false;
         }
         finish(false);
-        if (wasActive && !getIsQuitting() && (!nativeHelper || nativeHelper.killed)) {
-          spawnNativeHelper();
+        if (wasActive && !getIsQuitting() && !elevatedPipeManualDisconnect) {
+          if (!nativeHelper || nativeHelper.killed) {
+            spawnNativeHelper();
+          }
+          scheduleElevatedPipeReconnect();
         }
       });
     });

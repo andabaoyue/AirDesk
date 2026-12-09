@@ -47,6 +47,7 @@ function createLanServerManager({
   reconnectWaitMs = 5000,
   wsPingIntervalMs = 30000,
   wsStaleTimeoutMs = 75000,
+  clientGracePeriodMs = 15000,
 }) {
   let localHttpServer = null;
   let localWss = null;
@@ -358,7 +359,30 @@ function createLanServerManager({
         return null;
       }
 
-      function bindClientToRoom(room, ws, sessionToken, tokenRecord, maskedIp, isOverlayPeer) {
+      function clearClientGraceTimer(room) {
+        if (!room) return;
+        if (room.clientGraceTimer) {
+          clearTimeout(room.clientGraceTimer);
+          room.clientGraceTimer = null;
+        }
+        room.detachedSessionToken = null;
+      }
+
+      function bindClientToRoom(
+        room,
+        ws,
+        sessionToken,
+        tokenRecord,
+        maskedIp,
+        isOverlayPeer,
+        { attachExisting = false } = {}
+      ) {
+        const canReattach = Boolean(
+          attachExisting &&
+            sessionToken &&
+            (room.activeSessionToken === sessionToken || room.detachedSessionToken === sessionToken)
+        );
+        clearClientGraceTimer(room);
         if (room.activeClientWs && room.activeClientWs !== ws) {
           const staleWs = room.activeClientWs;
           room.activeClientWs = null;
@@ -378,9 +402,10 @@ function createLanServerManager({
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
           reconnected: true,
+          reattached: canReattach,
         });
         sendWs(room.hostWs, {
-          type: 'host:client_reconnected',
+          type: canReattach ? 'host:client_reattached' : 'host:client_reconnected',
           mode: tokenRecord.mode,
           deviceLabel: tokenRecord.deviceLabel,
           ipMasked: maskedIp,
@@ -490,6 +515,7 @@ function createLanServerManager({
 
       revokeAllTrustedTokensCallback = () => {
         for (const room of new Set(roomsByCode.values())) {
+          clearClientGraceTimer(room);
           room.activeSessionToken = null;
           if (room.activeClientWs) {
             sendWs(room.activeClientWs, {
@@ -507,7 +533,14 @@ function createLanServerManager({
         if (!tokenPrefix || typeof tokenPrefix !== 'string') return;
         const revokedTokens = trustStore.revokeToken(tokenPrefix);
         for (const room of new Set(roomsByCode.values())) {
+          if (room.detachedSessionToken && revokedTokens.includes(room.detachedSessionToken)) {
+            clearClientGraceTimer(room);
+            if (!room.activeClientWs) {
+              sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '电脑端已移除当前设备信任凭证' });
+            }
+          }
           if (room.activeSessionToken && revokedTokens.includes(room.activeSessionToken)) {
+            clearClientGraceTimer(room);
             room.activeSessionToken = null;
             if (room.activeClientWs) {
               const target = room.activeClientWs;
@@ -1087,7 +1120,9 @@ function createLanServerManager({
                   platformHint: msg.platformHint,
                 });
                 if (touched.ok) {
-                  bindClientToRoom(liveRoom, ws, msg.sessionToken, touched.record, maskedIp, isOverlayPeer);
+                  bindClientToRoom(liveRoom, ws, msg.sessionToken, touched.record, maskedIp, isOverlayPeer, {
+                    attachExisting: msg.attachExisting === true,
+                  });
                   return;
                 }
               }
@@ -1121,6 +1156,7 @@ function createLanServerManager({
               sendWs(ws, { type: 'error', message: '该电脑当前已有设备正在连接' });
               return;
             }
+            clearClientGraceTimer(room);
             room.failedAttempts = 0;
             room.pendingClientWs = ws;
             room.pendingClientMeta = {
@@ -1196,6 +1232,7 @@ function createLanServerManager({
           }
           if (role === 'host' && msg.type === 'host:emergency_stop') {
             trustStore.revokeAllTokens();
+            clearClientGraceTimer(room);
             room.activeSessionToken = null;
             if (room.activeClientWs) {
               sendWs(room.activeClientWs, {
@@ -1239,6 +1276,7 @@ function createLanServerManager({
                 } catch {}
               }
             } else {
+              clearClientGraceTimer(room);
               if (room.activeClientWs === ws) {
                 room.activeClientWs = null;
                 room.activeSessionToken = null;
@@ -1259,6 +1297,7 @@ function createLanServerManager({
           socketRoom.delete(ws);
           const { room, role } = meta;
           if (role === 'host') {
+            clearClientGraceTimer(room);
             roomsByCode.delete(room.code);
             if (room.activeClientWs) {
               sendWs(room.activeClientWs, { type: 'session:closed', reason: '电脑端已关闭共享' });
@@ -1270,9 +1309,25 @@ function createLanServerManager({
             const wasActive = room.activeClientWs === ws;
             const wasPending = room.pendingClientWs === ws;
             if (wasActive) {
+              const detachedToken = room.activeSessionToken;
               room.activeClientWs = null;
               room.activeSessionToken = null;
-              sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '控制设备已断开' });
+              if (clientGracePeriodMs > 0 && detachedToken) {
+                clearClientGraceTimer(room);
+                room.detachedSessionToken = detachedToken;
+                room.clientGraceTimer = setTimeout(() => {
+                  room.clientGraceTimer = null;
+                  room.detachedSessionToken = null;
+                  if (!room.activeClientWs && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+                    sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '控制设备已断开' });
+                  }
+                }, clientGracePeriodMs);
+                if (typeof room.clientGraceTimer.unref === 'function') {
+                  room.clientGraceTimer.unref();
+                }
+              } else {
+                sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '控制设备已断开' });
+              }
             } else if (wasPending) {
               room.pendingClientWs = null;
               room.pendingClientMeta = null;
@@ -1285,6 +1340,9 @@ function createLanServerManager({
       server.on('close', () => {
         clearInterval(ttlTimer);
         clearInterval(pingTimer);
+        for (const room of new Set(roomsByCode.values())) {
+          clearClientGraceTimer(room);
+        }
         localSignalingRunning = false;
         revokeAllTrustedTokensCallback = null;
         revokeOneTrustedTokenCallback = null;
