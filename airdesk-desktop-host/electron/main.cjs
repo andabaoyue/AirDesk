@@ -15,6 +15,7 @@ const {
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const QRCode = require('qrcode');
 const APP_VERSION = require('../package.json').version;

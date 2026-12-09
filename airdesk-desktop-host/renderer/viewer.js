@@ -466,8 +466,13 @@ function prioritizeOfferSdp(sdp) {
     // Keep existing SDP structure and boost audio + playout-delay
   }
   out = enhanceAudioOpusSdp(out);
-  out = ensurePlayoutDelayExtInSdp(out);
-  return out;
+  // ensurePlayoutDelayExtInSdp returns { sdp, extId }, not a string. Returning
+  // the wrapper here feeds an object straight into setLocalDescription(), which
+  // rejects it with "Failed to parse SessionDescription. [object Object]" and
+  // kills the session right after client:approved. host.js has always taken
+  // .sdp from this helper; the viewer must too.
+  const ext = ensurePlayoutDelayExtInSdp(out);
+  return (ext && typeof ext.sdp === 'string') ? ext.sdp : out;
 }
 
 async function startRtc(iceServers = []) {
@@ -760,7 +765,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
 
     if (msg.type === 'client:waiting_approval') {
       setViewerStatus(`已发送连接请求，等待「${msg.hostLabel || '目标电脑'}」确认...`);
-    } else if (msg.type === 'host:password_challenge') {
+    } else if (msg.type === 'client:password_challenge') {
       if (!ep.password) {
         setViewerStatus('请输入无人值守访问密码', true);
         await disconnectViewer('需要访问密码');
@@ -833,12 +838,12 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
       for (const cand of pendingRemoteIce) {
-        await pc.addCandidate(cand).catch(() => {});
+        await pc.addIceCandidate(cand).catch(() => {});
       }
       pendingRemoteIce = [];
     } else if (msg.type === 'rtc:ice' && msg.candidate) {
       if (pc && pc.remoteDescription) {
-        await pc.addCandidate(msg.candidate).catch(() => {});
+        await pc.addIceCandidate(msg.candidate).catch(() => {});
       } else {
         pendingRemoteIce.push(msg.candidate);
       }
