@@ -759,6 +759,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     int port, {
     bool tryToken = true,
     String? pinOverride,
+    String? passwordOverride,
     String? hostId,
   }) async {
     final cleanIp = ip.trim();
@@ -782,65 +783,105 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         hostId: resolvedHostId.isEmpty ? null : resolvedHostId,
       );
     }
+    final cleanPassword = (passwordOverride ?? '').trim();
     final pin = (pinOverride ?? _pinCtrl.text).replaceAll(RegExp(r'\D'), '');
-    // Only ask for a code when there is genuinely no way in: no stored token
-    // and no code typed. A token found via hostId must be tried first.
-    if ((token == null || token.isEmpty) && pin.length != 6) {
+    // Only prompt when there is no token, no unattended password, and no 6-digit PIN.
+    if ((token == null || token.isEmpty) && cleanPassword.isEmpty && pin.length != 6) {
       if (!mounted) return;
-      _showPinDialog(cleanIp, port);
+      _showPinDialog(cleanIp, port, hostId: resolvedHostId.isEmpty ? null : resolvedHostId);
       return;
     }
 
     await widget.session.connect(
       hostIp: cleanIp,
       port: port,
-      pinCode: pin.length == 6 ? pin : null,
-      sessionToken: token,
+      pinCode: cleanPassword.isEmpty && pin.length == 6 ? pin : null,
+      sessionToken: cleanPassword.isEmpty ? token : null,
+      password: cleanPassword.isNotEmpty ? cleanPassword : null,
       hostId: resolvedHostId.isEmpty ? null : resolvedHostId,
     );
   }
 
-  void _showPinDialog(String ip, int port) {
-    final ctrl = TextEditingController();
+  void _showPinDialog(String ip, int port, {String? hostId}) {
+    final pinCtrl = TextEditingController();
+    final pwCtrl = TextEditingController();
+    var usePassword = true;
     showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF111824),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF283548)),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlgState) => AlertDialog(
+          backgroundColor: const Color(0xFF111824),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFF283548)),
+          ),
+          title: Text('连接到 $ip', style: const TextStyle(fontSize: 16)),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SegmentedButton<bool>(
+                segments: const [
+                  ButtonSegment<bool>(value: true, label: Text('固定密码')),
+                  ButtonSegment<bool>(value: false, label: Text('6 位配对码')),
+                ],
+                selected: {usePassword},
+                onSelectionChanged: (s) => setDlgState(() => usePassword = s.first),
+              ),
+              const SizedBox(height: 14),
+              if (usePassword)
+                TextField(
+                  controller: pwCtrl,
+                  obscureText: true,
+                  autofocus: true,
+                  decoration: const InputDecoration(
+                    labelText: '无人值守固定访问密码',
+                    hintText: '验证成功后自动保存免密凭证',
+                    border: OutlineInputBorder(),
+                  ),
+                )
+              else
+                TextField(
+                  controller: pinCtrl,
+                  keyboardType: TextInputType.number,
+                  maxLength: 6,
+                  autofocus: true,
+                  style: const TextStyle(fontSize: 26, letterSpacing: 8, fontFamily: 'monospace'),
+                  textAlign: TextAlign.center,
+                  decoration: const InputDecoration(
+                    labelText: '6 位配对码',
+                    counterText: '',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                if (usePassword) {
+                  final pw = pwCtrl.text.trim();
+                  if (pw.length >= 6) {
+                    Navigator.of(ctx).pop();
+                    _connectHost(ip, port, tryToken: false, passwordOverride: pw, hostId: hostId);
+                  }
+                } else {
+                  final p = pinCtrl.text.replaceAll(RegExp(r'\D'), '');
+                  if (p.length == 6) {
+                    _pinCtrl.text = p;
+                    Navigator.of(ctx).pop();
+                    _connectHost(ip, port, tryToken: false, pinOverride: p, hostId: hostId);
+                  }
+                }
+              },
+              child: const Text('发起连接'),
+            ),
+          ],
         ),
-        title: Text('输入 $ip 的 6 位配对码', style: const TextStyle(fontSize: 16)),
-        content: TextField(
-          controller: ctrl,
-          keyboardType: TextInputType.number,
-          maxLength: 6,
-          autofocus: true,
-          style: const TextStyle(fontSize: 26, letterSpacing: 8, fontFamily: 'monospace'),
-          textAlign: TextAlign.center,
-          decoration: const InputDecoration(
-            labelText: '6 位配对码',
-            counterText: '',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () {
-              final p = ctrl.text.replaceAll(RegExp(r'\D'), '');
-              if (p.length == 6) {
-                _pinCtrl.text = p;
-                Navigator.of(ctx).pop();
-                _connectHost(ip, port, tryToken: false, pinOverride: p);
-              }
-            },
-            child: const Text('发起连接'),
-          ),
-        ],
       ),
     );
   }
@@ -1331,7 +1372,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                       border: Border.all(color: const Color(0xFF2563EB)),
                     ),
                     child: const Text(
-                      'v0.7.5',
+                      'v0.11.0',
                       style: TextStyle(fontSize: 10, color: Color(0xFF93C5FD), fontWeight: FontWeight.w600),
                     ),
                   ),

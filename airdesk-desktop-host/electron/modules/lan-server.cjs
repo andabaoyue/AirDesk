@@ -52,6 +52,8 @@ function createLanServerManager({
   // store, socket still open, waiting for a room to attach to. Each entry keeps
   // its own timer so a late host:create can attach it without re-verifying.
   const pendingTrustedWaiters = new Set();
+  // Per-socket pending scrypt password challenge for direct LAN/Tailscale login.
+  const pendingLanPasswordAuth = new Map();
 
   function getPublicHostId() {
     try {
@@ -668,6 +670,11 @@ function createLanServerManager({
               service: 'airdesk',
               version: appVersion,
               lanFileTransfer: true,
+              unattendedPasswordEnabled: Boolean(
+                trustStore &&
+                typeof trustStore.getUnattendedPasswordStatus === 'function' &&
+                trustStore.getUnattendedPasswordStatus().enabled
+              ),
               hostId: getPublicHostId(),
               hostname: os.hostname(),
               port: localSignalingPort,
@@ -953,8 +960,101 @@ function createLanServerManager({
             drainTrustedWaiters(room);
             return;
           }
+          if (msg.type === 'client:password_response') {
+            const entry = pendingLanPasswordAuth.get(ws);
+            pendingLanPasswordAuth.delete(ws);
+            if (!entry || typeof msg.challengeId !== 'string' || msg.challengeId !== entry.challengeId) {
+              sendWs(ws, {
+                type: 'error',
+                code: 'CHALLENGE_EXPIRED',
+                message: '密码验证挑战已过期，请重试',
+              });
+              return;
+            }
+            const verifyRes = trustStore.verifyPasswordChallenge({
+              challengeId: msg.challengeId,
+              proof: msg.proof,
+              deviceLabel: entry.deviceLabel,
+              platformHint: entry.platformHint,
+              ipMasked: entry.maskedIp,
+              source: 'lan',
+            });
+            if (!verifyRes || !verifyRes.ok || !verifyRes.sessionToken) {
+              sendWs(ws, {
+                type: 'error',
+                code: (verifyRes && verifyRes.code) || 'PASSWORD_INVALID',
+                message: (verifyRes && verifyRes.message) || '无人值守访问密码错误',
+                lockedUntilMs: verifyRes && verifyRes.lockedUntilMs,
+                remainingSec: verifyRes && verifyRes.remainingSec,
+              });
+              return;
+            }
+            const tokenRecord = verifyRes.record || {
+              mode: verifyRes.mode || 'full_control',
+              deviceLabel: entry.deviceLabel,
+              platformHint: entry.platformHint,
+              ipMasked: entry.maskedIp,
+            };
+            const liveRoom = findLiveRoom();
+            if (liveRoom) {
+              bindClientToRoom(
+                liveRoom,
+                ws,
+                verifyRes.sessionToken,
+                tokenRecord,
+                entry.maskedIp,
+                entry.isOverlayPeer
+              );
+              return;
+            }
+            parkWaiter(
+              ws,
+              {
+                sessionToken: verifyRes.sessionToken,
+                deviceLabel: entry.deviceLabel,
+                platformHint: entry.platformHint,
+              },
+              tokenRecord,
+              entry.maskedIp,
+              entry.isOverlayPeer
+            );
+            return;
+          }
           if (msg.type === 'client:join') {
             const isOverlayPeer = isOverlayIp(maskedIp);
+            if (msg.authMode === 'password') {
+              const chal = trustStore.createPasswordChallenge({});
+              if (!chal || !chal.ok) {
+                sendWs(ws, {
+                  type: 'error',
+                  code: (chal && chal.code) || 'PASSWORD_DISABLED',
+                  message: (chal && chal.message) || '目标电脑未开启无人值守访问密码',
+                  lockedUntilMs: chal && chal.lockedUntilMs,
+                  remainingSec: chal && chal.remainingSec,
+                });
+                return;
+              }
+              pendingLanPasswordAuth.set(ws, {
+                challengeId: chal.challengeId,
+                deviceLabel: String(msg.deviceLabel || '局域网移动设备').slice(0, 64),
+                platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
+                maskedIp,
+                isOverlayPeer,
+              });
+              sendWs(ws, {
+                type: 'client:password_challenge',
+                challengeId: chal.challengeId,
+                nonce: chal.nonce,
+                salt: chal.salt,
+                kdf: chal.kdf,
+                n: chal.n,
+                r: chal.r,
+                p: chal.p,
+                dkLen: chal.dkLen,
+                hostId: getPublicHostId(),
+              });
+              return;
+            }
             if (typeof msg.sessionToken === 'string' && msg.sessionToken.length >= 16) {
               // Step 1: is the token itself still good? This is the only
               // authorization question; room availability is a separate concern.
@@ -1147,6 +1247,7 @@ function createLanServerManager({
         });
 
         ws.on('close', () => {
+          pendingLanPasswordAuth.delete(ws);
           const meta = socketRoom.get(ws);
           if (!meta) return;
           socketRoom.delete(ws);
@@ -1252,6 +1353,7 @@ function createLanServerManager({
       }
     }
     pendingTrustedWaiters.clear();
+    pendingLanPasswordAuth.clear();
     if (localUdpDiscoverySocket) {
       try {
         localUdpDiscoverySocket.close();
