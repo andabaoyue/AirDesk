@@ -169,6 +169,10 @@ let displaysMeta = [];
 let pendingIceCandidates = [];
 let localSignalingInfo = null;
 let isHosting = false;
+// Guards against two concurrent startHost() calls both passing the isHosting
+// check before either flips it - the wake-for-reconnect path can race with the
+// autoHostOnStartup path.
+let isStartingHost = false;
 let hasActivePeer = false;
 let currentControlEnabled = false;
 let audioRenegotiatePreserveCtrlUntil = 0;
@@ -1414,7 +1418,16 @@ function connectLocalSignalingSocket() {
 }
 
 async function startHost() {
-  if (isHosting) return;
+  if (isHosting || isStartingHost) return;
+  isStartingHost = true;
+  try {
+    await startHostInner();
+  } finally {
+    isStartingHost = false;
+  }
+}
+
+async function startHostInner() {
   isManualStop = false;
   relaySignalingClient.resetReconnectAttempts();
   relaySignalingClient.clearReconnectTimer();
@@ -2852,6 +2865,16 @@ async function init() {
     setTimeout(() => {
       startHost().catch(() => {});
     }, 0);
+  }
+
+  // A trusted device tried to reconnect while no room existed (typically right
+  // after a host restart). Start hosting so it can attach without a pairing
+  // code. startHost() is a no-op when already hosting or starting.
+  if (window.airdeskAPI && typeof window.airdeskAPI.onWakeHostForReconnect === 'function') {
+    window.airdeskAPI.onWakeHostForReconnect(() => {
+      if (isHosting || isStartingHost) return;
+      startHost().catch(() => {});
+    });
   }
 }
 

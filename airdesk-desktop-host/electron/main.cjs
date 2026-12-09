@@ -193,12 +193,40 @@ const lanServerManager = createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes: MAX_FILE_TRANSFER_BYTES,
   buildEmbeddedMobileClientHtml,
+  onWakeHostForReconnect: () => wakeHostForReconnect(),
 });
 
 function dispatchHotkeyAction(action, extra) {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('airdesk:hotkey-action', Object.assign({ action }, extra || {}));
   }
+}
+
+// A client presented a still-valid trusted token but the host has no room yet
+// (typically right after a restart). Ask the renderer to start hosting so the
+// waiting client can attach without re-entering a pairing code.
+// Set once if the window is not ready yet, consumed when it finishes loading.
+let pendingWakeHostOnLoad = false;
+
+function wakeHostForReconnect() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    pendingWakeHostOnLoad = true;
+    return;
+  }
+  try {
+    if (mainWindow.webContents.isLoading()) {
+      pendingWakeHostOnLoad = true;
+      mainWindow.webContents.once('did-finish-load', () => {
+        if (!pendingWakeHostOnLoad) return;
+        pendingWakeHostOnLoad = false;
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
+        }
+      });
+      return;
+    }
+    mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
+  } catch {}
 }
 
 function triggerEmergencyStop(reason) {
@@ -388,6 +416,16 @@ function createWindow(startHidden = false) {
   });
 
   mainWindow.loadFile(path.join(APP_ROOT_DIR, 'renderer', 'index.html'));
+
+  // A wake request can arrive before the window exists (the signaling server
+  // starts first). Consume it once the page is actually ready to receive IPC.
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (!pendingWakeHostOnLoad) return;
+    pendingWakeHostOnLoad = false;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
+    }
+  });
 }
 
 function syncBackgroundThrottling() {
