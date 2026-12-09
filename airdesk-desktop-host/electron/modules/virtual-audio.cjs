@@ -1,4 +1,4 @@
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
 
 const VIRTUAL_AUDIO_PRIORITY_RE = /cable input|vb-audio|vb-cable/i;
 const VIRTUAL_AUDIO_FALLBACK_RE = /virtual audio|voicemeeter/i;
@@ -10,27 +10,39 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
 
   function runWinHelperAudioCli(args) {
     if (process.platform !== 'win32') {
-      return { ok: false, error: 'unsupported_platform' };
+      return Promise.resolve({ ok: false, error: 'unsupported_platform' });
     }
     const exePath = resolveWinHelperExePath();
     if (!exePath) {
-      return { ok: false, error: 'win_helper_unavailable' };
+      return Promise.resolve({ ok: false, error: 'win_helper_unavailable' });
     }
-    try {
-      const out = execFileSync(exePath, args, {
-        windowsHide: true,
-        encoding: 'utf8',
-        timeout: 4000,
-      });
-      const lines = String(out || '')
-        .split(/\r?\n/)
-        .map((l) => l.trim())
-        .filter(Boolean);
-      const lastLine = lines[lines.length - 1] || '';
-      return lastLine ? JSON.parse(lastLine) : { ok: false, error: 'empty_output' };
-    } catch (err) {
-      return { ok: false, error: err && err.message ? err.message : 'audio_cli_failed' };
-    }
+    return new Promise((resolve) => {
+      execFile(
+        exePath,
+        args,
+        {
+          windowsHide: true,
+          encoding: 'utf8',
+          timeout: 4000,
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve({ ok: false, error: err && err.message ? err.message : 'audio_cli_failed' });
+            return;
+          }
+          try {
+            const lines = String(stdout || '')
+              .split(/\r?\n/)
+              .map((l) => l.trim())
+              .filter(Boolean);
+            const lastLine = lines[lines.length - 1] || '';
+            resolve(lastLine ? JSON.parse(lastLine) : { ok: false, error: 'empty_output' });
+          } catch (parseErr) {
+            resolve({ ok: false, error: parseErr && parseErr.message ? parseErr.message : 'audio_cli_parse_failed' });
+          }
+        }
+      );
+    });
   }
 
   function pickBestVirtualAudioDevice(devices) {
@@ -40,11 +52,11 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
     return devices.find((d) => VIRTUAL_AUDIO_FALLBACK_RE.test(String(d && d.name ? d.name : ''))) || null;
   }
 
-  function queryVirtualAudioInfo() {
+  async function queryVirtualAudioInfo() {
     if (process.platform !== 'win32') {
       return { supported: false, available: false, deviceId: '', deviceName: '', active: false, devices: [] };
     }
-    const res = runWinHelperAudioCli(['--audio-list']);
+    const res = await runWinHelperAudioCli(['--audio-list']);
     const devices = res && res.ok && Array.isArray(res.devices) ? res.devices : [];
     const best = pickBestVirtualAudioDevice(devices);
     return {
@@ -57,7 +69,7 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
     };
   }
 
-  function restoreVirtualAudioOutput() {
+  async function restoreVirtualAudioOutput() {
     const savedId = virtualAudioSavedDefaultId;
     virtualAudioSavedDefaultId = null;
     virtualAudioActiveDeviceId = null;
@@ -66,19 +78,19 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
       return { ok: true, restored: false };
     }
     try {
-      const res = runWinHelperAudioCli(['--audio-set', savedId]);
+      const res = await runWinHelperAudioCli(['--audio-set', savedId]);
       return { ok: Boolean(res && res.ok), restored: Boolean(res && res.ok), error: res && res.error };
     } catch {
       return { ok: false, restored: false };
     }
   }
 
-  function setVirtualAudioRoute(enable, requestedDeviceId = '') {
+  async function setVirtualAudioRoute(enable, requestedDeviceId = '') {
     if (process.platform !== 'win32') {
       return { ok: false, active: false, switched: false, reason: '仅支持 Windows 系统' };
     }
     if (!enable) {
-      const res = restoreVirtualAudioOutput();
+      const res = await restoreVirtualAudioOutput();
       return { ok: Boolean(res.ok), active: false, switched: false, restored: Boolean(res.restored) };
     }
     if (virtualAudioActiveDeviceId) {
@@ -90,7 +102,7 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
         deviceName: virtualAudioActiveDeviceName,
       };
     }
-    const listRes = runWinHelperAudioCli(['--audio-list']);
+    const listRes = await runWinHelperAudioCli(['--audio-list']);
     if (!listRes || !listRes.ok) {
       return {
         ok: false,
@@ -124,7 +136,7 @@ function createVirtualAudioManager({ resolveWinHelperExePath }) {
         deviceName: virtualAudioActiveDeviceName,
       };
     }
-    const setRes = runWinHelperAudioCli(['--audio-set', String(target.id)]);
+    const setRes = await runWinHelperAudioCli(['--audio-set', String(target.id)]);
     if (!setRes || !setRes.ok) {
       return {
         ok: false,

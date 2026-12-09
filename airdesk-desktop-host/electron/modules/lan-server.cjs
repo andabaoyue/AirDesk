@@ -4,7 +4,19 @@ const fs = require('fs');
 const http = require('http');
 const dgram = require('dgram');
 const crypto = require('crypto');
-const { execFileSync } = require('child_process');
+const { execFile } = require('child_process');
+const { getInputDiagnostics } = require('./input-router.cjs');
+const { getEncoderDiagnostics } = require('./encoder-diagnostics.cjs');
+const { getMainLoopDiagnostics } = require('./main-loop-watchdog.cjs');
+
+function execFileAsync(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, opts, (err, stdout, stderr) => {
+      if (err) reject(err);
+      else resolve({ stdout: String(stdout || ''), stderr: String(stderr || '') });
+    });
+  });
+}
 const { WebSocketServer, WebSocket } = require('ws');
 
 const PAIR_CODE_TTL_MS = 30 * 60 * 1000; // 30 分钟
@@ -144,15 +156,14 @@ function createLanServerManager({
     };
   }
 
-  function checkFirewallRule(port = 47820) {
+  async function checkFirewallRule(port = 47820) {
     const ruleName = 'AirDesk-' + port;
     if (process.platform !== 'win32') {
       return { supported: false, allowed: true, ruleName };
     }
     try {
-      execFileSync('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + ruleName], {
+      await execFileAsync('netsh', ['advfirewall', 'firewall', 'show', 'rule', 'name=' + ruleName], {
         windowsHide: true,
-        stdio: 'ignore',
         timeout: 3500,
       });
       return { supported: true, allowed: true, ruleName };
@@ -161,7 +172,7 @@ function createLanServerManager({
     }
   }
 
-  function ensureFirewallRule(port = 47820) {
+  async function ensureFirewallRule(port = 47820) {
     const p = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 47820;
     const ruleName = 'AirDesk-' + p;
     if (process.platform !== 'win32') {
@@ -194,22 +205,22 @@ function createLanServerManager({
         "Start-Process -FilePath 'cmd.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '" +
         cmdArgs +
         "'";
-      execFileSync('powershell.exe', ['-NoProfile', '-Command', psScript], {
+      await execFileAsync('powershell.exe', ['-NoProfile', '-Command', psScript], {
         windowsHide: true,
         timeout: 30000,
       });
-      const status = checkFirewallRule(p);
+      const status = await checkFirewallRule(p);
       return { ok: status.allowed, firewall: status };
     } catch {
       return {
         ok: false,
-        firewall: checkFirewallRule(p),
+        firewall: await checkFirewallRule(p),
         error: '用户取消了管理员授权或执行失败',
       };
     }
   }
 
-  function setupUsbDirectConnection(port = 47820, openTetherSettings = false) {
+  async function setupUsbDirectConnection(port = 47820, openTetherSettings = false) {
     const p = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 47820;
     let adbAvailable = false;
     let devices = [];
@@ -218,7 +229,7 @@ function createLanServerManager({
     detectedAdbUsbLanIp = '';
 
     try {
-      const out = execFileSync('adb', ['devices'], {
+      const { stdout: out } = await execFileAsync('adb', ['devices'], {
         windowsHide: true,
         encoding: 'utf8',
         timeout: 3000,
@@ -235,7 +246,7 @@ function createLanServerManager({
     if (devices.length > 0) {
       const serial = devices[0];
       try {
-        execFileSync('adb', ['-s', serial, 'reverse', 'tcp:' + p, 'tcp:' + p], {
+        await execFileAsync('adb', ['-s', serial, 'reverse', 'tcp:' + p, 'tcp:' + p], {
           windowsHide: true,
           timeout: 3000,
         });
@@ -246,7 +257,7 @@ function createLanServerManager({
 
       if (openTetherSettings) {
         try {
-          execFileSync(
+          await execFileAsync(
             'adb',
             ['-s', serial, 'shell', 'am', 'start', '-n', 'com.android.settings/.TetherSettings'],
             { windowsHide: true, timeout: 3000 }
@@ -257,7 +268,7 @@ function createLanServerManager({
       }
 
       try {
-        const addrOut = execFileSync('adb', ['-s', serial, 'shell', 'ip', '-4', '-o', 'addr', 'show'], {
+        const { stdout: addrOut } = await execFileAsync('adb', ['-s', serial, 'shell', 'ip', '-4', '-o', 'addr', 'show'], {
           windowsHide: true,
           encoding: 'utf8',
           timeout: 3000,
@@ -625,25 +636,11 @@ function createLanServerManager({
           return;
         }
         if (urlPath === '/api/health') {
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-          let inputDiag = null;
-          try {
-            const router = require('./input-router.cjs');
-            if (router && typeof router.getInputDiagnostics === 'function') {
-              inputDiag = router.getInputDiagnostics();
-            }
-          } catch {
-            inputDiag = null;
-          }
-          let encoderDiag = null;
-          try {
-            const enc = require('./encoder-diagnostics.cjs');
-            if (enc && typeof enc.getEncoderDiagnostics === 'function') {
-              encoderDiag = enc.getEncoderDiagnostics();
-            }
-          } catch {
-            encoderDiag = null;
-          }
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+          });
           res.end(
             JSON.stringify({
               ok: true,
@@ -653,15 +650,20 @@ function createLanServerManager({
               lanFileTransfer: true,
               controlEnabled: getAuthoritativeControl(),
               hasActiveSession: getHasActiveSession(),
-              input: inputDiag,
-              encoder: encoderDiag,
+              input: getInputDiagnostics(),
+              encoder: getEncoderDiagnostics(),
+              mainLoop: getMainLoopDiagnostics(),
             })
           );
           return;
         }
         if (urlPath === '/api/discover') {
           const info = getLocalSignalingInfo();
-          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            Connection: 'close',
+          });
           res.end(
             JSON.stringify({
               ok: true,
@@ -859,6 +861,9 @@ function createLanServerManager({
         res.end(mobileHtml);
       });
 
+      server.keepAliveTimeout = 5000;
+      server.headersTimeout = 10000;
+      server.requestTimeout = 15000;
       const wss = new WebSocketServer({ server, path: '/ws/signaling', maxPayload: 256 * 1024 });
 
       const ttlTimer = setInterval(() => {

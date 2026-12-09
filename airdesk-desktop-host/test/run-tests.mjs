@@ -1221,9 +1221,15 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   assert.equal(encoderDiag.getEncoderDiagnostics().encoder, null);
 
   // The health endpoint must expose it, and the renderer must feed it.
+  // The endpoint now calls getEncoderDiagnostics() directly (top-level require)
+  // instead of a per-request require, so assert the behaviour rather than one
+  // exact spelling.
   const lanSrc = fs.readFileSync(path.join(rootDir, 'electron', 'modules', 'lan-server.cjs'), 'utf8');
   assert.ok(lanSrc.includes('encoder-diagnostics.cjs'), 'health endpoint reads encoder diagnostics');
-  assert.ok(lanSrc.includes('encoder: encoderDiag'), 'health payload carries encoder section');
+  assert.ok(
+    lanSrc.includes('encoder: getEncoderDiagnostics()') || lanSrc.includes('encoder: encoderDiag'),
+    'health payload carries encoder section'
+  );
   assert.ok(hostSrc.includes('reportEncoderDiag'), 'renderer reports encoder diagnostics');
   assert.ok(hostSrc.includes('lastEncoderDiagAt'), 'renderer throttles encoder reports');
 }
@@ -1501,6 +1507,91 @@ async function runTrustedReconnectTests() {
 }
 
 await runTrustedReconnectTests();
+
+// 11. Main-loop freeze watchdog (worker_threads) & /api/health CloseWait hardening
+async function runMainLoopWatchdogAndHealthTests() {
+  const { createMainLoopWatchdog } = require('../electron/modules/main-loop-watchdog.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-watchdog-test-'));
+  const watchdog = createMainLoopWatchdog({
+    userDataDir: tmpDir,
+    tickIntervalMs: 40,
+    pollIntervalMs: 40,
+    stallThresholdMs: 120,
+    logThrottleMs: 100,
+    registerSingleton: true,
+  });
+
+  try {
+    watchdog.start();
+    watchdog.setSessionActive(true);
+    // Let the worker thread boot cleanly before inducing a synthetic stall.
+    await new Promise((r) => setTimeout(r, 150));
+
+    // Deliberately block the main event loop inside a traced IPC call.
+    watchdog.traceSync('airdesk:set-session-active', () => {
+      const end = Date.now() + 320;
+      while (Date.now() < end) {}
+    });
+
+    // Give the worker thread a moment to flush the freeze + recovery entries.
+    await new Promise((r) => setTimeout(r, 150));
+
+    const diag = watchdog.getDiagnostics();
+    assert.equal(diag.running, true);
+    assert.ok(diag.freezeCount >= 1, 'worker must detect main-loop freeze');
+    assert.ok(diag.maxLagMs >= 120, 'maxLagMs should capture the blocked duration');
+    assert.equal(diag.activeIpc, 'idle', 'activeIpc must reset after IPC exits');
+    assert.equal(diag.lastIpc, 'airdesk:set-session-active');
+
+    const logContent = fs.readFileSync(diag.logPath, 'utf8');
+    assert.ok(logContent.includes('MAIN_LOOP_FREEZE'), 'freeze entry must be logged to disk');
+    assert.ok(
+      logContent.includes('activeIpc=airdesk:set-session-active'),
+      'freeze log must pinpoint the blocking IPC'
+    );
+    assert.ok(logContent.includes('hasActiveSession=true'));
+
+    // Also verify /api/health exposes mainLoop diagnostics and Connection: close.
+    const store = createTrustStore({ userDataDir: tmpDir });
+    store.getOrCreateHostIdentity();
+    const lanMgr = createLanServerManager({
+      appVersion: '0.10.2-test',
+      trustStore: store,
+      getMainWindow: () => null,
+      getHasActiveSession: () => true,
+      getAuthoritativeControl: () => true,
+      getAirDeskDownloadsDir: () => tmpDir,
+      sanitizeFileName: (n) => n,
+      allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+      maxFileTransferBytes: 1024 * 1024,
+      buildEmbeddedMobileClientHtml: () => '<html></html>',
+    });
+    const freePort = await new Promise((resolve, reject) => {
+      const srv = net.createServer();
+      srv.listen(0, '127.0.0.1', () => {
+        const addr = srv.address();
+        srv.close((err) => (err ? reject(err) : resolve(addr.port)));
+      });
+    });
+    await lanMgr.startLocalSignalingServer(freePort);
+    try {
+      const res = await fetch(`http://127.0.0.1:${freePort}/api/health`);
+      assert.equal(res.status, 200);
+      assert.equal((res.headers.get('connection') || '').toLowerCase(), 'close');
+      const body = await res.json();
+      assert.ok(body.mainLoop && typeof body.mainLoop.freezeCount === 'number');
+      assert.ok(body.mainLoop.freezeCount >= 1);
+      assert.equal(body.mainLoop.lastIpc, 'airdesk:set-session-active');
+    } finally {
+      lanMgr.stopLocalSignalingServer();
+    }
+  } finally {
+    watchdog.stop();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runMainLoopWatchdogAndHealthTests();
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
