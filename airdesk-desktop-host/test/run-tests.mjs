@@ -960,8 +960,20 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   const sock1 = sc.connect('wss://relay.example.com/ws/signaling', { enableHeartbeat: true });
   sock1.emitOpen();
   // First ping receives ws:pong -> socket must stay open
-  await new Promise((r) => setTimeout(r, 35));
-  assert.ok(sock1.sent.some((m) => m.type === 'ws:ping'));
+  // Poll instead of sleeping a fixed 35ms. heartbeatIntervalMs is 25, so a
+  // fixed 35ms wait leaves only 10ms of slack; on a loaded CI runner the timer
+  // fires late and the assertion fails even though the code is correct. This
+  // bit us once on main (run 48284769972) and passed on rerun with no code
+  // change. Polling removes the timing assumption without weakening the check.
+  const waitForPing = async (sock, timeoutMs = 2000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      if (sock.sent.some((m) => m.type === 'ws:ping')) return true;
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    return false;
+  };
+  assert.ok(await waitForPing(sock1), 'heartbeat must send ws:ping after open');
   sock1.emitMessage({ type: 'ws:pong' });
   await new Promise((r) => setTimeout(r, 25));
   // Wait without replying to second ping -> pong timeout must close socket with 4008
