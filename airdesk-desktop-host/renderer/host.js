@@ -989,6 +989,7 @@ function startRtcStatsMonitor() {
         limitReason,
         encodeMs,
         rttMs,
+        txFps: fps,
         lastClientDiag,
         lastClientDiagAt,
       });
@@ -3026,17 +3027,24 @@ btnToggleCtrl.onclick = async () => {
   }
 };
 
-// Registered synchronously, before init() runs, so a cold-start wake from the
-// main process cannot be missed while init() is still awaiting.
-if (window.airdeskAPI && typeof window.airdeskAPI.onWakeHostForReconnect === 'function') {
-  window.airdeskAPI.onWakeHostForReconnect(() => {
-    if (!isInitDone) {
-      pendingWakeAfterInit = true;
-      return;
-    }
-    if (isHosting || isStartingHost) return;
-    startHost().catch(() => {});
-  });
-}
+const IS_VIEWER_POPOUT =
+  typeof window !== 'undefined' &&
+  typeof window.location !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('viewerPopout') === '1';
 
-init();
+if (!IS_VIEWER_POPOUT) {
+  // Registered synchronously, before init() runs, so a cold-start wake from the
+  // main process cannot be missed while init() is still awaiting.
+  if (window.airdeskAPI && typeof window.airdeskAPI.onWakeHostForReconnect === 'function') {
+    window.airdeskAPI.onWakeHostForReconnect(() => {
+      if (!isInitDone) {
+        pendingWakeAfterInit = true;
+        return;
+      }
+      if (isHosting || isStartingHost) return;
+      startHost().catch(() => {});
+    });
+  }
+
+  init();
+}

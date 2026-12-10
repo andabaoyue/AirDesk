@@ -206,6 +206,16 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
   viewerDiscoverLan: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-discover-lan', opts && typeof opts === 'object' ? opts : {}),
+  viewerOpenWindow: (connectSpec) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-open-window',
+      connectSpec && typeof connectSpec === 'object' ? connectSpec : {}
+    ),
+  onViewerPopoutConnect: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:viewer-popout-connect', listener);
+    return () => ipcRenderer.removeListener('airdesk:viewer-popout-connect', listener);
+  },
   onViewerCapturedKey: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:viewer-captured-key', listener);

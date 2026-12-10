@@ -2624,6 +2624,78 @@ async function runCodecFallbackRegressionTests() {
 
 await runCodecFallbackRegressionTests();
 
+// Regression guard for ABR static-desktop freeze suppression, rAF pointer coalescing,
+// and standalone pop-out remote window security/IPC wiring.
+async function runPopoutAndSmoothnessTests() {
+  // 1. ABR must NOT slash bitrate on static-desktop idle freezeCount increments (txFps < 6, 0 drops)
+  const abr = createAbrController();
+  abr.reset({ baseMaxOverride: 8000, defaultMaxKbps: 8000, isLanLike: false });
+  const baseArgs = {
+    hasActivePeer: true,
+    hasPc: true,
+    hasVideoSender: true,
+    isIdleThrottled: false,
+    hostInSecureDesktop: false,
+    isLanLike: false,
+    captureMaxFps: 60,
+    limitReason: 'none',
+    encodeMs: 1.5,
+    rttMs: 75,
+    txFps: 1,
+    lastClientDiagAt: 10000,
+    nowMs: 10500,
+  };
+  abr.evaluate({ ...baseArgs, lastClientDiag: { jbMs: 12, dropped: 0, freezes: 1 } });
+  const idleRes = abr.evaluate({
+    ...baseArgs,
+    lastClientDiag: { jbMs: 12, dropped: 0, freezes: 6 },
+    nowMs: 15000,
+    lastClientDiagAt: 14500,
+  });
+  assert.equal(idleRes, null, 'ABR must ignore static-desktop freezeCount when txFps < 6 and dropped === 0');
+  assert.equal(abr.state.currentTargetKbps, 8000, 'ABR target bitrate must remain intact on static desktop');
+
+  // Active stream (txFps >= 6) with freezes MUST still step down
+  const activeRes = abr.evaluate({
+    ...baseArgs,
+    txFps: 30,
+    lastClientDiag: { jbMs: 12, dropped: 0, freezes: 9 },
+    nowMs: 20000,
+    lastClientDiagAt: 19500,
+  });
+  assert.ok(activeRes && activeRes.action === 'step_down', 'ABR must still step down on active-stream freezes');
+
+  // 2. Standalone pop-out window IPC & security whitelist checks
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'preload.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+
+  assert.ok(
+    mainSrc.includes('EXPECTED_VIEWER_POPOUT_URL') &&
+      mainSrc.includes("ipcMain.handle('airdesk:viewer-open-window'") &&
+      mainSrc.includes('backgroundThrottling: false'),
+    'main.cjs must whitelist popout URL, expose viewer-open-window, and disable backgroundThrottling'
+  );
+  assert.ok(
+    preloadSrc.includes('viewerOpenWindow') && preloadSrc.includes('onViewerPopoutConnect'),
+    'preload.cjs must expose viewerOpenWindow and onViewerPopoutConnect'
+  );
+  assert.ok(
+    hostSrc.includes('IS_VIEWER_POPOUT') && hostSrc.includes('if (!IS_VIEWER_POPOUT)'),
+    'host.js must skip Host init() when loaded inside viewerPopout window'
+  );
+  assert.ok(
+    viewerSrc.includes('requestAnimationFrame') &&
+      viewerSrc.includes('flushPendingPointerMove') &&
+      viewerSrc.includes('IS_POPOUT_WINDOW') &&
+      viewerSrc.includes('if (dEmit >= 1)'),
+    'viewer.js must coalesce pointermove via rAF, support IS_POPOUT_WINDOW, and report jbMs at dEmit >= 1'
+  );
+}
+
+await runPopoutAndSmoothnessTests();
+
 
 
 console.log(

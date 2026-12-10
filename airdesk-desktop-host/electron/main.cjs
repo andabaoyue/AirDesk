@@ -60,8 +60,10 @@ const APP_ROOT_DIR = path.join(__dirname, '..');
 const EXPECTED_RENDERER_URL = pathToFileURL(
   path.join(APP_ROOT_DIR, 'renderer', 'index.html')
 ).href;
+const EXPECTED_VIEWER_POPOUT_URL = `${EXPECTED_RENDERER_URL}?viewerPopout=1`;
 
 let mainWindow = null;
+let viewerPopoutWindow = null;
 let tray = null;
 let isQuitting = false;
 let powerBlockerId = null;
@@ -132,16 +134,26 @@ function abortAllActiveFileReceives() {
  * Defense-in-depth IPC origin verification: strictly matches the exact renderer/index.html file URL.
  */
 function validateIpcSender(event) {
-  if (!mainWindow || mainWindow.isDestroyed()) {
-    throw new Error('Rejected IPC: main window unavailable');
-  }
-  if (event.sender !== mainWindow.webContents) {
-    throw new Error('Rejected IPC: untrusted webContents');
-  }
   const frameUrl = (event.senderFrame && event.senderFrame.url) || '';
-  if (frameUrl !== EXPECTED_RENDERER_URL) {
-    throw new Error('Rejected IPC: unauthorized frame URL ' + frameUrl);
+  const isMainSender =
+    mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
+  if (isMainSender) {
+    if (frameUrl !== EXPECTED_RENDERER_URL) {
+      throw new Error('Rejected IPC: unauthorized frame URL ' + frameUrl);
+    }
+    return;
   }
+  const isPopoutSender =
+    viewerPopoutWindow &&
+    !viewerPopoutWindow.isDestroyed() &&
+    event.sender === viewerPopoutWindow.webContents;
+  if (isPopoutSender) {
+    if (frameUrl !== EXPECTED_VIEWER_POPOUT_URL) {
+      throw new Error('Rejected IPC: unauthorized popout frame URL ' + frameUrl);
+    }
+    return;
+  }
+  throw new Error('Rejected IPC: untrusted webContents');
 }
 
 const helperManager = createNativeHelperManager({
@@ -389,6 +401,109 @@ function applyLoginItemSetting(enabled) {
   }
 }
 
+function attachViewerHotkeyCapture(win) {
+  if (!win || win.isDestroyed()) return;
+  win.webContents.on('before-input-event', (event, input) => {
+    if (!viewerHotkeyCaptureActive) return;
+    if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
+    const code = String(input.code || '');
+    if (!code) return;
+    // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
+    if (input.control && input.alt && input.shift && code === 'KeyF') {
+      if (input.type === 'keyDown') {
+        viewerHotkeyCaptureActive = false;
+        if (!win.isDestroyed()) {
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'escape',
+            code,
+          });
+        }
+      }
+      event.preventDefault();
+      return;
+    }
+    const shouldIntercept =
+      code === 'MetaLeft' ||
+      code === 'MetaRight' ||
+      code === 'F11' ||
+      (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) ||
+      (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab'));
+    if (!shouldIntercept) return;
+    event.preventDefault();
+    if (!win.isDestroyed()) {
+      win.webContents.send('airdesk:viewer-captured-key', {
+        type: input.type,
+        code,
+      });
+    }
+  });
+
+  win.on('blur', () => {
+    viewerHotkeyCaptureActive = false;
+  });
+  win.on('leave-full-screen', () => {
+    viewerHotkeyCaptureActive = false;
+  });
+}
+
+function openOrFocusViewerPopoutWindow(connectSpec) {
+  const safeSpec = connectSpec && typeof connectSpec === 'object' ? connectSpec : {};
+  const label = safeSpec.label || safeSpec.ip || safeSpec.hostId || '';
+  const winTitle = label ? `AirDesk 远程桌面 · ${label}` : 'AirDesk 远程桌面';
+
+  if (viewerPopoutWindow && !viewerPopoutWindow.isDestroyed()) {
+    viewerPopoutWindow.setTitle(winTitle);
+    if (viewerPopoutWindow.isMinimized()) viewerPopoutWindow.restore();
+    viewerPopoutWindow.show();
+    viewerPopoutWindow.focus();
+    viewerPopoutWindow.webContents.send('airdesk:viewer-popout-connect', safeSpec);
+    return { ok: true, reused: true };
+  }
+
+  viewerPopoutWindow = new BrowserWindow({
+    width: 1280,
+    height: 800,
+    minWidth: 720,
+    minHeight: 480,
+    show: true,
+    backgroundColor: '#000000',
+    autoHideMenuBar: true,
+    title: winTitle,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  viewerPopoutWindow.setMenuBarVisibility(false);
+
+  viewerPopoutWindow.webContents.on('will-navigate', (e, url) => {
+    if (url !== EXPECTED_VIEWER_POPOUT_URL) e.preventDefault();
+  });
+  viewerPopoutWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  attachViewerHotkeyCapture(viewerPopoutWindow);
+
+  const targetWin = viewerPopoutWindow;
+  targetWin.webContents.once('did-finish-load', () => {
+    if (!targetWin.isDestroyed()) {
+      targetWin.webContents.send('airdesk:viewer-popout-connect', safeSpec);
+    }
+  });
+  targetWin.on('closed', () => {
+    viewerHotkeyCaptureActive = false;
+    if (viewerPopoutWindow === targetWin) {
+      viewerPopoutWindow = null;
+    }
+  });
+
+  targetWin.loadFile(path.join(APP_ROOT_DIR, 'renderer', 'index.html'), {
+    query: { viewerPopout: '1' },
+  });
+  return { ok: true, reused: false };
+}
+
 function createWindow(startHidden = false) {
   mainWindow = new BrowserWindow({
     width: 1060,
@@ -413,47 +528,7 @@ function createWindow(startHidden = false) {
     if (url !== EXPECTED_RENDERER_URL) e.preventDefault();
   });
 
-  mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (!viewerHotkeyCaptureActive) return;
-    if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
-    const code = String(input.code || '');
-    if (!code) return;
-    // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
-    if (input.control && input.alt && input.shift && code === 'KeyF') {
-      if (input.type === 'keyDown') {
-        viewerHotkeyCaptureActive = false;
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('airdesk:viewer-captured-key', {
-            type: 'escape',
-            code,
-          });
-        }
-      }
-      event.preventDefault();
-      return;
-    }
-    const shouldIntercept =
-      code === 'MetaLeft' ||
-      code === 'MetaRight' ||
-      code === 'F11' ||
-      (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) ||
-      (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab'));
-    if (!shouldIntercept) return;
-    event.preventDefault();
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('airdesk:viewer-captured-key', {
-        type: input.type,
-        code,
-      });
-    }
-  });
-
-  mainWindow.on('blur', () => {
-    viewerHotkeyCaptureActive = false;
-  });
-  mainWindow.on('leave-full-screen', () => {
-    viewerHotkeyCaptureActive = false;
-  });
+  attachViewerHotkeyCapture(mainWindow);
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   // Minimize to tray instead of killing active streams when closing window
@@ -1106,6 +1181,11 @@ ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event);
   viewerHotkeyCaptureActive = Boolean(active);
   return { ok: true, active: viewerHotkeyCaptureActive };
+});
+
+ipcMain.handle('airdesk:viewer-open-window', (event, connectSpec) => {
+  validateIpcSender(event);
+  return openOrFocusViewerPopoutWindow(connectSpec);
 });
 
 ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {

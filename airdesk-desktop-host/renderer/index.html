@@ -188,6 +188,107 @@
       background: #0F172A; padding: 2px 6px; border-radius: 5px; border: 1px solid #243247;
     }
 
+    
+    body.viewer-popout-mode {
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #000;
+    }
+    body.viewer-popout-mode .app {
+      display: none !important;
+    }
+    body.viewer-popout-mode #tab-viewer {
+      display: block !important;
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      padding: 0;
+      width: 100vw;
+      height: 100vh;
+    }
+    body.viewer-popout-mode #tab-viewer > .card:not(#viewerStageCard) {
+      display: none !important;
+    }
+    body.viewer-popout-mode #viewerStageCard {
+      display: flex !important;
+      position: fixed;
+      inset: 0;
+      margin: 0;
+      padding: 0;
+      border: none;
+      border-radius: 0;
+      background: #000;
+      width: 100vw;
+      height: 100vh;
+    }
+    body.viewer-popout-mode #viewerStage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      min-height: 100vh;
+      border: none;
+      border-radius: 0;
+      background: #000;
+    }
+    body.viewer-popout-mode .viewer-video-wrap {
+      width: 100%;
+      height: 100%;
+      min-height: 100vh;
+      background: #000;
+    }
+    body.viewer-popout-mode #viewerVideo {
+      width: 100%;
+      height: 100%;
+      max-height: 100vh;
+      object-fit: contain;
+    }
+    body.viewer-popout-mode .viewer-hud {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      z-index: 40;
+      background: rgba(11, 17, 29, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+    body.viewer-popout-mode .viewer-hud.hud-hidden {
+      transform: translateY(-100%);
+      opacity: 0;
+      pointer-events: none;
+    }
+    #vHudPeekHandle {
+      display: none;
+    }
+    body.viewer-popout-mode #vHudPeekHandle {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      position: absolute;
+      top: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 120px;
+      height: 14px;
+      z-index: 45;
+      cursor: pointer;
+    }
+    body.viewer-popout-mode #vHudPeekHandle::after {
+      content: '';
+      width: 48px;
+      height: 4px;
+      border-radius: 99px;
+      background: rgba(148, 163, 184, 0.55);
+      transition: background 0.15s ease;
+    }
+    body.viewer-popout-mode #vHudPeekHandle:hover::after {
+      background: rgba(96, 165, 250, 0.95);
+    }
+    body.viewer-popout-mode #vHudPopoutBtn {
+      display: none !important;
+    }
     @media (max-width: 780px) {
       .hero-grid, .grid-2col { grid-template-columns: 1fr; }
     }
@@ -532,6 +633,10 @@
               <button id="vBtnConnect" type="button">连接远程桌面</button>
               <button id="vBtnDisconnect" type="button" class="danger" disabled>断开连接</button>
               <button id="vBtnScanLan" type="button" class="secondary">扫描局域网</button>
+              <label class="toggle-chip" style="padding:5px 9px;" title="连接时自动弹出独立远程桌面窗口（纯画面 + 顶部自动隐藏控制栏）">
+                <input id="vPopoutModeCheck" type="checkbox" checked />
+                <span>独立窗口打开</span>
+              </label>
             </div>
           </div>
         </div>
@@ -549,7 +654,8 @@
 
       <div id="viewerStageCard" class="card" style="display:none; flex-direction:column; gap:10px; padding:12px;">
         <div id="viewerStage" class="viewer-stage" tabindex="0">
-          <div class="viewer-hud">
+          <div id="vHudPeekHandle" title="移至此处展开顶部工具栏"></div>
+          <div id="viewerHudBar" class="viewer-hud">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
               <span id="vHudModeBadge" class="pill waiting">只读观看</span>
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
@@ -576,14 +682,15 @@
                 <option value="35000">35M</option>
               </select>
               <select id="vHudLatencySelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="延迟与画面策略">
-                <option value="ultra_low">极速低延迟</option>
-                <option value="balanced" selected>均衡流畅</option>
+                <option value="ultra_low" selected>极速低延迟</option>
+                <option value="balanced">均衡流畅</option>
                 <option value="sharp_text">文字锐利</option>
               </select>
               <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板到远端">推送剪贴板</button>
               <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板到本机">拉取剪贴板</button>
               <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
               <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
+              <button id="vHudPopoutBtn" type="button" class="secondary sm" title="在独立大窗口中打开远程画面">独立窗口</button>
               <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>
               <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>
             </div>

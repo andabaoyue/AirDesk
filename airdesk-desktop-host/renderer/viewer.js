@@ -35,6 +35,7 @@ const vPasswordInput = el('vPasswordInput');
 const vBtnConnect = el('vBtnConnect');
 const vBtnDisconnect = el('vBtnDisconnect');
 const vBtnScanLan = el('vBtnScanLan');
+const vPopoutModeCheck = el('vPopoutModeCheck');
 const vStatusLine = el('vStatusLine');
 const vDiscoveredHostsList = el('vDiscoveredHostsList');
 const vSavedHostsList = el('vSavedHostsList');
@@ -55,8 +56,16 @@ const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
+const viewerHudBar = el('viewerHudBar');
+const vHudPeekHandle = el('vHudPeekHandle');
+const vHudPopoutBtn = el('vHudPopoutBtn');
 const vHudFullscreenBtn = el('vHudFullscreenBtn');
 const vHudDisconnectBtn = el('vHudDisconnectBtn');
+
+const IS_POPOUT_WINDOW =
+  typeof window !== 'undefined' &&
+  typeof window.location !== 'undefined' &&
+  new URLSearchParams(window.location.search).get('viewerPopout') === '1';
 
 let connectMode = 'direct'; // 'direct' | 'relay'
 let localDeviceLabel = 'AirDesk Desktop';
@@ -67,7 +76,7 @@ let viewerPrefs = {
   resolution: '1080p',
   fps: 30,
   maxBitrateKbps: 8000,
-  latencyMode: 'balanced',
+  latencyMode: 'ultra_low',
 };
 
 let ws = null;
@@ -658,7 +667,7 @@ async function startRtc(iceServers = [], { initialControlEnabled = false } = {})
           fpsNow = Math.round(dF / dt);
           if (dF > 0 && dDecT >= 0) decodeMs = Number(((dDecT / dF) * 1000).toFixed(2));
         }
-        if (dEmit >= 5) {
+        if (dEmit >= 1) {
           const dJb = jbDel - prevInSnap.jbDelay;
           if (dJb >= 0) jbMs = Math.round((dJb / dEmit) * 1000);
           if (jbTDel !== null && prevInSnap.jbTargetDelay !== null) {
@@ -914,7 +923,8 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   };
 }
 
-async function startViewerConnect() {
+async function startViewerConnect(options = {}) {
+  const opts = options && typeof options === 'object' ? options : {};
   const mode = connectMode;
   const ip = vHostIpInput ? vHostIpInput.value.trim() : '';
   const port = Number(vHostPortInput ? vHostPortInput.value : 47820) || 47820;
@@ -958,6 +968,32 @@ async function startViewerConnect() {
     return;
   }
 
+  const wantPopout =
+    !IS_POPOUT_WINDOW &&
+    !opts.inlineOnly &&
+    Boolean(vPopoutModeCheck && vPopoutModeCheck.checked) &&
+    window.airdeskAPI &&
+    typeof window.airdeskAPI.viewerOpenWindow === 'function';
+
+  if (wantPopout) {
+    const matchedHost = savedHosts.find(
+      (h) => (hostId && h.hostId === hostId) || (ip && (h.lastLanIp === ip || h.lastTailscaleIp === ip))
+    );
+    await window.airdeskAPI.viewerOpenWindow({
+      mode,
+      ip,
+      port,
+      relayUrl,
+      hostId,
+      authChoice,
+      pinCode,
+      password,
+      label: (matchedHost && matchedHost.hostname) || ip || hostId,
+    });
+    setViewerStatus(`已在独立远程窗口中连接 ${(matchedHost && matchedHost.hostname) || ip || hostId}`);
+    return;
+  }
+
   manualDisconnect = false;
   activeEndpoint = {
     mode,
@@ -970,32 +1006,101 @@ async function startViewerConnect() {
     authMode,
     sessionToken,
   };
+  if (IS_POPOUT_WINDOW) {
+    document.title = `AirDesk 远程桌面 · ${ip || hostId || '连接中'}`;
+  }
   await openSignalingSocket({ attachExisting: false });
 }
 
 function wireStageInputHandlers() {
   if (!viewerVideo || !viewerStage) return;
 
+  viewerVideo.disablePictureInPicture = true;
   viewerVideo.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  let cachedVideoRect = null;
+  let cachedRectAt = 0;
+  const getCachedVideoRect = (force = false) => {
+    const now = performance.now();
+    if (force || !cachedVideoRect || now - cachedRectAt > 250) {
+      cachedVideoRect = viewerVideo.getBoundingClientRect();
+      cachedRectAt = now;
+    }
+    return cachedVideoRect;
+  };
+  const invalidateVideoRect = () => {
+    cachedVideoRect = null;
+  };
+  if (typeof ResizeObserver !== 'undefined') {
+    try {
+      new ResizeObserver(invalidateVideoRect).observe(viewerVideo);
+    } catch {}
+  }
+  window.addEventListener('resize', invalidateVideoRect, { passive: true });
+  window.addEventListener('scroll', invalidateVideoRect, { passive: true });
+
+  // Coalesce high-polling mouse moves (125-1000Hz) to display refresh rate via rAF
+  // so Tailscale/WAN links and Windows SendInput queues are never flooded.
+  let pendingAbsClient = null;
+  let pendingRelDx = 0;
+  let pendingRelDy = 0;
+  let pointerFlushRaf = 0;
+
+  const flushPendingPointerMove = (reliable = false) => {
+    if (pointerFlushRaf) {
+      cancelAnimationFrame(pointerFlushRaf);
+      pointerFlushRaf = 0;
+    }
+    if (!controlEnabled || !pc) {
+      pendingAbsClient = null;
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      return;
+    }
+    if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+      const dx = pendingRelDx;
+      const dy = pendingRelDy;
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      sendUnreliable({ t: 'm:rel', dx, dy });
+    }
+    if (pendingAbsClient) {
+      const { clientX, clientY } = pendingAbsClient;
+      pendingAbsClient = null;
+      const pt = computeNormalizedPoint({
+        clientX,
+        clientY,
+        rect: getCachedVideoRect(reliable),
+        videoWidth: viewerVideo.videoWidth,
+        videoHeight: viewerVideo.videoHeight,
+      });
+      if (pt) {
+        if (reliable) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
+        else sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
+      }
+    }
+  };
+
+  const schedulePointerFlush = () => {
+    if (pointerFlushRaf) return;
+    pointerFlushRaf = requestAnimationFrame(() => {
+      pointerFlushRaf = 0;
+      flushPendingPointerMove(false);
+    });
+  };
 
   viewerVideo.addEventListener('pointermove', (e) => {
     if (!controlEnabled || !pc) return;
     if (document.pointerLockElement === viewerVideo) {
       if (e.movementX !== 0 || e.movementY !== 0) {
-        sendUnreliable({ t: 'm:rel', dx: e.movementX, dy: e.movementY });
+        pendingRelDx += e.movementX;
+        pendingRelDy += e.movementY;
+        schedulePointerFlush();
       }
       return;
     }
-    const pt = computeNormalizedPoint({
-      clientX: e.clientX,
-      clientY: e.clientY,
-      rect: viewerVideo.getBoundingClientRect(),
-      videoWidth: viewerVideo.videoWidth,
-      videoHeight: viewerVideo.videoHeight,
-    });
-    if (pt) {
-      sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
-    }
+    pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
+    schedulePointerFlush();
   });
 
   viewerVideo.addEventListener('pointerdown', (e) => {
@@ -1004,14 +1109,10 @@ function wireStageInputHandlers() {
     const button = mapMouseButton(e.button);
     if (!button) return;
     if (document.pointerLockElement !== viewerVideo) {
-      const pt = computeNormalizedPoint({
-        clientX: e.clientX,
-        clientY: e.clientY,
-        rect: viewerVideo.getBoundingClientRect(),
-        videoWidth: viewerVideo.videoWidth,
-        videoHeight: viewerVideo.videoHeight,
-      });
-      if (pt) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
+      pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
+      flushPendingPointerMove(true);
+    } else {
+      flushPendingPointerMove(false);
     }
     sendReliable({ t: 'm:btn', button, state: 'down' });
   });
@@ -1178,7 +1279,7 @@ async function initViewer() {
         resolution: '1080p',
         fps: 30,
         maxBitrateKbps: 8000,
-        latencyMode: 'balanced',
+        latencyMode: 'ultra_low',
       },
       state.prefs || {}
     );
@@ -1367,6 +1468,25 @@ async function initViewer() {
       }
     };
   }
+  if (vHudPopoutBtn && window.airdeskAPI && window.airdeskAPI.viewerOpenWindow) {
+    vHudPopoutBtn.onclick = async () => {
+      const ep = activeEndpoint;
+      if (!ep) return;
+      const spec = {
+        mode: ep.mode,
+        ip: ep.ip,
+        port: ep.port,
+        relayUrl: ep.relayUrl,
+        hostId: ep.hostId,
+        authChoice: ep.authMode === 'password' ? 'password' : ep.pinCode ? 'pin' : 'auto',
+        pinCode: ep.pinCode || '',
+        password: ep.password || '',
+        label: ep.ip || ep.hostId || '',
+      };
+      disconnectViewer('已切换至独立远程窗口');
+      await window.airdeskAPI.viewerOpenWindow(spec);
+    };
+  }
   if (vHudFullscreenBtn) {
     vHudFullscreenBtn.onclick = () => {
       if (!viewerStage) return;
@@ -1376,6 +1496,62 @@ async function initViewer() {
         viewerStage.requestFullscreen?.().catch(() => {});
       }
     };
+  }
+
+  if (IS_POPOUT_WINDOW) {
+    document.body.classList.add('viewer-popout-mode');
+    if (viewerStageCard) viewerStageCard.style.display = 'flex';
+    let hudHideTimer = null;
+    const showPopoutHud = () => {
+      if (hudHideTimer) {
+        clearTimeout(hudHideTimer);
+        hudHideTimer = null;
+      }
+      if (viewerHudBar) viewerHudBar.classList.remove('hud-hidden');
+    };
+    const schedulePopoutHudHide = () => {
+      if (hudHideTimer) clearTimeout(hudHideTimer);
+      hudHideTimer = setTimeout(() => {
+        if (!pc) return;
+        const activeTag = document.activeElement && document.activeElement.tagName;
+        if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
+        if (viewerHudBar && viewerHudBar.matches(':hover')) return;
+        if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
+      }, 1800);
+    };
+    if (vHudPeekHandle) vHudPeekHandle.addEventListener('mouseenter', showPopoutHud);
+    if (vHudPeekHandle) vHudPeekHandle.addEventListener('click', showPopoutHud);
+    if (viewerHudBar) {
+      viewerHudBar.addEventListener('mouseenter', showPopoutHud);
+      viewerHudBar.addEventListener('mouseleave', schedulePopoutHudHide);
+    }
+    if (viewerStage) {
+      viewerStage.addEventListener('pointermove', (e) => {
+        if (e.clientY <= 10) showPopoutHud();
+      });
+    }
+    if (window.airdeskAPI && typeof window.airdeskAPI.onViewerPopoutConnect === 'function') {
+      window.airdeskAPI.onViewerPopoutConnect((spec) => {
+        if (!spec || typeof spec !== 'object') return;
+        connectMode = spec.mode === 'relay' ? 'relay' : 'direct';
+        updateModeUi();
+        if (vHostIpInput && spec.ip) vHostIpInput.value = String(spec.ip);
+        if (vHostPortInput && spec.port) vHostPortInput.value = String(spec.port);
+        if (vRelayUrlInput && spec.relayUrl) vRelayUrlInput.value = String(spec.relayUrl);
+        if (vHostIdInput && spec.hostId) vHostIdInput.value = String(spec.hostId);
+        if (vAuthModeSelect && spec.authChoice) vAuthModeSelect.value = String(spec.authChoice);
+        updateAuthUi();
+        if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
+        if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
+        showPopoutHud();
+        startViewerConnect({ inlineOnly: true })
+          .then(() => schedulePopoutHudHide())
+          .catch((e) => setViewerStatus(e.message, true));
+      });
+    }
+    window.addEventListener('beforeunload', () => {
+      disconnectViewer('已关闭独立远程窗口');
+    });
   }
 }
 
