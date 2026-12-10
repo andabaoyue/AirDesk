@@ -982,6 +982,12 @@ async function persistLastEndpointNow() {
   }
   if (!window.airdeskAPI || typeof window.airdeskAPI.viewerSaveLastEndpoint !== 'function') return;
   const snapshot = readConnectForm();
+  // An EMPTY ip must never erase a remembered one. Clicking 连接远程桌面 on a blank
+  // form (easy to do by accident, and startViewerConnect persists unconditionally)
+  // used to write ip:"" and wipe the saved target, so every later launch read empty.
+  // Only an explicit clear-and-save path may blank it; a plain connect attempt may not.
+  const wouldErase = snapshot.ip === '' && (lastEndpoint.ip || '') !== '';
+  if (wouldErase) return;
   lastEndpoint = Object.assign({}, lastEndpoint, snapshot);
   try {
     await window.airdeskAPI.viewerSaveLastEndpoint(snapshot);
@@ -999,6 +1005,10 @@ function wireConnectFormPersistence() {
   if (vAuthModeSelect) {
     vAuthModeSelect.addEventListener('change', () => persistLastEndpointNow());
   }
+  // Deliberately NOT adding a "clear persists" path: clearing the field and then
+  // clicking 连接 looks identical to accidentally clicking 连接 on a blank form,
+  // and the cost of guessing wrong is losing the target permanently. The stored
+  // IP therefore only ever changes to a non-empty value.
   // Flush on teardown so a value typed right before closing is not lost.
   window.addEventListener('beforeunload', () => {
     if (lastEndpointSaveTimer) persistLastEndpointNow();
