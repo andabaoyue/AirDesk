@@ -1003,6 +1003,29 @@ function wireConnectFormPersistence() {
   window.addEventListener('beforeunload', () => {
     if (lastEndpointSaveTimer) persistLastEndpointNow();
   });
+
+  // Anything typed BEFORE this module executed had no listener to hear it.
+  // Capture-phase listeners on the document see those events too late to be
+  // recorded, so instead reconcile once at startup: if the live field already
+  // holds a value the store does not know about, persist it now.
+  reconcileFormAgainstStore();
+}
+
+function reconcileFormAgainstStore() {
+  if (!window.airdeskAPI || typeof window.airdeskAPI.viewerSaveLastEndpoint !== 'function') return;
+  const live = readConnectForm();
+  const known = lastEndpoint || {};
+  const drifted =
+    live.ip !== (known.ip || '') ||
+    live.port !== (known.port || 47820) ||
+    live.relayUrl !== (known.relayUrl || '') ||
+    live.hostId !== (known.hostId || '') ||
+    live.authMode !== (known.authMode || 'auto');
+  if (drifted && live.ip) {
+    // A value typed before wiring exists; treat it as user intent and keep it.
+    connectFormTouched = true;
+    persistLastEndpointNow();
+  }
 }
 
 async function startViewerConnect(options = {}) {
