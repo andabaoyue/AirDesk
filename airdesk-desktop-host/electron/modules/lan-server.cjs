@@ -333,7 +333,12 @@ function createLanServerManager({
     if (localSignalingRunning && localHttpServer) {
       return Promise.resolve(getLocalSignalingInfo());
     }
-    localSignalingPort = Number(port) || 47820;
+    // `0` means "let the OS pick a free port" (used by tests). `Number(port) || 47820`
+    // silently turned that into 47820, so test runs grabbed the port a real running
+    // host was using and died with EADDRINUSE.
+    const requested = Number(port);
+    localSignalingPort =
+      Number.isInteger(requested) && requested >= 0 && requested <= 65535 ? requested : 47820;
 
     return new Promise((resolve, reject) => {
       const roomsByCode = new Map();
@@ -1360,6 +1365,12 @@ function createLanServerManager({
       });
 
       server.listen(localSignalingPort, '0.0.0.0', () => {
+        // With port 0 the OS picks the real port; capture it so every URL and
+        // discovery reply reports the bound port instead of 0.
+        const bound = server.address();
+        if (bound && typeof bound === 'object' && bound.port) {
+          localSignalingPort = bound.port;
+        }
         localHttpServer = server;
         localWss = wss;
         localSignalingRunning = true;

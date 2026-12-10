@@ -2696,6 +2696,120 @@ async function runPopoutAndSmoothnessTests() {
 
 await runPopoutAndSmoothnessTests();
 
+// Regression guard for "the connect form forgets the target every launch".
+// The form used to have no persistence at all, so the IP had to be retyped every
+// restart, and 常用远程电脑 stayed empty until a fully successful connection.
+async function runConnectFormPersistenceTests() {
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-lastendpoint-'));
+  try {
+    // 1. lastEndpoint round-trips across a simulated restart
+    {
+      const s1 = createViewerStore({ userDataDir: tmpDir });
+      assert.deepEqual(
+        s1.getLastEndpoint(),
+        { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' },
+        'a fresh store must expose an empty default endpoint'
+      );
+      s1.saveLastEndpoint({
+        mode: 'direct',
+        ip: '100.127.63.64',
+        port: 47820,
+        authMode: 'pin',
+      });
+      const s2 = createViewerStore({ userDataDir: tmpDir });
+      const ep = s2.getLastEndpoint();
+      assert.equal(ep.ip, '100.127.63.64', 'typed IP must survive a restart');
+      assert.equal(ep.port, 47820, 'port must survive a restart');
+      assert.equal(ep.authMode, 'pin', 'auth mode must survive a restart');
+    }
+
+    // 2. Partial patches must not wipe unrelated fields
+    {
+      const s = createViewerStore({ userDataDir: tmpDir });
+      s.saveLastEndpoint({ hostId: 'je7i0vuz7kt7' });
+      const ep = s.getLastEndpoint();
+      assert.equal(ep.ip, '100.127.63.64', 'saving hostId must keep the IP');
+      assert.equal(ep.hostId, 'je7i0vuz7kt7', 'hostId must be stored');
+    }
+
+    // 3. Garbage input is sanitized rather than persisted verbatim
+    {
+      const s = createViewerStore({ userDataDir: tmpDir });
+      s.saveLastEndpoint({ mode: 'nonsense', port: 99999, authMode: 'bogus' });
+      const ep = s.getLastEndpoint();
+      assert.equal(ep.mode, 'direct', 'invalid mode falls back to direct');
+      assert.equal(ep.port, 47820, 'out-of-range port falls back to 47820');
+      assert.equal(ep.authMode, 'auto', 'invalid auth mode falls back to auto');
+    }
+
+    // 4. Pre-save on connect + re-upsert on approval must merge into ONE entry.
+    //    This is the duplicate-row risk: connect saves without a hostId, then
+    //    client:approved saves again with the real hostId on the same endpoint.
+    {
+      const s = createViewerStore({ userDataDir: tmpDir });
+      s.upsertHost({ lastLanIp: '192.168.1.50', lastLanPort: 47820, lastMode: 'direct' });
+      let hosts = s.listHosts();
+      assert.equal(hosts.length, 1, 'pre-save creates one pending host');
+      assert.equal(hosts[0].hostId, '', 'pre-saved host has no hostId yet');
+
+      hosts = s.upsertHost({
+        hostId: 'abc123',
+        hostLabel: 'QIHAIDENGZI',
+        lastLanIp: '192.168.1.50',
+        lastLanPort: 47820,
+        lastMode: 'direct',
+      });
+      assert.equal(hosts.length, 1, 'approval must merge into the pre-saved row, not add a second');
+      assert.equal(hosts[0].hostId, 'abc123', 'merged row learns the hostId');
+      assert.equal(hosts[0].hostLabel, 'QIHAIDENGZI', 'merged row learns the hostname');
+    }
+
+    // 5. A pre-save must not downgrade a known hostname to a bare IP
+    {
+      const s = createViewerStore({ userDataDir: tmpDir });
+      const hosts = s.upsertHost({ lastLanIp: '192.168.1.50', lastLanPort: 47820 });
+      assert.equal(hosts[0].hostLabel, 'QIHAIDENGZI', 're-connect keeps the learned hostname');
+    }
+
+    // 6. Two DIFFERENT hostIds on the same endpoint must stay separate
+    {
+      const s = createViewerStore({ userDataDir: tmpDir });
+      s.upsertHost({ hostId: 'id-one', hostLabel: 'A', lastLanIp: '10.0.0.9', lastLanPort: 47820 });
+      const hosts = s.upsertHost({ hostId: 'id-two', hostLabel: 'B', lastLanIp: '10.0.0.9', lastLanPort: 47820 });
+      const onEndpoint = hosts.filter((h) => h.lastLanIp === '10.0.0.9');
+      assert.equal(onEndpoint.length, 2, 'distinct hostIds on one IP must not be merged');
+    }
+
+    // 7. The renderer actually wires the persistence (guard against silent removal)
+    {
+      const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+      assert.ok(viewerSrc.includes('viewerSaveLastEndpoint'), 'viewer.js must call the save channel');
+      assert.ok(viewerSrc.includes('applyLastEndpointToForm'), 'viewer.js must restore the form on init');
+      assert.ok(viewerSrc.includes('readConnectForm'), 'viewer.js must read the form through one helper');
+      assert.ok(
+        viewerSrc.includes('persistLastEndpointNow();'),
+        'startViewerConnect must flush the endpoint when the user commits'
+      );
+      const preloadSrc = fs.readFileSync(path.join(rootDir, 'electron', 'preload.cjs'), 'utf8');
+      assert.ok(preloadSrc.includes('viewerSaveLastEndpoint'), 'preload must expose viewerSaveLastEndpoint');
+      const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+      assert.ok(
+        mainSrc.includes("ipcMain.handle('airdesk:viewer-save-last-endpoint'"),
+        'main must register the save-last-endpoint handler'
+      );
+      assert.ok(
+        mainSrc.includes('lastEndpoint: viewerStore.getLastEndpoint()'),
+        'viewer-get-state must return lastEndpoint'
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runConnectFormPersistenceTests();
+
 
 
 console.log(

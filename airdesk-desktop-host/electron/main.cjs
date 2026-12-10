@@ -1143,8 +1143,14 @@ ipcMain.handle('airdesk:viewer-get-state', (event) => {
   return {
     hosts: viewerStore.listHosts(),
     prefs: viewerStore.getPrefs(),
+    lastEndpoint: viewerStore.getLastEndpoint(),
     localHostname: os.hostname(),
   };
+});
+
+ipcMain.handle('airdesk:viewer-save-last-endpoint', (event, patch) => {
+  validateIpcSender(event);
+  return viewerStore.saveLastEndpoint(patch);
 });
 
 ipcMain.handle('airdesk:viewer-upsert-host', (event, profile) => {

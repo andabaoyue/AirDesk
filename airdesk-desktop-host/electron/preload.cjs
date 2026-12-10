@@ -200,6 +200,8 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:viewer-remove-token', opts && typeof opts === 'object' ? opts : {}),
   viewerUpdatePrefs: (patch) =>
     ipcRenderer.invoke('airdesk:viewer-update-prefs', patch && typeof patch === 'object' ? patch : {}),
+  viewerSaveLastEndpoint: (patch) =>
+    ipcRenderer.invoke('airdesk:viewer-save-last-endpoint', patch && typeof patch === 'object' ? patch : {}),
   viewerComputePasswordProof: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
   viewerSetHotkeyCapture: (active) =>

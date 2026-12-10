@@ -848,6 +848,14 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       });
       renderSavedHosts();
 
+      // Learn the hostId so the next launch can look up the saved token instead of
+      // asking the user to re-pick an auth method.
+      if (ep.hostId && ep.hostId !== lastEndpoint.hostId) {
+        lastEndpoint = Object.assign({}, lastEndpoint, { hostId: ep.hostId });
+        if (vHostIdInput) vHostIdInput.value = ep.hostId;
+        persistLastEndpointNow();
+      }
+
       if (msg.reattached === true && pc) {
         setViewerStatus('信令已静默重连，画面保持中');
         updateHudUi();
@@ -923,16 +931,95 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   };
 }
 
+// The connect form used to forget the target every restart, forcing a retype.
+// Persist the typed endpoint (IP / port / relay URL / host id / auth mode) so the
+// form reopens exactly as it was left.
+let lastEndpoint = { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' };
+let lastEndpointSaveTimer = null;
+// Set once the user touches the form. Guards applyLastEndpointToForm() from
+// overwriting a value typed while viewerGetState() was still in flight.
+let connectFormTouched = false;
+
+function readConnectForm() {
+  const rawPort = vHostPortInput ? Number(String(vHostPortInput.value).trim()) : NaN;
+  return {
+    mode: connectMode === 'relay' ? 'relay' : 'direct',
+    ip: vHostIpInput ? vHostIpInput.value.trim() : '',
+    // An empty or half-typed port must not be persisted as garbage; keep 47820.
+    port: Number.isInteger(rawPort) && rawPort > 0 && rawPort <= 65535 ? rawPort : 47820,
+    relayUrl: vRelayUrlInput ? vRelayUrlInput.value.trim() : '',
+    hostId: vHostIdInput ? vHostIdInput.value.trim() : '',
+    authMode: vAuthModeSelect ? vAuthModeSelect.value : 'auto',
+  };
+}
+
+function applyLastEndpointToForm() {
+  // Never clobber something the user already typed.
+  if (connectFormTouched) return;
+  const ep = lastEndpoint || {};
+  if (ep.mode === 'relay' && !connectMode) connectMode = 'relay';
+  if (vHostIpInput && ep.ip) vHostIpInput.value = ep.ip;
+  if (vHostPortInput && ep.port) vHostPortInput.value = String(ep.port);
+  if (vRelayUrlInput && ep.relayUrl) vRelayUrlInput.value = ep.relayUrl;
+  if (vHostIdInput && ep.hostId) vHostIdInput.value = ep.hostId;
+  if (vAuthModeSelect && ep.authMode) vAuthModeSelect.value = ep.authMode;
+}
+
+// Debounced so a fast typist does not write the store on every keystroke.
+function scheduleSaveLastEndpoint() {
+  connectFormTouched = true;
+  if (lastEndpointSaveTimer) clearTimeout(lastEndpointSaveTimer);
+  lastEndpointSaveTimer = setTimeout(() => {
+    lastEndpointSaveTimer = null;
+    persistLastEndpointNow();
+  }, 400);
+}
+
+async function persistLastEndpointNow() {
+  if (lastEndpointSaveTimer) {
+    clearTimeout(lastEndpointSaveTimer);
+    lastEndpointSaveTimer = null;
+  }
+  if (!window.airdeskAPI || typeof window.airdeskAPI.viewerSaveLastEndpoint !== 'function') return;
+  const snapshot = readConnectForm();
+  lastEndpoint = Object.assign({}, lastEndpoint, snapshot);
+  try {
+    await window.airdeskAPI.viewerSaveLastEndpoint(snapshot);
+  } catch {}
+}
+
+function wireConnectFormPersistence() {
+  const fields = [vHostIpInput, vHostPortInput, vRelayUrlInput, vHostIdInput];
+  for (const f of fields) {
+    if (!f) continue;
+    f.addEventListener('input', scheduleSaveLastEndpoint);
+    f.addEventListener('change', scheduleSaveLastEndpoint);
+    f.addEventListener('blur', () => persistLastEndpointNow());
+  }
+  if (vAuthModeSelect) {
+    vAuthModeSelect.addEventListener('change', () => persistLastEndpointNow());
+  }
+  // Flush on teardown so a value typed right before closing is not lost.
+  window.addEventListener('beforeunload', () => {
+    if (lastEndpointSaveTimer) persistLastEndpointNow();
+  });
+}
+
 async function startViewerConnect(options = {}) {
   const opts = options && typeof options === 'object' ? options : {};
   const mode = connectMode;
-  const ip = vHostIpInput ? vHostIpInput.value.trim() : '';
-  const port = Number(vHostPortInput ? vHostPortInput.value : 47820) || 47820;
-  const relayUrl = vRelayUrlInput ? vRelayUrlInput.value.trim() : '';
-  const hostId = vHostIdInput ? vHostIdInput.value.trim() : '';
-  const authChoice = vAuthModeSelect ? vAuthModeSelect.value : 'auto';
+  const form = readConnectForm();
+  const ip = form.ip;
+  const port = form.port;
+  const relayUrl = form.relayUrl;
+  const hostId = form.hostId;
+  const authChoice = form.authMode;
   const pinCode = vPinInput ? vPinInput.value.trim() : '';
   const password = vPasswordInput ? vPasswordInput.value : '';
+
+  // Remember the target as soon as the user commits to connecting, even if the
+  // attempt then fails - otherwise a typo means retyping everything next launch.
+  persistLastEndpointNow();
 
   if (mode === 'direct' && !ip) {
     setViewerStatus('请填写目标电脑的局域网或 Tailscale IP', true);
@@ -966,6 +1053,22 @@ async function startViewerConnect(options = {}) {
   } else if (authChoice === 'pin' && pinCode.replace(/\D/g, '').length !== 6) {
     setViewerStatus('请输入 6 位配对码', true);
     return;
+  }
+
+  // Pre-save the target so it shows up in 常用远程电脑 even when this attempt
+  // fails (wrong PIN, host offline). client:approved re-upserts with the real
+  // hostId and hostname, and the store merges the two by endpoint.
+  if (mode === 'direct' && ip) {
+    try {
+      savedHosts = await window.airdeskAPI.viewerUpsertHost({
+        hostId,
+        lastLanIp: ip,
+        lastLanPort: port,
+        lastMode: 'direct',
+        lastUsedMs: Date.now(),
+      });
+      renderSavedHosts();
+    } catch {}
   }
 
   const wantPopout =
@@ -1284,11 +1387,16 @@ async function initViewer() {
       state.prefs || {}
     );
     if (state.localHostname) localDeviceLabel = state.localHostname;
+    lastEndpoint = Object.assign(
+      { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' },
+      state.lastEndpoint || {}
+    );
   } catch {}
 
   populatePresetSelect();
   syncTuningSelectsFromPrefs();
   renderSavedHosts();
+  applyLastEndpointToForm();
 
   if (window.airdeskAPI.onViewerCapturedKey) {
     window.airdeskAPI.onViewerCapturedKey((evt) => {
@@ -1554,5 +1662,10 @@ async function initViewer() {
     });
   }
 }
+
+// Wired synchronously at module load, NOT inside initViewer(): initViewer awaits
+// viewerGetState() first, and anything typed during that window would be lost
+// because no listener existed yet.
+wireConnectFormPersistence();
 
 initViewer();

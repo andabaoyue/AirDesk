@@ -34,6 +34,25 @@ function endpointTokenKey({ ip, port, signalingUrl, hostId } = {}) {
   return `${cleanIp}:${normalizePort(port)}`;
 }
 
+const VALID_AUTH_MODES = new Set(['auto', 'password', 'pin']);
+
+function defaultLastEndpoint() {
+  return { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' };
+}
+
+function normalizeLastEndpoint(raw) {
+  const base = defaultLastEndpoint();
+  if (!raw || typeof raw !== 'object') return base;
+  return {
+    mode: raw.mode === 'relay' ? 'relay' : 'direct',
+    ip: typeof raw.ip === 'string' ? raw.ip.trim().slice(0, 128) : '',
+    port: normalizePort(raw.port),
+    relayUrl: normalizeRelayUrl(raw.relayUrl).slice(0, 512),
+    hostId: normalizeHostId(raw.hostId).slice(0, 128),
+    authMode: VALID_AUTH_MODES.has(raw.authMode) ? raw.authMode : 'auto',
+  };
+}
+
 function createViewerStore({ userDataDir }) {
   const storePath = path.join(userDataDir, 'viewer-state.json');
   let cached = null;
@@ -42,6 +61,7 @@ function createViewerStore({ userDataDir }) {
     return {
       hosts: [],
       tokens: {},
+      lastEndpoint: defaultLastEndpoint(),
       prefs: {
         preset: 'office',
         preferHevc: false,
@@ -61,6 +81,7 @@ function createViewerStore({ userDataDir }) {
         cached = {
           hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
           tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
+          lastEndpoint: normalizeLastEndpoint(parsed.lastEndpoint),
           prefs: {
             preset:
               parsed.prefs && typeof parsed.prefs.preset === 'string'
@@ -120,20 +141,29 @@ function createViewerStore({ userDataDir }) {
     const lastLanIp = normalizeEndpointIp(profile.lastLanIp);
     const lastLanPort = normalizePort(profile.lastLanPort);
     const lastSignalingUrl = normalizeRelayUrl(profile.lastSignalingUrl);
-    const hostLabel =
-      typeof profile.hostLabel === 'string' && profile.hostLabel.trim()
-        ? profile.hostLabel.trim().slice(0, 64)
-        : hostId || lastLanIp || '远程电脑';
 
+    // Match precedence:
+    //  1. same hostId  -> same host, update in place.
+    //  2. endpoint match where at least one side has no hostId yet -> the same host
+    //     before/after approval. Connecting now pre-saves an entry with no hostId,
+    //     and client:approved later re-upserts with the real hostId; without this
+    //     fallback the same machine would appear twice.
+    //  3. two different non-empty hostIds never merge, even on the same endpoint:
+    //     a different machine may reuse the address later.
     const matchIdx = state.hosts.findIndex((h) => {
       if (hostId && h.hostId === hostId) return true;
-      if (!hostId && !h.hostId && lastLanIp && h.lastLanIp === lastLanIp && h.lastLanPort === lastLanPort) {
-        return true;
-      }
-      return false;
+      if (hostId && h.hostId && hostId !== h.hostId) return false;
+      if (!lastLanIp) return false;
+      return h.lastLanIp === lastLanIp && (h.lastLanPort || 47820) === lastLanPort;
     });
 
     const existing = matchIdx >= 0 ? state.hosts[matchIdx] : {};
+    // A pre-save on connect passes no label; keep the hostname learned at approval
+    // instead of downgrading it to a bare IP.
+    const hostLabel =
+      typeof profile.hostLabel === 'string' && profile.hostLabel.trim()
+        ? profile.hostLabel.trim().slice(0, 64)
+        : existing.hostLabel || hostId || lastLanIp || '远程电脑';
     const merged = {
       hostId: hostId || existing.hostId || '',
       hostLabel,
@@ -289,6 +319,21 @@ function createViewerStore({ userDataDir }) {
     return Object.assign({}, ensureLoaded().prefs);
   }
 
+  // Remembers what the user last typed into the connect form, so reopening the app
+  // does not force them to retype the target IP every time.
+  function getLastEndpoint() {
+    return Object.assign({}, ensureLoaded().lastEndpoint);
+  }
+
+  function saveLastEndpoint(patch) {
+    const state = ensureLoaded();
+    if (patch && typeof patch === 'object') {
+      state.lastEndpoint = normalizeLastEndpoint({ ...state.lastEndpoint, ...patch });
+      persist();
+    }
+    return getLastEndpoint();
+  }
+
   function updatePrefs(patch) {
     const state = ensureLoaded();
     if (patch && typeof patch === 'object') {
@@ -328,6 +373,8 @@ function createViewerStore({ userDataDir }) {
     removeToken,
     getPrefs,
     updatePrefs,
+    getLastEndpoint,
+    saveLastEndpoint,
   };
 }
 
@@ -335,4 +382,5 @@ module.exports = {
   hostTokenKey,
   endpointTokenKey,
   createViewerStore,
+  normalizeLastEndpoint,
 };
