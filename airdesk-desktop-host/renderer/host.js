@@ -808,24 +808,18 @@ function startRtcStatsMonitor() {
             outboundStat.powerEfficientEncoder === false &&
             localStream
           ) {
-            const activeVt = localStream.getVideoTracks()[0];
-            if (activeVt && 'contentHint' in activeVt && activeVt.contentHint !== 'motion') {
-              activeVt.contentHint = 'motion';
-              mediaCapture.setAutoHintFallbackApplied(true);
-              // Log the trigger so this is diagnosable after the fact. Without
-              // it, "the host decided to use motion on its own" was invisible in
-              // any record and looked like a manual setting nobody remembered
-              // changing. Note this only fires when the operator left the
-              // strategy on 'auto'; an explicit choice is never overridden.
-              console.info(
-                '[AirDesk] Auto content-hint fallback: encoder=' +
-                  (encoderImpl || 'unknown') +
-                  ' powerEfficient=false frames=' +
-                  outboundStat.framesEncoded +
-                  ' -> contentHint=motion'
-              );
-              showNotice('检测到当前编码器回退为软编 (' + (encoderImpl || 'OpenH264') + ')，已自动切换低延迟 motion');
-            }
+            // Do NOT switch contentHint to 'motion' on Electron/Chromium:
+            // controlled tests confirmed contentHint='motion' disables
+            // MediaFoundation NVENC hardware encoding and forces OpenH264
+            // software encoding. Log once for diagnostics only.
+            mediaCapture.setAutoHintFallbackApplied(true);
+            console.info(
+              '[AirDesk] Encoder diagnostic (auto): encoder=' +
+                (encoderImpl || 'unknown') +
+                ' powerEfficient=false frames=' +
+                outboundStat.framesEncoded +
+                ' (keeping screenshare contentHint to preserve HW encode eligibility)'
+            );
           }
         }
         if (outboundStat.qualityLimitationReason) {
@@ -2089,16 +2083,12 @@ async function handleOffer(remoteSdp) {
         }
         if (
           contentHintSelect &&
-          (data.contentHint === 'auto' || data.contentHint === 'detail' || data.contentHint === 'motion')
+          (data.contentHint === 'auto' || data.contentHint === 'detail')
         ) {
           contentHintSelect.value = data.contentHint;
-          // Deliberately NOT persisted to localStorage.
-          // This value arrives from whichever viewer connected last, so saving
-          // it made one client's preference permanent for the whole machine —
-          // including later sessions from phones, which never asked for it. It
-          // also silently overrode the host operator's own choice in
-          // 「画质与网络」. Apply it for this session only; the host keeps
-          // whatever the operator picked once the session ends.
+          // Deliberately NOT persisted to localStorage, and deliberately ignores
+          // remote 'motion' hints (Chromium disables MF NVENC HW encode under
+          // contentHint='motion'). Apply 'auto'/'detail' for this session only.
           mediaCapture.applyContentHintToActiveTrack();
         }
         if (needRecapture && mediaCapture.getLocalStream()) {

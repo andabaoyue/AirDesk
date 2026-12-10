@@ -1410,11 +1410,11 @@ async function initViewer() {
     savedHosts = Array.isArray(state.hosts) ? state.hosts : [];
     viewerPrefs = Object.assign(
       {
-        preset: 'office',
+        preset: 'smooth',
         preferHevc: false,
         resolution: '1080p',
-        fps: 30,
-        maxBitrateKbps: 8000,
+        fps: 60,
+        maxBitrateKbps: 16000,
         latencyMode: 'ultra_low',
       },
       state.prefs || {}

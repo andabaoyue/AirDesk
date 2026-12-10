@@ -13,7 +13,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     resolution: '1080p',
     fps: 60,
     maxBitrateKbps: 16000,
-    contentHint: 'motion',
+    contentHint: 'detail',
   },
   lan_ultra: {
     id: 'lan_ultra',
@@ -21,7 +21,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     resolution: 'native',
     fps: 60,
     maxBitrateKbps: 35000,
-    contentHint: 'motion',
+    contentHint: 'detail',
   },
   wan_eco: {
     id: 'wan_eco',
@@ -29,7 +29,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     resolution: '720p',
     fps: 30,
     maxBitrateKbps: 2500,
-    contentHint: 'motion',
+    contentHint: 'detail',
   },
 });
 
@@ -134,13 +134,13 @@ export const VIEWER_LATENCY_MODES = Object.freeze({
   ultra_low: {
     id: 'ultra_low',
     label: '极速低延迟 (0ms 缓冲)',
-    contentHint: 'motion',
+    contentHint: '',
     playoutDelayHintSec: 0,
   },
   balanced: {
     id: 'balanced',
     label: '均衡流畅 (30ms 缓冲)',
-    contentHint: 'motion',
+    contentHint: '',
     playoutDelayHintSec: 0.03,
   },
   sharp_text: {
@@ -171,15 +171,18 @@ export function buildViewerPolicyPayload({
       ? Math.round(parsedBitrate)
       : base.maxBitrateKbps;
 
-  return {
+  const payload = {
     t: 'policy',
     preset: base.id,
     resolution: finalRes,
     fps: finalFps,
     maxBitrateKbps: finalBitrate,
-    contentHint: lat.contentHint,
     playoutDelayHintSec: lat.playoutDelayHintSec,
   };
+  if (lat.contentHint) {
+    payload.contentHint = lat.contentHint;
+  }
+  return payload;
 }
 
 export function isViewerEscapeCombo(input) {

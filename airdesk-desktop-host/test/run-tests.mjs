@@ -2342,7 +2342,7 @@ async function runViewerPhase2Tests() {
   assert.equal(ultra.resolution, 'native');
   assert.equal(ultra.fps, 60);
   assert.equal(ultra.maxBitrateKbps, 25000);
-  assert.equal(ultra.contentHint, 'motion');
+  assert.equal(ultra.contentHint, undefined);
   assert.equal(ultra.playoutDelayHintSec, 0);
 
   const sharp = viewerProto.buildViewerPolicyPayload({
@@ -2596,13 +2596,16 @@ async function runCodecFallbackRegressionTests() {
     'viewer-supplied contentHint must not be persisted by the policy handler'
   );
 
-  // The auto fallback must stay gated on the operator leaving it on 'auto'.
-  // Wide window on purpose: roughly 40 lines separate the condition from the
-  // assignment, so a tight bound matches nothing and the assertion fails for
-  // the wrong reason (that happened on the first attempt here).
+  // Auto fallback must NOT switch contentHint to 'motion' (doing so disables
+  // MediaFoundation NVENC HW encoding in Electron/Chromium and traps the host
+  // in OpenH264 software encoding).
   assert.ok(
-    /contentHintSelect\.value === 'auto'[\s\S]{0,1500}contentHint = 'motion'/.test(hostSrc),
-    'auto content-hint fallback must only run when the strategy is still auto'
+    !/activeVt\.contentHint\s*=\s*'motion'/.test(hostSrc),
+    'host.js auto fallback must never force activeVt.contentHint to motion'
+  );
+  assert.ok(
+    !policyBlock.includes("data.contentHint === 'motion'"),
+    'host.js policy handler must ignore remote motion contentHint to preserve HW encode'
   );
 
   // Disconnect cleanup must restore the operator's saved contentHint selection
