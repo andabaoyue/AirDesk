@@ -129,7 +129,7 @@ function updateModeUi() {
 
 function updateAuthUi() {
   const mode = vAuthModeSelect ? vAuthModeSelect.value : 'auto';
-  if (vPinRow) vPinRow.style.display = mode === 'pin' ? 'flex' : 'none';
+  if (vPinRow) vPinRow.style.display = mode === 'pin' || mode === 'ephemeral' ? 'flex' : 'none';
   if (vPasswordRow) vPasswordRow.style.display = mode === 'password' ? 'flex' : 'none';
 }
 
@@ -769,9 +769,10 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       deviceLabel: localDeviceLabel,
       platformHint: 'Desktop Viewer',
       pinCode: ep.pinCode,
-      sessionToken: ep.sessionToken,
+      sessionToken: ep.sessionKind === 'ephemeral' ? '' : ep.sessionToken,
       hostId: ep.hostId,
-      authMode: ep.authMode,
+      authMode: ep.sessionKind === 'ephemeral' ? '' : ep.authMode,
+      sessionKind: ep.sessionKind || '',
       attachExisting,
     });
     sock.send(JSON.stringify(joinPayload));
@@ -826,34 +827,42 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
     } else if (msg.type === 'client:approved') {
       controlEnabled = msg.mode === 'full_control';
+      const isEphemeral = msg.ephemeral === true || ep.sessionKind === 'ephemeral';
+      ep.ephemeral = isEphemeral;
       if (msg.hostId) ep.hostId = msg.hostId;
-      if (msg.sessionToken) {
-        ep.sessionToken = msg.sessionToken;
-        await window.airdeskAPI.viewerSaveToken({
+      if (!isEphemeral) {
+        if (msg.sessionToken) {
+          ep.sessionToken = msg.sessionToken;
+          await window.airdeskAPI.viewerSaveToken({
+            hostId: ep.hostId,
+            ip: ep.ip,
+            port: ep.port,
+            signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+            sessionToken: msg.sessionToken,
+          });
+        }
+        savedHosts = await window.airdeskAPI.viewerUpsertHost({
           hostId: ep.hostId,
-          ip: ep.ip,
-          port: ep.port,
-          signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
-          sessionToken: msg.sessionToken,
+          hostLabel: msg.hostLabel || ep.hostId || ep.ip,
+          lastLanIp: ep.mode === 'direct' ? ep.ip : '',
+          lastLanPort: ep.mode === 'direct' ? ep.port : 47820,
+          lastSignalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
+          lastMode: ep.mode,
+          lastUsedMs: Date.now(),
         });
-      }
-      savedHosts = await window.airdeskAPI.viewerUpsertHost({
-        hostId: ep.hostId,
-        hostLabel: msg.hostLabel || ep.hostId || ep.ip,
-        lastLanIp: ep.mode === 'direct' ? ep.ip : '',
-        lastLanPort: ep.mode === 'direct' ? ep.port : 47820,
-        lastSignalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
-        lastMode: ep.mode,
-        lastUsedMs: Date.now(),
-      });
-      renderSavedHosts();
+        renderSavedHosts();
 
-      // Learn the hostId so the next launch can look up the saved token instead of
-      // asking the user to re-pick an auth method.
-      if (ep.hostId && ep.hostId !== lastEndpoint.hostId) {
-        lastEndpoint = Object.assign({}, lastEndpoint, { hostId: ep.hostId });
-        if (vHostIdInput) vHostIdInput.value = ep.hostId;
-        persistLastEndpointNow();
+        // Learn the hostId so the next launch can look up the saved token instead of
+        // asking the user to re-pick an auth method.
+        if (ep.hostId && ep.hostId !== lastEndpoint.hostId) {
+          lastEndpoint = Object.assign({}, lastEndpoint, { hostId: ep.hostId });
+          if (vHostIdInput) vHostIdInput.value = ep.hostId;
+          persistLastEndpointNow();
+        }
+      } else {
+        // Ephemeral one-time support: zero disk trace (no token, no saved host, no silent reconnect).
+        ep.sessionToken = '';
+        setViewerStatus('已进入一次性临时协助（断开即失效，不保存凭据与记录）');
       }
 
       if (msg.reattached === true && pc) {
@@ -1050,9 +1059,12 @@ async function startViewerConnect(options = {}) {
   const pinCode = vPinInput ? vPinInput.value.trim() : '';
   const password = vPasswordInput ? vPasswordInput.value : '';
 
-  // Remember the target as soon as the user commits to connecting, even if the
-  // attempt then fails - otherwise a typo means retyping everything next launch.
-  persistLastEndpointNow();
+  const isEphemeralChoice = authChoice === 'ephemeral';
+  // Remember the target as soon as the user commits to connecting (except ephemeral
+  // one-time support, which must leave zero disk trace on the helper's machine).
+  if (!isEphemeralChoice) {
+    persistLastEndpointNow();
+  }
 
   if (mode === 'direct' && !ip) {
     setViewerStatus('请填写目标电脑的局域网或 Tailscale IP', true);
@@ -1065,6 +1077,7 @@ async function startViewerConnect(options = {}) {
 
   let sessionToken = '';
   let authMode = '';
+  const sessionKind = isEphemeralChoice ? 'ephemeral' : 'persistent';
   if (authChoice === 'password') {
     if (!password) {
       setViewerStatus('请输入无人值守访问密码', true);
@@ -1083,15 +1096,14 @@ async function startViewerConnect(options = {}) {
       setViewerStatus('尚未保存该电脑的免密凭证，请选择「固定密码」或「6 位配对码」完成首次验证', true);
       return;
     }
-  } else if (authChoice === 'pin' && pinCode.replace(/\D/g, '').length !== 6) {
+  } else if ((authChoice === 'pin' || isEphemeralChoice) && pinCode.replace(/\D/g, '').length !== 6) {
     setViewerStatus('请输入 6 位配对码', true);
     return;
   }
 
   // Pre-save the target so it shows up in 常用远程电脑 even when this attempt
-  // fails (wrong PIN, host offline). client:approved re-upserts with the real
-  // hostId and hostname, and the store merges the two by endpoint.
-  if (mode === 'direct' && ip) {
+  // fails (wrong PIN, host offline). Skip for ephemeral one-time support.
+  if (!isEphemeralChoice && mode === 'direct' && ip) {
     try {
       savedHosts = await window.airdeskAPI.viewerUpsertHost({
         hostId,
@@ -1140,6 +1152,7 @@ async function startViewerConnect(options = {}) {
     pinCode,
     password,
     authMode,
+    sessionKind,
     sessionToken,
   };
   if (IS_POPOUT_WINDOW) {

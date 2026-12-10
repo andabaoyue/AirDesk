@@ -322,6 +322,20 @@
         <div class="card-title" style="color:#93C5FD;">收到设备连接请求（快捷键：Ctrl+Alt+Y 批准 / Ctrl+Alt+N 拒绝）</div>
       </div>
       <p id="approvalDesc" style="margin:4px 0 10px;"></p>
+      <div class="row" style="margin:0 0 10px; gap:10px; flex-wrap:wrap;">
+        <label class="toggle-chip" style="padding:5px 9px;" title="不保存信任设备，断开即失效并立即刷新配对码">
+          <input id="approvalEphemeralCheck" type="checkbox" />
+          <span>临时协助（用完即焚 · 不保存凭据）</span>
+        </label>
+        <label class="toggle-chip" style="padding:5px 9px;" title="关闭后拒绝本会话一切文件传输请求">
+          <input id="approvalAllowFileCheck" type="checkbox" checked />
+          <span>允许文件互传</span>
+        </label>
+        <label class="toggle-chip" style="padding:5px 9px;" title="关闭后拒绝本会话剪贴板读取与写入">
+          <input id="approvalAllowClipCheck" type="checkbox" checked />
+          <span>允许剪贴板同步</span>
+        </label>
+      </div>
       <div class="row" style="margin-top:0;">
         <button id="btnAllowFull" class="emerald">允许观看与操控 (Ctrl+Alt+Y)</button>
         <button id="btnAllowView" class="secondary">仅允许观看（只读）</button>
@@ -624,7 +638,8 @@
             <select id="vAuthModeSelect">
               <option value="auto" selected>自动免密（已信任设备）</option>
               <option value="password">无人值守固定密码（scrypt）</option>
-              <option value="pin">6 位临时配对码</option>
+              <option value="pin">6 位配对码（配对并信任）</option>
+              <option value="ephemeral">一次性临时协助（用完即焚 · 不留记录）</option>
             </select>
           </div>
           <div class="field">
@@ -670,14 +685,14 @@
                 <option value="native">原生</option>
               </select>
               <select id="vHudFpsSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="帧率">
-                <option value="30" selected>30 fps</option>
-                <option value="60">60 fps</option>
+                <option value="30">30 fps</option>
+                <option value="60" selected>60 fps</option>
               </select>
               <select id="vHudBitrateSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="码率上限">
                 <option value="2500">2.5M</option>
                 <option value="4000">4M</option>
-                <option value="8000" selected>8M</option>
-                <option value="16000">16M</option>
+                <option value="8000">8M</option>
+                <option value="16000" selected>16M</option>
                 <option value="25000">25M</option>
                 <option value="35000">35M</option>
               </select>

@@ -2870,8 +2870,108 @@ async function runConnectFormPersistenceTests() {
 
 await runConnectFormPersistenceTests();
 
+async function runDualModeEphemeralTests() {
+  const viewerProto = await import('../renderer/modules/viewer-protocol.mjs');
+  const ephJoin = viewerProto.buildViewerJoinPayload({
+    deviceLabel: 'HelperLaptop',
+    pinCode: '654321',
+    sessionToken: 'should-not-be-sent-token',
+    authMode: 'password',
+    sessionKind: 'ephemeral',
+  });
+  assert.equal(ephJoin.sessionKind, 'ephemeral');
+  assert.equal(ephJoin.code, '654321');
+  assert.equal(ephJoin.sessionToken, undefined, 'ephemeral join must never send sessionToken');
+  assert.equal(ephJoin.authMode, undefined, 'ephemeral join must never send password authMode');
 
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-ephemeral-'));
+  const trustStore = createTrustStore({ userDataDir: tmpDir });
+  const lanMgr = createLanServerManager({
+    trustStore,
+    getPublicHostId: () => trustStore.getOrCreateHostIdentity().hostId,
+    getHostStatusSnapshot: () => ({}),
+    getActiveHostWs: () => null,
+    isLanNoStunEnabled: () => true,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+  });
+
+  const info = await lanMgr.startLocalSignalingServer(0);
+  const wsUrl = `ws://127.0.0.1:${info.port}/ws/signaling`;
+  const hostWs = new WebSocket(wsUrl);
+  const clientWs = new WebSocket(wsUrl);
+
+  const waitMsg = (sock, predicate, timeoutMs = 4000) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('timeout waiting for ws message')), timeoutMs);
+      const handler = (raw) => {
+        let parsed;
+        try {
+          parsed = JSON.parse(String(raw));
+        } catch {
+          return;
+        }
+        if (predicate(parsed)) {
+          clearTimeout(timer);
+          sock.off('message', handler);
+          resolve(parsed);
+        }
+      };
+      sock.on('message', handler);
+    });
+
+  try {
+    await Promise.all([
+      new Promise((r) => hostWs.once('open', r)),
+      new Promise((r) => clientWs.once('open', r)),
+    ]);
+
+    const createdP = waitMsg(hostWs, (m) => m.type === 'host:created');
+    hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TargetPC', audioEnabled: false }));
+    const created = await createdP;
+    assert.ok(created.code && created.code.length === 6);
+
+    const reqP = waitMsg(hostWs, (m) => m.type === 'host:approval_request');
+    const waitP = waitMsg(clientWs, (m) => m.type === 'client:waiting_approval');
+    clientWs.send(
+      JSON.stringify({
+        type: 'client:join',
+        code: created.code,
+        sessionKind: 'ephemeral',
+        deviceLabel: 'OneTimeHelper',
+        platformHint: 'Desktop Viewer',
+      })
+    );
+    const [reqMsg] = await Promise.all([reqP, waitP]);
+    assert.equal(reqMsg.client.sessionKind, 'ephemeral');
+
+    const approvedP = waitMsg(clientWs, (m) => m.type === 'client:approved');
+    const rotatedP = waitMsg(hostWs, (m) => m.type === 'host:code_rotated');
+    hostWs.send(
+      JSON.stringify({
+        type: 'host:approval_decision',
+        approved: true,
+        mode: 'full_control',
+        ephemeral: true,
+        capabilities: { fileTransfer: false, clipboardSync: false },
+      })
+    );
+    const [approved, rotated] = await Promise.all([approvedP, rotatedP]);
+    assert.equal(approved.ephemeral, true);
+    assert.equal(approved.sessionToken, undefined, 'ephemeral approval must NOT issue a sessionToken');
+    assert.deepEqual(approved.capabilities, { fileTransfer: false, clipboardSync: false });
+    assert.equal(trustStore.listTrustedDevices().length, 0, 'ephemeral approval must NOT persist any trusted device');
+    assert.equal(rotated.reason, 'ephemeral_consumed');
+    assert.notEqual(rotated.code, created.code, 'one-time code must be burned immediately on ephemeral approval');
+  } finally {
+    try { hostWs.close(); } catch {}
+    try { clientWs.close(); } catch {}
+    await lanMgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runDualModeEphemeralTests();
 
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2 & PR 3 tests + trusted reconnect.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral & trusted reconnect.`
 );

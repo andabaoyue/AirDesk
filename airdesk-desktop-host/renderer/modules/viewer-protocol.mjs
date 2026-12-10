@@ -57,6 +57,7 @@ export function buildViewerJoinPayload({
   sessionToken = '',
   hostId = '',
   authMode = '',
+  sessionKind = '',
   attachExisting = false,
 } = {}) {
   const payload = {
@@ -67,6 +68,16 @@ export function buildViewerJoinPayload({
   };
   const cleanToken = String(sessionToken || '').trim();
   const cleanHostId = String(hostId || '').trim();
+  const isEphemeral = sessionKind === 'ephemeral';
+  if (isEphemeral) {
+    payload.sessionKind = 'ephemeral';
+    payload.code = String(pinCode || '').replace(/\D/g, '');
+    if (cleanHostId) payload.hostId = cleanHostId;
+    return payload;
+  }
+  if (sessionKind === 'persistent') {
+    payload.sessionKind = 'persistent';
+  }
   if (authMode === 'password') {
     payload.authMode = 'password';
     if (cleanHostId) payload.hostId = cleanHostId;

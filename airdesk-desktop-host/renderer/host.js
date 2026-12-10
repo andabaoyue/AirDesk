@@ -155,6 +155,18 @@ let localWs = null;
 let activeSignalingChannel = null; // 'lan' | 'relay' | null
 let activeSignalingWs = null;
 let pendingApprovalChannel = null;
+let activeSessionEphemeral = false;
+let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+const approvalEphemeralCheck = document.getElementById('approvalEphemeralCheck');
+const approvalAllowFileCheck = document.getElementById('approvalAllowFileCheck');
+const approvalAllowClipCheck = document.getElementById('approvalAllowClipCheck');
+if (approvalEphemeralCheck) {
+  approvalEphemeralCheck.addEventListener('change', () => {
+    const ep = Boolean(approvalEphemeralCheck.checked);
+    if (approvalAllowFileCheck) approvalAllowFileCheck.checked = !ep;
+    if (approvalAllowClipCheck) approvalAllowClipCheck.checked = !ep;
+  });
+}
 let relayPairCode = '';
 let localPairCode = '';
 let enableLocalLanAlongsideRelay = true;
@@ -1112,6 +1124,8 @@ function cleanupPeerConnection(scheduleIdleRelease = true) {
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
   lastSyncedClipboardText = '';
+  activeSessionEphemeral = false;
+  activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
   rtcStatsEl.textContent = '';
@@ -1731,8 +1745,13 @@ async function handleSignalingMessage(channel, msg, sock) {
     pendingApprovalChannel = channel;
     pendingApprovalClient = msg.client || null;
     activePeerIsOverlay = Boolean(msg.client && msg.client.isOverlayPeer);
+    const reqEphemeral = Boolean(msg.client && msg.client.sessionKind === 'ephemeral');
+    if (approvalEphemeralCheck) approvalEphemeralCheck.checked = reqEphemeral;
+    if (approvalAllowFileCheck) approvalAllowFileCheck.checked = !reqEphemeral;
+    if (approvalAllowClipCheck) approvalAllowClipCheck.checked = !reqEphemeral;
     const channelBadge = channel === 'lan' ? '[局域网] ' : '[公网中继] ';
     const netBadge = activePeerIsOverlay ? ' [异地组网]' : '';
+    const kindBadge = reqEphemeral ? ' [一次性临时协助 · 用完即焚]' : '';
     approvalDesc.textContent =
       channelBadge +
       msg.client.deviceLabel +
@@ -1742,6 +1761,7 @@ async function handleSignalingMessage(channel, msg, sock) {
       msg.client.ipMasked +
       ')' +
       netBadge +
+      kindBadge +
       ' 请求连接';
     approvalCard.style.display = 'block';
   } else if (msg.type === 'rtc:offer') {
@@ -2003,6 +2023,24 @@ async function handleOffer(remoteSdp) {
   pc.ondatachannel = (ev) => {
     const dc = ev.channel;
     if (dc.label === 'file-transfer') {
+      if (!activeSessionCapabilities.fileTransfer) {
+        dc.onmessage = (evMsg) => {
+          if (typeof evMsg.data !== 'string') return;
+          try {
+            const parsed = JSON.parse(evMsg.data);
+            if (parsed && parsed.t === 'file:offer' && dc.readyState === 'open') {
+              dc.send(
+                JSON.stringify({
+                  t: 'file:reject',
+                  id: parsed.id,
+                  reason: '当前会话已禁用文件传输（隐私保护）',
+                })
+              );
+            }
+          } catch {}
+        };
+        return;
+      }
       fileTransfer.attachFileTransferChannel(dc);
       return;
     }
@@ -2107,8 +2145,10 @@ async function handleOffer(remoteSdp) {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
       } else if (data.t === 'clip:push') {
+        if (!activeSessionCapabilities.clipboardSync) return;
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
+        if (!activeSessionCapabilities.clipboardSync) return;
         const res = await window.airdeskAPI.readClipboard();
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: res.text || '' }));
       } else if (data.t === 'audio:set') {
@@ -2291,8 +2331,23 @@ async function approveRequest(mode) {
   await window.airdeskAPI.setSessionActive(true);
   await window.airdeskAPI.setControlPermission(currentControlEnabled);
   updateControlButtonUi();
-  const decisionPayload = { type: 'host:approval_decision', approved: true, mode };
-  if (targetChannel === 'relay' && window.airdeskAPI.issueRelayTrustedToken) {
+  const isEphemeral = Boolean(
+    (approvalEphemeralCheck && approvalEphemeralCheck.checked) || clientMeta.sessionKind === 'ephemeral'
+  );
+  const capabilities = {
+    fileTransfer: approvalAllowFileCheck ? Boolean(approvalAllowFileCheck.checked) : !isEphemeral,
+    clipboardSync: approvalAllowClipCheck ? Boolean(approvalAllowClipCheck.checked) : !isEphemeral,
+  };
+  activeSessionEphemeral = isEphemeral;
+  activeSessionCapabilities = capabilities;
+  const decisionPayload = {
+    type: 'host:approval_decision',
+    approved: true,
+    mode,
+    ephemeral: isEphemeral,
+    capabilities,
+  };
+  if (!isEphemeral && targetChannel === 'relay' && window.airdeskAPI.issueRelayTrustedToken) {
     const issued = await window.airdeskAPI.issueRelayTrustedToken({
       mode,
       deviceLabel: clientMeta.deviceLabel || '远程移动设备',

@@ -776,10 +776,12 @@ export function createRelayServer(options = {}) {
 
         room.failedAttempts = 0;
         room.pendingClientWs = ws;
+        const requestedSessionKind = msg.sessionKind === 'ephemeral' ? 'ephemeral' : 'persistent';
         room.pendingClientMeta = {
           deviceLabel: String(msg.deviceLabel || '远程移动设备').slice(0, 64),
           platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
           ipMasked: maskedIp,
+          sessionKind: requestedSessionKind,
         };
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, { type: 'client:waiting_approval', hostLabel: room.hostLabel });
@@ -790,6 +792,7 @@ export function createRelayServer(options = {}) {
             deviceLabel: room.pendingClientMeta.deviceLabel,
             platformHint: room.pendingClientMeta.platformHint,
             ipMasked: maskedIp,
+            sessionKind: requestedSessionKind,
             requestedAt: Date.now(),
           },
         });
@@ -1009,11 +1012,40 @@ export function createRelayServer(options = {}) {
 
         room.activeClientWs = pending;
         const approvedMode = msg.mode || 'view_only';
+        const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
+        const capabilities = {
+          fileTransfer:
+            msg.capabilities && typeof msg.capabilities.fileTransfer === 'boolean'
+              ? msg.capabilities.fileTransfer
+              : !isEphemeral,
+          clipboardSync:
+            msg.capabilities && typeof msg.capabilities.clipboardSync === 'boolean'
+              ? msg.capabilities.clipboardSync
+              : !isEphemeral,
+        };
+        if (isEphemeral) {
+          room.activeSessionToken = null;
+          room.activeSessionEphemeral = true;
+          rotateCode(room, 'ephemeral_consumed');
+          const approvedPayload = {
+            type: 'client:approved',
+            mode: approvedMode,
+            ephemeral: true,
+            capabilities,
+            hostLabel: room.hostLabel,
+            audioEnabled: Boolean(room.audioEnabled),
+            iceServers: getIceServers(),
+          };
+          if (room.hostId) approvedPayload.hostId = room.hostId;
+          sendWs(pending, approvedPayload);
+          return;
+        }
         const sessionToken =
           typeof msg.sessionToken === 'string' && msg.sessionToken.length >= 16
             ? msg.sessionToken
             : crypto.randomBytes(16).toString('hex');
         room.activeSessionToken = sessionToken;
+        room.activeSessionEphemeral = false;
         if (room.trustedTokens) {
           const nowTs = Date.now();
           room.trustedTokens.set(sessionToken, {
@@ -1030,6 +1062,8 @@ export function createRelayServer(options = {}) {
         const approvedPayload = {
           type: 'client:approved',
           mode: approvedMode,
+          ephemeral: false,
+          capabilities,
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
