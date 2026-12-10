@@ -812,6 +812,18 @@ function startRtcStatsMonitor() {
             if (activeVt && 'contentHint' in activeVt && activeVt.contentHint !== 'motion') {
               activeVt.contentHint = 'motion';
               mediaCapture.setAutoHintFallbackApplied(true);
+              // Log the trigger so this is diagnosable after the fact. Without
+              // it, "the host decided to use motion on its own" was invisible in
+              // any record and looked like a manual setting nobody remembered
+              // changing. Note this only fires when the operator left the
+              // strategy on 'auto'; an explicit choice is never overridden.
+              console.info(
+                '[AirDesk] Auto content-hint fallback: encoder=' +
+                  (encoderImpl || 'unknown') +
+                  ' powerEfficient=false frames=' +
+                  outboundStat.framesEncoded +
+                  ' -> contentHint=motion'
+              );
               showNotice('检测到当前编码器回退为软编 (' + (encoderImpl || 'OpenH264') + ')，已自动切换低延迟 motion');
             }
           }
@@ -2070,7 +2082,13 @@ async function handleOffer(remoteSdp) {
           (data.contentHint === 'auto' || data.contentHint === 'detail' || data.contentHint === 'motion')
         ) {
           contentHintSelect.value = data.contentHint;
-          localStorage.setItem(STORAGE_HINT_KEY, data.contentHint);
+          // Deliberately NOT persisted to localStorage.
+          // This value arrives from whichever viewer connected last, so saving
+          // it made one client's preference permanent for the whole machine —
+          // including later sessions from phones, which never asked for it. It
+          // also silently overrode the host operator's own choice in
+          // 「画质与网络」. Apply it for this session only; the host keeps
+          // whatever the operator picked once the session ends.
           mediaCapture.applyContentHintToActiveTrack();
         }
         if (needRecapture && mediaCapture.getLocalStream()) {
@@ -2162,22 +2180,52 @@ async function handleOffer(remoteSdp) {
     }
 
     const videoTransceiver = pc.getTransceivers().find((t) => t.sender === videoSender);
-    const videoCapabilities =
-      (typeof RTCRtpSender !== 'undefined' &&
-        RTCRtpSender.getCapabilities &&
-        RTCRtpSender.getCapabilities('video')) ||
-      (typeof RTCRtpReceiver !== 'undefined' &&
-        RTCRtpReceiver.getCapabilities &&
-        RTCRtpReceiver.getCapabilities('video'));
-    if (videoTransceiver && videoCapabilities && videoCapabilities.codecs) {
+    if (videoTransceiver) {
       const preferHevc = Boolean(codecSelect && codecSelect.value === 'hevc') || sdpPrefersHevc(remoteSdp);
-      const preferredCodecs = sortPreferredVideoCodecs(videoCapabilities.codecs, preferHevc);
-      if (preferredCodecs.length) {
+
+      // Try the sender's codec list first, then fall back to the receiver's.
+      // Electron 33's sender list carries an H.264 profile (640032) that the
+      // receiver list does not, so setCodecPreferences() throws
+      // InvalidModificationError on every connection. The old code swallowed
+      // that and kept Chromium's default order, which meant the host silently
+      // lost all say over the codec — whichever codec the viewer's offer put
+      // first won. Retrying with the receiver list (the set this API accepts)
+      // restores the preference instead of giving up.
+      // Verified 2026-12-10 against a real session; see PR #18 for the
+      // pre-fix behaviour where this threw on every connect.
+      const capabilitySources = [
+        ['sender', typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
+          ? () => RTCRtpSender.getCapabilities('video') : null],
+        ['receiver', typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities
+          ? () => RTCRtpReceiver.getCapabilities('video') : null],
+      ];
+
+      let applied = false;
+      for (const [sourceName, getCaps] of capabilitySources) {
+        if (!getCaps || applied) continue;
+        let caps = null;
         try {
-          videoTransceiver.setCodecPreferences(preferredCodecs);
-        } catch (err) {
-          console.warn('[AirDesk] Codec preference rejected, keeping default codecs:', err.name, err.message);
+          caps = getCaps();
+        } catch {
+          continue;
         }
+        if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) continue;
+        const preferred = sortPreferredVideoCodecs(caps.codecs, preferHevc);
+        if (!preferred.length) continue;
+        try {
+          videoTransceiver.setCodecPreferences(preferred);
+          applied = true;
+        } catch (err) {
+          console.warn(
+            `[AirDesk] Codec preference rejected via ${sourceName} capabilities:`,
+            err.name,
+            err.message,
+            applied ? '' : '(trying next source)'
+          );
+        }
+      }
+      if (!applied) {
+        console.warn('[AirDesk] Codec preference could not be applied from any capability source; keeping defaults');
       }
     }
     for (const cand of pendingIceCandidates) {

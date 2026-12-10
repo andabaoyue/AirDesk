@@ -2522,6 +2522,65 @@ async function runViewerControlRegressionTests() {
 
 await runViewerControlRegressionTests();
 
+// Regression guard for the codec-preference fallback (fixed 2026-12-10).
+// host.js used to call setCodecPreferences() once with RTCRtpSender's codec
+// list and swallow the failure. On Electron 33 that list carries an H.264
+// profile the receiver list does not (640032), so the call threw
+// InvalidModificationError on *every* connection and the host silently lost all
+// say over which codec was used — the viewer's offer order decided it alone.
+// The fix retries with the receiver's list. Pin both halves: the throw must not
+// be swallowed without a retry, and the persistence of the viewer-supplied
+// contentHint must stay removed.
+async function runCodecFallbackRegressionTests() {
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+
+  // Must iterate over both capability sources, not pick one via ||.
+  assert.ok(
+    /capabilitySources\s*=\s*\[/.test(hostSrc),
+    'host.js must try multiple codec capability sources instead of a single || chain'
+  );
+  assert.ok(
+    hostSrc.includes("RTCRtpReceiver.getCapabilities('video')"),
+    'host.js must fall back to RTCRtpReceiver capabilities'
+  );
+
+  // The retry loop must exist and mark success.
+  assert.ok(
+    /let applied = false;[\s\S]{0,2000}applied = true;/.test(hostSrc),
+    'codec preference loop must record that a preference was actually applied'
+  );
+
+  // A total failure must be reported, not silently dropped.
+  assert.ok(
+    /Codec preference could not be applied from any capability source/.test(hostSrc),
+    'host.js must warn when no codec capability source could be applied'
+  );
+
+  // The viewer-supplied contentHint must no longer be written to localStorage:
+  // it arrives from whichever client connected last and used to become a
+  // permanent machine-wide setting affecting later phone sessions too.
+  const policyBlock = hostSrc.slice(
+    hostSrc.indexOf("data.contentHint === 'detail'"),
+    hostSrc.indexOf("data.contentHint === 'detail'") + 900
+  );
+  assert.ok(policyBlock.length > 0, 'policy contentHint block not found');
+  assert.ok(
+    !/localStorage\.setItem\(\s*STORAGE_HINT_KEY/.test(policyBlock),
+    'viewer-supplied contentHint must not be persisted by the policy handler'
+  );
+
+  // The auto fallback must stay gated on the operator leaving it on 'auto'.
+  // Wide window on purpose: roughly 40 lines separate the condition from the
+  // assignment, so a tight bound matches nothing and the assertion fails for
+  // the wrong reason (that happened on the first attempt here).
+  assert.ok(
+    /contentHintSelect\.value === 'auto'[\s\S]{0,1500}contentHint = 'motion'/.test(hostSrc),
+    'auto content-hint fallback must only run when the strategy is still auto'
+  );
+}
+
+await runCodecFallbackRegressionTests();
+
 
 
 console.log(
