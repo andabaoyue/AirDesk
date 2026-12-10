@@ -108,15 +108,25 @@ export function scoreH264Fmtp(sdpFmtpLine) {
 
 export function sortPreferredVideoCodecs(codecs, preferHevc = false) {
   const list = Array.isArray(codecs) ? codecs : [];
-  const h264 = list
-    .filter((c) => c && c.mimeType && c.mimeType.toLowerCase() === 'video/h264')
-    .sort((a, b) => scoreH264Fmtp(a.sdpFmtpLine) - scoreH264Fmtp(b.sdpFmtpLine));
-  const hevc = list.filter((c) => {
-    if (!c || !c.mimeType) return false;
+  const h264 = [];
+  const hevc = [];
+  const rest = [];
+  for (const c of list) {
+    if (!c || !c.mimeType) continue;
     const mt = c.mimeType.toLowerCase();
-    return mt === 'video/hevc' || mt === 'video/h265';
-  });
-  return preferHevc ? [...hevc, ...h264] : [...h264, ...hevc];
+    if (mt === 'video/h264') {
+      h264.push(c);
+    } else if (mt === 'video/hevc' || mt === 'video/h265') {
+      hevc.push(c);
+    } else {
+      // Preserve fallback codecs (VP9/VP8/AV1) and auxiliary payloads
+      // (video/rtx, video/red, video/ulpfec) at the tail so setCodecPreferences
+      // enforces priority order without breaking negotiation or RTX retransmission.
+      rest.push(c);
+    }
+  }
+  h264.sort((a, b) => scoreH264Fmtp(a.sdpFmtpLine) - scoreH264Fmtp(b.sdpFmtpLine));
+  return preferHevc ? [...hevc, ...h264, ...rest] : [...h264, ...hevc, ...rest];
 }
 
 export function parseIceServerInput(raw) {

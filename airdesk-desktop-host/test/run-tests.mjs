@@ -89,10 +89,14 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
 
   const sampleCodecs = [
     { mimeType: 'video/VP8', sdpFmtpLine: '' },
+    { mimeType: 'video/rtx', sdpFmtpLine: 'apt=96' },
     { mimeType: 'video/H264', sdpFmtpLine: 'profile-level-id=42001f' },
     { mimeType: 'video/H265', sdpFmtpLine: '' },
+    { mimeType: 'video/VP9', sdpFmtpLine: 'profile-id=0' },
     { mimeType: 'video/H264', sdpFmtpLine: 'profile-level-id=640c1f' },
     { mimeType: 'video/H264', sdpFmtpLine: 'profile-level-id=42e01f' },
+    { mimeType: 'video/red', sdpFmtpLine: '' },
+    { mimeType: 'video/ulpfec', sdpFmtpLine: '' },
   ];
   const h264First = sortPreferredVideoCodecs(sampleCodecs, false);
   assert.deepEqual(
@@ -102,11 +106,34 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       'video/H264:profile-level-id=42e01f',
       'video/H264:profile-level-id=42001f',
       'video/H265:',
+      'video/VP8:',
+      'video/rtx:apt=96',
+      'video/VP9:profile-id=0',
+      'video/red:',
+      'video/ulpfec:',
     ]
   );
   const hevcFirst = sortPreferredVideoCodecs(sampleCodecs, true);
   assert.equal(hevcFirst[0].mimeType, 'video/H265');
   assert.equal(hevcFirst[1].sdpFmtpLine, 'profile-level-id=640c1f');
+  assert.equal(hevcFirst.length, sampleCodecs.length);
+  assert.deepEqual(
+    hevcFirst.slice(4).map((c) => c.mimeType),
+    ['video/VP8', 'video/rtx', 'video/VP9', 'video/red', 'video/ulpfec']
+  );
+  // Fallback-only codec list (e.g. Electron without proprietary H.264) must remain intact.
+  const vpOnly = sortPreferredVideoCodecs(
+    [
+      { mimeType: 'video/VP9', sdpFmtpLine: '' },
+      { mimeType: 'video/VP8', sdpFmtpLine: '' },
+      { mimeType: 'video/rtx', sdpFmtpLine: 'apt=98' },
+    ],
+    false
+  );
+  assert.deepEqual(
+    vpOnly.map((c) => c.mimeType),
+    ['video/VP9', 'video/VP8', 'video/rtx']
+  );
 
   assert.equal(isLanLikeConnection({ isRelay: false, lanNoStun: true, activePeerIsOverlay: false }), true);
   assert.equal(isLanLikeConnection({ isRelay: true, lanNoStun: true, activePeerIsOverlay: false }), false);
@@ -2576,6 +2603,22 @@ async function runCodecFallbackRegressionTests() {
   assert.ok(
     /contentHintSelect\.value === 'auto'[\s\S]{0,1500}contentHint = 'motion'/.test(hostSrc),
     'auto content-hint fallback must only run when the strategy is still auto'
+  );
+
+  // Disconnect cleanup must restore the operator's saved contentHint selection
+  // so a session-only viewer override does not linger in the UI or warm track.
+  const cleanupIdx = hostSrc.indexOf('function cleanupPeerConnection(');
+  assert.ok(cleanupIdx >= 0, 'cleanupPeerConnection not found');
+  const cleanupBlock = hostSrc.slice(cleanupIdx, cleanupIdx + 1800);
+  assert.ok(
+    cleanupBlock.includes('restoreSavedContentHintSelect()'),
+    'cleanupPeerConnection must restore saved contentHintSelect value on disconnect'
+  );
+
+  // Last capability source rejection should not print "(trying next source)".
+  assert.ok(
+    hostSrc.includes('hasMoreSources') && hostSrc.includes("'(no more sources)'"),
+    'capability source fallback warning must distinguish last source from intermediate retries'
   );
 }
 

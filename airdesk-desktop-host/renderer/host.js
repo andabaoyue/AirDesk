@@ -1093,6 +1093,13 @@ function startRtcStatsMonitor() {
   }, 2000);
 }
 
+function restoreSavedContentHintSelect() {
+  if (!contentHintSelect) return;
+  const savedHint = localStorage.getItem(STORAGE_HINT_KEY);
+  contentHintSelect.value =
+    savedHint === 'detail' || savedHint === 'motion' || savedHint === 'auto' ? savedHint : 'auto';
+}
+
 function cleanupPeerConnection(scheduleIdleRelease = true) {
   if (disconnectGraceTimer) {
     clearTimeout(disconnectGraceTimer);
@@ -1133,6 +1140,8 @@ function cleanupPeerConnection(scheduleIdleRelease = true) {
   videoSender = null;
   lastAppliedVideoParams = null;
   audioSender = null;
+  restoreSavedContentHintSelect();
+  mediaCapture.applyContentHintToActiveTrack();
   updateControlButtonUi();
   if (scheduleIdleRelease) {
     mediaCapture.scheduleIdleCaptureRelease(20000);
@@ -2201,7 +2210,8 @@ async function handleOffer(remoteSdp) {
       ];
 
       let applied = false;
-      for (const [sourceName, getCaps] of capabilitySources) {
+      for (let idx = 0; idx < capabilitySources.length; idx++) {
+        const [sourceName, getCaps] = capabilitySources[idx];
         if (!getCaps || applied) continue;
         let caps = null;
         try {
@@ -2216,11 +2226,12 @@ async function handleOffer(remoteSdp) {
           videoTransceiver.setCodecPreferences(preferred);
           applied = true;
         } catch (err) {
+          const hasMoreSources = capabilitySources.slice(idx + 1).some(([, fn]) => Boolean(fn));
           console.warn(
             `[AirDesk] Codec preference rejected via ${sourceName} capabilities:`,
             err.name,
             err.message,
-            applied ? '' : '(trying next source)'
+            hasMoreSources ? '(trying next source)' : '(no more sources)'
           );
         }
       }
@@ -2699,9 +2710,7 @@ async function init() {
   };
 
   if (contentHintSelect) {
-    const savedHint = localStorage.getItem(STORAGE_HINT_KEY);
-    contentHintSelect.value =
-      savedHint === 'detail' || savedHint === 'motion' || savedHint === 'auto' ? savedHint : 'auto';
+    restoreSavedContentHintSelect();
     contentHintSelect.onchange = () => {
       localStorage.setItem(STORAGE_HINT_KEY, contentHintSelect.value);
       mediaCapture.applyContentHintToActiveTrack();
