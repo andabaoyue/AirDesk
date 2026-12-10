@@ -2803,6 +2803,63 @@ async function runConnectFormPersistenceTests() {
         'viewer-get-state must return lastEndpoint'
       );
     }
+
+    // 8. A UTF-8 BOM must not destroy the store. PowerShell's
+    //    `Set-Content -Encoding utf8` writes one; JSON.parse throws on it, and the
+    //    old code then fell back to empty state AND persisted that empty state,
+    //    wiping saved hosts and tokens.
+    {
+      const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-bom-'));
+      try {
+        const storeFile = path.join(dir2, 'viewer-state.json');
+        const payload = {
+          hosts: [{ hostId: 'keepme', hostLabel: 'QIHAIDENGZI', lastLanIp: '100.127.63.64', lastLanPort: 47820 }],
+          tokens: { 'host:keepme': 'tok-keep' },
+          lastEndpoint: { mode: 'direct', ip: '100.127.63.64', port: 47820, relayUrl: '', hostId: 'keepme', authMode: 'auto' },
+          prefs: { preset: 'office', preferHevc: false, resolution: '1080p', fps: 30, maxBitrateKbps: 8000, latencyMode: 'balanced' },
+        };
+        // Write WITH a BOM, exactly like PowerShell would.
+        fs.writeFileSync(storeFile, '\uFEFF' + JSON.stringify(payload, null, 2), 'utf8');
+
+        const s = createViewerStore({ userDataDir: dir2 });
+        assert.equal(s.listHosts().length, 1, 'a BOM-prefixed store must still be readable');
+        assert.equal(s.listHosts()[0].hostId, 'keepme', 'saved host must survive a BOM');
+        assert.equal(s.getLastEndpoint().ip, '100.127.63.64', 'saved endpoint must survive a BOM');
+        assert.equal(
+          s.getToken({ hostId: 'keepme', ip: '100.127.63.64', port: 47820 }),
+          'tok-keep',
+          'saved token must survive a BOM'
+        );
+      } finally {
+        fs.rmSync(dir2, { recursive: true, force: true });
+      }
+    }
+
+    // 9. A genuinely corrupt store must NOT be overwritten. Losing the file is
+    //    recoverable; silently replacing it with empty state is not.
+    {
+      const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-corrupt-'));
+      try {
+        const storeFile = path.join(dir3, 'viewer-state.json');
+        const original = '{ this is not valid json at all ';
+        fs.writeFileSync(storeFile, original, 'utf8');
+
+        const s = createViewerStore({ userDataDir: dir3 });
+        // Reading degrades to defaults rather than throwing.
+        assert.deepEqual(s.listHosts(), [], 'unreadable store degrades to an empty list');
+        // But writing must not clobber the original bytes.
+        s.upsertHost({ hostId: 'x', lastLanIp: '10.0.0.1' });
+        assert.equal(
+          fs.readFileSync(storeFile, 'utf8'),
+          original,
+          'an unreadable store must never be overwritten'
+        );
+        const salvaged = fs.readdirSync(dir3).filter((n) => n.includes('unreadable'));
+        assert.ok(salvaged.length >= 1, 'a copy of the unreadable store must be kept');
+      } finally {
+        fs.rmSync(dir3, { recursive: true, force: true });
+      }
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

@@ -56,6 +56,9 @@ function normalizeLastEndpoint(raw) {
 function createViewerStore({ userDataDir }) {
   const storePath = path.join(userDataDir, 'viewer-state.json');
   let cached = null;
+  // Set when the file exists but cannot be parsed; persist() then refuses to
+  // overwrite it, so a read failure never silently erases saved data.
+  let loadFailed = false;
 
   function defaultState() {
     return {
@@ -77,7 +80,12 @@ function createViewerStore({ userDataDir }) {
     if (cached) return cached;
     try {
       if (fs.existsSync(storePath)) {
-        const parsed = JSON.parse(fs.readFileSync(storePath, 'utf8'));
+        // Strip a UTF-8 BOM before parsing. PowerShell's `Set-Content -Encoding utf8`
+        // and several editors prepend one; JSON.parse throws on it, and the old code
+        // treated that throw as "no usable store", fell back to empty state, and then
+        // PERSISTED the empty state - silently destroying saved hosts and tokens.
+        const raw = fs.readFileSync(storePath, 'utf8').replace(/^\uFEFF/, '');
+        const parsed = JSON.parse(raw);
         cached = {
           hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
           tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
@@ -108,8 +116,16 @@ function createViewerStore({ userDataDir }) {
         };
         return cached;
       }
-    } catch {
-      // Corrupt store falls back cleanly
+    } catch (err) {
+      // The store exists but could not be parsed. Do NOT treat this as "empty":
+      // keep a copy of the unreadable file and refuse to overwrite it, so a parse
+      // failure can never silently destroy the user's saved hosts and tokens.
+      loadFailed = true;
+      try {
+        const salvage = `${storePath}.unreadable-${Date.now()}`;
+        fs.copyFileSync(storePath, salvage);
+        console.warn('[AirDesk ViewerStore] Store unreadable, kept a copy at:', salvage, '-', err.message);
+      } catch {}
     }
     cached = defaultState();
     return cached;
@@ -117,6 +133,11 @@ function createViewerStore({ userDataDir }) {
 
   function persist() {
     const state = ensureLoaded();
+    if (loadFailed) {
+      // Refuse to clobber a store we failed to read.
+      console.warn('[AirDesk ViewerStore] Skipping persist: the existing store could not be read.');
+      return;
+    }
     try {
       fs.mkdirSync(userDataDir, { recursive: true });
       const tmp = `${storePath}.tmp.${process.pid}`;
