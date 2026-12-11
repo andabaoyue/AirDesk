@@ -3431,6 +3431,16 @@ async function runV0121FixesTests() {
     const idx = mainSrc.indexOf(marker);
     assert.ok(idx > quitReturnIdx, `single-instance lock must precede ${marker}`);
   }
+
+  // 3. Popout Viewer cold-start IPC race guard: onViewerPopoutConnect must be
+  // registered synchronously at module load (not after await viewerGetState()).
+  const viewerSrc = fs.readFileSync(path.join(path.resolve(__dirname, '..'), 'renderer', 'viewer.js'), 'utf8');
+  const initViewerCallIdx = viewerSrc.lastIndexOf('initViewer();');
+  const onPopoutRegIdx = viewerSrc.indexOf('window.airdeskAPI.onViewerPopoutConnect(');
+  const initViewerDefIdx = viewerSrc.indexOf('async function initViewer()');
+  assert.ok(onPopoutRegIdx > initViewerDefIdx, 'onViewerPopoutConnect must exist');
+  assert.ok(onPopoutRegIdx < initViewerCallIdx, 'onViewerPopoutConnect must be registered before initViewer() runs');
+  assert.ok(viewerSrc.includes('pendingPopoutSpec'), 'viewer.js must buffer early popout connect spec before init completes');
 }
 
 await runV0121FixesTests();

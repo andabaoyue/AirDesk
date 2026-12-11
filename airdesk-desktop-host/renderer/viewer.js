@@ -115,9 +115,14 @@ let iceRestartInFlight = false;
 const pressedCodes = new Set();
 
 function setViewerStatus(text, isError = false) {
-  if (!vStatusLine) return;
-  vStatusLine.textContent = text;
-  vStatusLine.style.color = isError ? '#FCA5A5' : '#94A3B8';
+  if (vStatusLine) {
+    vStatusLine.textContent = text;
+    vStatusLine.style.color = isError ? '#FCA5A5' : '#94A3B8';
+  }
+  if (IS_POPOUT_WINDOW && !pc && vHudModeBadge && text) {
+    vHudModeBadge.textContent = String(text).slice(0, 42);
+    vHudModeBadge.className = 'pill ' + (isError ? 'err' : 'waiting');
+  }
 }
 
 function updateModeUi() {
@@ -1698,29 +1703,51 @@ async function initViewer() {
         if (e.clientY <= 10) showPopoutHud();
       });
     }
-    if (window.airdeskAPI && typeof window.airdeskAPI.onViewerPopoutConnect === 'function') {
-      window.airdeskAPI.onViewerPopoutConnect((spec) => {
-        if (!spec || typeof spec !== 'object') return;
-        connectMode = spec.mode === 'relay' ? 'relay' : 'direct';
-        updateModeUi();
-        if (vHostIpInput && spec.ip) vHostIpInput.value = String(spec.ip);
-        if (vHostPortInput && spec.port) vHostPortInput.value = String(spec.port);
-        if (vRelayUrlInput && spec.relayUrl) vRelayUrlInput.value = String(spec.relayUrl);
-        if (vHostIdInput && spec.hostId) vHostIdInput.value = String(spec.hostId);
-        if (vAuthModeSelect && spec.authChoice) vAuthModeSelect.value = String(spec.authChoice);
-        updateAuthUi();
-        if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
-        if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
-        showPopoutHud();
-        startViewerConnect({ inlineOnly: true })
-          .then(() => schedulePopoutHudHide())
-          .catch((e) => setViewerStatus(e.message, true));
-      });
+    popoutConnectRunner = (spec) => {
+      if (!spec || typeof spec !== 'object') return;
+      connectMode = spec.mode === 'relay' ? 'relay' : 'direct';
+      updateModeUi();
+      if (vHostIpInput && spec.ip) vHostIpInput.value = String(spec.ip);
+      if (vHostPortInput && spec.port) vHostPortInput.value = String(spec.port);
+      if (vRelayUrlInput && spec.relayUrl) vRelayUrlInput.value = String(spec.relayUrl);
+      if (vHostIdInput && spec.hostId) vHostIdInput.value = String(spec.hostId);
+      if (vAuthModeSelect && spec.authChoice) vAuthModeSelect.value = String(spec.authChoice);
+      updateAuthUi();
+      if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
+      if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
+      showPopoutHud();
+      startViewerConnect({ inlineOnly: true })
+        .then(() => schedulePopoutHudHide())
+        .catch((e) => setViewerStatus(e.message, true));
+    };
+    popoutReady = true;
+    if (pendingPopoutSpec) {
+      const queuedSpec = pendingPopoutSpec;
+      pendingPopoutSpec = null;
+      popoutConnectRunner(queuedSpec);
     }
     window.addEventListener('beforeunload', () => {
       disconnectViewer('已关闭独立远程窗口');
     });
   }
+}
+
+// Cold-start IPC race guard: main sends airdesk:viewer-popout-connect on
+// did-finish-load, which can fire while initViewer() is awaiting viewerGetState().
+// Register synchronously at module load so the initial spec is buffered and
+// consumed as soon as initViewer() finishes wiring the popout window.
+let popoutReady = false;
+let pendingPopoutSpec = null;
+let popoutConnectRunner = null;
+if (IS_POPOUT_WINDOW && window.airdeskAPI && typeof window.airdeskAPI.onViewerPopoutConnect === 'function') {
+  window.airdeskAPI.onViewerPopoutConnect((spec) => {
+    if (!spec || typeof spec !== 'object') return;
+    if (popoutReady && typeof popoutConnectRunner === 'function') {
+      popoutConnectRunner(spec);
+    } else {
+      pendingPopoutSpec = spec;
+    }
+  });
 }
 
 // Wired synchronously at module load, NOT inside initViewer(): initViewer awaits
