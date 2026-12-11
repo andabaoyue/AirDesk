@@ -1,4 +1,4 @@
-# AirDesk Android Client (`airdesk-android` · v0.12.0)
+# AirDesk Android Client (`airdesk-android` · v0.12.1)
 
 AirDesk 的独立 Android 控制端（Flutter + 原生 Kotlin Platform Channel），配合 `airdesk-desktop-host` 与可选 `airdesk-relay-server` 实现局域网 / 手机热点 / USB 有线 / Tailscale / 公网中继低延迟桌面串流与双向文件传输。
 

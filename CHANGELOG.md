@@ -2,7 +2,7 @@
 
 所有重要版本变更都会记录在本文件中。
 
-## [Unreleased]
+## [v0.12.1] - 2026-12-12
 
 ### 硬编优化与桌面端稳定性
 - **Windows NVENC 硬件编码 Profile 优先协商**：修复 Electron 33 / Windows MediaFoundation 下优先协商 H.264 Constrained Baseline（`42e01f`）导致回退 OpenH264 软编的问题，桌面端 `sdp-codec.mjs` 与 Android 端 `sdp_helper.dart` 统一将 `42001f` / `4d001f` / `6400` 排在 `42e01f` 之前，稳定命中 `MediaFoundationVideoEncodeAccelerator` 硬编。

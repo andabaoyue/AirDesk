@@ -57,8 +57,8 @@ relay.example.com {
 
 ## 与 AirDesk 桌面端 & Android 端对接
 
-1. **电脑端（AirDesk Desktop Host ≥ v0.10.0，推荐 v0.12.0）**：
+1. **电脑端（AirDesk Desktop Host ≥ v0.10.0，推荐 v0.12.1）**：
    - 信令模式选择 **「自定义远程 WSS 信令」**，填写 `https://relay.example.com`（若设置了 `RELAY_ACCESS_KEY`，一并填入密钥框）。
    - 点击 **「启动串流与配对」** 获取 6 位配对码。
-2. **手机端（AirDesk Android ≥ v0.10.0，推荐 v0.12.0）**：
+2. **手机端（AirDesk Android ≥ v0.10.0，推荐 v0.12.1）**：
    - 在首页 **「公网中继远程连接（WSS + STUN/TURN）」** 卡片填入 `https://relay.example.com` 与 6 位配对码即可跨网连接；首次批准后支持 7 天免密一键重连。
