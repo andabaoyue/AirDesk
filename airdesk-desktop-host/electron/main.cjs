@@ -45,6 +45,23 @@ if (process.stderr && typeof process.stderr.on === 'function') {
   process.stderr.on('error', () => {});
 }
 
+// Enforce single instance BEFORE initializing background managers or registering
+// lifecycle cleanup hooks (before-quit / will-quit) so a secondary launch never
+// binds port 47820 (EADDRINUSE) or touches the primary instance's resources on quit.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+  return;
+}
+
+app.on('second-instance', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+
 // Process-level exception safety net so transient async errors do not silently kill the tray host
 function recordMainProcessError(kind, err) {
   try {

@@ -97,13 +97,17 @@ export function computeTieredVideoBitrates({
 
 export function scoreH264Fmtp(sdpFmtpLine) {
   const f = String(sdpFmtpLine || '').toLowerCase();
+  // On Electron 33 / Windows (MediaFoundation NVENC), Constrained Baseline (42e01f)
+  // falls back to OpenH264 software encoding, whereas Baseline (42001f), Main (4d001f),
+  // and High (64001f) engage hardware NVENC (powerEfficientEncoder=true, ~60fps).
   if (f.includes('640c')) return 0;
-  if (f.includes('42e01f')) return 1;
-  if (f.includes('42e0')) return 2;
-  if (f.includes('42001f')) return 3;
+  if (f.includes('42001f')) return 1;
+  if (f.includes('4d001f')) return 2;
+  if (f.includes('6400')) return 3;
   if (f.includes('4200')) return 4;
-  if (f.includes('6400')) return 5;
-  return 6;
+  if (f.includes('42e01f')) return 5;
+  if (f.includes('42e0')) return 6;
+  return 7;
 }
 
 export function sortPreferredVideoCodecs(codecs, preferHevc = false) {

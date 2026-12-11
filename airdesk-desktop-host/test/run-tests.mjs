@@ -80,12 +80,13 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
 // 2. Unit tests: SDP & codec utilities (sdp-codec.mjs)
 {
   assert.equal(scoreH264Fmtp('level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640c1f'), 0);
-  assert.equal(scoreH264Fmtp('profile-level-id=42e01f'), 1);
-  assert.equal(scoreH264Fmtp('profile-level-id=42e01e'), 2);
-  assert.equal(scoreH264Fmtp('profile-level-id=42001f'), 3);
+  assert.equal(scoreH264Fmtp('profile-level-id=42001f'), 1);
+  assert.equal(scoreH264Fmtp('profile-level-id=4d001f'), 2);
+  assert.equal(scoreH264Fmtp('profile-level-id=64001f'), 3);
   assert.equal(scoreH264Fmtp('profile-level-id=42001e'), 4);
-  assert.equal(scoreH264Fmtp('profile-level-id=64001f'), 5);
-  assert.equal(scoreH264Fmtp(''), 6);
+  assert.equal(scoreH264Fmtp('profile-level-id=42e01f'), 5);
+  assert.equal(scoreH264Fmtp('profile-level-id=42e01e'), 6);
+  assert.equal(scoreH264Fmtp(''), 7);
 
   const sampleCodecs = [
     { mimeType: 'video/VP8', sdpFmtpLine: '' },
@@ -103,8 +104,8 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
     h264First.map((c) => `${c.mimeType}:${c.sdpFmtpLine}`),
     [
       'video/H264:profile-level-id=640c1f',
-      'video/H264:profile-level-id=42e01f',
       'video/H264:profile-level-id=42001f',
+      'video/H264:profile-level-id=42e01f',
       'video/H265:',
       'video/VP8:',
       'video/rtx:apt=96',
@@ -3359,6 +3360,81 @@ async function runPhase1ArchitectureHardeningTests() {
 
 await runPhase1ArchitectureHardeningTests();
 
+async function runV0121FixesTests() {
+  // 1. P2-2: Virtual TUN IPv4 filtering (198.18.0.0/15 + Mihomo/sing-box 172.19.0.1 & 172.19.0.2)
+  const tunDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-tun-filter-'));
+  const origNetworkInterfaces = os.networkInterfaces;
+  try {
+    os.networkInterfaces = () => ({
+      'Meta': [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+      'ClashFake': [{ address: '198.19.255.254', family: 'IPv4', internal: false }],
+      'Mihomo1': [{ address: '172.19.0.1', family: 'IPv4', internal: false }],
+      'Mihomo2': [{ address: '172.19.0.2', family: 'IPv4', internal: false }],
+      'CorpVlan': [{ address: '172.19.0.5', family: 'IPv4', internal: false }],
+      'Ethernet': [{ address: '192.168.0.172', family: 'IPv4', internal: false }],
+      'Tailscale': [{ address: '100.127.63.64', family: 'IPv4', internal: false }],
+      'Loopback': [{ address: '127.0.0.1', family: 'IPv4', internal: true }],
+    });
+    const trustStore = createTrustStore({ userDataDir: tunDir });
+    const lanMgr = createLanServerManager({
+      appVersion: '0.12.1-test',
+      trustStore,
+      getMainWindow: () => null,
+      getHasActiveSession: () => false,
+      getAuthoritativeControl: () => false,
+      getAirDeskDownloadsDir: () => tunDir,
+      sanitizeFileName: (n) => path.basename(String(n || 'f')),
+      allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+      maxFileTransferBytes: 1024 * 1024,
+      buildEmbeddedMobileClientHtml: () => '<html></html>',
+    });
+    const srv = await lanMgr.startLocalSignalingServer(0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${srv.port}/api/discover`);
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.ok(!data.addresses.includes('198.18.0.1'), 'must filter 198.18.0.1');
+      assert.ok(!data.addresses.includes('198.19.255.254'), 'must filter 198.19.255.254');
+      assert.ok(!data.addresses.includes('172.19.0.1'), 'must filter 172.19.0.1');
+      assert.ok(!data.addresses.includes('172.19.0.2'), 'must filter 172.19.0.2');
+      assert.ok(data.addresses.includes('172.19.0.5'), 'must preserve non-TUN 172.19.0.5');
+      assert.ok(data.addresses.includes('192.168.0.172'), 'must preserve LAN IP');
+      assert.ok(data.addresses.includes('100.127.63.64'), 'must preserve Tailscale IP');
+    } finally {
+      await lanMgr.stopLocalSignalingServer();
+    }
+  } finally {
+    os.networkInterfaces = origNetworkInterfaces;
+    fs.rmSync(tunDir, { recursive: true, force: true });
+  }
+
+  // 2. P2-1: Single-instance lock must execute and early-return BEFORE lifecycle hooks & managers
+  const mainSrc = fs.readFileSync(path.join(path.resolve(__dirname, '..'), 'electron', 'main.cjs'), 'utf8');
+  const lockIdx = mainSrc.indexOf('const gotSingleInstanceLock = app.requestSingleInstanceLock();');
+  assert.ok(lockIdx > 0, 'main.cjs must request single-instance lock');
+  const quitReturnIdx = mainSrc.indexOf('if (!gotSingleInstanceLock)', lockIdx);
+  assert.ok(quitReturnIdx > lockIdx, 'main.cjs must check !gotSingleInstanceLock immediately after request');
+  const secondInstIdx = mainSrc.indexOf("app.on('second-instance'", quitReturnIdx);
+  assert.ok(secondInstIdx > quitReturnIdx, 'main.cjs must register second-instance handler');
+  assert.ok(
+    mainSrc.slice(secondInstIdx, secondInstIdx + 250).includes('mainWindow && !mainWindow.isDestroyed()'),
+    'second-instance must guard mainWindow && !mainWindow.isDestroyed()'
+  );
+  for (const marker of [
+    'createLanServerManager(',
+    'createNativeHelperManager(',
+    'createVirtualAudioManager(',
+    "app.on('before-quit'",
+    "app.on('will-quit'",
+    'app.whenReady()',
+  ]) {
+    const idx = mainSrc.indexOf(marker);
+    assert.ok(idx > quitReturnIdx, `single-instance lock must precede ${marker}`);
+  }
+}
+
+await runV0121FixesTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect & Phase 1 architecture hardening.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening & v0.12.1 fixes.`
 );

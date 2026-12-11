@@ -88,12 +88,20 @@ function createLanServerManager({
     }
   }
 
+  function isFilteredVirtualTunIpv4(address) {
+    if (typeof address !== 'string') return false;
+    // Filter Clash/Meta TUN fake-IP range (RFC 2544: 198.18.0.0/15)
+    // and Mihomo/sing-box default TUN interface addresses (172.19.0.1 / 172.19.0.2).
+    return /^198\.1[89]\./.test(address) || address === '172.19.0.1' || address === '172.19.0.2';
+  }
+
   function getLocalNetworkInterfaces() {
     const nets = os.networkInterfaces();
     const list = [];
     for (const [name, addrs] of Object.entries(nets)) {
       for (const addr of addrs || []) {
         if (addr.internal) continue;
+        if (addr.family === 'IPv4' && isFilteredVirtualTunIpv4(addr.address)) continue;
         let tag = 'LAN';
         if (addr.family === 'IPv6' && addr.address.startsWith('2')) tag = 'IPv6 公网';
         else if (addr.address.startsWith('100.')) tag = 'Tailscale / 虚拟网';
