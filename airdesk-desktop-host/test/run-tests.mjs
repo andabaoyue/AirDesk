@@ -2891,6 +2891,9 @@ async function runDualModeEphemeralTests() {
     getPublicHostId: () => trustStore.getOrCreateHostIdentity().hostId,
     getHostStatusSnapshot: () => ({}),
     getActiveHostWs: () => null,
+    getHasActiveSession: () => true,
+    getAuthoritativeControl: () => true,
+    getAirDeskDownloadsDir: () => tmpDir,
     isLanNoStunEnabled: () => true,
     buildEmbeddedMobileClientHtml: () => '<html></html>',
   });
@@ -2899,6 +2902,8 @@ async function runDualModeEphemeralTests() {
   const wsUrl = `ws://127.0.0.1:${info.port}/ws/signaling`;
   const hostWs = new WebSocket(wsUrl);
   const clientWs = new WebSocket(wsUrl);
+  let burnedClientWs = null;
+  let downgradeClientWs = null;
 
   const waitMsg = (sock, predicate, timeoutMs = 4000) =>
     new Promise((resolve, reject) => {
@@ -2962,12 +2967,112 @@ async function runDualModeEphemeralTests() {
     assert.equal(trustStore.listTrustedDevices().length, 0, 'ephemeral approval must NOT persist any trusted device');
     assert.equal(rotated.reason, 'ephemeral_consumed');
     assert.notEqual(rotated.code, created.code, 'one-time code must be burned immediately on ephemeral approval');
+
+    // P1 #4: LAN HTTP file API must return 403 while fileTransfer capability is disabled
+    const lanFilesRes = await fetch(`http://127.0.0.1:${info.port}/api/lan-files/list`);
+    assert.equal(lanFilesRes.status, 403, '/api/lan-files/list must be blocked when fileTransfer is disabled');
+
+    // Disconnect ephemeral client -> host immediately notified
+    const hostDiscP = waitMsg(hostWs, (m) => m.type === 'host:client_disconnected');
+    clientWs.close();
+    await hostDiscP;
+
+    // Reusing the burned 6-digit code must be rejected
+    burnedClientWs = new WebSocket(wsUrl);
+    await new Promise((r) => burnedClientWs.once('open', r));
+    const burnedErrP = waitMsg(burnedClientWs, (m) => m.type === 'error');
+    burnedClientWs.send(JSON.stringify({ type: 'client:join', code: created.code, deviceLabel: 'ReplayAttacker' }));
+    const burnedErr = await burnedErrP;
+    assert.equal(burnedErr.type, 'error', 'reusing burned ephemeral code must fail');
+
+    // Host unilateral ephemeral downgrade on a persistent join must still issue no token & persist zero trusted devices
+    downgradeClientWs = new WebSocket(wsUrl);
+    await new Promise((r) => downgradeClientWs.once('open', r));
+    const req2P = waitMsg(hostWs, (m) => m.type === 'host:approval_request');
+    downgradeClientWs.send(
+      JSON.stringify({
+        type: 'client:join',
+        code: rotated.code,
+        sessionKind: 'persistent',
+        deviceLabel: 'DowngradedPeer',
+      })
+    );
+    const req2 = await req2P;
+    assert.equal(req2.client.sessionKind, 'persistent');
+
+    const approved2P = waitMsg(downgradeClientWs, (m) => m.type === 'client:approved');
+    const rotated2P = waitMsg(hostWs, (m) => m.type === 'host:code_rotated');
+    hostWs.send(
+      JSON.stringify({
+        type: 'host:approval_decision',
+        approved: true,
+        mode: 'view_only',
+        ephemeral: true,
+        capabilities: { fileTransfer: false, clipboardSync: false },
+      })
+    );
+    const [approved2, rotated2] = await Promise.all([approved2P, rotated2P]);
+    assert.equal(approved2.ephemeral, true);
+    assert.equal(approved2.sessionToken, undefined, 'host unilateral ephemeral downgrade must NOT issue a sessionToken');
+    assert.equal(trustStore.listTrustedDevices().length, 0, 'host unilateral ephemeral downgrade must persist zero trusted devices');
+    assert.equal(rotated2.reason, 'ephemeral_consumed');
   } finally {
     try { hostWs.close(); } catch {}
     try { clientWs.close(); } catch {}
+    try { if (burnedClientWs) burnedClientWs.close(); } catch {}
+    try { if (downgradeClientWs) downgradeClientWs.close(); } catch {}
     await lanMgr.stopLocalSignalingServer();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+
+  // Audit P0/P1/P2 regression checks:
+  // P0 #4: viewer-store fresh defaults must be smooth / 60fps / 16000kbps / ultra_low
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const freshStoreDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-fresh-prefs-'));
+  try {
+    const freshStore = createViewerStore({ userDataDir: freshStoreDir });
+    const freshPrefs = freshStore.getPrefs();
+    assert.equal(freshPrefs.preset, 'smooth');
+    assert.equal(freshPrefs.fps, 60);
+    assert.equal(freshPrefs.maxBitrateKbps, 16000);
+    assert.equal(freshPrefs.latencyMode, 'ultra_low');
+  } finally {
+    fs.rmSync(freshStoreDir, { recursive: true, force: true });
+  }
+
+  // P0 #1, #2, P2 #1: host.js structural invariants
+  const hostSrc = fs.readFileSync(hostJsPath, 'utf8');
+  assert.ok(
+    hostSrc.includes('cleanupPeerConnection(false, { preserveSessionPolicy: true })'),
+    'handleOffer must preserve activeSessionEphemeral/activeSessionCapabilities across initial peer cleanup'
+  );
+  assert.ok(
+    hostSrc.includes('activeSessionCapabilities.clipboardSync &&'),
+    'auto-clipboard monitor must honor activeSessionCapabilities.clipboardSync'
+  );
+  assert.ok(
+    hostSrc.includes("if (savedHint === 'motion')"),
+    'stale localStorage motion contentHint must migrate to auto'
+  );
+
+  // P0 #3, P1 #1, P1 #2: viewer.js structural invariants
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(
+    viewerSrc.includes("if (snapshot.authMode === 'ephemeral') return;"),
+    'persistLastEndpointNow must not write lastEndpoint in ephemeral mode'
+  );
+  assert.ok(
+    viewerSrc.includes("if (live.authMode === 'ephemeral') return;"),
+    'reconcileFormAgainstStore must not write lastEndpoint in ephemeral mode'
+  );
+  assert.ok(
+    viewerSrc.includes("latencyMode: p.id === 'office' ? 'sharp_text' : 'ultra_low'"),
+    'HUD preset selector must map smooth/lan_ultra to ultra_low instead of sharp_text'
+  );
+  assert.ok(
+    viewerSrc.includes("if (ep.ephemeral || ep.sessionKind === 'ephemeral')"),
+    'HUD popout button must block ephemeral sessions from reconnecting as persistent pin'
+  );
 }
 
 await runDualModeEphemeralTests();

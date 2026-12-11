@@ -146,6 +146,7 @@ export function createRelayServer(options = {}) {
       const activeWs = room.activeClientWs;
       room.activeClientWs = null;
       room.activeSessionToken = null;
+      room.activeSessionEphemeral = false;
       socketRoom.delete(activeWs);
       sendWs(activeWs, { type: 'session:closed', reason });
     }
@@ -163,6 +164,7 @@ export function createRelayServer(options = {}) {
     if (room.activeClientWs && room.activeClientWs.readyState === 1) return;
     room.activeClientWs = null;
     room.activeSessionToken = null;
+    room.activeSessionEphemeral = false;
     if (room.hostWs && room.hostWs.readyState === 1) {
       sendWs(room.hostWs, { type: 'host:client_disconnected', reason });
     }
@@ -919,6 +921,7 @@ export function createRelayServer(options = {}) {
         }
         room.activeClientWs = pending.ws;
         room.activeSessionToken = msg.sessionToken || null;
+        room.activeSessionEphemeral = false;
         socketRoom.set(pending.ws, { room, role: 'client' });
 
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
@@ -973,6 +976,7 @@ export function createRelayServer(options = {}) {
         }
         room.activeClientWs = pending.ws;
         room.activeSessionToken = pending.sessionToken;
+        room.activeSessionEphemeral = false;
         socketRoom.set(pending.ws, { room, role: 'client' });
 
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
@@ -1108,6 +1112,7 @@ export function createRelayServer(options = {}) {
             const activeWs = room.activeClientWs;
             room.activeClientWs = null;
             room.activeSessionToken = null;
+            room.activeSessionEphemeral = false;
             socketRoom.delete(activeWs);
             try {
               activeWs.close();
@@ -1126,6 +1131,7 @@ export function createRelayServer(options = {}) {
           if (room.activeClientWs === ws) {
             room.activeClientWs = null;
             room.activeSessionToken = null;
+            room.activeSessionEphemeral = false;
           }
           if (room.pendingClientWs === ws) {
             room.pendingClientWs = null;
@@ -1192,7 +1198,9 @@ export function createRelayServer(options = {}) {
         const wasPending = room.pendingClientWs === ws;
         if (wasActive) {
           room.activeClientWs = null;
-          if (room.hostId && room.hostWs && room.hostWs.readyState === 1) {
+          const hadEphemeral = Boolean(room.activeSessionEphemeral);
+          room.activeSessionEphemeral = false;
+          if (room.hostId && !hadEphemeral && room.activeSessionToken && room.hostWs && room.hostWs.readyState === 1) {
             clearClientGraceTimer(room);
             room.clientGraceTimer = setTimeout(() => {
               finalizeClientDisconnect(room, '控制设备连接超时');

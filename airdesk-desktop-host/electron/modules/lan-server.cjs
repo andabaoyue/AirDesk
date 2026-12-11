@@ -398,6 +398,8 @@ function createLanServerManager({
         }
         room.activeClientWs = ws;
         room.activeSessionToken = sessionToken;
+        room.activeSessionEphemeral = false;
+        room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, {
           type: 'client:approved',
@@ -632,6 +634,14 @@ function createLanServerManager({
 
         const hasActiveSession = getHasActiveSession();
         const authoritativeControlEnabled = getAuthoritativeControl();
+        const liveRoomForFile = findLiveRoom();
+        if (
+          liveRoomForFile &&
+          liveRoomForFile.activeSessionCapabilities &&
+          liveRoomForFile.activeSessionCapabilities.fileTransfer === false
+        ) {
+          return { ok: false, status: 403, error: '当前会话已禁用文件传输（隐私保护）' };
+        }
         const tok = String(req.headers['x-airdesk-token'] || '').trim();
         if (tok && tok.length >= 16) {
           const matchedRec = trustStore.getValidTokenRecord(tok);
@@ -1230,6 +1240,7 @@ function createLanServerManager({
                   ? msg.capabilities.clipboardSync
                   : !isEphemeral,
             };
+            room.activeSessionCapabilities = capabilities;
             if (isEphemeral) {
               // Ephemeral one-time support: never issue or persist a trusted token,
               // and immediately burn/rotate the 6-digit pairing code so it cannot be reused.
@@ -1300,6 +1311,8 @@ function createLanServerManager({
                 const activeWs = room.activeClientWs;
                 room.activeClientWs = null;
                 room.activeSessionToken = null;
+                room.activeSessionEphemeral = false;
+                room.activeSessionCapabilities = null;
                 socketRoom.delete(activeWs);
                 try {
                   activeWs.close();
@@ -1319,6 +1332,8 @@ function createLanServerManager({
               if (room.activeClientWs === ws) {
                 room.activeClientWs = null;
                 room.activeSessionToken = null;
+                room.activeSessionEphemeral = false;
+                room.activeSessionCapabilities = null;
               }
               if (room.pendingClientWs === ws) {
                 room.pendingClientWs = null;
@@ -1351,6 +1366,8 @@ function createLanServerManager({
               const detachedToken = room.activeSessionToken;
               room.activeClientWs = null;
               room.activeSessionToken = null;
+              room.activeSessionEphemeral = false;
+              room.activeSessionCapabilities = null;
               if (clientGracePeriodMs > 0 && detachedToken) {
                 clearClientGraceTimer(room);
                 room.detachedSessionToken = detachedToken;

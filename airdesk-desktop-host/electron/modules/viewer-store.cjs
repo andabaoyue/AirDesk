@@ -66,12 +66,12 @@ function createViewerStore({ userDataDir }) {
       tokens: {},
       lastEndpoint: defaultLastEndpoint(),
       prefs: {
-        preset: 'office',
+        preset: 'smooth',
         preferHevc: false,
         resolution: '1080p',
-        fps: 30,
-        maxBitrateKbps: 8000,
-        latencyMode: 'balanced',
+        fps: 60,
+        maxBitrateKbps: 16000,
+        latencyMode: 'ultra_low',
       },
     };
   }
@@ -94,24 +94,24 @@ function createViewerStore({ userDataDir }) {
             preset:
               parsed.prefs && typeof parsed.prefs.preset === 'string'
                 ? parsed.prefs.preset
-                : 'office',
+                : 'smooth',
             preferHevc: Boolean(parsed.prefs && parsed.prefs.preferHevc),
             resolution:
               parsed.prefs && ['720p', '900p', '1080p', 'native'].includes(parsed.prefs.resolution)
                 ? parsed.prefs.resolution
                 : '1080p',
-            fps: parsed.prefs && Number(parsed.prefs.fps) === 60 ? 60 : 30,
+            fps: parsed.prefs && Number(parsed.prefs.fps) === 30 ? 30 : 60,
             maxBitrateKbps:
               parsed.prefs &&
               Number.isFinite(Number(parsed.prefs.maxBitrateKbps)) &&
               Number(parsed.prefs.maxBitrateKbps) >= 1000 &&
               Number(parsed.prefs.maxBitrateKbps) <= 35000
                 ? Math.round(Number(parsed.prefs.maxBitrateKbps))
-                : 8000,
+                : 16000,
             latencyMode:
               parsed.prefs && ['ultra_low', 'balanced', 'sharp_text'].includes(parsed.prefs.latencyMode)
                 ? parsed.prefs.latencyMode
-                : 'balanced',
+                : 'ultra_low',
           },
         };
         return cached;

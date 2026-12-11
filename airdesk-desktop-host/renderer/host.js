@@ -1074,6 +1074,7 @@ function startRtcStatsMonitor() {
       if (
         enableAutoClipboardCheckbox &&
         enableAutoClipboardCheckbox.checked &&
+        activeSessionCapabilities.clipboardSync &&
         currentControlEnabled &&
         reliableDc &&
         reliableDc.readyState === 'open' &&
@@ -1103,11 +1104,18 @@ function startRtcStatsMonitor() {
 function restoreSavedContentHintSelect() {
   if (!contentHintSelect) return;
   const savedHint = localStorage.getItem(STORAGE_HINT_KEY);
+  // Migrate stale persisted 'motion' (from older builds) back to 'auto' so
+  // Electron/Chromium does not stay trapped in OpenH264 software encoding.
+  if (savedHint === 'motion') {
+    localStorage.setItem(STORAGE_HINT_KEY, 'auto');
+    contentHintSelect.value = 'auto';
+    return;
+  }
   contentHintSelect.value =
-    savedHint === 'detail' || savedHint === 'motion' || savedHint === 'auto' ? savedHint : 'auto';
+    savedHint === 'detail' || savedHint === 'auto' ? savedHint : 'auto';
 }
 
-function cleanupPeerConnection(scheduleIdleRelease = true) {
+function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPolicy = false } = {}) {
   if (disconnectGraceTimer) {
     clearTimeout(disconnectGraceTimer);
     disconnectGraceTimer = null;
@@ -1124,8 +1132,10 @@ function cleanupPeerConnection(scheduleIdleRelease = true) {
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
   lastSyncedClipboardText = '';
-  activeSessionEphemeral = false;
-  activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+  if (!preserveSessionPolicy) {
+    activeSessionEphemeral = false;
+    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+  }
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
   rtcStatsEl.textContent = '';
@@ -1896,7 +1906,7 @@ async function handleIceRestartOffer(remoteSdp) {
 
 async function handleOffer(remoteSdp) {
   mediaCapture.cancelIdleCaptureRelease();
-  cleanupPeerConnection(false);
+  cleanupPeerConnection(false, { preserveSessionPolicy: true });
 
   const resolvedIceServers = buildIceServers();
   const currentPc = new RTCPeerConnection({
@@ -2763,7 +2773,7 @@ async function init() {
       showNotice(
         '已切换编码策略：' +
           (contentHintSelect.value === 'auto'
-            ? '自动硬编探测（优先 detail 硬编，若回退软编自动切 motion）'
+            ? '自动硬编探测（优先 detail 硬编，避免误触软编）'
             : contentHintSelect.value)
       );
     };

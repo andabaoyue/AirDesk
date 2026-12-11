@@ -977,6 +977,7 @@ function applyLastEndpointToForm() {
 // Debounced so a fast typist does not write the store on every keystroke.
 function scheduleSaveLastEndpoint() {
   connectFormTouched = true;
+  if (vAuthModeSelect && vAuthModeSelect.value === 'ephemeral') return;
   if (lastEndpointSaveTimer) clearTimeout(lastEndpointSaveTimer);
   lastEndpointSaveTimer = setTimeout(() => {
     lastEndpointSaveTimer = null;
@@ -991,6 +992,8 @@ async function persistLastEndpointNow() {
   }
   if (!window.airdeskAPI || typeof window.airdeskAPI.viewerSaveLastEndpoint !== 'function') return;
   const snapshot = readConnectForm();
+  // Ephemeral one-time support must leave zero disk trace on the helper's machine.
+  if (snapshot.authMode === 'ephemeral') return;
   // An EMPTY ip must never erase a remembered one. Clicking 连接远程桌面 on a blank
   // form (easy to do by accident, and startViewerConnect persists unconditionally)
   // used to write ip:"" and wipe the saved target, so every later launch read empty.
@@ -1033,6 +1036,7 @@ function wireConnectFormPersistence() {
 function reconcileFormAgainstStore() {
   if (!window.airdeskAPI || typeof window.airdeskAPI.viewerSaveLastEndpoint !== 'function') return;
   const live = readConnectForm();
+  if (live.authMode === 'ephemeral') return;
   const known = lastEndpoint || {};
   const drifted =
     live.ip !== (known.ip || '') ||
@@ -1070,8 +1074,12 @@ async function startViewerConnect(options = {}) {
     setViewerStatus('请填写目标电脑的局域网或 Tailscale IP', true);
     return;
   }
-  if (mode === 'relay' && (!relayUrl || !hostId)) {
-    setViewerStatus('公网中继模式需要填写中继地址和目标主机 ID', true);
+  if (mode === 'relay' && !relayUrl) {
+    setViewerStatus('公网中继模式需要填写中继地址', true);
+    return;
+  }
+  if (mode === 'relay' && !isEphemeralChoice && authChoice !== 'pin' && !hostId) {
+    setViewerStatus('公网中继免密/固定密码模式需要填写目标主机 ID', true);
     return;
   }
 
@@ -1553,13 +1561,13 @@ async function initViewer() {
   }
   if (vHudPresetSelect) {
     vHudPresetSelect.onchange = async () => {
-      const p = VIEWER_SCENE_PRESETS[vHudPresetSelect.value] || VIEWER_SCENE_PRESETS.office;
+      const p = VIEWER_SCENE_PRESETS[vHudPresetSelect.value] || VIEWER_SCENE_PRESETS.smooth;
       viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
         preset: p.id,
         resolution: p.resolution,
         fps: p.fps,
         maxBitrateKbps: p.maxBitrateKbps,
-        latencyMode: p.contentHint === 'detail' ? 'sharp_text' : 'ultra_low',
+        latencyMode: p.id === 'office' ? 'sharp_text' : 'ultra_low',
       });
       syncTuningSelectsFromPrefs();
       sendCurrentPolicy();
@@ -1626,6 +1634,10 @@ async function initViewer() {
     vHudPopoutBtn.onclick = async () => {
       const ep = activeEndpoint;
       if (!ep) return;
+      if (ep.ephemeral || ep.sessionKind === 'ephemeral') {
+        setViewerStatus('一次性临时协助不支持热切独立窗口（请在连接前勾选「独立窗口打开」）', true);
+        return;
+      }
       const spec = {
         mode: ep.mode,
         ip: ep.ip,

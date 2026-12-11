@@ -934,7 +934,82 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_10_CHECKS_PASSED');
+    // 11. Ephemeral one-time support: no token, code burned, abnormal disconnect skips grace period
+    {
+      const eRelay = createRelayServer({
+        gracePeriodMs: 15000,
+      });
+      await new Promise((resolve) => eRelay.server.listen(0, '127.0.0.1', resolve));
+      const eAddr = eRelay.server.address();
+      const eWsUrl = `ws://127.0.0.1:${eAddr.port}/ws/signaling`;
+      try {
+        const eHost = await openWs(eWsUrl);
+        const eCreatedP = nextMsg(eHost, (m) => m.type === 'host:created');
+        eHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            protoVersion: 2,
+            hostId: 'ephemeralhost01',
+            hostSecret: 'secret_ephemeral_host_01_abcdef123456',
+            hostLabel: 'EphemeralPC',
+          })
+        );
+        const eCreated = await eCreatedP;
+
+        const eClient = await openWs(eWsUrl);
+        const eReqP = nextMsg(eHost, (m) => m.type === 'host:approval_request');
+        const eWaitP = nextMsg(eClient, (m) => m.type === 'client:waiting_approval');
+        eClient.send(
+          JSON.stringify({
+            type: 'client:join',
+            protoVersion: 2,
+            code: eCreated.code,
+            sessionKind: 'ephemeral',
+            deviceLabel: 'HelperLaptop',
+          })
+        );
+        const eReq = await eReqP;
+        await eWaitP;
+        assert.equal(eReq.client.sessionKind, 'ephemeral');
+
+        const eApprovedP = nextMsg(eClient, (m) => m.type === 'client:approved');
+        const eRotatedP = nextMsg(eHost, (m) => m.type === 'host:code_rotated');
+        eHost.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            approved: true,
+            mode: 'full_control',
+            ephemeral: true,
+            capabilities: { fileTransfer: false, clipboardSync: false },
+          })
+        );
+        const [eApproved, eRotated] = await Promise.all([eApprovedP, eRotatedP]);
+        assert.equal(eApproved.ephemeral, true);
+        assert.equal(eApproved.sessionToken, undefined);
+        assert.deepEqual(eApproved.capabilities, { fileTransfer: false, clipboardSync: false });
+        assert.equal(eRotated.reason, 'ephemeral_consumed');
+        assert.notEqual(eRotated.code, eCreated.code);
+
+        // Abnormal client disconnect must immediately notify host without waiting 15s grace period
+        const eHostDiscP = nextMsg(eHost, (m) => m.type === 'host:client_disconnected', 1500);
+        eClient.terminate();
+        await eHostDiscP;
+
+        // Burned old code must be rejected
+        const eReplay = await openWs(eWsUrl);
+        const eReplayErrP = nextMsg(eReplay, (m) => m.type === 'error');
+        eReplay.send(JSON.stringify({ type: 'client:join', code: eCreated.code }));
+        const eReplayErr = await eReplayErrP;
+        assert.equal(eReplayErr.type, 'error');
+
+        eReplay.close();
+        eHost.close();
+      } finally {
+        await eRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_11_CHECKS_PASSED');
   } finally {
     await relay.close();
   }
