@@ -32,6 +32,7 @@ function createLanServerManager({
   getMainWindow,
   getHasActiveSession,
   getAuthoritativeControl,
+  isFileTransferAllowed = null,
   getAirDeskDownloadsDir,
   sanitizeFileName,
   allocateUniqueFilePath,
@@ -398,8 +399,10 @@ function createLanServerManager({
         }
         room.activeClientWs = ws;
         room.activeSessionToken = sessionToken;
-        room.activeSessionEphemeral = false;
-        room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+        if (!canReattach) {
+          room.activeSessionEphemeral = false;
+          room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+        }
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, {
           type: 'client:approved',
@@ -637,6 +640,9 @@ function createLanServerManager({
 
         const hasActiveSession = getHasActiveSession();
         const authoritativeControlEnabled = getAuthoritativeControl();
+        if (typeof isFileTransferAllowed === 'function' && !isFileTransferAllowed()) {
+          return { ok: false, status: 403, error: '当前会话已禁用文件传输（隐私保护）' };
+        }
         const liveRoomForFile = findLiveRoom();
         if (
           liveRoomForFile &&
@@ -1377,14 +1383,16 @@ function createLanServerManager({
               const detachedToken = room.activeSessionToken;
               room.activeClientWs = null;
               room.activeSessionToken = null;
-              room.activeSessionEphemeral = false;
-              room.activeSessionCapabilities = null;
               if (clientGracePeriodMs > 0 && detachedToken) {
                 clearClientGraceTimer(room);
                 room.detachedSessionToken = detachedToken;
                 room.clientGraceTimer = setTimeout(() => {
                   room.clientGraceTimer = null;
                   room.detachedSessionToken = null;
+                  if (!room.activeClientWs) {
+                    room.activeSessionEphemeral = false;
+                    room.activeSessionCapabilities = null;
+                  }
                   if (!room.activeClientWs && room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
                     sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '控制设备已断开' });
                   }
@@ -1393,6 +1401,8 @@ function createLanServerManager({
                   room.clientGraceTimer.unref();
                 }
               } else {
+                room.activeSessionEphemeral = false;
+                room.activeSessionCapabilities = null;
                 sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '控制设备已断开' });
               }
             } else if (wasPending) {

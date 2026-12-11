@@ -2354,9 +2354,6 @@ async function approveRequest(mode) {
   activeSignalingChannel = targetChannel;
   activeSignalingWs = getChannelWs(targetChannel);
   currentControlEnabled = mode === 'full_control';
-  await window.airdeskAPI.setSessionActive(true);
-  await window.airdeskAPI.setControlPermission(currentControlEnabled);
-  updateControlButtonUi();
   const isEphemeral = Boolean(
     (approvalEphemeralCheck && approvalEphemeralCheck.checked) || clientMeta.sessionKind === 'ephemeral'
   );
@@ -2367,6 +2364,9 @@ async function approveRequest(mode) {
   activeSessionEphemeral = isEphemeral;
   activeSessionCapabilities = capabilities;
   await syncSessionCapabilitiesToMain();
+  await window.airdeskAPI.setSessionActive(true);
+  await window.airdeskAPI.setControlPermission(currentControlEnabled);
+  updateControlButtonUi();
   const decisionPayload = {
     type: 'host:approval_decision',
     approved: true,

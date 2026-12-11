@@ -136,6 +136,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
           hostId: raw.hostId,
           hostSecret: crypto.randomBytes(32).toString('hex'),
           createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+          ephemeralSecretFallback: true,
         };
         return cachedIdentity;
       }
@@ -205,7 +206,21 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
   function ensureTokensLoaded() {
     if (tokensMap) return tokensMap;
     tokensMap = new Map();
-    const raw = readJsonSafe(tokensPath);
+    let raw = null;
+    if (fs.existsSync(tokensPath)) {
+      try {
+        const text = fs.readFileSync(tokensPath, 'utf8').replace(/^\uFEFF/, '');
+        raw = JSON.parse(text);
+      } catch (err) {
+        tokensLoadFailed = true;
+        try {
+          const salvage = `${tokensPath}.unreadable-${Date.now()}`;
+          fs.copyFileSync(tokensPath, salvage);
+          console.warn('[AirDesk TrustStore] trusted-tokens.json unreadable, kept backup at:', salvage, '-', err.message);
+        } catch {}
+        return tokensMap;
+      }
+    }
     const nowTs = Date.now();
     let sourceObj = raw;
     if (
@@ -392,7 +407,17 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
 
   function revokeAllTokens() {
     const map = ensureTokensLoaded();
-    const hadAny = map.size > 0;
+    const hadAny = map.size > 0 || tokensLoadFailed;
+    if (tokensLoadFailed) {
+      // Explicit full revocation (including physical emergency stop) must never
+      // leave stale encrypted tokens on disk that could resurrect later.
+      try {
+        if (fs.existsSync(tokensPath)) {
+          fs.copyFileSync(tokensPath, `${tokensPath}.revoked-${Date.now()}`);
+        }
+      } catch {}
+      tokensLoadFailed = false;
+    }
     map.clear();
     persistTokens();
     if (hadAny) notifyChanged();

@@ -62,6 +62,7 @@ const relayServerSrc = readRel('airdesk-relay-server/server.mjs');
 const hostJsSrc = readRel('airdesk-desktop-host/renderer/host.js');
 const viewerJsSrc = readRel('airdesk-desktop-host/renderer/viewer.js');
 const viewerProtoSrc = readRel('airdesk-desktop-host/renderer/modules/viewer-protocol.mjs');
+const signalingClientSrc = readRel('airdesk-desktop-host/renderer/modules/signaling-client.mjs');
 const webPwaSrc = readRel('airdesk-desktop-host/electron/modules/web-client-template.cjs');
 const androidRtcSrc = readRel('airdesk-android/lib/services/webrtc_session_service.dart');
 const fileTransferSrc = readRel('airdesk-desktop-host/renderer/modules/file-transfer.mjs');
@@ -97,12 +98,16 @@ const lanEmitted = extractJsSignalingEmitted(lanServerSrc);
 const relayHandled = extractJsSignalingHandled(relayServerSrc);
 const relayEmitted = extractJsSignalingEmitted(relayServerSrc);
 const hostHandled = extractJsSignalingHandled(hostJsSrc);
-const hostEmitted = extractJsSignalingEmitted(hostJsSrc);
+const hostEmitted = new Set([
+  ...extractJsSignalingEmitted(hostJsSrc),
+  ...extractJsSignalingEmitted(signalingClientSrc),
+]);
 const viewerHandled = extractJsSignalingHandled(viewerJsSrc);
 const viewerEmitted = new Set([
   ...extractJsSignalingEmitted(viewerJsSrc),
   ...extractJsSignalingEmitted(viewerProtoSrc),
 ]);
+const signalingClientHandled = extractJsSignalingHandled(signalingClientSrc);
 
 for (const [label, set, allowed] of [
   ['lan-server.cjs (handled)', lanHandled, sharedSignaling],
@@ -111,6 +116,7 @@ for (const [label, set, allowed] of [
   ['relay-server/server.mjs (emitted)', relayEmitted, allSignaling],
   ['renderer/host.js (handled)', hostHandled, allSignaling],
   ['renderer/host.js (emitted)', hostEmitted, allSignaling],
+  ['renderer/modules/signaling-client.mjs (handled)', signalingClientHandled, allSignaling],
   ['renderer/viewer.js (handled)', viewerHandled, allSignaling],
   ['renderer/viewer.js (emitted)', viewerEmitted, allSignaling],
 ]) {
@@ -139,8 +145,14 @@ const NON_DC_T_LITERALS = new Set(['office', 'smooth', 'lan_ultra', 'wan_eco']);
 function extractDcTypes(src) {
   const found = extractMatches(
     src,
-    /(?:(?:data|msg|payload)\.t\s*===\s*|\{\s*t\s*:\s*)['"]([a-z0-9:_-]+)['"]/g
+    /(?:(?:data|msg|payload|parsed)\.t\s*===\s*|\{\s*t\s*:\s*)['"]([a-z0-9:_-]+)['"]/g
   );
+  const allowedSetMatch = src.match(/ALLOWED_INPUT_TYPES\s*=\s*new\s+Set\(\[([\s\S]*?)\]\)/);
+  if (allowedSetMatch) {
+    for (const m of allowedSetMatch[1].matchAll(/['"]([a-z0-9:_-]+)['"]/g)) {
+      if (m[1]) found.add(m[1]);
+    }
+  }
   for (const skip of NON_DC_T_LITERALS) found.delete(skip);
   return found;
 }
@@ -183,13 +195,19 @@ for (const lit of pwaColonLiterals) {
   }
 }
 
-// 6. LAN vs Relay protoVersion parity check
+// 6. LAN vs Relay protoVersion parity check (verify EVERY client:approved block)
 for (const [label, src] of [
   ['lan-server.cjs', lanServerSrc],
   ['relay-server/server.mjs', relayServerSrc],
 ]) {
-  if (!/protoVersion\s*:\s*2\b/.test(src)) {
-    fail(`[parity] ${label} must echo protoVersion: 2 on handshake responses`);
+  const blocks = [...src.matchAll(/type\s*:\s*['"]client:approved['"][\s\S]{0,400}?\}/g)];
+  if (blocks.length === 0) {
+    fail(`[parity] ${label} has no client:approved response blocks`);
+  }
+  for (let i = 0; i < blocks.length; i += 1) {
+    if (!/protoVersion\s*:\s*2\b/.test(blocks[i][0])) {
+      fail(`[parity] ${label} client:approved block #${i + 1} is missing protoVersion: 2`);
+    }
   }
 }
 

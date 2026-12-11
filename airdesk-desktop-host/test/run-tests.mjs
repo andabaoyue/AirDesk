@@ -3223,10 +3223,61 @@ async function runPhase1ArchitectureHardeningTests() {
     assert.equal(tStore2.verifyAndTouchToken(issued.sessionToken).ok, true);
 
     const tStoreUnavail = createTrustStore({ userDataDir: trustDir, secretCodec: unavailCodec });
+    assert.equal(tStoreUnavail.getOrCreateHostIdentity().ephemeralSecretFallback, true, 'undecryptable hostSecret must flag ephemeralSecretFallback');
     assert.equal(tStoreUnavail.listTrustedDevices().length, 0);
-    tStoreUnavail.revokeAllTokens();
+    // Normal reads / failed revokeToken must NOT clobber encrypted trusted-tokens.json
+    tStoreUnavail.revokeToken('abcdef1234');
     const rawTokensStillIntact = JSON.parse(fs.readFileSync(path.join(trustDir, 'trusted-tokens.json'), 'utf8'));
-    assert.equal(rawTokensStillIntact._format, 'airdesk-trusted-tokens-v2', 'encrypted trusted-tokens must not be clobbered when decryption fails');
+    assert.equal(rawTokensStillIntact._format, 'airdesk-trusted-tokens-v2', 'encrypted trusted-tokens must not be clobbered on normal ops when decryption fails');
+    // Explicit revokeAllTokens (emergency stop) MUST back up and irreversibly clear disk tokens
+    assert.equal(tStoreUnavail.revokeAllTokens(), true);
+    const revokedBackups = fs.readdirSync(trustDir).filter((f) => f.startsWith('trusted-tokens.json.revoked-'));
+    assert.ok(revokedBackups.length >= 1, 'revokeAllTokens must back up unreadable encrypted file before clearing');
+    const tStoreAfterEmergency = createTrustStore({ userDataDir: trustDir, secretCodec: encCodec });
+    assert.equal(tStoreAfterEmergency.verifyAndTouchToken(issued.sessionToken).ok, false, 'revoked token must not resurrect after safeStorage recovers');
+
+    // 4c. Corrupt trusted-tokens.json must back up to .unreadable-* and refuse silent clobber
+    const corruptTrustDir = path.join(encDir, 'corrupt-trust');
+    fs.mkdirSync(corruptTrustDir, { recursive: true });
+    fs.writeFileSync(path.join(corruptTrustDir, 'trusted-tokens.json'), '{ broken json', 'utf8');
+    const tStoreCorrupt = createTrustStore({ userDataDir: corruptTrustDir, secretCodec: encCodec });
+    assert.equal(tStoreCorrupt.listTrustedDevices().length, 0);
+    const unreadableBackups = fs.readdirSync(corruptTrustDir).filter((f) => f.startsWith('trusted-tokens.json.unreadable-'));
+    assert.ok(unreadableBackups.length >= 1, 'corrupt trusted-tokens.json must be backed up');
+    assert.equal(fs.readFileSync(path.join(corruptTrustDir, 'trusted-tokens.json'), 'utf8'), '{ broken json', 'corrupt trusted-tokens.json must not be clobbered by read');
+
+    // 4d. P1-1: LAN HTTP /api/lan-files/* must obey main-process isFileTransferAllowed even when LAN room has no restriction
+    const lanCapDir = path.join(encDir, 'lan-cap');
+    const lanTrust = createTrustStore({ userDataDir: lanCapDir });
+    const lanIssued = lanTrust.issueToken({ mode: 'full_control', deviceLabel: 'Phone' });
+    let allowFileFromMain = false;
+    const lanCapMgr = createLanServerManager({
+      appVersion: '0.12.0',
+      trustStore: lanTrust,
+      getMainWindow: () => null,
+      getHasActiveSession: () => true,
+      getAuthoritativeControl: () => true,
+      isFileTransferAllowed: () => allowFileFromMain,
+      getAirDeskDownloadsDir: () => lanCapDir,
+      sanitizeFileName: (n) => path.basename(String(n || 'f')),
+      allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+      maxFileTransferBytes: 1024 * 1024,
+      buildEmbeddedMobileClientHtml: () => '<html></html>',
+    });
+    const capSrv = await lanCapMgr.startLocalSignalingServer(0);
+    try {
+      const blockedRes = await fetch(`http://127.0.0.1:${capSrv.port}/api/lan-files/list`, {
+        headers: { 'x-airdesk-token': lanIssued.sessionToken },
+      });
+      assert.equal(blockedRes.status, 403, 'LAN file API must return 403 when main-process isFileTransferAllowed is false');
+      allowFileFromMain = true;
+      const okRes = await fetch(`http://127.0.0.1:${capSrv.port}/api/lan-files/list`, {
+        headers: { 'x-airdesk-token': lanIssued.sessionToken },
+      });
+      assert.equal(okRes.status, 200, 'LAN file API must return 200 when main-process allows fileTransfer');
+    } finally {
+      await lanCapMgr.stopLocalSignalingServer();
+    }
   } finally {
     fs.rmSync(encDir, { recursive: true, force: true });
   }

@@ -209,6 +209,7 @@ const lanServerManager = createLanServerManager({
   getMainWindow: () => mainWindow,
   getHasActiveSession: () => hasActiveSession,
   getAuthoritativeControl: () => authoritativeControlEnabled,
+  isFileTransferAllowed: () => sessionCapabilities.isFileTransferAllowed(),
   getAirDeskDownloadsDir,
   sanitizeFileName,
   allocateUniqueFilePath,
@@ -249,6 +250,7 @@ function wakeHostForReconnect() {
 
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
+  sessionCapabilities.reset();
   virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
   abortAllActiveFileReceives();
   lanServerManager.revokeAllTrustedTokens();

@@ -9,8 +9,8 @@
       },
       "host:created": {
         "direction": "server->host",
-        "requiredFields": ["code", "expiresAt", "protoVersion"],
-        "optionalFields": ["hostId", "iceServers", "resumedActiveClient"]
+        "requiredFields": ["code", "expiresAt"],
+        "optionalFields": ["hostId", "protoVersion", "iceServers", "resumedActiveClient"]
       },
       "host:update_config": {
         "direction": "host->server",
@@ -98,7 +98,8 @@
       },
       "session:permission_updated": {
         "direction": "server->client",
-        "requiredFields": ["mode"]
+        "requiredFields": ["controlEnabled"],
+        "optionalFields": ["reason"]
       },
       "ws:ping": {
         "direction": "bidirectional"
@@ -123,29 +124,33 @@
       },
       "host:verify_token": {
         "direction": "server->host",
-        "requiredFields": ["reqId", "sessionToken"]
+        "requiredFields": ["verifyId", "sessionToken"],
+        "optionalFields": ["attachExisting", "client"]
       },
       "host:token_verified": {
         "direction": "host->server",
-        "requiredFields": ["reqId", "ok"],
-        "optionalFields": ["mode", "reason"]
+        "requiredFields": ["verifyId", "approved"],
+        "optionalFields": ["reattached", "mode", "reason"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
-        "requiredFields": ["reqId", "challengeId"]
+        "requiredFields": ["challengeId"],
+        "optionalFields": ["client"]
       },
       "host:password_challenge_reply": {
         "direction": "host->server",
-        "requiredFields": ["reqId", "ok"]
+        "requiredFields": ["challengeId", "ok"],
+        "optionalFields": ["nonce", "salt", "kdf", "n", "r", "p", "dkLen", "code", "message"]
       },
       "host:password_verify": {
         "direction": "server->host",
-        "requiredFields": ["reqId", "challengeId", "proof"]
+        "requiredFields": ["challengeId", "proof"],
+        "optionalFields": ["client"]
       },
       "host:password_verified": {
         "direction": "host->server",
-        "requiredFields": ["reqId", "ok"],
-        "optionalFields": ["mode", "sessionToken", "reason"]
+        "requiredFields": ["challengeId", "approved"],
+        "optionalFields": ["mode", "sessionToken", "code", "message"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"
