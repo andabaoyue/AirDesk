@@ -19,7 +19,7 @@ AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部
 
 | 通道名 / 类型 | 传输特性 | 承载消息 |
 | :--- | :--- | :--- |
-| **Video Track** | `RecvOnly` (Android) / `SendOnly` (PC) | H.264 (`640c` 优先，`42e01f` 兼容回退) 或可选 H.265/HEVC；注入 `playout-delay` RTP 扩展降低抖动缓冲 |
+| **Video Track** | `RecvOnly` (Android) / `SendOnly` (PC) | H.264 (`640c` / `42001f` / `4d001f` / `6400` 优先，`42e01f` 兼容回退) 或可选 H.265/HEVC；注入 `playout-delay` RTP 扩展降低抖动缓冲 |
 | **Audio Track** | 按需协商（默认关闭） | 桌面音频流；开关时通过 `ui:config` / `audio:set` 触发无感免密重连 |
 | **`ctrl-reliable`** | `ordered: true` | `m:abs`（直触点击校准）、`m:btn`、`k:down`/`k:up`/`k:release_all`、`text:unicode`、`sys:sas`、`perm`、`policy`、`displays:list`、`clip:*`、`diag:*`、`video:pli` |
 | **`input-unreliable`** | `ordered: false, maxRetransmits: 0` | 高频相对移动 `m:rel`、连续拖拽绝对坐标 `m:abs`、滚轮 `m:whl`、电脑端回传光标校准 `cursor:pos` |

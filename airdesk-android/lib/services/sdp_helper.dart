@@ -12,8 +12,8 @@ class SdpHelper {
   }
 
   /// Reorders the m=video SDP payload types so H.265/HEVC (when [preferHevc] is enabled)
-  /// or H.264 (preferring Constrained Baseline 42e01f > 42001f) is listed first,
-  /// ensuring Android MediaCodec hardware decoding engages consistently.
+  /// or H.264 (preferring hardware-friendly 640c / 42001f / 4d001f / 6400 over 42e01f) is listed first,
+  /// ensuring desktop NVENC/MediaFoundation and Android MediaCodec hardware codecs engage consistently.
   static String prioritizeVideoCodecs(String sdp, {bool preferHevc = false}) {
     if (sdp.isEmpty) return sdp;
     final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
@@ -75,12 +75,13 @@ class SdpHelper {
     int scorePt(String pt) {
       final f = fmtp[pt] ?? '';
       if (f.contains('640c')) return 0;
-      if (f.contains('42e01f')) return 1;
-      if (f.contains('42e0')) return 2;
-      if (f.contains('42001f')) return 3;
+      if (f.contains('42001f')) return 1;
+      if (f.contains('4d001f')) return 2;
+      if (f.contains('6400')) return 3;
       if (f.contains('4200')) return 4;
-      if (f.contains('6400')) return 5;
-      return 6;
+      if (f.contains('42e01f')) return 5;
+      if (f.contains('42e0')) return 6;
+      return 7;
     }
 
     h264Pts.sort((a, b) => scorePt(a).compareTo(scorePt(b)));

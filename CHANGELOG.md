@@ -2,6 +2,13 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [Unreleased]
+
+### 硬编优化与桌面端稳定性
+- **Windows NVENC 硬件编码 Profile 优先协商**：修复 Electron 33 / Windows MediaFoundation 下优先协商 H.264 Constrained Baseline（`42e01f`）导致回退 OpenH264 软编的问题，桌面端 `sdp-codec.mjs` 与 Android 端 `sdp_helper.dart` 统一将 `42001f` / `4d001f` / `6400` 排在 `42e01f` 之前，稳定命中 `MediaFoundationVideoEncodeAccelerator` 硬编。
+- **桌面端单实例锁**：在 `electron/main.cjs` 初始化后台模块与退出清理钩子之前接入 `app.requestSingleInstanceLock()`，重复启动直接唤起已有主窗口并静默退出，消除双开 `47820` 端口 `EADDRINUSE` 冲突与误触清理钩子风险。
+- **过滤虚拟代理 TUN 地址**：`lan-server.cjs` 的 `getLocalNetworkInterfaces()` 过滤 Clash/Meta 假 IP 段（`198.18.0.0/15`）及 Mihomo/sing-box 默认 TUN 地址（`172.19.0.1` / `172.19.0.2`），保持 `/api/discover` 与局域网界面地址干净。
+
 ## [v0.12.0] - 2026-12-11
 
 ### 桌面控桌面（Electron Viewer）与双模式会话

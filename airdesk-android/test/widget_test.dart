@@ -376,12 +376,12 @@ void main() {
 
     final h264Sdp = SdpHelper.prioritizeVideoCodecs(rawOffer, preferHevc: false);
     final h264MLine = h264Sdp.split('\r\n').firstWhere((l) => l.startsWith('m=video '));
-    expect(h264MLine, 'm=video 9 UDP/TLS/RTP/SAVPF 98 99 97 96 100');
+    expect(h264MLine, 'm=video 9 UDP/TLS/RTP/SAVPF 97 98 99 96 100');
     expect(h264Sdp.contains(SdpHelper.playoutDelayExtUri), isTrue);
 
     final hevcSdp = SdpHelper.prioritizeVideoCodecs(rawOffer, preferHevc: true);
     final hevcMLine = hevcSdp.split('\r\n').firstWhere((l) => l.startsWith('m=video '));
-    expect(hevcMLine, 'm=video 9 UDP/TLS/RTP/SAVPF 100 98 99 97 96');
+    expect(hevcMLine, 'm=video 9 UDP/TLS/RTP/SAVPF 100 97 98 99 96');
 
     final attachPayload = WebRtcSessionService.buildClientJoinPayload(
       deviceLabel: 'Xiaomi 13',

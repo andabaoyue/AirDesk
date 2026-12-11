@@ -24,7 +24,7 @@
   3. **自托管公网中继（WSS + STUN/TURN）**：零数据库轻量 Node.js 信令服务，支持访问口令门禁、`coturn` 动态短期 HMAC 凭证签发与 IP 限流防爆破。
 - **超低延迟音视频与触控调优**：
   - 注入 `playout-delay` RTP 扩展头并配合 Chromium `WebRTC-ForceSendPlayoutDelay` 与 `WebRTC-VideoRateControl` 高突发 Pacer 压低抖动缓冲；
-  - 优先协商 H.264 High / Constrained High（`640c` 优先，`42e01f` 兼容回退）与可选 H.265/HEVC 硬编硬解，自动探测硬编状态并避免误触发软编回退；
+  - 优先协商 H.264 硬编 Profile（`640c` / `42001f` / `4d001f` / `6400` 优先，`42e01f` 兼容回退）与可选 H.265/HEVC 硬编硬解，自动探测硬编状态并避免误触发软编回退；
   - 串流期间自动抑制 Windows 窗口最大化/还原渐变动画（断开即恢复），避免大面积过渡动画导致的残影与瞬时丢帧；
   - 触控板模式提供本地即时视觉准星与电脑端鼠标坐标校验回传；直接触控支持零延迟落指、长按右键、拖拽与双指滚轮，另支持外接实体鼠标 `Pointer Capture` 锁定透传。
 - **双向文件传输 & 实用控制能力**：
