@@ -65,6 +65,9 @@ function createNativeHelperManager({
   }
 
   function sendToHelper(payload) {
+    if (payload && payload.t === 'sys:session_state' && !payload.hostPid) {
+      payload = Object.assign({}, payload, { hostPid: process.pid });
+    }
     if (
       elevatedPipeClient &&
       elevatedPipeAuthenticated &&

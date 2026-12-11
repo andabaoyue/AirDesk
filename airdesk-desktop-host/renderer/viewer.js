@@ -142,8 +142,8 @@ function updateHudUi() {
   const active = Boolean(ws || pc);
   if (vBtnConnect) vBtnConnect.disabled = active;
   if (vBtnDisconnect) vBtnDisconnect.disabled = !active;
-  if (viewerStageCard) viewerStageCard.style.display = pc ? 'flex' : 'none';
-  if (vHudModeBadge) {
+  if (viewerStageCard) viewerStageCard.style.display = pc || IS_POPOUT_WINDOW ? 'flex' : 'none';
+  if (vHudModeBadge && (pc || !IS_POPOUT_WINDOW)) {
     vHudModeBadge.textContent = controlEnabled ? '操控中' : '只读观看';
     vHudModeBadge.className = 'pill ' + (controlEnabled ? 'live' : 'waiting');
   }

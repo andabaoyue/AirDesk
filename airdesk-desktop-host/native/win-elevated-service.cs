@@ -176,6 +176,54 @@ namespace AirDeskElevatedService
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool SetThreadDesktop(IntPtr hDesktop);
 
+        [StructLayout(LayoutKind.Sequential)]
+        public struct POINT { public int X; public int Y; }
+
+        public const uint WM_NCHITTEST = 0x0084;
+        public const uint WM_SYSCOMMAND = 0x0112;
+        public const uint WM_CLOSE = 0x0010;
+        public const int SC_MINIMIZE = 0xF020;
+        public const int SC_MAXIMIZE = 0xF030;
+        public const int SC_RESTORE = 0xF120;
+        public const uint GA_ROOT = 2;
+        public const uint SMTO_ABORTIFHUNG = 0x0002;
+        public const int HTCAPTION = 2;
+        public const int HTSYSMENU = 3;
+        public const int HTMINBUTTON = 8;
+        public const int HTMAXBUTTON = 9;
+        public const int HTLEFT = 10;
+        public const int HTBOTTOMRIGHT = 17;
+        public const int HTCLOSE = 20;
+
+        [DllImport("user32.dll")]
+        public static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd,
+            uint Msg,
+            IntPtr wParam,
+            IntPtr lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out IntPtr lpdwResult
+        );
+
+        [DllImport("user32.dll", SetLastError = true)]
+        public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsZoomed(IntPtr hWnd);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool CloseDesktop(IntPtr hDesktop);
 
@@ -1081,6 +1129,11 @@ namespace AirDeskElevatedService
                 {
                     string btn = GetStr(obj, "button");
                     bool down = GetStr(obj, "state") == "down";
+                    if (btn != "right" && btn != "middle" && TryHandleOwnHostNonClientLeftClick(down))
+                    {
+                        _leftDown = false;
+                        return;
+                    }
                     if (btn == "right") _rightDown = down;
                     else if (btn == "middle") _middleDown = down;
                     else _leftDown = down;
@@ -1134,6 +1187,8 @@ namespace AirDeskElevatedService
                 }
                 else if (t == "sys:session_state")
                 {
+                    double hp;
+                    if (TryGetDouble(obj, "hostPid", out hp) && hp > 0) _hostPid = (uint)hp;
                     object actVal;
                     bool act = obj.TryGetValue("active", out actVal) && actVal is bool && (bool)actVal;
                     SetSessionActive(act);
@@ -1145,8 +1200,70 @@ namespace AirDeskElevatedService
             }
         }
 
+        private static uint _hostPid = 0;
+        private static bool _swallowedOwnNcLeftDown = false;
+
+        private static bool TryHandleOwnHostNonClientLeftClick(bool down)
+        {
+            if (!down)
+            {
+                if (_swallowedOwnNcLeftDown)
+                {
+                    _swallowedOwnNcLeftDown = false;
+                    return true;
+                }
+                return false;
+            }
+            if (_hostPid == 0) return false;
+            try
+            {
+                NativeApi.POINT pt;
+                if (!NativeApi.GetCursorPos(out pt)) return false;
+                IntPtr hwnd = NativeApi.WindowFromPoint(pt);
+                if (hwnd == IntPtr.Zero) return false;
+                IntPtr root = NativeApi.GetAncestor(hwnd, NativeApi.GA_ROOT);
+                if (root == IntPtr.Zero) root = hwnd;
+                uint winPid = 0;
+                NativeApi.GetWindowThreadProcessId(root, out winPid);
+                if (winPid != _hostPid) return false;
+                IntPtr lParam = (IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+                IntPtr hitResult;
+                if (NativeApi.SendMessageTimeout(root, NativeApi.WM_NCHITTEST, IntPtr.Zero, lParam, NativeApi.SMTO_ABORTIFHUNG, 50, out hitResult) == IntPtr.Zero)
+                {
+                    return false;
+                }
+                int ht = hitResult.ToInt32();
+                if (ht == NativeApi.HTMINBUTTON)
+                {
+                    NativeApi.PostMessage(root, NativeApi.WM_SYSCOMMAND, (IntPtr)NativeApi.SC_MINIMIZE, IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == NativeApi.HTMAXBUTTON)
+                {
+                    NativeApi.PostMessage(root, NativeApi.WM_SYSCOMMAND, (IntPtr)(NativeApi.IsZoomed(root) ? NativeApi.SC_RESTORE : NativeApi.SC_MAXIMIZE), IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == NativeApi.HTCLOSE)
+                {
+                    NativeApi.PostMessage(root, NativeApi.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == NativeApi.HTCAPTION || ht == NativeApi.HTSYSMENU || (ht >= NativeApi.HTLEFT && ht <= NativeApi.HTBOTTOMRIGHT))
+                {
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
+
         private static void ReleaseAllKeysAndMouse()
         {
+            _swallowedOwnNcLeftDown = false;
             foreach (KeyValuePair<ushort, bool> kv in new List<KeyValuePair<ushort, bool>>(_activeKeys))
             {
                 SendVirtualKey(kv.Key, kv.Value, true);

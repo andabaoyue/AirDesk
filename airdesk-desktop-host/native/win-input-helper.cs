@@ -49,6 +49,25 @@ namespace AirDeskWinHelper
         private const int UOI_NAME = 2;
         private const int ERROR_ACCESS_DENIED = 5;
 
+        private const uint WM_NCHITTEST = 0x0084;
+        private const uint WM_SYSCOMMAND = 0x0112;
+        private const uint WM_CLOSE = 0x0010;
+        private const int SC_MINIMIZE = 0xF020;
+        private const int SC_MAXIMIZE = 0xF030;
+        private const int SC_RESTORE = 0xF120;
+        private const uint GA_ROOT = 2;
+        private const uint SMTO_ABORTIFHUNG = 0x0002;
+        private const int HTCAPTION = 2;
+        private const int HTSYSMENU = 3;
+        private const int HTMINBUTTON = 8;
+        private const int HTMAXBUTTON = 9;
+        private const int HTLEFT = 10;
+        private const int HTBOTTOMRIGHT = 17;
+        private const int HTCLOSE = 20;
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct POINT { public int X; public int Y; }
+
         [StructLayout(LayoutKind.Sequential)]
         struct ANIMATIONINFO
         {
@@ -140,6 +159,100 @@ namespace AirDeskWinHelper
             int nLength,
             out int lpnLengthNeeded
         );
+
+        [DllImport("user32.dll")]
+        static extern bool GetCursorPos(out POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr WindowFromPoint(POINT point);
+
+        [DllImport("user32.dll")]
+        static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern IntPtr SendMessageTimeout(
+            IntPtr hWnd,
+            uint Msg,
+            IntPtr wParam,
+            IntPtr lParam,
+            uint fuFlags,
+            uint uTimeout,
+            out IntPtr lpdwResult
+        );
+
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        static extern bool IsZoomed(IntPtr hWnd);
+
+        private static uint _hostPid = 0;
+        private static bool _swallowedOwnNcLeftDown = false;
+
+        // Clicking AirDesk Host's own native titlebar/border via SendInput(LEFTDOWN)
+        // forces Electron's main thread into DefWindowProc's synchronous Win32 modal
+        // loop, freezing Node/IPC so the follow-up m:up can never be delivered (deadlock).
+        // Handle own-host non-client clicks asynchronously via PostMessage instead.
+        static bool TryHandleOwnHostNonClientLeftClick(bool down)
+        {
+            if (!down)
+            {
+                if (_swallowedOwnNcLeftDown)
+                {
+                    _swallowedOwnNcLeftDown = false;
+                    return true;
+                }
+                return false;
+            }
+            if (_hostPid == 0) return false;
+            try
+            {
+                POINT pt;
+                if (!GetCursorPos(out pt)) return false;
+                IntPtr hwnd = WindowFromPoint(pt);
+                if (hwnd == IntPtr.Zero) return false;
+                IntPtr root = GetAncestor(hwnd, GA_ROOT);
+                if (root == IntPtr.Zero) root = hwnd;
+                uint winPid = 0;
+                GetWindowThreadProcessId(root, out winPid);
+                if (winPid != _hostPid) return false;
+                IntPtr lParam = (IntPtr)(((pt.Y & 0xFFFF) << 16) | (pt.X & 0xFFFF));
+                IntPtr hitResult;
+                if (SendMessageTimeout(root, WM_NCHITTEST, IntPtr.Zero, lParam, SMTO_ABORTIFHUNG, 50, out hitResult) == IntPtr.Zero)
+                {
+                    return false;
+                }
+                int ht = hitResult.ToInt32();
+                if (ht == HTMINBUTTON)
+                {
+                    PostMessage(root, WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == HTMAXBUTTON)
+                {
+                    PostMessage(root, WM_SYSCOMMAND, (IntPtr)(IsZoomed(root) ? SC_RESTORE : SC_MAXIMIZE), IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == HTCLOSE)
+                {
+                    PostMessage(root, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+                if (ht == HTCAPTION || ht == HTSYSMENU || (ht >= HTLEFT && ht <= HTBOTTOMRIGHT))
+                {
+                    _swallowedOwnNcLeftDown = true;
+                    return true;
+                }
+            }
+            catch { }
+            return false;
+        }
 
         private static readonly object _stdoutLock = new object();
         private static readonly object _monitorLock = new object();
@@ -268,6 +381,7 @@ namespace AirDeskWinHelper
 
         static void ReleaseAllKeysAndMouse()
         {
+            _swallowedOwnNcLeftDown = false;
             foreach (KeyValuePair<ushort, bool> kv in new List<KeyValuePair<ushort, bool>>(_activeKeys))
             {
                 SendVirtualKey(kv.Key, kv.Value, true);
@@ -826,6 +940,11 @@ namespace AirDeskWinHelper
                         {
                             string btn = GetStr(obj, "button");
                             bool down = GetStr(obj, "state") == "down";
+                            if (btn != "right" && btn != "middle" && TryHandleOwnHostNonClientLeftClick(down))
+                            {
+                                _leftDown = false;
+                                continue;
+                            }
                             if (btn == "right") _rightDown = down;
                             else if (btn == "middle") _middleDown = down;
                             else _leftDown = down;
@@ -875,6 +994,8 @@ namespace AirDeskWinHelper
                         }
                         else if (t == "sys:session_state")
                         {
+                            double hp;
+                            if (TryGetDouble(obj, "hostPid", out hp) && hp > 0) _hostPid = (uint)hp;
                             object actVal;
                             bool act = obj.TryGetValue("active", out actVal) && actVal is bool && (bool)actVal;
                             SetSessionActive(act);
