@@ -3077,6 +3077,162 @@ async function runDualModeEphemeralTests() {
 
 await runDualModeEphemeralTests();
 
+async function runPhase1ArchitectureHardeningTests() {
+  const {
+    createIpcSenderValidator,
+    createSessionCapabilityState,
+  } = require('../electron/modules/session-guard.cjs');
+  const { createSecretCodec, isEncryptedValue } = require('../electron/modules/secret-codec.cjs');
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+
+  // 1. IPC sender role isolation: viewerPopoutWindow cannot call host-only IPCs
+  const mainWebContents = { id: 'main-wc' };
+  const popoutWebContents = { id: 'popout-wc' };
+  const mainUrl = 'file:///app/renderer/index.html';
+  const popoutUrl = 'file:///app/renderer/index.html?viewerPopout=1';
+  const validate = createIpcSenderValidator({
+    getMainWindow: () => ({ isDestroyed: () => false, webContents: mainWebContents }),
+    getViewerPopoutWindow: () => ({ isDestroyed: () => false, webContents: popoutWebContents }),
+    expectedMainUrl: mainUrl,
+    expectedViewerPopoutUrl: popoutUrl,
+  });
+
+  assert.equal(validate({ sender: mainWebContents, senderFrame: { url: mainUrl } }, 'host'), 'host');
+  assert.equal(validate({ sender: mainWebContents, senderFrame: { url: mainUrl } }, 'viewer'), 'host');
+  assert.equal(validate({ sender: popoutWebContents, senderFrame: { url: popoutUrl } }, 'viewer'), 'viewer');
+  assert.throws(
+    () => validate({ sender: popoutWebContents, senderFrame: { url: popoutUrl } }, 'host'),
+    /host-only/
+  );
+  assert.throws(
+    () => validate({ sender: popoutWebContents, senderFrame: { url: mainUrl } }, 'viewer'),
+    /unauthorized popout frame URL/
+  );
+  assert.throws(
+    () => validate({ sender: { id: 'rogue' }, senderFrame: { url: mainUrl } }, 'viewer'),
+    /untrusted webContents/
+  );
+
+  // 2. Main-process authoritative session capability state
+  const capState = createSessionCapabilityState();
+  assert.equal(capState.isFileTransferAllowed(), true);
+  assert.equal(capState.isClipboardSyncAllowed(), true);
+  capState.update({ ephemeral: true });
+  assert.equal(capState.isFileTransferAllowed(), false);
+  assert.equal(capState.isClipboardSyncAllowed(), false);
+  capState.update({ ephemeral: true, capabilities: { fileTransfer: false, clipboardSync: true } });
+  assert.equal(capState.isFileTransferAllowed(), false);
+  assert.equal(capState.isClipboardSyncAllowed(), true);
+  capState.reset();
+  assert.equal(capState.isFileTransferAllowed(), true);
+  assert.equal(capState.isClipboardSyncAllowed(), true);
+
+  // 3. Static contract: preload-viewer.cjs must omit all Host-privileged APIs,
+  //    and viewer.js must use viewerReadClipboard / viewerWriteClipboard
+  const preloadViewerSrc = fs.readFileSync(path.join(rootDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  for (const forbidden of [
+    'injectInput',
+    'sendPointerFast',
+    'setControlPermission',
+    'installElevatedService',
+    'fileRecvBegin',
+    'getTrustedDevices',
+    'setUnattendedPassword',
+    'startLocalSignaling',
+  ]) {
+    assert.ok(
+      !preloadViewerSrc.includes(forbidden),
+      `preload-viewer.cjs must NOT expose host API: ${forbidden}`
+    );
+  }
+  assert.ok(preloadViewerSrc.includes('viewerReadClipboard'), 'preload-viewer.cjs must expose viewerReadClipboard');
+  assert.ok(preloadViewerSrc.includes('viewerWriteClipboard'), 'preload-viewer.cjs must expose viewerWriteClipboard');
+
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(!viewerSrc.includes('airdeskAPI.readClipboard('), 'viewer.js must not call host-scoped readClipboard');
+  assert.ok(!viewerSrc.includes('airdeskAPI.writeClipboard('), 'viewer.js must not call host-scoped writeClipboard');
+  assert.ok(viewerSrc.includes('airdeskAPI.viewerReadClipboard('), 'viewer.js must call viewerReadClipboard');
+  assert.ok(viewerSrc.includes('airdeskAPI.viewerWriteClipboard('), 'viewer.js must call viewerWriteClipboard');
+
+  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(mainSrc.includes("preload: path.join(__dirname, 'preload-viewer.cjs')"), 'viewerPopoutWindow must use preload-viewer.cjs');
+  assert.ok(mainSrc.includes("ipcMain.handle('airdesk:set-session-capabilities'"), 'main.cjs must expose set-session-capabilities');
+  assert.ok(mainSrc.includes("ipcMain.handle('airdesk:viewer-clipboard-read'"), 'main.cjs must expose viewer-clipboard-read');
+
+  // 4. Secret codec + encrypted persistence & legacy plaintext migration (viewer-store + trust-store)
+  const makeMockSafeStorage = (available = true) => ({
+    isEncryptionAvailable: () => available,
+    encryptString: (str) => Buffer.from('MOCK_ENC:' + str, 'utf8'),
+    decryptString: (buf) => {
+      const s = Buffer.from(buf).toString('utf8');
+      if (!s.startsWith('MOCK_ENC:')) throw new Error('bad_cipher');
+      return s.slice('MOCK_ENC:'.length);
+    },
+  });
+
+  const encDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-enc-store-'));
+  try {
+    // 4a. viewer-store: legacy plaintext -> read -> re-persist encrypted -> decrypt on reload
+    const legacyViewerPath = path.join(encDir, 'viewer-state.json');
+    fs.writeFileSync(
+      legacyViewerPath,
+      JSON.stringify({
+        hosts: [{ hostId: 'host12345678', hostLabel: 'Desk', lastLanIp: '10.0.0.5', lastLanPort: 47820 }],
+        tokens: { 'host:host12345678': 'legacy_plain_token_abc123' },
+      }),
+      'utf8'
+    );
+    const encCodec = createSecretCodec({ safeStorage: makeMockSafeStorage(true) });
+    const vStore1 = createViewerStore({ userDataDir: encDir, secretCodec: encCodec });
+    assert.equal(vStore1.getToken({ hostId: 'host12345678' }), 'legacy_plain_token_abc123');
+    vStore1.saveToken({ hostId: 'host12345678', ip: '10.0.0.5', port: 47820, sessionToken: 'fresh_secret_token_999' });
+
+    const rawDiskViewer = JSON.parse(fs.readFileSync(legacyViewerPath, 'utf8'));
+    assert.ok(isEncryptedValue(rawDiskViewer.tokens['host:host12345678']), 'viewer token on disk must be encrypted');
+    assert.ok(!JSON.stringify(rawDiskViewer).includes('fresh_secret_token_999'), 'plaintext token must not appear on disk');
+
+    const vStore2 = createViewerStore({ userDataDir: encDir, secretCodec: encCodec });
+    assert.equal(vStore2.getToken({ hostId: 'host12345678' }), 'fresh_secret_token_999');
+
+    // When safeStorage is unavailable, encrypted token returns null AND is NOT clobbered on other writes
+    const unavailCodec = createSecretCodec({ safeStorage: makeMockSafeStorage(false) });
+    const vStore3 = createViewerStore({ userDataDir: encDir, secretCodec: unavailCodec });
+    assert.equal(vStore3.getToken({ hostId: 'host12345678' }), null);
+    vStore3.updatePrefs({ fps: 30 });
+    const rawAfterUnavail = JSON.parse(fs.readFileSync(legacyViewerPath, 'utf8'));
+    assert.ok(isEncryptedValue(rawAfterUnavail.tokens['host:host12345678']), 'encrypted token must survive persist when safeStorage unavailable');
+
+    // 4b. trust-store: hostSecret + trusted-tokens.json v2 encrypted envelope + no-clobber on unavailable
+    const trustDir = path.join(encDir, 'trust');
+    const tStore1 = createTrustStore({ userDataDir: trustDir, secretCodec: encCodec });
+    const id1 = tStore1.getOrCreateHostIdentity();
+    const rawIdDisk = JSON.parse(fs.readFileSync(path.join(trustDir, 'host-identity.json'), 'utf8'));
+    assert.ok(isEncryptedValue(rawIdDisk.hostSecret), 'hostSecret on disk must be encrypted');
+    assert.ok(!JSON.stringify(rawIdDisk).includes(id1.hostSecret), 'plaintext hostSecret must not appear on disk');
+
+    const issued = tStore1.issueToken({ mode: 'full_control', deviceLabel: 'Laptop' });
+    const rawTokensDisk = JSON.parse(fs.readFileSync(path.join(trustDir, 'trusted-tokens.json'), 'utf8'));
+    assert.equal(rawTokensDisk._format, 'airdesk-trusted-tokens-v2');
+    assert.ok(isEncryptedValue(rawTokensDisk.encrypted), 'trusted-tokens envelope must be encrypted');
+    assert.ok(!JSON.stringify(rawTokensDisk).includes(issued.sessionToken), 'plaintext sessionToken must not appear on disk');
+
+    const tStore2 = createTrustStore({ userDataDir: trustDir, secretCodec: encCodec });
+    assert.equal(tStore2.getOrCreateHostIdentity().hostSecret, id1.hostSecret);
+    assert.equal(tStore2.verifyAndTouchToken(issued.sessionToken).ok, true);
+
+    const tStoreUnavail = createTrustStore({ userDataDir: trustDir, secretCodec: unavailCodec });
+    assert.equal(tStoreUnavail.listTrustedDevices().length, 0);
+    tStoreUnavail.revokeAllTokens();
+    const rawTokensStillIntact = JSON.parse(fs.readFileSync(path.join(trustDir, 'trusted-tokens.json'), 'utf8'));
+    assert.equal(rawTokensStillIntact._format, 'airdesk-trusted-tokens-v2', 'encrypted trusted-tokens must not be clobbered when decryption fails');
+  } finally {
+    fs.rmSync(encDir, { recursive: true, force: true });
+  }
+}
+
+await runPhase1ArchitectureHardeningTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral & trusted reconnect.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect & Phase 1 architecture hardening.`
 );

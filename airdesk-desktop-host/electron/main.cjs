@@ -11,6 +11,7 @@ const {
   clipboard,
   screen,
   shell,
+  safeStorage,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -30,6 +31,11 @@ const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
 const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
+const { createSecretCodec } = require('./modules/secret-codec.cjs');
+const {
+  createIpcSenderValidator,
+  createSessionCapabilityState,
+} = require('./modules/session-guard.cjs');
 
 // Prevent uncaught EPIPE if parent terminal/pipe closes before Electron exits
 if (process.stdout && typeof process.stdout.on === 'function') {
@@ -131,30 +137,19 @@ function abortAllActiveFileReceives() {
 }
 
 /**
- * Defense-in-depth IPC origin verification: strictly matches the exact renderer/index.html file URL.
+ * Defense-in-depth IPC origin & role verification:
+ * - 'host' (default): strictly mainWindow at EXPECTED_RENDERER_URL.
+ * - 'viewer': mainWindow or viewerPopoutWindow at EXPECTED_VIEWER_POPOUT_URL.
  */
-function validateIpcSender(event) {
-  const frameUrl = (event.senderFrame && event.senderFrame.url) || '';
-  const isMainSender =
-    mainWindow && !mainWindow.isDestroyed() && event.sender === mainWindow.webContents;
-  if (isMainSender) {
-    if (frameUrl !== EXPECTED_RENDERER_URL) {
-      throw new Error('Rejected IPC: unauthorized frame URL ' + frameUrl);
-    }
-    return;
-  }
-  const isPopoutSender =
-    viewerPopoutWindow &&
-    !viewerPopoutWindow.isDestroyed() &&
-    event.sender === viewerPopoutWindow.webContents;
-  if (isPopoutSender) {
-    if (frameUrl !== EXPECTED_VIEWER_POPOUT_URL) {
-      throw new Error('Rejected IPC: unauthorized popout frame URL ' + frameUrl);
-    }
-    return;
-  }
-  throw new Error('Rejected IPC: untrusted webContents');
-}
+const validateIpcSender = createIpcSenderValidator({
+  getMainWindow: () => mainWindow,
+  getViewerPopoutWindow: () => viewerPopoutWindow,
+  expectedMainUrl: EXPECTED_RENDERER_URL,
+  expectedViewerPopoutUrl: EXPECTED_VIEWER_POPOUT_URL,
+});
+
+const sessionCapabilities = createSessionCapabilityState();
+const secretCodec = createSecretCodec({ safeStorage });
 
 const helperManager = createNativeHelperManager({
   app,
@@ -194,6 +189,7 @@ const mainLoopWatchdog = createMainLoopWatchdog({ userDataDir: app.getPath('user
 
 const trustStore = createTrustStore({
   userDataDir: app.getPath('userData'),
+  secretCodec,
   onTrustedDevicesChanged: () => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('airdesk:trusted-devices-updated');
@@ -201,7 +197,10 @@ const trustStore = createTrustStore({
   },
 });
 
-const viewerStore = createViewerStore({ userDataDir: app.getPath('userData') });
+const viewerStore = createViewerStore({
+  userDataDir: app.getPath('userData'),
+  secretCodec,
+});
 let viewerHotkeyCaptureActive = false;
 
 const lanServerManager = createLanServerManager({
@@ -470,7 +469,7 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
     autoHideMenuBar: true,
     title: winTitle,
     webPreferences: {
-      preload: path.join(__dirname, 'preload.cjs'),
+      preload: path.join(__dirname, 'preload-viewer.cjs'),
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -948,6 +947,7 @@ ipcMain.handle('airdesk:set-session-active', (event, active) => {
       stopPowerSaveBlockerIfActive();
       inputRouter.clearCursorSyncTimer();
       authoritativeControlEnabled = false;
+      sessionCapabilities.reset();
       virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
       abortAllActiveFileReceives();
       helperManager.releaseAllInputs('session_inactive');
@@ -959,6 +959,15 @@ ipcMain.handle('airdesk:set-session-active', (event, active) => {
     }
     return { hasActiveSession, controlEnabled: authoritativeControlEnabled };
   });
+});
+
+ipcMain.handle('airdesk:set-session-capabilities', (event, opts) => {
+  validateIpcSender(event);
+  const next = sessionCapabilities.update(opts);
+  if (!next.capabilities.fileTransfer) {
+    abortAllActiveFileReceives();
+  }
+  return next;
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {
@@ -1000,13 +1009,17 @@ ipcMain.handle('airdesk:inject-input', (event, msg) => {
 
 ipcMain.handle('airdesk:clipboard-read', (event) => {
   validateIpcSender(event);
-  if (!authoritativeControlEnabled) return { text: '', denied: true };
+  if (!authoritativeControlEnabled || !sessionCapabilities.isClipboardSyncAllowed()) {
+    return { text: '', denied: true };
+  }
   return { text: clipboard.readText() };
 });
 
 ipcMain.handle('airdesk:clipboard-write', (event, text) => {
   validateIpcSender(event);
-  if (!authoritativeControlEnabled) return { ok: false, denied: true };
+  if (!authoritativeControlEnabled || !sessionCapabilities.isClipboardSyncAllowed()) {
+    return { ok: false, denied: true };
+  }
   if (typeof text === 'string' && text.length <= 100000) {
     clipboard.writeText(text);
     return { ok: true };
@@ -1019,6 +1032,9 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
   validateIpcSender(event);
   if (!authoritativeControlEnabled) {
     return { ok: false, reason: '当前为只读模式，需先开启操控权限才可向电脑传文件' };
+  }
+  if (!sessionCapabilities.isFileTransferAllowed()) {
+    return { ok: false, reason: '当前会话已禁用文件传输' };
   }
   if (!meta || typeof meta !== 'object') {
     return { ok: false, reason: '无效的文件元数据' };
@@ -1056,7 +1072,7 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
 
 ipcMain.handle('airdesk:file-recv-chunk', async (event, payload) => {
   validateIpcSender(event);
-  if (!authoritativeControlEnabled) {
+  if (!authoritativeControlEnabled || !sessionCapabilities.isFileTransferAllowed()) {
     abortAllActiveFileReceives();
     return { ok: false, reason: 'permission_revoked' };
   }
@@ -1102,9 +1118,9 @@ ipcMain.handle('airdesk:file-recv-end', async (event, payload) => {
   } catch {}
   try {
     if (payload.commit) {
-      if (!authoritativeControlEnabled) {
+      if (!authoritativeControlEnabled || !sessionCapabilities.isFileTransferAllowed()) {
         if (fs.existsSync(rec.tempPath)) fs.unlinkSync(rec.tempPath);
-        return { ok: false, reason: '当前为只读模式，已取消文件落盘' };
+        return { ok: false, reason: '当前会话不允许文件传输，已取消文件落盘' };
       }
       if (rec.receivedBytes !== rec.expectedSize) {
         if (fs.existsSync(rec.tempPath)) fs.unlinkSync(rec.tempPath);
@@ -1139,7 +1155,7 @@ ipcMain.handle('airdesk:open-downloads-folder', async (event) => {
 });
 
 ipcMain.handle('airdesk:viewer-get-state', (event) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return {
     hosts: viewerStore.listHosts(),
     prefs: viewerStore.getPrefs(),
@@ -1149,53 +1165,67 @@ ipcMain.handle('airdesk:viewer-get-state', (event) => {
 });
 
 ipcMain.handle('airdesk:viewer-save-last-endpoint', (event, patch) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.saveLastEndpoint(patch);
 });
 
 ipcMain.handle('airdesk:viewer-upsert-host', (event, profile) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.upsertHost(profile);
 });
 
 ipcMain.handle('airdesk:viewer-remove-host', (event, target) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.removeHost(target);
 });
 
 ipcMain.handle('airdesk:viewer-get-token', (event, opts) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.getToken(opts);
 });
 
 ipcMain.handle('airdesk:viewer-save-token', (event, opts) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.saveToken(opts);
 });
 
 ipcMain.handle('airdesk:viewer-remove-token', (event, opts) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.removeToken(opts);
 });
 
 ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return viewerStore.updatePrefs(patch);
 });
 
 ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   viewerHotkeyCaptureActive = Boolean(active);
   return { ok: true, active: viewerHotkeyCaptureActive };
 });
 
 ipcMain.handle('airdesk:viewer-open-window', (event, connectSpec) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   return openOrFocusViewerPopoutWindow(connectSpec);
 });
 
+ipcMain.handle('airdesk:viewer-clipboard-read', (event) => {
+  validateIpcSender(event, 'viewer');
+  return { text: clipboard.readText() };
+});
+
+ipcMain.handle('airdesk:viewer-clipboard-write', (event, text) => {
+  validateIpcSender(event, 'viewer');
+  if (typeof text === 'string' && text.length <= 100000) {
+    clipboard.writeText(text);
+    return { ok: true };
+  }
+  return { ok: false, denied: true };
+});
+
 ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   const o = opts && typeof opts === 'object' ? opts : {};
   const selfIdentity = trustStore.getOrCreateHostIdentity();
   return discoverLanHosts({
@@ -1206,7 +1236,7 @@ ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {
 });
 
 ipcMain.handle('airdesk:viewer-compute-password-proof', async (event, opts) => {
-  validateIpcSender(event);
+  validateIpcSender(event, 'viewer');
   try {
     const o = opts && typeof opts === 'object' ? opts : {};
     const password = typeof o.password === 'string' ? o.password : '';

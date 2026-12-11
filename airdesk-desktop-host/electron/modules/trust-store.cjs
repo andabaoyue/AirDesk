@@ -1,6 +1,9 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { createSecretCodec } = require('./secret-codec.cjs');
+
+const TRUSTED_TOKENS_ENCRYPTED_FORMAT = 'airdesk-trusted-tokens-v2';
 
 const TRUST_TTL_OPTIONS = Object.freeze({
   '7d': 7 * 24 * 60 * 60 * 1000,
@@ -74,7 +77,8 @@ function isRecordValid(rec, nowTs = Date.now()) {
   return Number.isFinite(rec.expiresAt) && rec.expiresAt > nowTs;
 }
 
-function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
+function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } = {}) {
+  const codec = secretCodec || createSecretCodec();
   const identityPath = path.join(userDataDir, 'host-identity.json');
   const tokensPath = path.join(userDataDir, 'trusted-tokens.json');
   const settingsPath = path.join(userDataDir, 'host-settings.json');
@@ -84,6 +88,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
   let cachedSettings = null;
   let cachedSecurity = null;
   let tokensMap = null;
+  let tokensLoadFailed = false;
   const pendingChallenges = new Map();
 
   function notifyChanged() {
@@ -104,19 +109,47 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
       typeof raw.hostSecret === 'string' &&
       raw.hostSecret.length >= 32
     ) {
-      cachedIdentity = {
-        hostId: raw.hostId,
-        hostSecret: raw.hostSecret,
-        createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
-      };
-      return cachedIdentity;
+      const wasEncrypted = codec.isEncrypted(raw.hostSecret);
+      const decryptedSecret = codec.decrypt(raw.hostSecret);
+      if (typeof decryptedSecret === 'string' && decryptedSecret.length >= 32) {
+        cachedIdentity = {
+          hostId: raw.hostId,
+          hostSecret: decryptedSecret,
+          createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+        };
+        if (!wasEncrypted && codec.isAvailable()) {
+          try {
+            atomicWriteJson(identityPath, {
+              hostId: cachedIdentity.hostId,
+              hostSecret: codec.encrypt(cachedIdentity.hostSecret),
+              createdAt: cachedIdentity.createdAt,
+            });
+          } catch {}
+        }
+        return cachedIdentity;
+      }
+      // Encrypted secret exists on disk but cannot be decrypted right now:
+      // preserve the existing file instead of clobbering hostId on disk.
+      if (wasEncrypted) {
+        console.warn('[AirDesk TrustStore] Unable to decrypt hostSecret; keeping existing identity file intact.');
+        cachedIdentity = {
+          hostId: raw.hostId,
+          hostSecret: crypto.randomBytes(32).toString('hex'),
+          createdAt: Number.isFinite(raw.createdAt) ? raw.createdAt : Date.now(),
+        };
+        return cachedIdentity;
+      }
     }
     const created = {
       hostId: generateHostId(),
       hostSecret: crypto.randomBytes(32).toString('hex'),
       createdAt: Date.now(),
     };
-    atomicWriteJson(identityPath, created);
+    atomicWriteJson(identityPath, {
+      hostId: created.hostId,
+      hostSecret: codec.encrypt(created.hostSecret),
+      createdAt: created.createdAt,
+    });
     cachedIdentity = created;
     return cachedIdentity;
   }
@@ -174,8 +207,29 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
     tokensMap = new Map();
     const raw = readJsonSafe(tokensPath);
     const nowTs = Date.now();
-    if (raw && typeof raw === 'object') {
-      for (const [tok, rec] of Object.entries(raw)) {
+    let sourceObj = raw;
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      raw._format === TRUSTED_TOKENS_ENCRYPTED_FORMAT &&
+      typeof raw.encrypted === 'string'
+    ) {
+      const decryptedJson = codec.decrypt(raw.encrypted);
+      if (typeof decryptedJson === 'string' && decryptedJson) {
+        try {
+          sourceObj = JSON.parse(decryptedJson);
+        } catch {
+          tokensLoadFailed = true;
+          sourceObj = null;
+        }
+      } else {
+        tokensLoadFailed = true;
+        console.warn('[AirDesk TrustStore] Unable to decrypt trusted-tokens.json; refusing to clobber.');
+        sourceObj = null;
+      }
+    }
+    if (sourceObj && typeof sourceObj === 'object') {
+      for (const [tok, rec] of Object.entries(sourceObj)) {
         if (typeof tok === 'string' && tok.length >= 16 && rec && typeof rec === 'object') {
           const normalized = normalizeTrustedTokenRecord(rec, nowTs);
           if (isRecordValid(normalized, nowTs)) {
@@ -189,6 +243,10 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
 
   function persistTokens() {
     const map = ensureTokensLoaded();
+    if (tokensLoadFailed) {
+      console.warn('[AirDesk TrustStore] Skipping persistTokens: existing encrypted store could not be decrypted.');
+      return;
+    }
     const out = {};
     const nowTs = Date.now();
     for (const [tok, rec] of map.entries()) {
@@ -198,7 +256,14 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged } = {}) {
         map.delete(tok);
       }
     }
-    atomicWriteJson(tokensPath, out);
+    if (codec.isAvailable()) {
+      atomicWriteJson(tokensPath, {
+        _format: TRUSTED_TOKENS_ENCRYPTED_FORMAT,
+        encrypted: codec.encrypt(JSON.stringify(out)),
+      });
+    } else {
+      atomicWriteJson(tokensPath, out);
+    }
   }
 
   function issueToken({

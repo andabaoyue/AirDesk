@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { createSecretCodec } = require('./secret-codec.cjs');
 
 function normalizeHostId(raw) {
   return typeof raw === 'string' ? raw.trim() : '';
@@ -53,12 +54,16 @@ function normalizeLastEndpoint(raw) {
   };
 }
 
-function createViewerStore({ userDataDir }) {
+function createViewerStore({ userDataDir, secretCodec } = {}) {
+  const codec = secretCodec || createSecretCodec();
   const storePath = path.join(userDataDir, 'viewer-state.json');
   let cached = null;
   // Set when the file exists but cannot be parsed; persist() then refuses to
   // overwrite it, so a read failure never silently erases saved data.
   let loadFailed = false;
+  // Preserves enc:v1: tokens that could not be decrypted in the current session
+  // (e.g. safeStorage temporarily unavailable) so persist() never clobbers them.
+  const undecryptedTokens = {};
 
   function defaultState() {
     return {
@@ -86,9 +91,25 @@ function createViewerStore({ userDataDir }) {
         // PERSISTED the empty state - silently destroying saved hosts and tokens.
         const raw = fs.readFileSync(storePath, 'utf8').replace(/^\uFEFF/, '');
         const parsed = JSON.parse(raw);
+        const rawTokens =
+          parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {};
+        const decodedTokens = {};
+        for (const [k, v] of Object.entries(rawTokens)) {
+          if (typeof v !== 'string' || !v) continue;
+          if (codec.isEncrypted(v)) {
+            const plain = codec.decrypt(v);
+            if (typeof plain === 'string' && plain) {
+              decodedTokens[k] = plain;
+            } else {
+              undecryptedTokens[k] = v;
+            }
+          } else {
+            decodedTokens[k] = v;
+          }
+        }
         cached = {
           hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
-          tokens: parsed.tokens && typeof parsed.tokens === 'object' ? parsed.tokens : {},
+          tokens: decodedTokens,
           lastEndpoint: normalizeLastEndpoint(parsed.lastEndpoint),
           prefs: {
             preset:
@@ -140,8 +161,21 @@ function createViewerStore({ userDataDir }) {
     }
     try {
       fs.mkdirSync(userDataDir, { recursive: true });
+      const diskTokens = Object.assign({}, undecryptedTokens);
+      for (const [k, v] of Object.entries(state.tokens || {})) {
+        if (typeof v === 'string' && v) {
+          delete diskTokens[k];
+          diskTokens[k] = codec.encrypt(v);
+        }
+      }
+      const diskState = {
+        hosts: state.hosts,
+        tokens: diskTokens,
+        lastEndpoint: state.lastEndpoint,
+        prefs: state.prefs,
+      };
       const tmp = `${storePath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(state, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(diskState, null, 2), 'utf8');
       fs.renameSync(tmp, storePath);
     } catch (err) {
       console.warn('[AirDesk ViewerStore] Failed to persist:', err.message);
@@ -238,7 +272,10 @@ function createViewerStore({ userDataDir }) {
         }
       }
     }
-    for (const key of keys) delete state.tokens[key];
+    for (const key of keys) {
+      delete state.tokens[key];
+      delete undecryptedTokens[key];
+    }
     return keys;
   }
 

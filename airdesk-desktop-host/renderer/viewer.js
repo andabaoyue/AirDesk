@@ -612,7 +612,7 @@ async function startRtc(iceServers = [], { initialControlEnabled = false } = {})
       } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
         viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
-        await window.airdeskAPI.writeClipboard(msg.text);
+        await window.airdeskAPI.viewerWriteClipboard(msg.text);
         setViewerStatus(`已拉取远端剪贴板 (${msg.text.length} 字符)`);
       }
     } catch {}
@@ -1597,7 +1597,7 @@ async function initViewer() {
   if (vHudClipPushBtn) {
     vHudClipPushBtn.onclick = async () => {
       if (!pc) return;
-      const res = await window.airdeskAPI.readClipboard();
+      const res = await window.airdeskAPI.viewerReadClipboard();
       const text = (res && typeof res.text === 'string') ? res.text : '';
       if (!text) {
         setViewerStatus('本机剪贴板为空');

@@ -14,6 +14,11 @@ const airdeskAPI = Object.freeze({
   },
   setSessionActive: (active) =>
     ipcRenderer.invoke('airdesk:set-session-active', Boolean(active)),
+  setSessionCapabilities: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:set-session-capabilities',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
   setHostingActive: (active) =>
     ipcRenderer.invoke('airdesk:set-hosting-active', Boolean(active)),
   setControlPermission: (enabled) =>
@@ -213,6 +218,13 @@ const airdeskAPI = Object.freeze({
       'airdesk:viewer-open-window',
       connectSpec && typeof connectSpec === 'object' ? connectSpec : {}
     ),
+  viewerReadClipboard: () => ipcRenderer.invoke('airdesk:viewer-clipboard-read'),
+  viewerWriteClipboard: (text) => {
+    if (typeof text !== 'string' || text.length > 100000) {
+      return Promise.resolve({ ok: false, denied: true });
+    }
+    return ipcRenderer.invoke('airdesk:viewer-clipboard-write', text);
+  },
   onViewerPopoutConnect: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:viewer-popout-connect', listener);

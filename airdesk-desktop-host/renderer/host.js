@@ -157,6 +157,18 @@ let activeSignalingWs = null;
 let pendingApprovalChannel = null;
 let activeSessionEphemeral = false;
 let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+
+function syncSessionCapabilitiesToMain() {
+  if (window.airdeskAPI && typeof window.airdeskAPI.setSessionCapabilities === 'function') {
+    return window.airdeskAPI
+      .setSessionCapabilities({
+        ephemeral: activeSessionEphemeral,
+        capabilities: activeSessionCapabilities,
+      })
+      .catch(() => {});
+  }
+  return Promise.resolve();
+}
 const approvalEphemeralCheck = document.getElementById('approvalEphemeralCheck');
 const approvalAllowFileCheck = document.getElementById('approvalAllowFileCheck');
 const approvalAllowClipCheck = document.getElementById('approvalAllowClipCheck');
@@ -1135,6 +1147,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+    syncSessionCapabilitiesToMain();
   }
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
@@ -1822,6 +1835,7 @@ async function handleSignalingMessage(channel, msg, sock) {
     activePeerIsOverlay = Boolean(msg.isOverlayPeer);
     currentControlEnabled = msg.mode === 'full_control';
     await window.airdeskAPI.setSessionActive(true);
+    await syncSessionCapabilitiesToMain();
     await window.airdeskAPI.setControlPermission(currentControlEnabled);
     updateControlButtonUi();
     statusEl.textContent =
@@ -2352,6 +2366,7 @@ async function approveRequest(mode) {
   };
   activeSessionEphemeral = isEphemeral;
   activeSessionCapabilities = capabilities;
+  await syncSessionCapabilitiesToMain();
   const decisionPayload = {
     type: 'host:approval_decision',
     approved: true,
