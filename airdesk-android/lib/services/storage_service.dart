@@ -132,33 +132,59 @@ class StorageService {
   /// namespace disjoint from relay keys (`relay:...:<hostId>`).
   static String hostTokenKey(String hostId) => 'host:${hostId.trim()}';
 
-  /// Look up a direct-connection token, preferring the stable [hostId].
+  /// Look up a direct-connection token, requiring endpoint binding by default
+  /// so an unverified LAN host spoofing another machine's [hostId] via
+  /// `/api/discover` cannot harvest a 7-day trusted token.
   ///
   /// Resolution order:
-  ///   1. `host:<hostId>` when a hostId is known;
-  ///   2. legacy `<ip>:<port>`, backfilled into `host:<hostId>` on a hit;
-  ///   3. the legacy key of whatever address a saved profile last recorded for
-  ///      this hostId, migrated forward into `host:<hostId>`.
-  Future<String?> getTokenForHost(String ip, int port, {String? hostId}) async {
+  ///   1. Check whether `ip:port` is already bound (direct key exists or a saved
+  ///      profile for [hostId] records this exact `lastLanIp:lastLanPort`).
+  ///   2. `host:<hostId>` only when bound (or [allowUnboundHostId] is true, or
+  ///      no IP was supplied).
+  ///   3. Legacy `<ip>:<port>`, backfilled into `host:<hostId>` on a hit.
+  Future<String?> getTokenForHost(
+    String ip,
+    int port, {
+    String? hostId,
+    bool allowUnboundHostId = false,
+  }) async {
+    final cleanIp = ip.trim();
     final cleanHostId = hostId?.trim() ?? '';
     final tokensMap = await _getTokensMap();
+    final directKey = cleanIp.isNotEmpty ? '$cleanIp:$port' : '';
+    final direct = directKey.isNotEmpty ? tokensMap[directKey] : null;
+    final hasDirectKey = direct != null && direct.isNotEmpty;
 
-    if (cleanHostId.isNotEmpty) {
+    var isBoundToProfile = false;
+    if (cleanHostId.isNotEmpty && cleanIp.isNotEmpty && !hasDirectKey) {
+      final profiles = await getSavedHostProfiles();
+      for (final p in profiles) {
+        if (p.hostId != cleanHostId) continue;
+        final savedPort = p.lastLanPort > 0 ? p.lastLanPort : 47820;
+        if (p.lastLanIp.trim() == cleanIp && savedPort == port) {
+          isBoundToProfile = true;
+          break;
+        }
+      }
+    }
+
+    final endpointAllowed =
+        allowUnboundHostId || cleanIp.isEmpty || hasDirectKey || isBoundToProfile;
+
+    if (cleanHostId.isNotEmpty && endpointAllowed) {
       final scoped = tokensMap[hostTokenKey(cleanHostId)];
       if (scoped != null && scoped.isNotEmpty) return scoped;
     }
 
-    final directKey = '$ip:$port';
-    final direct = tokensMap[directKey];
     if (direct != null && direct.isNotEmpty) {
       if (cleanHostId.isNotEmpty) {
-        // Backfill so the next connection (possibly on another address) hits.
+        // Backfill so the next connection on a bound endpoint hits host:<id>.
         await saveTokenForKey(hostTokenKey(cleanHostId), direct);
       }
       return direct;
     }
 
-    if (cleanHostId.isNotEmpty) {
+    if (cleanHostId.isNotEmpty && (allowUnboundHostId || isBoundToProfile)) {
       final profiles = await getSavedHostProfiles();
       for (final p in profiles) {
         if (p.hostId != cleanHostId) continue;

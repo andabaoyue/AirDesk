@@ -903,6 +903,10 @@ export function createRelayServer(options = {}) {
 
         if (msg.approved !== true) {
           checkAndRecordIpFailure(pending.ipMasked);
+          room.failedAttempts = (room.failedAttempts || 0) + 1;
+          if (room.failedAttempts >= 5) {
+            rotateCode(room, 'too_many_failed_attempts');
+          }
           sendWs(pending.ws, {
             type: 'error',
             code: msg.code || 'PASSWORD_INVALID',
@@ -955,6 +959,10 @@ export function createRelayServer(options = {}) {
 
         if (msg.approved !== true) {
           checkAndRecordIpFailure(pending.ipMasked);
+          room.failedAttempts = (room.failedAttempts || 0) + 1;
+          if (room.failedAttempts >= 5) {
+            rotateCode(room, 'too_many_failed_attempts');
+          }
           sendWs(pending.ws, {
             type: 'error',
             code: 'TOKEN_INVALID',

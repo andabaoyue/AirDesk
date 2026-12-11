@@ -2411,6 +2411,9 @@ async function init() {
   if (hostIdTextEl) {
     hostIdTextEl.textContent = (hostIdentity && hostIdentity.hostId) || '------------';
   }
+  if (hostIdentity && hostIdentity.ephemeralSecretFallback) {
+    showNotice('系统密钥链暂不可用，当前以临时主机密钥运行，公网中继认领可能失败，请检查系统凭据保护后重启 AirDesk');
+  }
   updateUnattendedPasswordUi(info.unattendedPasswordStatus || null);
   const hostSettings = info.hostSettings || {};
   enableLocalLanAlongsideRelay = hostSettings.enableLocalLanAlongsideRelay !== false;

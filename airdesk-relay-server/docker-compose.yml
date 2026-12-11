@@ -19,15 +19,15 @@ services:
       # 如仅在纯内网直连测试，可按需临时改为 "47820:47820"
       - "127.0.0.1:47820:47820"
     environment:
-      PORT: "47820"
-      # 可选：填写访问密钥后，只有知道密钥的电脑端才能创建房间（防止公开中继被陌生人占用）
-      RELAY_ACCESS_KEY: ""
+      PORT: "${PORT:-47820}"
+      # 可选：在同目录 .env 中配置 RELAY_ACCESS_KEY，只有知道密钥的电脑端才能创建房间（防止公开中继被陌生人占用）
+      RELAY_ACCESS_KEY: "${RELAY_ACCESS_KEY:-}"
       # STUN 服务器（默认已内置 miwifi + google）
-      STUN_URLS: "stun:stun.miwifi.com:3478,stun:stun.l.google.com:19302"
-      # 如需企业/对称 NAT 穿透中继，取消注释并配置下方 coturn 或自建 TURN
-      # TURN_URLS: "turn:your-domain.com:3478?transport=udp,turn:your-domain.com:3478?transport=tcp"
-      # TURN_SECRET: "replace-with-strong-random-secret"
-      # TURN_TTL_SEC: "86400"
+      STUN_URLS: "${STUN_URLS:-stun:stun.miwifi.com:3478,stun:stun.l.google.com:19302}"
+      # 如需企业/对称 NAT 穿透中继，在 .env 中配置 TURN_URLS / TURN_SECRET / TURN_TTL_SEC
+      TURN_URLS: "${TURN_URLS:-}"
+      TURN_SECRET: "${TURN_SECRET:-}"
+      TURN_TTL_SEC: "${TURN_TTL_SEC:-86400}"
 
   # 可选：同时部署 coturn 中继服务器（当手机移动网络与公司严格对称 NAT 无法 P2P 打洞时兜底）
   # coturn:

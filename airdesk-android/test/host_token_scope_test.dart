@@ -15,28 +15,35 @@ void main() {
   const token = '9437b64f804b77d5fbea4b9a8b51ee7e';
 
   group('host-scoped direct tokens', () {
-    test('same hostId finds the token from a different address', () async {
+    test('unbound IP spoofing same hostId must NOT receive the token', () async {
       SharedPreferences.setMockInitialValues({});
       final storage = StorageService();
 
       await storage.saveTokenForHost(lanIp, port, token, hostId: hostId);
 
-      // The original address still resolves.
+      // The original bound address resolves.
       expect(
         await storage.getTokenForHost(lanIp, port, hostId: hostId),
         token,
       );
 
-      // Switching to Tailscale must not lose it.
+      // An unverified/spoofed IP claiming the same hostId must be rejected by default.
+      expect(
+        await storage.getTokenForHost(tsIp, port, hostId: hostId),
+        isNull,
+        reason: 'an unbound IP claiming a known hostId must not harvest the token',
+      );
+
+      // Once that second address is explicitly bound (after PIN/password auth),
+      // both addresses resolve cleanly.
+      await storage.saveTokenForHost(tsIp, port, token, hostId: hostId);
       expect(
         await storage.getTokenForHost(tsIp, port, hostId: hostId),
         token,
-        reason: 'a different address for the same host must reuse the token',
       );
 
-      // Without a hostId the new address cannot resolve - that is the old,
-      // address-only behaviour and is expected to fail.
-      expect(await storage.getTokenForHost(tsIp, port), isNull);
+      // Without a hostId an unknown address still cannot resolve.
+      expect(await storage.getTokenForHost('10.9.9.9', port), isNull);
     });
 
     test('save writes both the address key and the hostId key', () async {
@@ -70,9 +77,16 @@ void main() {
         ),
       );
 
-      // Connecting from a brand-new address must still find it.
-      final found = await storage.getTokenForHost(tsIp, port, hostId: hostId);
-      expect(found, token, reason: 'legacy token must be found through the profile');
+      // Bound profile address resolves and migrates forward.
+      final found = await storage.getTokenForHost(lanIp, port, hostId: hostId);
+      expect(found, token, reason: 'legacy token must be found on the bound profile address');
+
+      // An unbound address must not receive the legacy token by default.
+      expect(
+        await storage.getTokenForHost(tsIp, port, hostId: hostId),
+        isNull,
+        reason: 'unbound address must not inherit token via self-reported hostId',
+      );
 
       // And it must now be migrated to the host-scoped key.
       expect(

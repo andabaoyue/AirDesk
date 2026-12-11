@@ -590,6 +590,16 @@ function createLanServerManager({
         room.expiresAt = Date.now() + PAIR_CODE_TTL_MS;
         room.failedAttempts = 0;
         roomsByCode.set(room.code, room);
+        if (room.pendingClientWs) {
+          const stalePending = room.pendingClientWs;
+          room.pendingClientWs = null;
+          room.pendingClientMeta = null;
+          socketRoom.delete(stalePending);
+          sendWs(stalePending, {
+            type: 'error',
+            message: '配对码已轮换，请核对电脑端最新 6 位码重新连接',
+          });
+        }
         sendWs(room.hostWs, {
           type: 'host:code_rotated',
           code: room.code,
@@ -673,12 +683,6 @@ function createLanServerManager({
             return { ok: true };
           }
           recordLanFileFailure(clientIp);
-          for (const activeRoom of new Set(roomsByCode.values())) {
-            activeRoom.failedAttempts = (activeRoom.failedAttempts || 0) + 1;
-            if (activeRoom.failedAttempts >= 5) {
-              rotateCode(activeRoom, 'too_many_failed_attempts');
-            }
-          }
         } else if (tok || req.headers['x-airdesk-pin']) {
           recordLanFileFailure(clientIp);
         }
@@ -1090,6 +1094,10 @@ function createLanServerManager({
             return;
           }
           if (msg.type === 'client:join') {
+            if (isLanFileRateLimited(maskedIp)) {
+              sendWs(ws, { type: 'error', message: '尝试次数过多，请 1 分钟后再试' });
+              return;
+            }
             const isOverlayPeer = isOverlayIp(maskedIp);
             if (msg.authMode === 'password') {
               const chal = trustStore.createPasswordChallenge({});
@@ -1131,6 +1139,7 @@ function createLanServerManager({
               // does not get its client's token deleted by a failed verify.
               const tokenRecord = trustStore.getValidTokenRecord(msg.sessionToken);
               if (!tokenRecord) {
+                recordLanFileFailure(maskedIp);
                 // Genuinely invalid or expired: clearing it on the client is correct.
                 trustStore.verifyAndTouchToken(msg.sessionToken, {
                   ipMasked: maskedIp,
@@ -1168,12 +1177,7 @@ function createLanServerManager({
             const clean = String(msg.code || '').replace(/\D/g, '');
             const room = roomsByCode.get(clean);
             if (!room) {
-              for (const activeRoom of new Set(roomsByCode.values())) {
-                activeRoom.failedAttempts = (activeRoom.failedAttempts || 0) + 1;
-                if (activeRoom.failedAttempts >= 5) {
-                  rotateCode(activeRoom, 'too_many_failed_attempts');
-                }
-              }
+              recordLanFileFailure(maskedIp);
               sendWs(ws, { type: 'error', message: '配对码无效或已过期，请核对电脑端最新 6 位码' });
               return;
             }

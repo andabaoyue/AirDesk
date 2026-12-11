@@ -401,7 +401,11 @@ class WebRtcSessionService extends ChangeNotifier {
           hadToken: hadToken,
           sock: sock,
           wsGen: myWsGen,
-        );
+        ).catchError((Object err, StackTrace _) async {
+          if (_manualDisconnect || _ws != sock || _wsGen != myWsGen) return;
+          await _cleanupRtc();
+          _setPhase(SessionPhase.error, '信令处理异常：$err');
+        });
       },
       onError: (err) {
         if (_ws != sock || _wsGen != myWsGen) return;
@@ -978,25 +982,26 @@ class WebRtcSessionService extends ChangeNotifier {
     List<Map<String, dynamic>> iceServers,
   ) async {
     final myRtcGen = ++_rtcGen;
-    await _cleanupRtc();
-    if (_manualDisconnect || _rtcGen != myRtcGen) return;
-    _setPhase(SessionPhase.negotiatingRtc, '正在建立超低延迟 WebRTC 视频通道...');
+    try {
+      await _cleanupRtc();
+      if (_manualDisconnect || _rtcGen != myRtcGen) return;
+      _setPhase(SessionPhase.negotiatingRtc, '正在建立超低延迟 WebRTC 视频通道...');
 
-    await _applyAndroidMediaAudioMode();
-    if (_manualDisconnect || _rtcGen != myRtcGen) return;
+      await _applyAndroidMediaAudioMode();
+      if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
-    final forceTurn = await storage.getForceTurnRelay();
-    if (_manualDisconnect || _rtcGen != myRtcGen) return;
+      final forceTurn = await storage.getForceTurnRelay();
+      if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
-    final config = buildRtcConfig(iceServers, forceTurnRelay: forceTurn);
-    final pc = await createPeerConnection(config);
-    if (_manualDisconnect || _rtcGen != myRtcGen) {
-      try {
-        await pc.close();
-      } catch (_) {}
-      return;
-    }
-    _pc = pc;
+      final config = buildRtcConfig(iceServers, forceTurnRelay: forceTurn);
+      final pc = await createPeerConnection(config);
+      if (_manualDisconnect || _rtcGen != myRtcGen) {
+        try {
+          await pc.close();
+        } catch (_) {}
+        return;
+      }
+      _pc = pc;
 
     bool isStale() => _manualDisconnect || _rtcGen != myRtcGen || _pc != pc;
 
@@ -1178,12 +1183,17 @@ class WebRtcSessionService extends ChangeNotifier {
 
     _sendWs({'type': 'rtc:offer', 'sdp': finalOffer.sdp});
 
-    _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      sendReliable({'t': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
-    });
-    _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      _collectAndSendRxDiag();
-    });
+      _pingTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        sendReliable({'t': 'ping', 'ts': DateTime.now().millisecondsSinceEpoch});
+      });
+      _diagTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+        _collectAndSendRxDiag();
+      });
+    } catch (err) {
+      if (_manualDisconnect || _rtcGen != myRtcGen) return;
+      await _cleanupRtc();
+      _setPhase(SessionPhase.error, '建立 WebRTC 通道失败：$err');
+    }
   }
 
   Future<void> _tryIceRestart(

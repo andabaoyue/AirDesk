@@ -307,7 +307,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
     return listHosts();
   }
 
-  function getToken({ hostId, ip, port, signalingUrl } = {}) {
+  function getToken({ hostId, ip, port, signalingUrl, allowUnboundHostId = false } = {}) {
     const state = ensureLoaded();
     const cleanRelay = normalizeRelayUrl(signalingUrl);
     const cleanHostId = normalizeHostId(hostId);
@@ -318,19 +318,33 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       }
       return null;
     }
+    const cleanIp = normalizeEndpointIp(ip);
+    const cleanPort = normalizePort(port);
     const hk = hostTokenKey(cleanHostId);
-    if (hk && typeof state.tokens[hk] === 'string' && state.tokens[hk]) {
+    const ek = endpointTokenKey({ ip: cleanIp, port: cleanPort });
+    const hasDirectKey = Boolean(ek && typeof state.tokens[ek] === 'string' && state.tokens[ek]);
+    const matchedProfile = cleanHostId
+      ? state.hosts.find(
+          (h) =>
+            h.hostId === cleanHostId &&
+            cleanIp &&
+            h.lastLanIp === cleanIp &&
+            (h.lastLanPort || 47820) === cleanPort
+        )
+      : null;
+    const endpointAllowed = Boolean(allowUnboundHostId || !cleanIp || hasDirectKey || matchedProfile);
+
+    if (hk && endpointAllowed && typeof state.tokens[hk] === 'string' && state.tokens[hk]) {
       return state.tokens[hk];
     }
-    const ek = endpointTokenKey({ ip, port });
-    if (ek && typeof state.tokens[ek] === 'string' && state.tokens[ek]) {
+    if (hasDirectKey) {
       if (hk) {
         state.tokens[hk] = state.tokens[ek];
         persist();
       }
       return state.tokens[ek];
     }
-    if (cleanHostId) {
+    if (cleanHostId && (allowUnboundHostId || matchedProfile)) {
       const profile = state.hosts.find((h) => h.hostId === cleanHostId);
       if (profile && profile.lastLanIp) {
         const legacyKey = endpointTokenKey({

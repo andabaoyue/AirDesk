@@ -2145,9 +2145,26 @@ async function runViewerPhase1Tests() {
     assert.equal(store2.listHosts().length, 1);
     assert.equal(store2.listHosts()[0].hostLabel, 'QIHAIDENGZI');
     assert.equal(
+      store2.getToken({ hostId: 'm7yea4wu18zw', ip: '192.168.0.172', port: 47820 }),
+      'tok_v12_abc',
+      'bound LAN endpoint must resolve saved token'
+    );
+    assert.equal(
+      store2.getToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 }),
+      null,
+      'unbound IP spoofing same hostId must NOT receive the saved token (P0-1)'
+    );
+    // Once the Tailscale endpoint is explicitly verified and saved, both endpoints resolve.
+    store2.saveToken({
+      hostId: 'm7yea4wu18zw',
+      ip: '100.127.63.64',
+      port: 47820,
+      sessionToken: 'tok_v12_abc',
+    });
+    assert.equal(
       store2.getToken({ hostId: 'm7yea4wu18zw', ip: '100.127.63.64', port: 47820 }),
       'tok_v12_abc',
-      'same hostId must reuse token across LAN and Tailscale IPs'
+      'explicitly bound Tailscale IP must resolve token'
     );
     assert.equal(hostTokenKey(' m7yea4wu18zw '), 'host:m7yea4wu18zw');
     assert.equal(store2.getPrefs().preset, 'smooth');
@@ -3277,6 +3294,24 @@ async function runPhase1ArchitectureHardeningTests() {
       assert.equal(okRes.status, 200, 'LAN file API must return 200 when main-process allows fileTransfer');
     } finally {
       await lanCapMgr.stopLocalSignalingServer();
+    }
+
+    // 6. Real sanitizeFileName behavioral test (path traversal, drive prefix, control chars, dot-only)
+    const sanitizeMatch = mainSrc.match(/function sanitizeFileName\(name\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(sanitizeMatch, 'main.cjs must define sanitizeFileName');
+    const realSanitizeFileName = new Function('path', `${sanitizeMatch[0]}; return sanitizeFileName;`)(path.win32);
+    for (const [raw, check] of [
+      ['..', (out) => out === 'airdesk-file.bin'],
+      ['../secret.txt', (out) => out === 'secret.txt'],
+      ['C:\\Windows\\System32\\cmd.exe', (out) => out === 'cmd.exe'],
+      ['a/../../b/evil.txt', (out) => out === 'evil.txt'],
+      ['...leadingdots', (out) => out === 'leadingdots'],
+      ['bad\x00name:<>|?.txt', (out) => !/[<>:"/\\|?*\x00-\x1f]/.test(out)],
+      ['   ', (out) => out === 'airdesk-file.bin'],
+      ['x'.repeat(250), (out) => out.length <= 160],
+    ]) {
+      const sanitized = realSanitizeFileName(raw);
+      assert.ok(check(sanitized), `sanitizeFileName(${JSON.stringify(raw)}) -> ${JSON.stringify(sanitized)}`);
     }
   } finally {
     fs.rmSync(encDir, { recursive: true, force: true });
