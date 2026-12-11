@@ -21,7 +21,10 @@
 提交 PR 前请在对应子目录运行校验：
 
 ```bash
-# 1. 公网中继服务（6 项端到端冒烟测试）
+# 0. 跨端协议契约校验
+node protocol/verify-contracts.mjs
+
+# 1. 公网中继服务（11 项端到端冒烟测试）
 cd airdesk-relay-server
 npm test
 

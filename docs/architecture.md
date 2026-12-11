@@ -5,7 +5,7 @@
 AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部点对点加密传输：
 
 1. **`airdesk-desktop-host`（桌面被控端）**
-   - **主进程 (`electron/main.cjs`)**：负责窗口生命周期、安全策略、内置本地 HTTP/WS/UDP（`47820`）信令服务、局域网文件快传 API（`/api/lan-files/*`）、信任设备 Token 持久化、多屏坐标映射（Windows `dipToScreenPoint` / macOS 逻辑点），以及向原生 Helper 注入输入。
+   - **主进程 (`electron/main.cjs` 及 `electron/modules/*`)**：负责窗口生命周期、IPC 角色隔离与安全策略、内置本地 HTTP/WS/UDP（`47820`）信令服务（`lan-server.cjs`）、局域网文件快传 API（`/api/lan-files/*`）、加密信任设备 Token 持久化（`trust-store.cjs`）、多屏坐标映射（`input-router.cjs`：Windows `dipToScreenPoint` / macOS 逻辑点），以及向原生 Helper 注入输入。
    - **Preload 网桥 (`electron/preload.cjs`)**：在 `contextIsolation: true`、`sandbox: true` 下暴露冻结的 `window.airdeskAPI` 白名单，分离高频单向指针通道（`ipcRenderer.send`）与可靠控制通道（`ipcRenderer.invoke`）。
    - **渲染进程 (`renderer/host.js`)**：通过 `desktopCapturer` + `getUserMedia` 采集屏幕与系统音频，管理 WebRTC `RTCPeerConnection`、动态比特率/帧率策略、硬件/软件编码器探测与 3 个 DataChannel 调度。
    - **原生输入 Helper (`native/`)**：Windows（`win-input-helper.cs` / 可选 SYSTEM 服务 `win-elevated-service.cs`）与 macOS（`mac-input-helper.swift`），负责执行操作系统级鼠标键盘注入、物理鼠标接管检测与串流期窗口动画抑制。
@@ -19,7 +19,7 @@ AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部
 
 | 通道名 / 类型 | 传输特性 | 承载消息 |
 | :--- | :--- | :--- |
-| **Video Track** | `RecvOnly` (Android) / `SendOnly` (PC) | H.264 (`42e01f` 优先) 或可选 H.265/HEVC；协商 `playout-delay` RTP 扩展降低抖动缓冲 |
+| **Video Track** | `RecvOnly` (Android) / `SendOnly` (PC) | H.264 (`640c` 优先，`42e01f` 兼容回退) 或可选 H.265/HEVC；注入 `playout-delay` RTP 扩展降低抖动缓冲 |
 | **Audio Track** | 按需协商（默认关闭） | 桌面音频流；开关时通过 `ui:config` / `audio:set` 触发无感免密重连 |
 | **`ctrl-reliable`** | `ordered: true` | `m:abs`（直触点击校准）、`m:btn`、`k:down`/`k:up`/`k:release_all`、`text:unicode`、`sys:sas`、`perm`、`policy`、`displays:list`、`clip:*`、`diag:*`、`video:pli` |
 | **`input-unreliable`** | `ordered: false, maxRetransmits: 0` | 高频相对移动 `m:rel`、连续拖拽绝对坐标 `m:abs`、滚轮 `m:whl`、电脑端回传光标校准 `cursor:pos` |

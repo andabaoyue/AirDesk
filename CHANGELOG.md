@@ -2,6 +2,25 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.12.0] - 2026-12-11
+
+### 桌面控桌面（Electron Viewer）与双模式会话
+- **桌面端内置控制端（Viewer）**：新增独立远程桌面弹窗窗口、局域网主机自动发现、光标形状同步、鼠标 rAF 合并节流、静态桌面 ABR 防误降、连接表单与历史主机持久化（含 BOM / 损坏文件防静默覆盖保护）。
+- **一次性临时协助模式（Ephemeral Mode）**：支持不落盘免密凭证、不写入历史列表、默认禁用剪贴板同步与文件传输（主进程权威拦截 WebRTC 与 LAN HTTP `/api/lan-files/*`），断开后自动轮换配对码。
+- **硬编保活与 60fps 默认体验**：移除强制 `contentHint: 'motion'` 导致的 OpenH264 软编回退，自动迁移旧配置为 `auto`；默认 Viewer 预设提升至 60fps；编解码排序改为只排序不裁剪以保留回退能力。
+
+### 纵深安全加固与协议契约门禁
+- **IPC 角色隔离与凭据加密落盘**：为 Viewer 弹窗拆分独立 `preload-viewer.cjs` 最小权限白名单，主进程 54 个 IPC 入口全部按角色校验 sender；`trust-store.cjs` 与 `viewer-store.cjs` 接入 Electron `safeStorage` 加密落盘并保留解密失败保护；急停（`Ctrl+Alt+Esc`）同步复位主进程能力门控并强制备份后不可逆清盘。
+- **局域网 Token 端点绑定防钓鱼**：Android `StorageService` 与桌面 Viewer `viewer-store` 在直连模式默认要求 `ip:port` 端点已绑定才发送 `host:<hostId>` 免密 Token，阻断局域网伪造 `/api/discover` 窃取 7 天凭证。
+- **协议 v2 真值表与 CI 门禁**：新增 `protocol/airdesk-protocol.v2.json` 与 `protocol/verify-contracts.mjs` 并接入 GitHub CI；对齐 LAN 与 Relay 握手 `protoVersion: 2`、补齐两端防爆破与限流语义、修复 Relay `docker-compose.yml` 读取 `.env`、加固 Android `_startRtc` 异常恢复、IPv6 中继地址方括号解析与 `allowBackup="false"`。
+
+## [v0.11.0] - 2026-12-10
+
+### 直连无人值守与主进程稳定性
+- **局域网 / Tailscale 无人值守密码登录**：支持在局域网与异地组网直连下使用 `scrypt` + `HMAC-SHA256` 挑战应答密码登录，Android 端密码不做 trim 与桌面端保持一致。
+- **直连静默重连与冷启动唤醒**：有效信任 Token 跨主机重启保留并支持挂起等待主机就绪后自动附着；提权输入服务支持断线重连；修复主进程同步子进程阻塞事件循环问题。
+- **实时编码器诊断**：`/api/health` 暴露实时编码器状态，便于排查硬编/软编回退。
+
 ## [v0.10.2] - 2026-12-09
 
 ### 直触模式双击坐标吸附（Android）

@@ -19,7 +19,7 @@
 ## 二、源码核查与现状定位
 
 - **硬编失效链路**：
-  - `renderer/modules/viewer-protocol.mjs`：`VIEWER_LATENCY_MODES` 中 `ultra_low` 与 `balanced` 下发 `contentHint: 'motion'`；`viewer.js` 默认 `latencyMode: 'ultra_low'`。
+  - `renderer/modules/viewer-protocol.mjs`：`VIEWER_LATENCY_MODES` 中 `ultra_low` 与 `balanced` 下发 `contentHint: 'motion'`；`viewer.js` 基线默认 `latencyMode: 'balanced'`。
   - `renderer/host.js`：收到 `policy` 后直接应用 `motion` 到视频轨；且 L802–829 的 `auto` 兜底检测到 `powerEfficientEncoder === false` 时又切去 `motion`，在 Electron 33 / Chromium 130 上将轨道锁死在 OpenH264 软编。
   - `renderer/viewer.js`：默认预设为 `office`（30fps），单帧间隔 33.3ms。
 - **双模式混用现状**：

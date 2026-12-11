@@ -2,7 +2,7 @@
 
 <p align="left">
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg" />
-  <img alt="Version: v0.9.0" src="https://img.shields.io/badge/Release-v0.9.0-emerald.svg" />
+  <img alt="Version: v0.12.0" src="https://img.shields.io/badge/Release-v0.12.0-emerald.svg" />
   <img alt="Desktop: Windows / macOS" src="https://img.shields.io/badge/Host-Windows%20%7C%20macOS-0EA5E9.svg" />
   <img alt="Client: Android / Web PWA" src="https://img.shields.io/badge/Client-Android%20APK%20%7C%20Web%20PWA-34D399.svg" />
 </p>
@@ -10,9 +10,9 @@
 **AirDesk** 是一款面向个人自用与开源社区的**超低延迟跨端屏幕串流与远程桌面控制工具**，基于 WebRTC（H.264 / H.265 硬编硬解协商、零缓冲 Playout 控制）与原生 OS 输入注入构建，支持**局域网 / 手机热点 / USB 有线 0 流量直连**、**Tailscale / ZeroTier 异地组网直连**与**自托管公网 WSS + STUN/TURN 中继穿透**。
 
 > **当前版本与实测边界说明（诚实披露）**
-> - **当前公测版本**：`v0.9.0`（Desktop Host `v0.9.0` · Android APK `v0.9.0` · Relay Server `v1.0.0`）
+> - **当前公测版本**：`v0.12.0`（Desktop Host `v0.12.0` · Android APK `v0.12.0` · Relay Server `v1.0.0`）
 > - **已真机实测**：局域网 Wi-Fi 与手机热点直连（含触控板模式、直接触控、双向文件传输、窗口切换无残影优化）均已完成真机实测。
-> - **待社区共同验证**：自托管公网中继链路（`airdesk-relay-server` + STUN/TURN）已通过协议级 6 项自动化冒烟测试，尚未经过大规模公网真实 NAT 环境长时压测；**不引入虚拟显示器驱动（VDD）**，依赖真实连接显示器（或硬件显卡欺骗器）进行屏幕采集。
+> - **待社区共同验证**：自托管公网中继链路（`airdesk-relay-server` + STUN/TURN）已通过协议级 11 项自动化冒烟测试，尚未经过大规模公网真实 NAT 环境长时压测；**不引入虚拟显示器驱动（VDD）**，依赖真实连接显示器（或硬件显卡欺骗器）进行屏幕采集。
 
 ---
 
@@ -23,12 +23,12 @@
   2. **异地组网直连（Tailscale / ZeroTier）**：精确识别 `100.64.0.0/10` / `fd7a:115c:a1e0:*` 隧道地址并隔离代理工具虚拟网卡，保持 P2P 低延迟直连。
   3. **自托管公网中继（WSS + STUN/TURN）**：零数据库轻量 Node.js 信令服务，支持访问口令门禁、`coturn` 动态短期 HMAC 凭证签发与 IP 限流防爆破。
 - **超低延迟音视频与触控调优**：
-  - 强制协商 `playout-delay` RTP 扩展（`min=0, max=0`）与 `WebRTC-VideoRateControl` 高突发 Pacer；
-  - 优先协商 H.264 Constrained Baseline（`42e01f`）与可选 H.265/HEVC 硬编硬解，自动探测软编回退并自适应切换 `contentHint`；
+  - 注入 `playout-delay` RTP 扩展头并配合 Chromium `WebRTC-ForceSendPlayoutDelay` 与 `WebRTC-VideoRateControl` 高突发 Pacer 压低抖动缓冲；
+  - 优先协商 H.264 High / Constrained High（`640c` 优先，`42e01f` 兼容回退）与可选 H.265/HEVC 硬编硬解，自动探测硬编状态并避免误触发软编回退；
   - 串流期间自动抑制 Windows 窗口最大化/还原渐变动画（断开即恢复），避免大面积过渡动画导致的残影与瞬时丢帧；
   - 触控板模式提供本地即时视觉准星与电脑端鼠标坐标校验回传；直接触控支持零延迟落指、长按右键、拖拽与双指滚轮，另支持外接实体鼠标 `Pointer Capture` 锁定透传。
 - **双向文件传输 & 实用控制能力**：
-  - 支持基于 WebRTC `file-transfer` DataChannel（双向 16KB 分片背压流控，最高 500MB）与局域网 HTTP 快传（Android 端安全落盘 `Download/AirDesk`）；
+  - 支持基于 WebRTC `file-transfer` DataChannel（Android ↔ Host 16KB 分片 / 最高 500MB；桌面 Viewer 64KB 分片；内置 Web PWA 上限 100MB）与局域网 HTTP 快传（Android 端安全落盘 `Download/AirDesk`）；
   - 按需桌面音频同步（免密无缝重协商）、多显示器切换、剪贴板手动/自动同步、7 天免密可信设备管理与急停断权释放全按键。
 - **纵深安全边界**：
   - 6 位动态配对码（30 分钟过期 + 连续 5 次错误自动轮换 + IP 限流）；

@@ -1,4 +1,4 @@
-# AirDesk Desktop Host (`airdesk-desktop-host` · v0.5.15)
+# AirDesk Desktop Host (`airdesk-desktop-host` · v0.12.0)
 
 面向开源社区的跨端低延迟屏幕串流与远程操控桌面端（Electron + Windows/macOS 原生输入 Helper + 内置本地信令 `47820` 与移动端 PWA）。
 
