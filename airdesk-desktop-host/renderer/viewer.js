@@ -1111,10 +1111,12 @@ async function startViewerConnect(options = {}) {
 
   // Pre-save the target so it shows up in 常用远程电脑 even when this attempt
   // fails (wrong PIN, host offline). Skip for ephemeral one-time support.
+  // Never pass unverified hostId before client:approved, otherwise a spoofed
+  // LAN /api/discover response could overwrite a victim host's lastLanIp and
+  // bypass endpoint-bound token checks on the next connect.
   if (!isEphemeralChoice && mode === 'direct' && ip) {
     try {
       savedHosts = await window.airdeskAPI.viewerUpsertHost({
-        hostId,
         lastLanIp: ip,
         lastLanPort: port,
         lastMode: 'direct',

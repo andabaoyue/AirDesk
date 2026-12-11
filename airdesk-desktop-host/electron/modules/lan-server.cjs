@@ -345,6 +345,7 @@ function createLanServerManager({
       const roomsByCode = new Map();
       const socketRoom = new Map();
       const lanFileIpBuckets = new Map();
+      const lanSignalingIpBuckets = new Map();
       let activeLanUploads = 0;
 
       const sendWs = (ws, obj) => {
@@ -620,26 +621,31 @@ function createLanServerManager({
         theme_color: '#0B0F14',
       });
 
-      const isLanFileRateLimited = (ip) => {
+      const isIpBucketLimited = (buckets, ip, limit) => {
         const now = Date.now();
-        const b = lanFileIpBuckets.get(ip);
+        const b = buckets.get(ip);
         if (!b || now > b.resetAt) return false;
-        return b.count >= 5;
+        return b.count >= limit;
       };
 
-      const recordLanFileFailure = (ip) => {
+      const recordIpBucketFailure = (buckets, ip) => {
         const now = Date.now();
-        let b = lanFileIpBuckets.get(ip);
+        let b = buckets.get(ip);
         if (!b || now > b.resetAt) {
-          if (!b && lanFileIpBuckets.size >= 1000) {
-            const oldest = lanFileIpBuckets.keys().next().value;
-            if (oldest !== undefined) lanFileIpBuckets.delete(oldest);
+          if (!b && buckets.size >= 1000) {
+            const oldest = buckets.keys().next().value;
+            if (oldest !== undefined) buckets.delete(oldest);
           }
           b = { count: 0, resetAt: now + 60000 };
-          lanFileIpBuckets.set(ip, b);
+          buckets.set(ip, b);
         }
         b.count += 1;
       };
+
+      const isLanFileRateLimited = (ip) => isIpBucketLimited(lanFileIpBuckets, ip, 5);
+      const recordLanFileFailure = (ip) => recordIpBucketFailure(lanFileIpBuckets, ip);
+      const isLanSignalingRateLimited = (ip) => isIpBucketLimited(lanSignalingIpBuckets, ip, 15);
+      const recordLanSignalingFailure = (ip) => recordIpBucketFailure(lanSignalingIpBuckets, ip);
 
       const verifyLanFileAuth = (req, requireWrite = false) => {
         const nowTs = Date.now();
@@ -945,6 +951,9 @@ function createLanServerManager({
         for (const [ip, b] of lanFileIpBuckets.entries()) {
           if (now > b.resetAt) lanFileIpBuckets.delete(ip);
         }
+        for (const [ip, b] of lanSignalingIpBuckets.entries()) {
+          if (now > b.resetAt) lanSignalingIpBuckets.delete(ip);
+        }
       }, 5000);
 
       const pingTimer = setInterval(() => {
@@ -1094,7 +1103,7 @@ function createLanServerManager({
             return;
           }
           if (msg.type === 'client:join') {
-            if (isLanFileRateLimited(maskedIp)) {
+            if (isLanSignalingRateLimited(maskedIp)) {
               sendWs(ws, { type: 'error', message: '尝试次数过多，请 1 分钟后再试' });
               return;
             }
@@ -1139,7 +1148,7 @@ function createLanServerManager({
               // does not get its client's token deleted by a failed verify.
               const tokenRecord = trustStore.getValidTokenRecord(msg.sessionToken);
               if (!tokenRecord) {
-                recordLanFileFailure(maskedIp);
+                recordLanSignalingFailure(maskedIp);
                 // Genuinely invalid or expired: clearing it on the client is correct.
                 trustStore.verifyAndTouchToken(msg.sessionToken, {
                   ipMasked: maskedIp,
@@ -1177,7 +1186,7 @@ function createLanServerManager({
             const clean = String(msg.code || '').replace(/\D/g, '');
             const room = roomsByCode.get(clean);
             if (!room) {
-              recordLanFileFailure(maskedIp);
+              recordLanSignalingFailure(maskedIp);
               sendWs(ws, { type: 'error', message: '配对码无效或已过期，请核对电脑端最新 6 位码' });
               return;
             }

@@ -31,7 +31,7 @@
   - 支持基于 WebRTC `file-transfer` DataChannel（Android ↔ Host 16KB 分片 / 最高 500MB；桌面 Viewer 64KB 分片；内置 Web PWA 上限 100MB）与局域网 HTTP 快传（Android 端安全落盘 `Download/AirDesk`）；
   - 按需桌面音频同步（免密无缝重协商）、多显示器切换、剪贴板手动/自动同步、7 天免密可信设备管理与急停断权释放全按键。
 - **纵深安全边界**：
-  - 6 位动态配对码（30 分钟过期 + 连续 5 次错误自动轮换 + IP 限流）；
+  - 6 位动态配对码（30 分钟过期 + 按 IP 限流防爆破；公网中继单房间连续 5 次鉴权失败自动轮换，局域网端采用按 IP 限流防止同网段错码 DoS 刷掉主人配对码）；
   - 可选 Windows `NT AUTHORITY\SYSTEM` 后台输入服务通过受限命名管道 + `pipe.secret` 随机密钥 + Console Session 校验访问（支持跨桌面/Ctrl+Alt+Del SAS，普通模式仍保持零管理员门槛）。
 
 ---

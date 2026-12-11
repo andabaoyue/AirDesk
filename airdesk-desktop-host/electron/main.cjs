@@ -58,6 +58,12 @@ function recordMainProcessError(kind, err) {
 }
 process.on('uncaughtException', (err) => {
   recordMainProcessError('uncaughtException', err);
+  try {
+    authoritativeControlEnabled = false;
+    if (typeof sessionCapabilities !== 'undefined' && sessionCapabilities && typeof sessionCapabilities.reset === 'function') {
+      sessionCapabilities.reset();
+    }
+  } catch {}
 });
 process.on('unhandledRejection', (reason) => {
   recordMainProcessError('unhandledRejection', reason);

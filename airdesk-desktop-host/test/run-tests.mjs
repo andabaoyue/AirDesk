@@ -2154,6 +2154,39 @@ async function runViewerPhase1Tests() {
       null,
       'unbound IP spoofing same hostId must NOT receive the saved token (P0-1)'
     );
+    // Sequence regression (P0-1 pre-save attack): simulating a pre-save to an
+    // attacker IP (without hostId, as viewer.js now enforces) must NOT overwrite
+    // the victim host profile nor unlock the victim token on a second getToken.
+    store2.upsertHost({
+      lastLanIp: '192.168.1.66',
+      lastLanPort: 47820,
+      lastMode: 'direct',
+      lastUsedMs: 2000,
+    });
+    assert.equal(
+      store2.getToken({ hostId: 'm7yea4wu18zw', ip: '192.168.1.66', port: 47820 }),
+      null,
+      'pre-save of an attacker IP must NOT unlock victim token on subsequent getToken'
+    );
+    const victimRow = store2.listHosts().find((h) => h.hostId === 'm7yea4wu18zw');
+    assert.ok(
+      victimRow && victimRow.lastLanIp === '192.168.0.172',
+      'pre-save of an attacker IP must NOT overwrite the victim saved host lastLanIp'
+    );
+    store2.removeHost({ lastLanIp: '192.168.1.66', lastLanPort: 47820 });
+    // Also verify viewer.js pre-save block does not pass unverified hostId.
+    const viewerSrcForPreSave = fs.readFileSync(
+      new URL('../renderer/viewer.js', import.meta.url),
+      'utf8'
+    );
+    const preSaveMatch = viewerSrcForPreSave.match(
+      /if \(!isEphemeralChoice && mode === 'direct' && ip\) \{[\s\S]*?viewerUpsertHost\(\{([\s\S]*?)\}\)/
+    );
+    assert.ok(preSaveMatch, 'viewer.js must contain the direct-mode pre-save block');
+    assert.ok(
+      !/\bhostId\b/.test(preSaveMatch[1]),
+      'viewer.js pre-save must NOT pass unverified hostId before client:approved'
+    );
     // Once the Tailscale endpoint is explicitly verified and saved, both endpoints resolve.
     store2.saveToken({
       hostId: 'm7yea4wu18zw',
