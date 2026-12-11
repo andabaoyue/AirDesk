@@ -30,3 +30,10 @@ AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部
 桌面端统一以目标显示器的边界归一化 `[0, 1]` 与移动端通信：
 - 移动端在 `_computeVideoRect` 内将触点位置逆变换回归一化 `(x, y)`，再在直触点击抬手时通过 `ctrl-reliable` 严格按 `m:abs -> m:btn(down) -> m:btn(up)` 顺序发出，避免跨通道乱序错点。
 - Windows 主进程先将归一化坐标还原为目标显示器 DIP 坐标，再调用 `screen.dipToScreenPoint()` 转为物理虚拟桌面像素发送给 `SendInput(..., MOUSEEVENTF_VIRTUALDESK)`；macOS 则直接传入逻辑 DIP 点给 `CGEvent`。
+
+## 4. 协议契约与跨端演进规范
+
+为防止桌面端、内置本地信令、公网中继、Android 与 Web PWA 之间的消息类型或字段漂移，仓库根目录维护声明式协议真值表 `protocol/airdesk-protocol.v2.json` 与零依赖校验脚本 `protocol/verify-contracts.mjs`：
+- 三个子工程保持独立构建边界（不跨目录运行时引用 `../protocol/`），确保 `docker compose up -d --build` 与 `electron-builder` 零额外耦合。
+- 新增或修改任何 WebSocket 信令 `type` 或 DataChannel `t` 字段时，需同步登记至 `protocol/airdesk-protocol.v2.json` 并通过 `node protocol/verify-contracts.mjs`（已接入 GitHub CI `protocol-contract` 任务）。
+

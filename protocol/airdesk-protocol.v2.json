@@ -1,0 +1,224 @@
+{
+  "protoVersion": 2,
+  "description": "AirDesk authoritative cross-platform signaling & WebRTC DataChannel protocol contract (Single Source of Truth).",
+  "signaling": {
+    "shared": {
+      "host:create": {
+        "direction": "host->server",
+        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "protoVersion"]
+      },
+      "host:created": {
+        "direction": "server->host",
+        "requiredFields": ["code", "expiresAt", "protoVersion"],
+        "optionalFields": ["hostId", "iceServers", "resumedActiveClient"]
+      },
+      "host:update_config": {
+        "direction": "host->server",
+        "optionalFields": ["audioEnabled", "activeMode"]
+      },
+      "host:approval_request": {
+        "direction": "server->host",
+        "requiredFields": ["client"]
+      },
+      "host:approval_decision": {
+        "direction": "host->server",
+        "requiredFields": ["approved"],
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken"]
+      },
+      "host:code_rotated": {
+        "direction": "server->host",
+        "requiredFields": ["code", "expiresAt", "reason"]
+      },
+      "host:emergency_stop": {
+        "direction": "host->server"
+      },
+      "host:client_disconnected": {
+        "direction": "server->host",
+        "optionalFields": ["reason"]
+      },
+      "host:client_reconnected": {
+        "direction": "server->host",
+        "requiredFields": ["mode"],
+        "optionalFields": ["isOverlayPeer", "deviceLabel"]
+      },
+      "host:client_reattached": {
+        "direction": "server->host",
+        "requiredFields": ["mode"],
+        "optionalFields": ["isOverlayPeer"]
+      },
+      "host:pending_cancelled": {
+        "direction": "server->host",
+        "optionalFields": ["reason"]
+      },
+      "client:join": {
+        "direction": "client->server",
+        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "deviceLabel", "platformHint", "attachExisting", "protoVersion"]
+      },
+      "client:waiting_approval": {
+        "direction": "server->client",
+        "optionalFields": ["hostLabel"]
+      },
+      "client:approved": {
+        "direction": "server->client",
+        "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "iceServers", "reconnected", "reattached"]
+      },
+      "client:rejected": {
+        "direction": "server->client",
+        "optionalFields": ["reason"]
+      },
+      "client:password_challenge": {
+        "direction": "server->client",
+        "requiredFields": ["challengeId", "saltHex", "nonce", "hostId"],
+        "optionalFields": ["n", "r", "p", "dkLen"]
+      },
+      "client:password_response": {
+        "direction": "client->server",
+        "requiredFields": ["challengeId", "proof"]
+      },
+      "rtc:offer": {
+        "direction": "bidirectional",
+        "requiredFields": ["sdp"]
+      },
+      "rtc:answer": {
+        "direction": "bidirectional",
+        "requiredFields": ["sdp"]
+      },
+      "rtc:ice": {
+        "direction": "bidirectional",
+        "requiredFields": ["candidate"]
+      },
+      "session:close": {
+        "direction": "bidirectional",
+        "optionalFields": ["reason"]
+      },
+      "session:closed": {
+        "direction": "server->both",
+        "optionalFields": ["reason"]
+      },
+      "session:permission_updated": {
+        "direction": "server->client",
+        "requiredFields": ["mode"]
+      },
+      "ws:ping": {
+        "direction": "bidirectional"
+      },
+      "ws:pong": {
+        "direction": "bidirectional"
+      },
+      "error": {
+        "direction": "server->both",
+        "requiredFields": ["message"],
+        "optionalFields": ["code"]
+      }
+    },
+    "relayOnly": {
+      "client:probe_hosts": {
+        "direction": "client->server",
+        "requiredFields": ["hostIds"]
+      },
+      "client:hosts_status": {
+        "direction": "server->client",
+        "requiredFields": ["hosts"]
+      },
+      "host:verify_token": {
+        "direction": "server->host",
+        "requiredFields": ["reqId", "sessionToken"]
+      },
+      "host:token_verified": {
+        "direction": "host->server",
+        "requiredFields": ["reqId", "ok"],
+        "optionalFields": ["mode", "reason"]
+      },
+      "host:password_challenge_request": {
+        "direction": "server->host",
+        "requiredFields": ["reqId", "challengeId"]
+      },
+      "host:password_challenge_reply": {
+        "direction": "host->server",
+        "requiredFields": ["reqId", "ok"]
+      },
+      "host:password_verify": {
+        "direction": "server->host",
+        "requiredFields": ["reqId", "challengeId", "proof"]
+      },
+      "host:password_verified": {
+        "direction": "host->server",
+        "requiredFields": ["reqId", "ok"],
+        "optionalFields": ["mode", "sessionToken", "reason"]
+      },
+      "session:signaling_resumed": {
+        "direction": "server->client"
+      }
+    }
+  },
+  "dataChannels": {
+    "ctrl-reliable": [
+      "m:abs",
+      "m:btn",
+      "k:down",
+      "k:up",
+      "k:release_all",
+      "text:unicode",
+      "sys:sas",
+      "sys:fast_win_anim",
+      "perm",
+      "policy",
+      "displays:list",
+      "display:switch",
+      "ui:config",
+      "audio:set",
+      "audio:error",
+      "clip:push",
+      "clip:pull",
+      "clip:data",
+      "diag:rx",
+      "diag:tx",
+      "video:pli",
+      "cursor:shape",
+      "host:secure_desktop",
+      "ping",
+      "pong"
+    ],
+    "input-unreliable": [
+      "m:rel",
+      "m:abs",
+      "m:whl",
+      "cursor:pos"
+    ],
+    "file-transfer": [
+      "file:offer",
+      "file:accept",
+      "file:reject",
+      "file:done",
+      "file:ack",
+      "file:cancel"
+    ]
+  },
+  "clientCapabilities": {
+    "desktopHost": {
+      "ephemeral": "supported",
+      "cursorShape": "supported",
+      "passwordChallenge": "supported",
+      "relayProbe": "na"
+    },
+    "desktopViewer": {
+      "ephemeral": "supported",
+      "cursorShape": "supported",
+      "passwordChallenge": "supported",
+      "relayProbe": "planned"
+    },
+    "android": {
+      "ephemeral": "planned",
+      "cursorShape": "planned",
+      "passwordChallenge": "supported",
+      "relayProbe": "supported"
+    },
+    "webPwa": {
+      "ephemeral": "planned",
+      "cursorShape": "planned",
+      "passwordChallenge": "planned",
+      "relayProbe": "na"
+    }
+  }
+}

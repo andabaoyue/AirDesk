@@ -741,6 +741,7 @@ export function createRelayServer(options = {}) {
           const iceServers = getIceServers();
           sendWs(ws, {
             type: 'client:approved',
+            protoVersion: 2,
             mode: tokenRecord.mode,
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
@@ -927,6 +928,7 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const approvedPayload = {
           type: 'client:approved',
+          protoVersion: 2,
           mode: approvedMode,
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
@@ -982,6 +984,7 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const approvedPayload = {
           type: 'client:approved',
+          protoVersion: 2,
           mode: approvedMode,
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
@@ -1033,6 +1036,7 @@ export function createRelayServer(options = {}) {
           rotateCode(room, 'ephemeral_consumed');
           const approvedPayload = {
             type: 'client:approved',
+            protoVersion: 2,
             mode: approvedMode,
             ephemeral: true,
             capabilities,
@@ -1065,6 +1069,7 @@ export function createRelayServer(options = {}) {
 
         const approvedPayload = {
           type: 'client:approved',
+          protoVersion: 2,
           mode: approvedMode,
           ephemeral: false,
           capabilities,

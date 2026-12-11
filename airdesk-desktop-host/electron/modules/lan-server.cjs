@@ -403,6 +403,7 @@ function createLanServerManager({
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, {
           type: 'client:approved',
+          protoVersion: 2,
           mode: tokenRecord.mode,
           hostId: getPublicHostId(),
           hostLabel: room.hostLabel,
@@ -1011,7 +1012,13 @@ function createLanServerManager({
             };
             roomsByCode.set(code, room);
             socketRoom.set(ws, { room, role: 'host' });
-            sendWs(ws, { type: 'host:created', code, expiresAt: room.expiresAt, hostId: getPublicHostId() });
+            sendWs(ws, {
+              type: 'host:created',
+              protoVersion: 2,
+              code,
+              expiresAt: room.expiresAt,
+              hostId: getPublicHostId(),
+            });
             // A trusted client may have been parked waiting for exactly this.
             drainTrustedWaiters(room);
             return;
@@ -1251,6 +1258,7 @@ function createLanServerManager({
               rotateCode(room, 'ephemeral_consumed');
               sendWs(pending, {
                 type: 'client:approved',
+                protoVersion: 2,
                 mode: approvedMode,
                 ephemeral: true,
                 capabilities,
@@ -1272,6 +1280,7 @@ function createLanServerManager({
             room.activeSessionEphemeral = false;
             sendWs(pending, {
               type: 'client:approved',
+              protoVersion: 2,
               mode: approvedMode,
               ephemeral: false,
               capabilities,

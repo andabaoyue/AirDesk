@@ -120,6 +120,7 @@ async function run() {
     const approvedP = nextMsg(clientWs, (m) => m.type === 'client:approved');
     hostWs.send(JSON.stringify({ type: 'host:approval_decision', approved: true, mode: 'full_control' }));
     const approved = await approvedP;
+    assert.equal(approved.protoVersion, 2);
     assert.equal(approved.mode, 'full_control');
     assert.equal(approved.audioEnabled, true);
     assert.equal(approved.iceServers.length, 2);

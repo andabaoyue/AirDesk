@@ -3012,6 +3012,7 @@ async function runDualModeEphemeralTests() {
       })
     );
     const [approved2, rotated2] = await Promise.all([approved2P, rotated2P]);
+    assert.equal(approved2.protoVersion, 2);
     assert.equal(approved2.ephemeral, true);
     assert.equal(approved2.sessionToken, undefined, 'host unilateral ephemeral downgrade must NOT issue a sessionToken');
     assert.equal(trustStore.listTrustedDevices().length, 0, 'host unilateral ephemeral downgrade must persist zero trusted devices');
