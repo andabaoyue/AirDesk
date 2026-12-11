@@ -1852,7 +1852,12 @@ async function runVirtualAudioSerializationTests() {
 
   const vaPath = require.resolve('../electron/modules/virtual-audio.cjs');
   delete require.cache[vaPath];
+  // virtual-audio.cjs is Windows-only and short-circuits with ok:false on other
+  // platforms. The serialization logic under test (execFile interleaving) is
+  // platform-independent, so pretend to be win32 instead of skipping the test.
+  const origVaPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
   try {
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
     const { createVirtualAudioManager } = require('../electron/modules/virtual-audio.cjs');
     const mgr = createVirtualAudioManager({ resolveWinHelperExePath: () => 'fake-helper.exe' });
 
@@ -1878,6 +1883,7 @@ async function runVirtualAudioSerializationTests() {
     assert.equal(off.restored, true, 'restore must bring back the original default device');
     assert.equal(maxDepth, 1);
   } finally {
+    if (origVaPlatform) Object.defineProperty(process, 'platform', origVaPlatform);
     cp.execFile = orig;
     delete require.cache[vaPath];
   }
