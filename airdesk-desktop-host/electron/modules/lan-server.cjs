@@ -549,6 +549,8 @@ function createLanServerManager({
           if (room.activeSessionToken && revokedTokens.includes(room.activeSessionToken)) {
             clearClientGraceTimer(room);
             room.activeSessionToken = null;
+            room.activeSessionEphemeral = false;
+            room.activeSessionCapabilities = null;
             if (room.activeClientWs) {
               const target = room.activeClientWs;
               room.activeClientWs = null;

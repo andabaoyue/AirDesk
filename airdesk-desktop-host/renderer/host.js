@@ -1814,6 +1814,8 @@ async function handleSignalingMessage(channel, msg, sock) {
     statusEl.textContent = '手机端信令已静默重连，画面保持中';
   } else if (msg.type === 'host:client_reconnected') {
     evictExistingSessionIfNeeded(channel, '已信任设备通过另一通道接管会话');
+    activeSessionEphemeral = false;
+    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
     activeSignalingChannel = channel;
     activeSignalingWs = sock;
     hasActivePeer = true;

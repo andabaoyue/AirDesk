@@ -11,12 +11,12 @@ function openWs(url) {
   });
 }
 
-function nextMsg(ws, predicate) {
+function nextMsg(ws, predicate, timeoutMs = 5000) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       cleanup();
       reject(new Error('Timed out waiting for WebSocket message'));
-    }, 5000);
+    }, timeoutMs);
     const onMessage = (raw) => {
       const msg = JSON.parse(raw.toString('utf8'));
       if (!predicate || predicate(msg)) {
