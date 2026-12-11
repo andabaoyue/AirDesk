@@ -150,6 +150,8 @@ class WebRtcSessionService extends ChangeNotifier {
     final withScheme = trimmed.contains('://') ? trimmed : 'https://$trimmed';
     final uri = Uri.parse(withScheme);
     final wsScheme = (uri.scheme == 'https' || uri.scheme == 'wss') ? 'wss' : 'ws';
+    final hostPart =
+        uri.host.contains(':') && !uri.host.startsWith('[') ? '[${uri.host}]' : uri.host;
     final portPart = uri.hasPort ? ':${uri.port}' : '';
     var path = uri.path;
     if (path.isEmpty || path == '/') {
@@ -157,7 +159,7 @@ class WebRtcSessionService extends ChangeNotifier {
     } else if (!path.endsWith('/ws/signaling')) {
       path = '${path.replaceFirst(RegExp(r'/+$'), '')}/ws/signaling';
     }
-    return '$wsScheme://${uri.host}$portPart$path';
+    return '$wsScheme://$hostPart$portPart$path';
   }
 
   static String tokenKeyForEndpoint({

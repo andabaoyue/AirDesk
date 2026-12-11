@@ -80,7 +80,10 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun isClashFakeIpv4(host: String): Boolean {
-        return host.startsWith("198.18.") || host.startsWith("198.19.") || host.startsWith("172.19.")
+        return host.startsWith("198.18.") ||
+            host.startsWith("198.19.") ||
+            host == "172.19.0.1" ||
+            host == "172.19.0.2"
     }
 
     private fun isTailscaleIpv4(host: String): Boolean {

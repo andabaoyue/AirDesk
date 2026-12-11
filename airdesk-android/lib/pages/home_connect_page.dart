@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:io';
 import '../models/airdesk_models.dart';
 import '../services/discovery_service.dart';
 import '../services/lan_file_service.dart';
@@ -554,9 +555,15 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       final port = (uri.hasPort && uri.port > 0 && uri.port <= 65535)
           ? uri.port
           : DiscoveryService.defaultPort;
-      final isPrivateIp = RegExp(
-        r'^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|127\.|\d{1,3}(\.\d{1,3}){3}$)',
-      ).hasMatch(uri.host);
+      final parsedIp = InternetAddress.tryParse(uri.host);
+      var isPrivateIp = false;
+      if (parsedIp != null && parsedIp.type == InternetAddressType.IPv4) {
+        final b = parsedIp.rawAddress;
+        isPrivateIp = b[0] == 10 ||
+            b[0] == 127 ||
+            (b[0] == 192 && b[1] == 168) ||
+            (b[0] == 172 && b[1] >= 16 && b[1] <= 31);
+      }
 
       if (WebRtcSessionService.isOverlayHost(uri.host)) {
         await widget.storage.saveRemoteHost(

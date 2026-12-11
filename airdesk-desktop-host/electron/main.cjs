@@ -45,6 +45,24 @@ if (process.stderr && typeof process.stderr.on === 'function') {
   process.stderr.on('error', () => {});
 }
 
+// Process-level exception safety net so transient async errors do not silently kill the tray host
+function recordMainProcessError(kind, err) {
+  try {
+    const detail = err && err.stack ? err.stack : String(err);
+    console.error(`[AirDesk Main ${kind}]`, detail);
+    if (app && typeof app.getPath === 'function') {
+      const logPath = path.join(app.getPath('userData'), 'main-process-errors.log');
+      fs.appendFileSync(logPath, `${new Date().toISOString()} [${kind}] ${detail}\n`, 'utf8');
+    }
+  } catch {}
+}
+process.on('uncaughtException', (err) => {
+  recordMainProcessError('uncaughtException', err);
+});
+process.on('unhandledRejection', (reason) => {
+  recordMainProcessError('unhandledRejection', reason);
+});
+
 // Force Chromium WebRTC to expose real private LAN / Hotspot IPs instead of .local mDNS
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 // Unlock AMD MediaFoundation hardware H.264 encoder when blocklisted by Chromium

@@ -21,8 +21,8 @@ AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部
 | :--- | :--- | :--- |
 | **Video Track** | `RecvOnly` (Android) / `SendOnly` (PC) | H.264 (`42e01f` 优先) 或可选 H.265/HEVC；协商 `playout-delay` RTP 扩展降低抖动缓冲 |
 | **Audio Track** | 按需协商（默认关闭） | 桌面音频流；开关时通过 `ui:config` / `audio:set` 触发无感免密重连 |
-| **`ctrl-reliable`** | `ordered: true` | `m:btn`、`k:down`/`k:up`/`k:release_all`、`text:unicode`、`sys:sas`、`perm`、`policy`、`displays:list`、`clip:*`、`diag:*`、`video:pli` |
-| **`input-unreliable`** | `ordered: false, maxRetransmits: 0` | 高频相对移动 `m:rel`、拖拽移动 `m:abs`、滚轮 `m:whl`、电脑端回传光标校准 `cursor:pos` |
+| **`ctrl-reliable`** | `ordered: true` | `m:abs`（直触点击校准）、`m:btn`、`k:down`/`k:up`/`k:release_all`、`text:unicode`、`sys:sas`、`perm`、`policy`、`displays:list`、`clip:*`、`diag:*`、`video:pli` |
+| **`input-unreliable`** | `ordered: false, maxRetransmits: 0` | 高频相对移动 `m:rel`、连续拖拽绝对坐标 `m:abs`、滚轮 `m:whl`、电脑端回传光标校准 `cursor:pos` |
 | **`file-transfer`** | `ordered: true` + 16KB 分片背压 | `file:offer` / `file:accept` / `file:reject` / 二进制分片 / `file:done` / `file:ack` / `file:cancel` |
 
 ## 3. 多屏与混合 DPI 坐标一致性
