@@ -56,6 +56,7 @@ const hostIdTextEl = document.getElementById('hostIdText');
 const btnCopyHostId = document.getElementById('btnCopyHostId');
 const unattendedPwBadgeEl = document.getElementById('unattendedPwBadge');
 const unattendedPwInput = document.getElementById('unattendedPwInput');
+const btnToggleUnattendedPwVis = document.getElementById('btnToggleUnattendedPwVis');
 const btnSetUnattendedPw = document.getElementById('btnSetUnattendedPw');
 const btnClearUnattendedPw = document.getElementById('btnClearUnattendedPw');
 const qrImg = document.getElementById('qrImg');
@@ -389,7 +390,11 @@ function updateFirewallUi(fw) {
     firewallBadgeEl.style.borderColor = '#F59E0B';
     firewallBadgeEl.style.color = '#FBBF24';
     if (spans.length >= 2) spans[1].textContent = '防火墙未检测到放行规则';
-    if (btnFixFirewall) btnFixFirewall.style.display = 'inline-block';
+    if (btnFixFirewall) {
+      btnFixFirewall.style.display = 'inline-block';
+      const drawer = btnFixFirewall.closest && btnFixFirewall.closest('details');
+      if (drawer) drawer.open = true;
+    }
   }
 }
 
@@ -3006,6 +3011,13 @@ async function init() {
       );
     };
   }
+  if (btnToggleUnattendedPwVis && unattendedPwInput) {
+    btnToggleUnattendedPwVis.onclick = () => {
+      const showing = unattendedPwInput.type === 'text';
+      unattendedPwInput.type = showing ? 'password' : 'text';
+      btnToggleUnattendedPwVis.textContent = showing ? '显示' : '隐藏';
+    };
+  }
   if (btnSetUnattendedPw && unattendedPwInput) {
     btnSetUnattendedPw.onclick = async () => {
       const pw = unattendedPwInput.value || '';
@@ -3015,6 +3027,8 @@ async function init() {
         return;
       }
       unattendedPwInput.value = '';
+      unattendedPwInput.type = 'password';
+      if (btnToggleUnattendedPwVis) btnToggleUnattendedPwVis.textContent = '显示';
       updateUnattendedPasswordUi(res.status);
       showNotice('已启用/更新无人值守固定访问密码（仅本机 scrypt 加密存储）');
     };
@@ -3022,7 +3036,11 @@ async function init() {
   if (btnClearUnattendedPw) {
     btnClearUnattendedPw.onclick = async () => {
       const res = await window.airdeskAPI.clearUnattendedPassword();
-      if (unattendedPwInput) unattendedPwInput.value = '';
+      if (unattendedPwInput) {
+        unattendedPwInput.value = '';
+        unattendedPwInput.type = 'password';
+      }
+      if (btnToggleUnattendedPwVis) btnToggleUnattendedPwVis.textContent = '显示';
       updateUnattendedPasswordUi(res && res.status ? res.status : { enabled: false });
       showNotice('已清除无人值守固定访问密码');
     };

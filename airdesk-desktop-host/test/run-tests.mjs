@@ -3702,6 +3702,36 @@ async function runBatch1UiAndQualitySpecTests() {
     viewerNorm.includes('if (isHudAutoHideActive()) {\n      scheduleFloatingHudHide();\n    }'),
     'closing quality popover must re-arm floating HUD auto-hide when in popout/fullscreen mode'
   );
+
+  // 7. Batch 2: Front-and-center fixed password card on Overview + collapsible advanced drawers
+  const overviewStart = htmlSrc.indexOf('<section id="tab-overview"');
+  const settingsStart = htmlSrc.indexOf('<section id="tab-settings"');
+  const overviewHtml = htmlSrc.slice(overviewStart, settingsStart);
+  assert.ok(
+    overviewStart > 0 && settingsStart > overviewStart,
+    'index.html must contain tab-overview before tab-settings'
+  );
+  assert.ok(
+    overviewHtml.includes('id="unattendedPwCard"') &&
+      overviewHtml.includes('id="unattendedPwInput"') &&
+      overviewHtml.includes('id="btnToggleUnattendedPwVis"') &&
+      overviewHtml.includes('id="btnSetUnattendedPw"') &&
+      overviewHtml.includes('id="btnClearUnattendedPw"'),
+    'fixed unattended password card must be placed on the Overview home tab with visibility toggle'
+  );
+  assert.equal(
+    (htmlSrc.match(/id="unattendedPwInput"/g) || []).length,
+    1,
+    'unattendedPwInput ID must not be duplicated across tabs'
+  );
+  assert.ok(
+    htmlSrc.includes('<details class="adv-drawer"') &&
+      htmlSrc.includes('id="contentHintSelect"') &&
+      htmlSrc.includes('id="customStunUrl"') &&
+      htmlSrc.includes('id="serviceStatusBadge"') &&
+      htmlSrc.includes('body:not(.viewer-popout-mode) #tab-viewer'),
+    'Batch 2 advanced drawers and viewer tab alignment must preserve all DOM IDs'
+  );
 }
 
 await runBatch1UiAndQualitySpecTests();
