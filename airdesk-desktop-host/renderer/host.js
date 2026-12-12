@@ -484,10 +484,12 @@ function updateElevatedServiceUi(st) {
   }
 }
 
-document.querySelectorAll('.tab-btn').forEach((btn) => {
+const mainTabButtons = document.querySelectorAll('.tabs .tab-btn[data-tab]');
+mainTabButtons.forEach((btn) => {
   btn.addEventListener('click', () => {
     const target = btn.dataset.tab;
-    document.querySelectorAll('.tab-btn').forEach((b) => {
+    if (!target) return;
+    mainTabButtons.forEach((b) => {
       b.classList.toggle('active', b === btn);
     });
     document.querySelectorAll('.tab-panel').forEach((p) => {

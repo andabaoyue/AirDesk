@@ -3732,6 +3732,18 @@ async function runBatch1UiAndQualitySpecTests() {
       htmlSrc.includes('body:not(.viewer-popout-mode) #tab-viewer'),
     'Batch 2 advanced drawers and viewer tab alignment must preserve all DOM IDs'
   );
+  // 8. Viewer direct/relay mode buttons must NOT reuse .tab-btn (which collides with main tab switcher and blanks the view)
+  const hostSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    htmlSrc.includes('id="vModeDirectBtn" type="button" class="mode-btn active"') &&
+      htmlSrc.includes('id="vModeRelayBtn" type="button" class="mode-btn"'),
+    'vModeDirectBtn and vModeRelayBtn must use .mode-btn instead of .tab-btn'
+  );
+  assert.ok(
+    hostSrc.includes("document.querySelectorAll('.tabs .tab-btn[data-tab]')") &&
+      hostSrc.includes('if (!target) return;'),
+    'host.js tab switcher must only bind .tabs .tab-btn[data-tab] and ignore missing data-tab'
+  );
 }
 
 await runBatch1UiAndQualitySpecTests();
