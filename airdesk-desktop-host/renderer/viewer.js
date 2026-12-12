@@ -42,12 +42,20 @@ const vPasswordRow = el('vPasswordRow');
 const vPinInput = el('vPinInput');
 const vPasswordInput = el('vPasswordInput');
 const vBtnConnect = el('vBtnConnect');
+const vBtnUpgradeAv = el('vBtnUpgradeAv');
 const vBtnDisconnect = el('vBtnDisconnect');
 const vBtnScanLan = el('vBtnScanLan');
+const vDataOnlyCheck = el('vDataOnlyCheck');
 const vPopoutModeCheck = el('vPopoutModeCheck');
 const vStatusLine = el('vStatusLine');
 const vDiscoveredHostsList = el('vDiscoveredHostsList');
 const vSavedHostsList = el('vSavedHostsList');
+const vMcpStatusBadge = el('vMcpStatusBadge');
+const vBtnMcpToggle = el('vBtnMcpToggle');
+const vBtnMcpRotate = el('vBtnMcpRotate');
+const vBtnCopyMcpHttp = el('vBtnCopyMcpHttp');
+const vBtnCopyMcpStdio = el('vBtnCopyMcpStdio');
+const vMcpInfoLine = el('vMcpInfoLine');
 
 const viewerStageCard = el('viewerStageCard');
 const viewerStage = el('viewerStage');
@@ -137,10 +145,73 @@ let activeMediaMode = 'av'; // 'av' | 'data_only'
 let activeAgentBridgeMode = 'off';
 let mediaUpgradeInFlight = false;
 let pendingMediaUpgrade = false;
+let latestMcpInfo = null;
+
+function syncViewerMcpBridge() {
+  if (!window.airdeskAPI) return;
+  const open = Boolean(agentDc && agentDc.readyState === 'open' && activeEndpoint && !activeEndpoint.ephemeral);
+  if (open && typeof window.airdeskAPI.viewerMcpRegisterBridge === 'function') {
+    window.airdeskAPI
+      .viewerMcpRegisterBridge({
+        hostLabel: activeEndpoint.hostLabel || activeEndpoint.ip || activeEndpoint.hostId || 'Remote Host',
+        mode: activeAgentBridgeMode,
+        mediaMode: activeMediaMode,
+      })
+      .catch(() => {});
+  } else if (typeof window.airdeskAPI.viewerMcpUnregisterBridge === 'function') {
+    window.airdeskAPI.viewerMcpUnregisterBridge().catch(() => {});
+  }
+}
+
+function renderMcpStatus(info) {
+  if (!info || typeof info !== 'object') return;
+  latestMcpInfo = info;
+  const running = Boolean(info.running);
+  const bridge = info.activeBridge || null;
+  if (vMcpStatusBadge) {
+    vMcpStatusBadge.className = running ? 'pill live' : 'pill';
+    const bridgeLabel = bridge
+      ? ` · 已桥接 ${bridge.hostLabel || '远端'} (${bridge.mode || 'off'})`
+      : '';
+    vMcpStatusBadge.replaceChildren();
+    const dot = document.createElement('span');
+    dot.className = 'pill-dot';
+    const labelSpan = document.createElement('span');
+    labelSpan.textContent = running ? `运行中 :${info.port}${bridgeLabel}` : '未启动';
+    vMcpStatusBadge.appendChild(dot);
+    vMcpStatusBadge.appendChild(labelSpan);
+  }
+  if (vBtnMcpToggle) {
+    vBtnMcpToggle.textContent = running ? '停止本地 MCP' : '启动本地 MCP';
+    vBtnMcpToggle.className = running ? 'danger sm' : 'secondary sm';
+  }
+  if (vBtnMcpRotate) vBtnMcpRotate.disabled = !running;
+  if (vBtnCopyMcpHttp) vBtnCopyMcpHttp.disabled = !running;
+  if (vBtnCopyMcpStdio) vBtnCopyMcpStdio.disabled = !running;
+  if (vMcpInfoLine) {
+    if (!running) {
+      vMcpInfoLine.textContent =
+        '启动后本机 Cursor / Claude / Codex 等 AI 客户端可通过 MCP 直连当前已连接的远程台式机（默认开启 Bearer Token 与 DNS Rebinding 防护）。';
+    } else {
+      const bridgeState = bridge
+        ? `当前已桥接「${bridge.hostLabel || '远端主机'}」· 模式 ${bridge.mode || 'off'} · 通道 ${bridge.mediaMode === 'data_only' ? '纯数据' : '音视频+数据'}`
+        : '尚未连接远程主机（连接已信任电脑且对方开启 AI 代理通道后自动桥接）';
+      vMcpInfoLine.textContent = `监听 ${info.url} · 活跃会话 ${info.activeSessions || 0} · ${bridgeState}`;
+    }
+  }
+}
+
 const viewerAgentRpc = createAgentRpcTransport({
   role: 'viewer',
   onHello: (msg) => {
     activeAgentBridgeMode = normalizeAgentBridgeMode(msg && msg.mode, Boolean(activeEndpoint && activeEndpoint.ephemeral));
+    syncViewerMcpBridge();
+    updateHudUi();
+  },
+  onStateChange: ({ state }) => {
+    if (state === 'open' || state === 'closed' || state === 'detached') {
+      syncViewerMcpBridge();
+    }
   },
 });
 const pressedCodes = new Set();
@@ -175,7 +246,14 @@ function updateHudUi() {
   const active = Boolean(ws || pc);
   if (vBtnConnect) vBtnConnect.disabled = active;
   if (vBtnDisconnect) vBtnDisconnect.disabled = !active;
-  if (viewerStageCard) viewerStageCard.style.display = pc || IS_POPOUT_WINDOW ? 'flex' : 'none';
+  if (vBtnUpgradeAv) {
+    vBtnUpgradeAv.style.display = pc && activeMediaMode === 'data_only' ? 'inline-flex' : 'none';
+    vBtnUpgradeAv.disabled = mediaUpgradeInFlight;
+  }
+  if (viewerStageCard) {
+    viewerStageCard.style.display =
+      (pc && activeMediaMode !== 'data_only') || IS_POPOUT_WINDOW ? 'flex' : 'none';
+  }
   if (vHudModeBadge && (pc || !IS_POPOUT_WINDOW)) {
     vHudModeBadge.textContent = controlEnabled ? '操控中' : '只读观看';
     vHudModeBadge.className = 'pill ' + (controlEnabled ? 'live' : 'waiting');
@@ -534,6 +612,7 @@ async function cleanupRtc() {
   activeAgentBridgeMode = 'off';
   mediaUpgradeInFlight = false;
   pendingMediaUpgrade = false;
+  syncViewerMcpBridge();
   videoReceiver = null;
   audioReceiver = null;
   clearPendingPointerFlush();
@@ -725,7 +804,11 @@ async function startRtc(
     if (st === 'connected' || st === 'completed') {
       iceRestartAttempts = 0;
       iceRestartInFlight = false;
-      setViewerStatus('已建立超低延迟画面通道');
+      setViewerStatus(
+        activeMediaMode === 'data_only'
+          ? '已建立无画面纯数据加密通道（AI 省流模式 · 可随时点击「开启画面」）'
+          : '已建立超低延迟画面通道'
+      );
       updateHudUi();
     } else if (st === 'disconnected' || st === 'failed') {
       tryIceRestart(peer, myRtcGen).catch(() => {});
@@ -1064,6 +1147,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       const isEphemeral = msg.ephemeral === true || ep.sessionKind === 'ephemeral';
       ep.ephemeral = isEphemeral;
       if (msg.hostId) ep.hostId = msg.hostId;
+      if (msg.hostLabel) ep.hostLabel = msg.hostLabel;
       if (!isEphemeral) {
         if (msg.sessionToken) {
           ep.sessionToken = msg.sessionToken;
@@ -1124,6 +1208,8 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       if (msg.renegotiate === true || pendingMediaUpgrade) {
         pendingMediaUpgrade = false;
         activeMediaMode = 'av';
+        syncViewerMcpBridge();
+        updateHudUi();
       }
       for (const cand of pendingRemoteIce) {
         await pc.addIceCandidate(cand).catch(() => {});
@@ -1374,9 +1460,11 @@ async function startViewerConnect(options = {}) {
     } catch {}
   }
 
+  const requestedMediaMode = Boolean(vDataOnlyCheck && vDataOnlyCheck.checked) ? 'data_only' : 'av';
   const wantPopout =
     !IS_POPOUT_WINDOW &&
     !opts.inlineOnly &&
+    requestedMediaMode !== 'data_only' &&
     Boolean(vPopoutModeCheck && vPopoutModeCheck.checked) &&
     window.airdeskAPI &&
     typeof window.airdeskAPI.viewerOpenWindow === 'function';
@@ -1411,6 +1499,7 @@ async function startViewerConnect(options = {}) {
     password,
     authMode,
     sessionKind,
+    mediaMode: requestedMediaMode,
     sessionToken,
   };
   if (IS_POPOUT_WINDOW) {
@@ -2044,6 +2133,94 @@ async function initViewer() {
       } else {
         viewerStage.requestFullscreen?.().catch(() => {});
       }
+    };
+  }
+
+  if (vBtnUpgradeAv) {
+    vBtnUpgradeAv.onclick = () => {
+      upgradeDataOnlyToAv().catch(() => {});
+    };
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onViewerMcpRpcCall === 'function') {
+    window.airdeskAPI.onViewerMcpRpcCall(async (req) => {
+      const callId = req && typeof req.callId === 'string' ? req.callId : '';
+      if (!callId) return;
+      if (!agentDc || agentDc.readyState !== 'open') {
+        await window.airdeskAPI.viewerMcpRpcReply({
+          callId,
+          ok: false,
+          error: { code: 'BRIDGE_NOT_READY', message: 'Remote agent-rpc channel is not open' },
+        });
+        return;
+      }
+      if (activeAgentBridgeMode === 'off') {
+        await window.airdeskAPI.viewerMcpRpcReply({
+          callId,
+          ok: false,
+          error: { code: 'AGENT_DISABLED', message: 'Host has not enabled AI Agent Bridge for this session' },
+        });
+        return;
+      }
+      try {
+        const result = await viewerAgentRpc.sendRequest(
+          req.tool,
+          req.args && typeof req.args === 'object' ? req.args : {},
+          { timeoutMs: 140000 }
+        );
+        await window.airdeskAPI.viewerMcpRpcReply({ callId, ok: true, result });
+      } catch (err) {
+        await window.airdeskAPI.viewerMcpRpcReply({
+          callId,
+          ok: false,
+          error: {
+            code: (err && err.code) || 'REMOTE_ERROR',
+            message: (err && err.message) || String(err || 'Remote call failed'),
+          },
+        });
+      }
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onViewerMcpStatus === 'function') {
+    window.airdeskAPI.onViewerMcpStatus((info) => renderMcpStatus(info));
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.viewerMcpGetInfo === 'function') {
+    window.airdeskAPI.viewerMcpGetInfo().then((info) => renderMcpStatus(info)).catch(() => {});
+  }
+  if (vBtnMcpToggle && window.airdeskAPI && typeof window.airdeskAPI.viewerMcpToggle === 'function') {
+    vBtnMcpToggle.onclick = async () => {
+      const nextEnable = !(latestMcpInfo && latestMcpInfo.running);
+      try {
+        const info = await window.airdeskAPI.viewerMcpToggle(nextEnable);
+        renderMcpStatus(info);
+        setViewerStatus(nextEnable ? `本地 MCP 服务已启动 (${info.url})` : '本地 MCP 服务已停止');
+      } catch (err) {
+        setViewerStatus('切换本地 MCP 服务失败：' + (err && err.message ? err.message : err), true);
+      }
+    };
+  }
+  if (vBtnMcpRotate && window.airdeskAPI && typeof window.airdeskAPI.viewerMcpRotateToken === 'function') {
+    vBtnMcpRotate.onclick = async () => {
+      try {
+        const info = await window.airdeskAPI.viewerMcpRotateToken();
+        renderMcpStatus(info);
+        setViewerStatus('已轮换本地 MCP Bearer Token（旧客户端需更新配置）');
+      } catch (err) {
+        setViewerStatus('轮换 Token 失败：' + (err && err.message ? err.message : err), true);
+      }
+    };
+  }
+  if (vBtnCopyMcpHttp && window.airdeskAPI && typeof window.airdeskAPI.viewerWriteClipboard === 'function') {
+    vBtnCopyMcpHttp.onclick = async () => {
+      if (!latestMcpInfo || !latestMcpInfo.httpConfigJson) return;
+      await window.airdeskAPI.viewerWriteClipboard(latestMcpInfo.httpConfigJson);
+      setViewerStatus('已复制 Streamable HTTP MCP 配置 JSON（适用于 Cursor / Claude Code）');
+    };
+  }
+  if (vBtnCopyMcpStdio && window.airdeskAPI && typeof window.airdeskAPI.viewerWriteClipboard === 'function') {
+    vBtnCopyMcpStdio.onclick = async () => {
+      if (!latestMcpInfo || !latestMcpInfo.stdioConfigJson) return;
+      await window.airdeskAPI.viewerWriteClipboard(latestMcpInfo.stdioConfigJson);
+      setViewerStatus('已复制 stdio MCP 配置 JSON（适用于 Claude Desktop / 通用 stdio 客户端）');
     };
   }
 

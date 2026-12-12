@@ -899,8 +899,13 @@
             <label>操作</label>
             <div class="row" style="margin-top:0;">
               <button id="vBtnConnect" type="button">连接远程桌面</button>
+              <button id="vBtnUpgradeAv" type="button" class="secondary" style="display:none;">开启画面</button>
               <button id="vBtnDisconnect" type="button" class="danger" disabled>断开连接</button>
               <button id="vBtnScanLan" type="button" class="secondary">扫描局域网</button>
+              <label class="toggle-chip" style="padding:5px 9px;" title="仅建立加密数据通道，不推视频/音频流（极省流、适合纯 AI 远程开发，随时可点击开启画面）">
+                <input id="vDataOnlyCheck" type="checkbox" />
+                <span>无画面纯数据 (AI)</span>
+              </label>
               <label class="toggle-chip" style="padding:5px 9px;" title="连接时自动弹出独立远程桌面窗口（纯画面 + 顶部自动隐藏控制栏）">
                 <input id="vPopoutModeCheck" type="checkbox" checked />
                 <span>独立窗口打开</span>
@@ -918,6 +923,22 @@
 
         <div id="vStatusLine" class="mono">待连接；支持局域网 / Tailscale 直连与无人值守固定密码秒连。</div>
         <div id="vDiscoveredHostsList" class="hk-grid" style="display:none; margin-top:10px;"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div class="card-title">本地 AI 代理服务（MCP · 仅 127.0.0.1 环回）</div>
+          <div class="row" style="margin-top:0;">
+            <span id="vMcpStatusBadge" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
+            <button id="vBtnMcpToggle" type="button" class="secondary sm">启动本地 MCP</button>
+            <button id="vBtnMcpRotate" type="button" class="secondary sm" disabled>轮换 Token</button>
+            <button id="vBtnCopyMcpHttp" type="button" class="secondary sm" disabled>复制 HTTP 配置</button>
+            <button id="vBtnCopyMcpStdio" type="button" class="secondary sm" disabled>复制 stdio 配置</button>
+          </div>
+        </div>
+        <div id="vMcpInfoLine" class="mono" style="margin-top:6px; font-size:11.5px; color:#94A3B8; line-height:1.55;">
+          启动后本机 Cursor / Claude / Codex 等 AI 客户端可通过 MCP 直连当前已连接的远程台式机（默认开启 Bearer Token 与 DNS Rebinding 防护）。
+        </div>
       </div>
 
       <div id="viewerStageCard" class="card viewer-stage-card" style="display:none;">

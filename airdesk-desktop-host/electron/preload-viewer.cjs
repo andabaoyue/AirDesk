@@ -67,6 +67,30 @@ const viewerOnlyAPI = Object.freeze({
     ipcRenderer.on('airdesk:viewer-captured-key', listener);
     return () => ipcRenderer.removeListener('airdesk:viewer-captured-key', listener);
   },
+  viewerMcpGetInfo: () => ipcRenderer.invoke('airdesk:viewer-mcp-get-info'),
+  viewerMcpToggle: (enable) => ipcRenderer.invoke('airdesk:viewer-mcp-toggle', Boolean(enable)),
+  viewerMcpRotateToken: () => ipcRenderer.invoke('airdesk:viewer-mcp-rotate-token'),
+  viewerMcpRegisterBridge: (meta) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-mcp-register-bridge',
+      meta && typeof meta === 'object' ? meta : {}
+    ),
+  viewerMcpUnregisterBridge: () => ipcRenderer.invoke('airdesk:viewer-mcp-unregister-bridge'),
+  viewerMcpRpcReply: (payload) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-mcp-rpc-reply',
+      payload && typeof payload === 'object' ? payload : {}
+    ),
+  onViewerMcpRpcCall: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:viewer-mcp-rpc-call', listener);
+    return () => ipcRenderer.removeListener('airdesk:viewer-mcp-rpc-call', listener);
+  },
+  onViewerMcpStatus: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:viewer-mcp-status', listener);
+    return () => ipcRenderer.removeListener('airdesk:viewer-mcp-status', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', viewerOnlyAPI);

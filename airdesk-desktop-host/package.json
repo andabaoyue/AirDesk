@@ -34,6 +34,7 @@
     "appId": "dev.airdesk.host",
     "productName": "AirDesk Host",
     "files": [
+      "bin/**/*",
       "electron/**/*",
       "electron/modules/**/*",
       "native/**/*",
@@ -41,6 +42,7 @@
       "renderer/modules/**/*"
     ],
     "asarUnpack": [
+      "bin/**/*",
       "native/**/*"
     ],
     "win": {

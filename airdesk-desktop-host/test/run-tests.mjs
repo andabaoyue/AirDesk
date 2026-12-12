@@ -4480,6 +4480,282 @@ async function runV013Phase2AgentExecutorTests() {
 
 await runV013Phase2AgentExecutorTests();
 
+// v0.13 Phase 3: Viewer-side Local MCP Server (127.0.0.1 Streamable HTTP + stdio forwarder)
+async function runV013Phase3McpServerTests() {
+  const mcpMod = require('../electron/modules/mcp-server.cjs');
+  const { createMcpServer, MCP_TOOLS, isAllowedLoopbackHost } = mcpMod;
+  const http = require('http');
+  const { spawn } = require('child_process');
+
+  // 1. Host allowlist helper (strict loopback + bound port)
+  assert.equal(isAllowedLoopbackHost('127.0.0.1:47821', 47821), true);
+  assert.equal(isAllowedLoopbackHost('localhost:47821', 47821), true);
+  assert.equal(isAllowedLoopbackHost('[::1]:47821', 47821), true);
+  assert.equal(isAllowedLoopbackHost('127.0.0.1:9999', 47821), false);
+  assert.equal(isAllowedLoopbackHost('evil.com:47821', 47821), false);
+  assert.equal(isAllowedLoopbackHost('127.0.0.1.evil.com:47821', 47821), false);
+
+  const stdioScriptPath = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../bin/airdesk-mcp-stdio.mjs'
+  );
+  assert.ok(fs.existsSync(stdioScriptPath), 'bin/airdesk-mcp-stdio.mjs must exist');
+
+  const server = createMcpServer({ preferredPort: 0, stdioScriptPath });
+  const info = await server.start();
+  assert.equal(info.running, true);
+  assert.ok(info.port > 0);
+  assert.ok(info.token && info.token.length >= 32);
+  assert.ok(info.httpConfigJson.includes(info.url));
+  assert.ok(info.stdioConfigJson.includes('airdesk-mcp-stdio.mjs'));
+
+  function rawHttpPost(bodyObj, headers = {}) {
+    return new Promise((resolve, reject) => {
+      const payload = JSON.stringify(bodyObj);
+      const req = http.request(
+        {
+          host: '127.0.0.1',
+          port: info.port,
+          path: '/mcp',
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(payload),
+            ...headers,
+          },
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            let json = null;
+            try {
+              json = text ? JSON.parse(text) : null;
+            } catch {}
+            resolve({ status: res.statusCode, headers: res.headers, text, json });
+          });
+        }
+      );
+      req.on('error', reject);
+      req.end(payload);
+    });
+  }
+
+  try {
+    // 2. Bearer token auth: missing or wrong token -> 401
+    const noAuth = await rawHttpPost({ jsonrpc: '2.0', id: 1, method: 'ping' });
+    assert.equal(noAuth.status, 401, 'missing Bearer token must return 401');
+
+    const badAuth = await rawHttpPost(
+      { jsonrpc: '2.0', id: 1, method: 'ping' },
+      { Authorization: 'Bearer wrong-token' }
+    );
+    assert.equal(badAuth.status, 401, 'wrong Bearer token must return 401');
+
+    // 3. DNS Rebinding defense: forged Host or any Origin -> 403
+    const badHost = await rawHttpPost(
+      { jsonrpc: '2.0', id: 1, method: 'ping' },
+      { Authorization: `Bearer ${info.token}`, Host: 'evil.com:47821' }
+    );
+    assert.equal(badHost.status, 403, 'forged Host header must return 403');
+
+    const withOrigin = await rawHttpPost(
+      { jsonrpc: '2.0', id: 1, method: 'ping' },
+      { Authorization: `Bearer ${info.token}`, Origin: 'https://evil.example' }
+    );
+    assert.equal(withOrigin.status, 403, 'any Origin header must return 403');
+
+    // 4. Concurrent multi-session initialize + 202 Accepted for notifications
+    const initA = await rawHttpPost(
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { Authorization: `Bearer ${info.token}` }
+    );
+    assert.equal(initA.status, 200);
+    const sidA = initA.headers['mcp-session-id'];
+    assert.ok(sidA, 'initialize must return Mcp-Session-Id');
+
+    const initB = await rawHttpPost(
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { Authorization: `Bearer ${info.token}` }
+    );
+    assert.equal(initB.status, 200);
+    const sidB = initB.headers['mcp-session-id'];
+    assert.ok(sidB && sidB !== sidA, 'second client must receive a distinct Mcp-Session-Id');
+
+    const notif = await rawHttpPost(
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidA }
+    );
+    assert.equal(notif.status, 202, 'JSON-RPC notification must return 202 Accepted');
+    assert.equal(notif.text, '', '202 Accepted notification response must have empty body');
+
+    // Both concurrent sessions work simultaneously
+    const listA = await rawHttpPost(
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidA }
+    );
+    const listB = await rawHttpPost(
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidB }
+    );
+    assert.equal(listA.status, 200);
+    assert.equal(listB.status, 200);
+    assert.equal(listA.json.result.tools.length, MCP_TOOLS.length);
+    assert.equal(MCP_TOOLS.length, 10, 'MCP must expose all 10 remote tools');
+
+    // 5. tools/call before bridge connected -> clean isError: true
+    const noBridge = await rawHttpPost(
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'sys_info', arguments: {} } },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidA }
+    );
+    assert.equal(noBridge.status, 200);
+    assert.equal(noBridge.json.result.isError, true);
+
+    // 6. Register Viewer bridge -> tools/call routes cleanly (including image result for remote_screenshot)
+    server.registerViewerBridge({
+      ownerId: 'win-1',
+      hostLabel: 'QIHAIDENGZI',
+      mode: 'full',
+      mediaMode: 'data_only',
+      invoke: async ({ tool, args }) => {
+        if (tool === 'sys_info') return { hostname: 'QIHAIDENGZI', platform: 'win32', echo: args };
+        if (tool === 'remote_screenshot') {
+          return { mimeType: 'image/jpeg', dataBase64: Buffer.from('fakejpg').toString('base64') };
+        }
+        throw Object.assign(new Error('unknown tool'), { code: 'UNKNOWN_TOOL' });
+      },
+    });
+
+    const callSys = await rawHttpPost(
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'sys_info', arguments: { ping: 1 } } },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidA }
+    );
+    assert.equal(callSys.status, 200);
+    assert.equal(callSys.json.result.isError, undefined);
+    assert.ok(callSys.json.result.content[0].text.includes('QIHAIDENGZI'));
+
+    const callShot = await rawHttpPost(
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'remote_screenshot', arguments: {} } },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidB }
+    );
+    assert.equal(callShot.status, 200);
+    assert.equal(callShot.json.result.content[0].type, 'image');
+    assert.equal(callShot.json.result.content[0].mimeType, 'image/jpeg');
+
+    // 7. End-to-end stdio forwarder child process test
+    const stdioResponses = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [stdioScriptPath], {
+        env: {
+          ...process.env,
+          AIRDESK_MCP_URL: info.url,
+          AIRDESK_MCP_TOKEN: info.token,
+        },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+      const outLines = [];
+      let buf = '';
+      let stderr = '';
+      const timer = setTimeout(() => {
+        try {
+          child.kill();
+        } catch {}
+        reject(new Error(`stdio forwarder timed out; stderr=${stderr}`));
+      }, 10000);
+      child.stderr.on('data', (d) => {
+        stderr += d.toString('utf8');
+      });
+      child.stdout.on('data', (d) => {
+        buf += d.toString('utf8');
+        let idx;
+        while ((idx = buf.indexOf('\n')) !== -1) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (line) {
+            outLines.push(JSON.parse(line));
+            if (outLines.length >= 2) {
+              clearTimeout(timer);
+              child.stdin.end();
+              resolve(outLines);
+            }
+          }
+        }
+      });
+      child.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
+      child.stdin.write(
+        JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'sys_info', arguments: {} } }) +
+          '\n'
+      );
+    });
+    assert.equal(stdioResponses[0].id, 10);
+    assert.ok(stdioResponses[0].result.protocolVersion);
+    assert.equal(stdioResponses[1].id, 11);
+    assert.ok(stdioResponses[1].result.content[0].text.includes('QIHAIDENGZI'));
+
+    // 8. Unregister bridge -> clean isError: true
+    server.unregisterViewerBridge('win-1');
+    const afterUnreg = await rawHttpPost(
+      { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'sys_info', arguments: {} } },
+      { Authorization: `Bearer ${info.token}`, 'Mcp-Session-Id': sidA }
+    );
+    assert.equal(afterUnreg.json.result.isError, true);
+
+    // 9. rotateToken invalidates old token (401) and old sessions (404)
+    const rotated = server.rotateToken();
+    assert.notEqual(rotated.token, info.token);
+    const oldTokRes = await rawHttpPost(
+      { jsonrpc: '2.0', id: 7, method: 'ping' },
+      { Authorization: `Bearer ${info.token}` }
+    );
+    assert.equal(oldTokRes.status, 401, 'old token must be rejected after rotation');
+    const oldSidRes = await rawHttpPost(
+      { jsonrpc: '2.0', id: 8, method: 'ping' },
+      { Authorization: `Bearer ${rotated.token}`, 'Mcp-Session-Id': sidA }
+    );
+    assert.equal(oldSidRes.status, 404, 'old Mcp-Session-Id must be cleared after token rotation');
+  } finally {
+    await server.stop();
+  }
+
+  // 10. Packaging & preload/main wiring checks
+  const pkgJson = JSON.parse(
+    fs.readFileSync(path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../package.json'), 'utf8')
+  );
+  assert.ok(
+    Array.isArray(pkgJson.build.asarUnpack) && pkgJson.build.asarUnpack.includes('bin/**/*'),
+    'package.json build.asarUnpack must include bin/**/* so stdio forwarder is runnable when packaged'
+  );
+  const preloadSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload.cjs'),
+    'utf8'
+  );
+  const preloadViewerSrc = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload-viewer.cjs'),
+    'utf8'
+  );
+  for (const apiName of ['viewerMcpGetInfo', 'viewerMcpToggle', 'viewerMcpRegisterBridge', 'onViewerMcpRpcCall']) {
+    assert.ok(preloadSrc.includes(apiName), `preload.cjs must expose ${apiName}`);
+    assert.ok(preloadViewerSrc.includes(apiName), `preload-viewer.cjs must expose ${apiName}`);
+  }
+  const mainSrcP3 = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/main.cjs'),
+    'utf8'
+  );
+  assert.ok(
+    /createMcpServer\(\{[\s\S]{0,240}onStateChanged\s*:/.test(mainSrcP3),
+    'main.cjs must pass onStateChanged callback to createMcpServer so viewer MCP status broadcasts fire'
+  );
+  const willQuitBlockP3 = mainSrcP3.slice(mainSrcP3.indexOf("app.on('will-quit'"), mainSrcP3.indexOf("app.on('will-quit'") + 700);
+  assert.ok(willQuitBlockP3.includes('mcpServer.stop()'), 'will-quit must stop local MCP server');
+}
+
+await runV013Phase3McpServerTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1 agent-rpc/headless & Phase 2 agent executor.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP.`
 );

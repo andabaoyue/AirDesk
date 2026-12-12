@@ -35,6 +35,7 @@ const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor } = require('./modules/agent-executor.cjs');
+const { createMcpServer } = require('./modules/mcp-server.cjs');
 const {
   createIpcSenderValidator,
   createSessionCapabilityState,
@@ -267,6 +268,40 @@ function getEffectiveAgentPolicy() {
 
 const agentAuditLogger = createAgentAuditLogger({
   userDataDir: app.getPath('userData'),
+});
+
+const MCP_STDIO_SCRIPT_PATH = path
+  .join(__dirname, '..', 'bin', 'airdesk-mcp-stdio.mjs')
+  .replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+const pendingViewerMcpCalls = new Map(); // callId -> { resolve, reject, timer, ownerId }
+const watchedViewerMcpSenders = new Set(); // webContents.id
+
+function rejectPendingViewerMcpCalls(ownerId = null, reason = 'Remote session disconnected') {
+  for (const [callId, entry] of pendingViewerMcpCalls.entries()) {
+    if (ownerId && entry.ownerId !== ownerId) continue;
+    clearTimeout(entry.timer);
+    pendingViewerMcpCalls.delete(callId);
+    const err = new Error(reason);
+    err.code = 'BRIDGE_DISCONNECTED';
+    entry.reject(err);
+  }
+}
+
+function broadcastViewerMcpStatus(info) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('airdesk:viewer-mcp-status', info);
+  }
+  if (viewerPopoutWindow && !viewerPopoutWindow.isDestroyed()) {
+    viewerPopoutWindow.webContents.send('airdesk:viewer-mcp-status', info);
+  }
+}
+
+const mcpServer = createMcpServer({
+  version: APP_VERSION,
+  stdioScriptPath: MCP_STDIO_SCRIPT_PATH,
+  onStateChanged: (info) => {
+    broadcastViewerMcpStatus(info);
+  },
 });
 
 const agentExecutor = createAgentExecutor({
@@ -823,6 +858,8 @@ app.on('will-quit', () => {
     } catch {}
   }
   activeAgentAbortControllers.clear();
+  rejectPendingViewerMcpCalls(null, 'AirDesk is quitting');
+  mcpServer.stop().catch(() => {});
   helperManager.sendToHelper({ t: 'sys:session_state', active: false });
   helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
   virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
@@ -1519,5 +1556,97 @@ ipcMain.handle('airdesk:viewer-compute-password-proof', async (event, opts) => {
   } catch (err) {
     return { ok: false, error: err && err.message ? err.message : 'scrypt_failed' };
   }
+});
+
+// --- Phase 3: Viewer-side Local MCP Server (127.0.0.1 Streamable HTTP + stdio forwarder) ---
+ipcMain.handle('airdesk:viewer-mcp-get-info', (event) => {
+  validateIpcSender(event, 'viewer');
+  return mcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:viewer-mcp-toggle', async (event, enable) => {
+  validateIpcSender(event, 'viewer');
+  if (enable) {
+    return mcpServer.start();
+  }
+  rejectPendingViewerMcpCalls(null, 'Local MCP Server stopped');
+  return mcpServer.stop();
+});
+
+ipcMain.handle('airdesk:viewer-mcp-rotate-token', (event) => {
+  validateIpcSender(event, 'viewer');
+  return mcpServer.rotateToken();
+});
+
+ipcMain.handle('airdesk:viewer-mcp-register-bridge', (event, meta) => {
+  validateIpcSender(event, 'viewer');
+  const sender = event.sender;
+  const ownerId = String(sender.id);
+  const m = meta && typeof meta === 'object' ? meta : {};
+
+  if (!watchedViewerMcpSenders.has(sender.id)) {
+    watchedViewerMcpSenders.add(sender.id);
+    sender.once('destroyed', () => {
+      watchedViewerMcpSenders.delete(sender.id);
+      mcpServer.unregisterViewerBridge(ownerId);
+      rejectPendingViewerMcpCalls(ownerId, 'Viewer window closed');
+    });
+  }
+
+  mcpServer.registerViewerBridge({
+    ownerId,
+    hostLabel: typeof m.hostLabel === 'string' ? m.hostLabel : '',
+    mode: typeof m.mode === 'string' ? m.mode : 'off',
+    mediaMode: m.mediaMode === 'data_only' ? 'data_only' : 'av',
+    invoke: ({ tool, args, sessionId }) =>
+      new Promise((resolve, reject) => {
+        if (sender.isDestroyed()) {
+          const err = new Error('Viewer window is no longer available');
+          err.code = 'BRIDGE_DISCONNECTED';
+          reject(err);
+          return;
+        }
+        const callId = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          pendingViewerMcpCalls.delete(callId);
+          const err = new Error(`Remote agent tool "${tool}" timed out`);
+          err.code = 'TIMEOUT';
+          reject(err);
+        }, 150000);
+        if (typeof timer.unref === 'function') timer.unref();
+        pendingViewerMcpCalls.set(callId, { resolve, reject, timer, ownerId });
+        sender.send('airdesk:viewer-mcp-rpc-call', { callId, tool, args, sessionId });
+      }),
+  });
+
+  return mcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:viewer-mcp-unregister-bridge', (event) => {
+  validateIpcSender(event, 'viewer');
+  const ownerId = String(event.sender.id);
+  mcpServer.unregisterViewerBridge(ownerId);
+  rejectPendingViewerMcpCalls(ownerId, 'Remote session disconnected');
+  return mcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:viewer-mcp-rpc-reply', (event, payload) => {
+  validateIpcSender(event, 'viewer');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const callId = typeof p.callId === 'string' ? p.callId : '';
+  const entry = pendingViewerMcpCalls.get(callId);
+  if (!entry || entry.ownerId !== String(event.sender.id)) {
+    return { ok: false, ignored: true };
+  }
+  clearTimeout(entry.timer);
+  pendingViewerMcpCalls.delete(callId);
+  if (p.ok) {
+    entry.resolve(p.result);
+  } else {
+    const err = new Error((p.error && p.error.message) || 'Remote agent execution failed');
+    err.code = (p.error && p.error.code) || 'REMOTE_ERROR';
+    entry.reject(err);
+  }
+  return { ok: true };
 });
 
