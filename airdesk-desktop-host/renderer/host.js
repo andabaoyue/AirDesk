@@ -746,8 +746,8 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate) {
     params.encodings[0].priority = 'high';
     params.encodings[0].networkPriority = 'high';
     params.encodings[0].scalabilityMode = 'L1T1';
-    // Remote desktop text/UI must never be silently downscaled to 480x270.
-    params.degradationPreference = 'maintain-resolution';
+    // Prioritize smooth 60fps responsiveness on WAN without touching contentHint (keeping HW NVENC).
+    params.degradationPreference = 'maintain-framerate';
     try {
       await videoSender.setParameters(params);
     } catch {
@@ -2219,7 +2219,10 @@ async function handleOffer(remoteSdp) {
       vTrack.contentHint = mediaCapture.initialTrackContentHint();
     }
     lastAppliedVideoParams = null;
-    videoSender = pc.addTrack(vTrack, localStream);
+    // Decouple video and audio into separate MediaStreams (distinct SDP msid) so
+    // Chromium RtpStreamsSynchronizer never lets audio NetEQ spikes drag video jbMinMs.
+    const videoStream = new MediaStream([vTrack]);
+    videoSender = pc.addTrack(vTrack, videoStream);
 
     const audioTransceiver = pc
       .getTransceivers()
@@ -2237,16 +2240,20 @@ async function handleOffer(remoteSdp) {
       }
     }
     const aTrack = wantAudio ? mediaCapture.getLocalAudioTrack() || localStream.getAudioTracks()[0] || null : null;
+    const audioStream = aTrack ? new MediaStream([aTrack]) : new MediaStream();
     if (audioTransceiver) {
       // Prevent Unified Plan from negotiating a=inactive when audio is initially muted
       audioTransceiver.direction = 'sendonly';
       audioSender = audioTransceiver.sender;
       if (audioSender) {
+        if (typeof audioSender.setStreams === 'function') {
+          audioSender.setStreams(audioStream);
+        }
         await audioSender.replaceTrack(aTrack).catch(() => {});
       }
     } else {
       // Legacy / embedded Web PWA fallback when offer lacks an audio transceiver
-      audioSender = aTrack ? pc.addTrack(aTrack, localStream) : null;
+      audioSender = aTrack ? pc.addTrack(aTrack, audioStream) : null;
     }
 
     const videoTransceiver = pc.getTransceivers().find((t) => t.sender === videoSender);

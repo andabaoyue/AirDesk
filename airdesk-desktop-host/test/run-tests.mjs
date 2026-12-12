@@ -3139,8 +3139,8 @@ async function runDualModeEphemeralTests() {
     'reconcileFormAgainstStore must not write lastEndpoint in ephemeral mode'
   );
   assert.ok(
-    viewerSrc.includes("latencyMode: p.id === 'office' ? 'sharp_text' : 'ultra_low'"),
-    'HUD preset selector must map smooth/lan_ultra to ultra_low instead of sharp_text'
+    viewerSrc.includes("latencyMode: p.latencyMode || (p.id === 'office' ? 'sharp_text' : 'ultra_low')"),
+    'HUD preset selector must honor per-preset latencyMode and map smooth/lan_ultra to ultra_low'
   );
   assert.ok(
     viewerSrc.includes("if (ep.ephemeral || ep.sessionKind === 'ephemeral')"),
@@ -3555,6 +3555,47 @@ async function runV0121FixesTests() {
       viewerSrc.includes('[videoReceiver, audioReceiver]'),
     'viewer.js must apply playoutDelayHint/jitterBufferTarget to both videoReceiver and audioReceiver'
   );
+
+  // 8. Decoupled audio/video MediaStreams (distinct SDP msid) + top-level maintain-framerate + wan_game preset
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  assert.ok(
+    hostSrc.includes("params.degradationPreference = 'maintain-framerate';"),
+    'host.js must set top-level params.degradationPreference = maintain-framerate'
+  );
+  assert.ok(
+    !hostSrc.includes("contentHint = 'motion'"),
+    'host.js must never assign contentHint = motion (breaks MediaFoundation NVENC in Electron 33)'
+  );
+  assert.ok(
+    hostSrc.includes('const videoStream = new MediaStream([vTrack]);') &&
+      hostSrc.includes('const audioStream = aTrack ? new MediaStream([aTrack]) : new MediaStream();') &&
+      hostSrc.includes('audioSender.setStreams(audioStream);'),
+    'host.js must place video and audio tracks on distinct MediaStreams to prevent AVSync jbMinMs coupling'
+  );
+  assert.ok(
+    htmlSrc.includes('<audio id="viewerAudio"') &&
+      viewerSrc.includes("const viewerAudio = el('viewerAudio');") &&
+      viewerSrc.includes('viewerAudio.srcObject = null;') &&
+      viewerSrc.includes('viewerAudio.muted = audioMuted;') &&
+      viewerSrc.includes('viewerVideo.muted = true;'),
+    'viewer must route audio to dedicated viewerAudio element with mute sync and cleanupRtc teardown'
+  );
+  const { VIEWER_SCENE_PRESETS } = await import('../renderer/modules/viewer-protocol.mjs');
+  assert.ok(VIEWER_SCENE_PRESETS.wan_game, 'VIEWER_SCENE_PRESETS must define wan_game preset');
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.resolution, '1080p');
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.fps, 60);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.maxBitrateKbps, 8000);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.contentHint, 'detail');
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.latencyMode, 'wan_low');
+  const wanGamePolicy = buildViewerPolicyPayload({
+    preset: 'wan_game',
+    latencyMode: VIEWER_SCENE_PRESETS.wan_game.latencyMode,
+  });
+  assert.equal(wanGamePolicy.resolution, '1080p');
+  assert.equal(wanGamePolicy.fps, 60);
+  assert.equal(wanGamePolicy.maxBitrateKbps, 8000);
+  assert.equal(wanGamePolicy.playoutDelayHintSec, 0.015);
 }
 
 await runV0121FixesTests();

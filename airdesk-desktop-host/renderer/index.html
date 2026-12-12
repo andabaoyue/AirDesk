@@ -692,6 +692,7 @@
                 <option value="2500">2.5M</option>
                 <option value="4000">4M</option>
                 <option value="8000">8M</option>
+                <option value="10000">10M</option>
                 <option value="16000" selected>16M</option>
                 <option value="25000">25M</option>
                 <option value="35000">35M</option>
@@ -713,7 +714,8 @@
           </div>
           <div id="vHudTransferBar" class="mono" style="display:none; padding:5px 12px; background:#0F172A; border-bottom:1px solid var(--border); color:#93C5FD;"></div>
           <div class="viewer-video-wrap">
-            <video id="viewerVideo" autoplay playsinline></video>
+            <video id="viewerVideo" autoplay playsinline muted></video>
+            <audio id="viewerAudio" autoplay playsinline style="display:none;"></audio>
           </div>
         </div>
       </div>

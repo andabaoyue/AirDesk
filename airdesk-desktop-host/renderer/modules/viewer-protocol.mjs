@@ -6,6 +6,16 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     fps: 30,
     maxBitrateKbps: 8000,
     contentHint: 'detail',
+    latencyMode: 'sharp_text',
+  },
+  wan_game: {
+    id: 'wan_game',
+    label: '异地高帧 (1080p 60fps · 8M)',
+    resolution: '1080p',
+    fps: 60,
+    maxBitrateKbps: 8000,
+    contentHint: 'detail',
+    latencyMode: 'wan_low',
   },
   smooth: {
     id: 'smooth',
@@ -14,6 +24,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     fps: 60,
     maxBitrateKbps: 16000,
     contentHint: 'detail',
+    latencyMode: 'ultra_low',
   },
   lan_ultra: {
     id: 'lan_ultra',
@@ -22,6 +33,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     fps: 60,
     maxBitrateKbps: 35000,
     contentHint: 'detail',
+    latencyMode: 'ultra_low',
   },
   wan_eco: {
     id: 'wan_eco',
@@ -30,6 +42,7 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
     fps: 30,
     maxBitrateKbps: 2500,
     contentHint: 'detail',
+    latencyMode: 'wan_low',
   },
 });
 

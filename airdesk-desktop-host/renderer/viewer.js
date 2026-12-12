@@ -43,6 +43,7 @@ const vSavedHostsList = el('vSavedHostsList');
 const viewerStageCard = el('viewerStageCard');
 const viewerStage = el('viewerStage');
 const viewerVideo = el('viewerVideo');
+const viewerAudio = el('viewerAudio');
 const vHudModeBadge = el('vHudModeBadge');
 const vHudStats = el('vHudStats');
 const vHudDisplaySelect = el('vHudDisplaySelect');
@@ -409,6 +410,12 @@ async function cleanupRtc() {
     viewerVideo.srcObject = null;
     viewerVideo.style.cursor = 'default';
   }
+  if (viewerAudio) {
+    try {
+      viewerAudio.pause();
+    } catch {}
+    viewerAudio.srcObject = null;
+  }
   remoteAudioTrack = null;
   pendingRemoteIce = [];
   controlEnabled = false;
@@ -528,17 +535,20 @@ async function startRtc(iceServers = [], { initialControlEnabled = false } = {})
       audioReceiver = evt.receiver || null;
       remoteAudioTrack = evt.track;
       evt.track.enabled = !audioMuted;
+      if (viewerAudio) {
+        viewerAudio.muted = audioMuted;
+        viewerAudio.srcObject = (evt.streams && evt.streams[0]) || new MediaStream([evt.track]);
+        viewerAudio.play().catch(() => {});
+      }
       applyReceiverLatencyHint();
       return;
     }
     if (evt.track.kind === 'video' && viewerVideo) {
       videoReceiver = evt.receiver || null;
       applyReceiverLatencyHint();
-      if (evt.streams && evt.streams[0]) {
-        viewerVideo.srcObject = evt.streams[0];
-      } else {
-        viewerVideo.srcObject = new MediaStream([evt.track]);
-      }
+      // Keep viewerVideo video-only and muted so audio plays exclusively through viewerAudio.
+      viewerVideo.muted = true;
+      viewerVideo.srcObject = new MediaStream([evt.track]);
       viewerVideo.play().catch(() => {});
       updateHudUi();
     }
@@ -1617,7 +1627,7 @@ async function initViewer() {
         resolution: p.resolution,
         fps: p.fps,
         maxBitrateKbps: p.maxBitrateKbps,
-        latencyMode: p.id === 'office' ? 'sharp_text' : 'ultra_low',
+        latencyMode: p.latencyMode || (p.id === 'office' ? 'sharp_text' : 'ultra_low'),
       });
       syncTuningSelectsFromPrefs();
       sendCurrentPolicy();
@@ -1667,6 +1677,7 @@ async function initViewer() {
     vHudAudioBtn.onclick = () => {
       audioMuted = !audioMuted;
       if (remoteAudioTrack) remoteAudioTrack.enabled = !audioMuted;
+      if (viewerAudio) viewerAudio.muted = audioMuted;
       updateHudUi();
     };
   }
