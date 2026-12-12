@@ -4756,6 +4756,230 @@ async function runV013Phase3McpServerTests() {
 
 await runV013Phase3McpServerTests();
 
+// v0.14 Phase A: Bidirectional Image Clipboard Sync (in-memory file-transfer fork, mutex, 8MB & PNG magic)
+async function runV014PhaseAClipboardImageTests() {
+  const clipMod = require('../electron/modules/clipboard-image.cjs');
+  const {
+    MAX_CLIPBOARD_IMAGE_BYTES,
+    PNG_MAGIC,
+    isValidPngBuffer,
+    readClipboardImagePng,
+    writeClipboardImagePng,
+  } = clipMod;
+  const { createFileTransferManager, FILE_CHUNK_BYTES } = await import(
+    '../renderer/modules/file-transfer.mjs'
+  );
+
+  // 1. PNG magic & size guard unit checks
+  const validPng = Buffer.concat([PNG_MAGIC, Buffer.alloc(24000, 0x42)]);
+  assert.equal(isValidPngBuffer(validPng), true);
+  assert.equal(isValidPngBuffer(Buffer.from('not-a-png-header')), false);
+  assert.equal(isValidPngBuffer(Buffer.concat([PNG_MAGIC, Buffer.alloc(64)]), 32), false);
+
+  let storedImg = null;
+  const mockNativeImage = {
+    createFromBuffer: (buf) => ({
+      isEmpty: () => buf.length < 16,
+      toPNG: () => buf,
+    }),
+  };
+  const mockClipboard = {
+    readImage: () => storedImg || { isEmpty: () => true, toPNG: () => Buffer.alloc(0) },
+    writeImage: (img) => {
+      storedImg = img;
+    },
+  };
+
+  assert.deepEqual(readClipboardImagePng(mockClipboard), { ok: true, empty: true });
+  assert.equal(writeClipboardImagePng(mockClipboard, mockNativeImage, Buffer.from('bad')).reason, 'invalid_png_magic');
+  assert.equal(
+    writeClipboardImagePng(mockClipboard, mockNativeImage, validPng, 1024).reason,
+    'image_too_large'
+  );
+  const wrote = writeClipboardImagePng(mockClipboard, mockNativeImage, validPng);
+  assert.equal(wrote.ok, true);
+  assert.equal(wrote.bytes, validPng.length);
+  const readBack = readClipboardImagePng(mockClipboard);
+  assert.equal(readBack.ok, true);
+  assert.equal(readBack.empty, false);
+  assert.ok(readBack.buffer.equals(validPng));
+  assert.equal(readClipboardImagePng(mockClipboard, 1024).reason, 'image_too_large');
+  assert.equal(MAX_CLIPBOARD_IMAGE_BYTES, 8 * 1024 * 1024);
+
+  // 2. file-transfer.mjs behavioral tests: memory-only fork + permission separation + channel mutex
+  function makeMockDc() {
+    const sent = [];
+    return {
+      readyState: 'open',
+      bufferedAmount: 0,
+      sent,
+      onmessage: null,
+      send(data) {
+        sent.push(typeof data === 'string' ? JSON.parse(data) : new Uint8Array(data));
+      },
+      close() {
+        this.readyState = 'closed';
+      },
+      emit(data) {
+        if (typeof this.onmessage === 'function') {
+          this.onmessage({ data: typeof data === 'string' ? data : data });
+        }
+      },
+    };
+  }
+
+  let fileRecvBeginCalls = 0;
+  let fileRecvEndCalls = 0;
+  let writtenClipBuf = null;
+  let allowFile = false;
+  let allowClip = true;
+  const mockApi = {
+    fileRecvBegin: async () => {
+      fileRecvBeginCalls += 1;
+      return { ok: true, finalName: 'doc.bin' };
+    },
+    fileRecvChunk: async (_id, u8) => ({ ok: true, receivedBytes: u8.byteLength }),
+    fileRecvEnd: async () => {
+      fileRecvEndCalls += 1;
+      return { ok: true, finalName: 'doc.bin' };
+    },
+    writeClipboardImage: async (u8) => {
+      writtenClipBuf = Buffer.from(u8);
+      return { ok: true, bytes: u8.byteLength };
+    },
+  };
+
+  const mgr = createFileTransferManager({
+    showNotice: () => {},
+    airdeskAPI: mockApi,
+    isFileTransferAllowed: () => allowFile,
+    isClipboardSyncAllowed: () => allowClip,
+  });
+  const dc = makeMockDc();
+  mgr.attachFileTransferChannel(dc);
+
+  // 2a. With fileTransfer=false, clipboardSync=true: regular file rejected, clipboard_image accepted in-memory
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'f1', name: 'a.txt', size: 100 }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:reject', 'regular file must be rejected when fileTransfer=false');
+  assert.equal(fileRecvBeginCalls, 0);
+
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'c1', kind: 'clipboard_image', name: 'clipboard.png', size: validPng.length, mime: 'image/png' }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:accept', 'clipboard_image must be accepted when clipboardSync=true');
+  assert.equal(fileRecvBeginCalls, 0, 'clipboard_image must NEVER call fileRecvBegin (no disk .part)');
+
+  // Send in 16KB chunks
+  for (let off = 0; off < validPng.length; off += FILE_CHUNK_BYTES) {
+    const slice = validPng.subarray(off, Math.min(validPng.length, off + FILE_CHUNK_BYTES));
+    dc.emit(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength));
+  }
+  dc.emit(JSON.stringify({ t: 'file:done', id: 'c1', bytes: validPng.length }));
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(writtenClipBuf && writtenClipBuf.equals(validPng), 'aggregated clipboard PNG must match byte-for-byte');
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:ack');
+  assert.equal(dc.sent[dc.sent.length - 1].ok, true);
+
+  // 2b. With fileTransfer=true, clipboardSync=false: clipboard_image must be rejected
+  allowFile = true;
+  allowClip = false;
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'c2', kind: 'clipboard_image', size: 100 }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:reject', 'clipboard_image must be rejected when clipboardSync=false');
+
+  // 2c. Shared channel mutex: while regular file is active, incoming clipboard_image is rejected with channel_busy
+  allowClip = true;
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'f2', name: 'big.zip', size: 50000 }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:accept');
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'c3', kind: 'clipboard_image', size: 100 }));
+  await new Promise((r) => setTimeout(r, 20));
+  const lastReject = dc.sent[dc.sent.length - 1];
+  assert.equal(lastReject.t, 'file:reject');
+  assert.equal(lastReject.reason, 'channel_busy', 'clipboard_image must be rejected with channel_busy when file transfer is active');
+  dc.emit(JSON.stringify({ t: 'file:cancel', id: 'f2' }));
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 2d. Outgoing sendClipboardImageToPeer uses 16KB chunks + kind='clipboard_image'
+  const sendPromise = mgr.sendClipboardImageToPeer(validPng);
+  await new Promise((r) => setTimeout(r, 10));
+  const outOffer = dc.sent.find((m) => m && m.t === 'file:offer' && m.kind === 'clipboard_image');
+  assert.ok(outOffer && outOffer.size === validPng.length, 'outgoing clipboard image must emit file:offer with kind=clipboard_image');
+  dc.emit(JSON.stringify({ t: 'file:accept', id: outOffer.id }));
+  await new Promise((r) => setTimeout(r, 20));
+  dc.emit(JSON.stringify({ t: 'file:ack', id: outOffer.id, ok: true }));
+  const sendRes = await sendPromise;
+  assert.equal(sendRes.ok, true);
+
+  // 2e. Audit P1 regression: dc.onclose during active incoming clipboard_image must NOT call fileRecvEnd
+  const recvEndBeforeClose = fileRecvEndCalls;
+  dc.emit(JSON.stringify({ t: 'file:offer', id: 'c4', kind: 'clipboard_image', name: 'clipboard.png', size: validPng.length, mime: 'image/png' }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(dc.sent[dc.sent.length - 1].t, 'file:accept');
+  dc.readyState = 'closed';
+  if (typeof dc.onclose === 'function') dc.onclose();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fileRecvEndCalls, recvEndBeforeClose, 'dc.onclose must not call fileRecvEnd for in-memory clipboard_image');
+  mgr.cleanupOnDisconnect();
+
+  // 3. Backward-compatibility, audit P1/P2 fixes & least-privilege preload checks
+  const hostSrcA = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/host.js'),
+    'utf8'
+  );
+  assert.ok(
+    /const prefer = data\.prefer === 'auto' \|\| data\.prefer === 'image' \? data\.prefer : 'text'/.test(hostSrcA),
+    'host.js clip:pull must default omitted prefer to text so legacy clients never receive clipboard_image'
+  );
+  const fileTransferSrcA = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/modules/file-transfer.mjs'),
+    'utf8'
+  );
+  assert.equal(
+    fileTransferSrcA.includes('processNextOutgoingFile'),
+    false,
+    'file-transfer.mjs must not reference non-existent processNextOutgoingFile'
+  );
+  assert.ok(
+    fileTransferSrcA.includes('processOutgoingFileQueue().catch'),
+    'sendClipboardImageToPeer finally must resume queued regular files via processOutgoingFileQueue()'
+  );
+  assert.ok(
+    /sendClipboardImageToPeer[\s\S]*if\s*\(\s*accepted\s*&&\s*fileDc\s*&&\s*fileDc\.readyState\s*===\s*'open'\s*\)[\s\S]*t:\s*'file:cancel'/.test(
+      fileTransferSrcA
+    ),
+    'sendClipboardImageToPeer must send file:cancel on post-accept failure/timeout'
+  );
+  const viewerSrcA = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/viewer.js'),
+    'utf8'
+  );
+  assert.ok(
+    /sendClipboardImageToHost[\s\S]*if\s*\(\s*accepted\s*&&\s*fileDc\s*&&\s*fileDc\.readyState\s*===\s*'open'\s*\)[\s\S]*t:\s*'file:cancel'/.test(
+      viewerSrcA
+    ),
+    'sendClipboardImageToHost must send file:cancel on post-accept failure/timeout'
+  );
+  assert.ok(
+    viewerSrcA.includes('viewerIncomingClipChain = viewerIncomingClipChain'),
+    'viewer.js fileDc.onmessage must serialize clipboard_image frames through a promise chain'
+  );
+  const preloadSrcA = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload.cjs'),
+    'utf8'
+  );
+  const preloadViewerSrcA = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload-viewer.cjs'),
+    'utf8'
+  );
+  assert.ok(preloadSrcA.includes('readClipboardImage') && preloadSrcA.includes('writeClipboardImage'));
+  assert.ok(preloadSrcA.includes('viewerReadClipboardImage') && preloadSrcA.includes('viewerWriteClipboardImage'));
+  assert.ok(preloadViewerSrcA.includes('viewerReadClipboardImage') && preloadViewerSrcA.includes('viewerWriteClipboardImage'));
+  assert.equal(preloadViewerSrcA.includes('airdesk:clipboard-read-image'), false, 'popout preload must NOT expose host clipboard image IPC');
+}
+
+await runV014PhaseAClipboardImageTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A image clipboard.`
 );

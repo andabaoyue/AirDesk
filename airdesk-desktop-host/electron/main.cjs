@@ -37,6 +37,10 @@ const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor } = require('./modules/agent-executor.cjs');
 const { createMcpServer } = require('./modules/mcp-server.cjs');
 const {
+  readClipboardImagePng,
+  writeClipboardImagePng,
+} = require('./modules/clipboard-image.cjs');
+const {
   createIpcSenderValidator,
   createSessionCapabilityState,
 } = require('./modules/session-guard.cjs');
@@ -1312,6 +1316,22 @@ ipcMain.handle('airdesk:clipboard-write', (event, text) => {
   return { ok: false, denied: true };
 });
 
+ipcMain.handle('airdesk:clipboard-read-image', (event) => {
+  validateIpcSender(event, 'host');
+  if (!authoritativeControlEnabled || !sessionCapabilities.isClipboardSyncAllowed()) {
+    return { ok: false, denied: true, reason: 'clipboard_sync_denied' };
+  }
+  return readClipboardImagePng(clipboard);
+});
+
+ipcMain.handle('airdesk:clipboard-write-image', (event, rawData) => {
+  validateIpcSender(event, 'host');
+  if (!authoritativeControlEnabled || !sessionCapabilities.isClipboardSyncAllowed()) {
+    return { ok: false, denied: true, reason: 'clipboard_sync_denied' };
+  }
+  return writeClipboardImagePng(clipboard, nativeImage, rawData);
+});
+
 // --- WebRTC Independent File Transfer Storage & Lifecycle (Downloads/AirDesk) ---
 ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
   validateIpcSender(event);
@@ -1507,6 +1527,16 @@ ipcMain.handle('airdesk:viewer-clipboard-write', (event, text) => {
     return { ok: true };
   }
   return { ok: false, denied: true };
+});
+
+ipcMain.handle('airdesk:viewer-clipboard-read-image', (event) => {
+  validateIpcSender(event, 'viewer');
+  return readClipboardImagePng(clipboard);
+});
+
+ipcMain.handle('airdesk:viewer-clipboard-write-image', (event, rawData) => {
+  validateIpcSender(event, 'viewer');
+  return writeClipboardImagePng(clipboard, nativeImage, rawData);
 });
 
 ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {

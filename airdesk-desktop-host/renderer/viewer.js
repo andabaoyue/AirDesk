@@ -115,6 +115,10 @@ let remoteDisplays = [];
 let pendingFileOffer = null;
 let pendingFileAck = null;
 let fileSending = false;
+let activeIncomingClipboardImage = null; // { id, expectedSize, receivedBytes, chunks, timer }
+let viewerIncomingClipChain = Promise.resolve();
+const MAX_VIEWER_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
+const VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES = 16384;
 let latestDecodeMs = null;
 let latestJbMs = null;
 let clearPendingPointerFlush = () => {};
@@ -601,6 +605,10 @@ async function cleanupRtc() {
     } catch {}
     fileDc = null;
   }
+  if (activeIncomingClipboardImage) {
+    if (activeIncomingClipboardImage.timer) clearTimeout(activeIncomingClipboardImage.timer);
+    activeIncomingClipboardImage = null;
+  }
   viewerAgentRpc.detachChannel('viewer_cleanup');
   if (agentDc) {
     try {
@@ -887,23 +895,128 @@ async function startRtc(
   fileDc = peer.createDataChannel(VIEWER_DC_LABELS.file, { ordered: true });
   fileDc.binaryType = 'arraybuffer';
   fileDc.onmessage = (evt) => {
-    if (isStale() || typeof evt.data !== 'string') return;
-    try {
-      const msg = JSON.parse(evt.data);
+    if (isStale()) return;
+    if (typeof evt.data === 'string') {
+      let msg;
+      try {
+        msg = JSON.parse(evt.data);
+      } catch {
+        return;
+      }
       if (msg.t === 'file:accept' && pendingFileOffer && pendingFileOffer.id === msg.id) {
         const p = pendingFileOffer;
         pendingFileOffer = null;
         p.resolve(msg);
-      } else if (msg.t === 'file:reject' && pendingFileOffer && pendingFileOffer.id === msg.id) {
+        return;
+      }
+      if (msg.t === 'file:reject' && pendingFileOffer && pendingFileOffer.id === msg.id) {
         const p = pendingFileOffer;
         pendingFileOffer = null;
         p.reject(new Error(msg.reason || '远端拒绝接收文件'));
-      } else if (msg.t === 'file:ack' && pendingFileAck && pendingFileAck.id === msg.id) {
+        return;
+      }
+      if (msg.t === 'file:ack' && pendingFileAck && pendingFileAck.id === msg.id) {
         const p = pendingFileAck;
         pendingFileAck = null;
-        p.resolve(msg);
+        if (msg.ok === false) p.reject(new Error(msg.message || '远端处理失败'));
+        else p.resolve(msg);
+        return;
       }
-    } catch {}
+      viewerIncomingClipChain = viewerIncomingClipChain
+        .then(async () => {
+          if (isStale()) return;
+          if (msg.t === 'file:offer' && msg.kind === 'clipboard_image') {
+            if (activeIncomingClipboardImage) {
+              if (fileDc && fileDc.readyState === 'open') {
+                fileDc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: 'channel_busy' }));
+              }
+              return;
+            }
+            const expectedSize = Number(msg.size);
+            if (!Number.isFinite(expectedSize) || expectedSize <= 0 || expectedSize > MAX_VIEWER_CLIPBOARD_IMAGE_BYTES) {
+              if (fileDc && fileDc.readyState === 'open') {
+                fileDc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: '剪贴板图片超过 8MB 上限' }));
+              }
+              return;
+            }
+            const timer = setTimeout(() => {
+              if (activeIncomingClipboardImage && activeIncomingClipboardImage.id === msg.id) {
+                activeIncomingClipboardImage = null;
+                if (fileDc && fileDc.readyState === 'open') {
+                  fileDc.send(JSON.stringify({ t: 'file:cancel', id: msg.id, reason: 'clipboard_image_timeout' }));
+                }
+              }
+            }, 30000);
+            activeIncomingClipboardImage = {
+              id: msg.id,
+              expectedSize,
+              receivedBytes: 0,
+              chunks: [],
+              timer,
+            };
+            if (fileDc && fileDc.readyState === 'open') {
+              fileDc.send(JSON.stringify({ t: 'file:accept', id: msg.id }));
+            }
+          } else if (msg.t === 'file:done' && activeIncomingClipboardImage && activeIncomingClipboardImage.id === msg.id) {
+            const cur = activeIncomingClipboardImage;
+            if (cur.timer) clearTimeout(cur.timer);
+            activeIncomingClipboardImage = null;
+            const merged = new Uint8Array(cur.receivedBytes);
+            let off = 0;
+            for (const part of cur.chunks) {
+              merged.set(part, off);
+              off += part.byteLength;
+            }
+            const res =
+              window.airdeskAPI && typeof window.airdeskAPI.viewerWriteClipboardImage === 'function'
+                ? await window.airdeskAPI.viewerWriteClipboardImage(merged)
+                : { ok: false, reason: 'unavailable' };
+            if (res && res.ok) {
+              setViewerStatus(`已拉取远端图片剪贴板 (${Math.max(1, Math.round(cur.receivedBytes / 1024))} KB)`);
+              if (fileDc && fileDc.readyState === 'open') {
+                fileDc.send(JSON.stringify({ t: 'file:ack', id: cur.id, ok: true, kind: 'clipboard_image' }));
+              }
+            } else if (fileDc && fileDc.readyState === 'open') {
+              fileDc.send(
+                JSON.stringify({ t: 'file:ack', id: cur.id, ok: false, message: (res && res.reason) || 'write_failed' })
+              );
+            }
+          } else if (msg.t === 'file:cancel' && activeIncomingClipboardImage && (!msg.id || activeIncomingClipboardImage.id === msg.id)) {
+            if (activeIncomingClipboardImage.timer) clearTimeout(activeIncomingClipboardImage.timer);
+            activeIncomingClipboardImage = null;
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const rawChunk = evt.data;
+    viewerIncomingClipChain = viewerIncomingClipChain
+      .then(async () => {
+        if (isStale() || !activeIncomingClipboardImage) return;
+        let u8 = null;
+        if (rawChunk instanceof ArrayBuffer) {
+          u8 = new Uint8Array(rawChunk);
+        } else if (rawChunk && typeof rawChunk.arrayBuffer === 'function') {
+          u8 = new Uint8Array(await rawChunk.arrayBuffer());
+        } else if (ArrayBuffer.isView(rawChunk)) {
+          u8 = new Uint8Array(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
+        }
+        if (!u8) return;
+        const cur = activeIncomingClipboardImage;
+        const limit = Math.min(MAX_VIEWER_CLIPBOARD_IMAGE_BYTES, cur.expectedSize);
+        if (cur.receivedBytes + u8.byteLength > limit) {
+          if (cur.timer) clearTimeout(cur.timer);
+          activeIncomingClipboardImage = null;
+          if (fileDc && fileDc.readyState === 'open') {
+            fileDc.send(JSON.stringify({ t: 'file:cancel', id: cur.id, reason: 'clipboard_image_size_exceeded' }));
+          }
+          return;
+        }
+        cur.chunks.push(new Uint8Array(u8));
+        cur.receivedBytes += u8.byteLength;
+      })
+      .catch(() => {});
   };
 
   reliableDc.onopen = () => {
@@ -1770,6 +1883,105 @@ async function waitFileChannelDrain(dc) {
   });
 }
 
+async function sendClipboardImageToHost(rawBytes) {
+  if (!fileDc || fileDc.readyState !== 'open') {
+    throw new Error('文件/图片通道尚未就绪');
+  }
+  if (fileSending) {
+    throw new Error('当前正在传输文件，请稍候再推送图片');
+  }
+  const u8 =
+    rawBytes instanceof Uint8Array
+      ? rawBytes
+      : rawBytes instanceof ArrayBuffer
+        ? new Uint8Array(rawBytes)
+        : ArrayBuffer.isView(rawBytes)
+          ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+          : null;
+  if (!u8 || u8.byteLength === 0 || u8.byteLength > MAX_VIEWER_CLIPBOARD_IMAGE_BYTES) {
+    throw new Error('剪贴板图片无效或超过 8MB 上限');
+  }
+  fileSending = true;
+  const transferId = 'vclip_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  let accepted = false;
+  try {
+    const offerPromise = new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        pendingFileOffer = null;
+        reject(new Error('远端响应图片剪贴板超时'));
+      }, 10000);
+      pendingFileOffer = {
+        id: transferId,
+        resolve: (v) => {
+          clearTimeout(t);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(t);
+          reject(e);
+        },
+      };
+    });
+    fileDc.send(
+      JSON.stringify({
+        t: 'file:offer',
+        id: transferId,
+        kind: 'clipboard_image',
+        name: 'clipboard.png',
+        size: u8.byteLength,
+        mime: 'image/png',
+      })
+    );
+    await offerPromise;
+    accepted = true;
+
+    let offset = 0;
+    while (offset < u8.byteLength) {
+      if (!fileDc || fileDc.readyState !== 'open') throw new Error('通道已断开');
+      await waitFileChannelDrain(fileDc);
+      const end = Math.min(u8.byteLength, offset + VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES);
+      fileDc.send(u8.subarray(offset, end));
+      offset = end;
+    }
+
+    const ackPromise = new Promise((resolve, reject) => {
+      const t = setTimeout(() => {
+        pendingFileAck = null;
+        reject(new Error('等待远端写入图片剪贴板超时'));
+      }, 15000);
+      pendingFileAck = {
+        id: transferId,
+        resolve: (v) => {
+          clearTimeout(t);
+          resolve(v);
+        },
+        reject: (e) => {
+          clearTimeout(t);
+          reject(e);
+        },
+      };
+    });
+    fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: u8.byteLength }));
+    await ackPromise;
+    return u8.byteLength;
+  } catch (err) {
+    if (accepted && fileDc && fileDc.readyState === 'open') {
+      try {
+        fileDc.send(
+          JSON.stringify({
+            t: 'file:cancel',
+            id: transferId,
+            reason: (err && err.message) || 'sender_error',
+          })
+        );
+      } catch {}
+    }
+    throw err;
+  } finally {
+    fileSending = false;
+  }
+}
+
 async function sendFilesToHost(files) {
   if (fileSending || !fileDc || fileDc.readyState !== 'open') return;
   fileSending = true;
@@ -2068,6 +2280,22 @@ async function initViewer() {
   if (vHudClipPushBtn) {
     vHudClipPushBtn.onclick = async () => {
       if (!pc) return;
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerReadClipboardImage === 'function') {
+        const imgRes = await window.airdeskAPI.viewerReadClipboardImage();
+        if (imgRes && imgRes.reason === 'image_too_large') {
+          setViewerStatus('本机剪贴板图片超过 8MB 上限，请改用拖拽传文件', true);
+          return;
+        }
+        if (imgRes && imgRes.ok && !imgRes.empty && imgRes.buffer) {
+          try {
+            const bytes = await sendClipboardImageToHost(imgRes.buffer);
+            setViewerStatus(`已推送本机图片剪贴板到远端 (${Math.max(1, Math.round(bytes / 1024))} KB)`);
+          } catch (err) {
+            setViewerStatus(`推送图片剪贴板失败：${err && err.message ? err.message : err}`, true);
+          }
+          return;
+        }
+      }
       const res = await window.airdeskAPI.viewerReadClipboard();
       const text = (res && typeof res.text === 'string') ? res.text : '';
       if (!text) {
@@ -2081,7 +2309,7 @@ async function initViewer() {
   if (vHudClipPullBtn) {
     vHudClipPullBtn.onclick = () => {
       if (!pc) return;
-      sendReliable({ t: 'clip:pull' });
+      sendReliable({ t: 'clip:pull', prefer: 'auto' });
     };
   }
   if (vHudAudioBtn) {

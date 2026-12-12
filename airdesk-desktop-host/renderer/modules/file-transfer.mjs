@@ -1,11 +1,23 @@
 export const FILE_CHUNK_BYTES = 16384;
 export const MAX_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
+export const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
+const CLIPBOARD_IMAGE_TIMEOUT_MS = 30000;
 
 export function formatFileBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
   return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+function concatUint8Arrays(chunks, totalBytes) {
+  const out = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const part of chunks) {
+    out.set(part, offset);
+    offset += part.byteLength;
+  }
+  return out;
 }
 
 export function createFileTransferManager({
@@ -15,6 +27,8 @@ export function createFileTransferManager({
   logEl,
   showNotice,
   airdeskAPI,
+  isFileTransferAllowed = () => true,
+  isClipboardSyncAllowed = () => true,
 }) {
   let fileDc = null;
   const outgoingFileQueue = [];
@@ -224,7 +238,10 @@ export function createFileTransferManager({
       outgoingFileQueue.length = 0;
       const stale = activeIncomingFile;
       activeIncomingFile = null;
-      if (stale) {
+      if (stale && stale.timer) {
+        clearTimeout(stale.timer);
+      }
+      if (stale && stale.kind !== 'clipboard_image') {
         incomingFileWriteChain = incomingFileWriteChain
           .then(() => airdeskAPI.fileRecvEnd(stale.id, false))
           .catch(() => {});
@@ -264,7 +281,56 @@ export function createFileTransferManager({
           incomingFileWriteChain = incomingFileWriteChain.then(async () => {
             if (activeIncomingFile) {
               if (dc.readyState === 'open') {
-                dc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: '电脑端正在接收另一文件' }));
+                dc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: 'channel_busy' }));
+              }
+              return;
+            }
+            if (msg.kind === 'clipboard_image') {
+              if (!isClipboardSyncAllowed()) {
+                if (dc.readyState === 'open') {
+                  dc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: '当前会话已禁用剪贴板同步' }));
+                }
+                return;
+              }
+              const expectedSize = Number(msg.size);
+              if (!Number.isFinite(expectedSize) || expectedSize <= 0 || expectedSize > MAX_CLIPBOARD_IMAGE_BYTES) {
+                if (dc.readyState === 'open') {
+                  dc.send(JSON.stringify({ t: 'file:reject', id: msg.id, reason: '剪贴板图片超过 8MB 上限或大小无效' }));
+                }
+                return;
+              }
+              const timer = setTimeout(() => {
+                if (activeIncomingFile && activeIncomingFile.id === msg.id) {
+                  activeIncomingFile = null;
+                  if (dc.readyState === 'open') {
+                    dc.send(JSON.stringify({ t: 'file:cancel', id: msg.id, reason: 'clipboard_image_timeout' }));
+                  }
+                }
+              }, CLIPBOARD_IMAGE_TIMEOUT_MS);
+              activeIncomingFile = {
+                id: msg.id,
+                kind: 'clipboard_image',
+                name: 'clipboard.png',
+                expectedSize,
+                receivedBytes: 0,
+                chunks: [],
+                timer,
+                lastUiAt: 0,
+              };
+              if (dc.readyState === 'open') {
+                dc.send(JSON.stringify({ t: 'file:accept', id: msg.id }));
+              }
+              return;
+            }
+            if (!isFileTransferAllowed()) {
+              if (dc.readyState === 'open') {
+                dc.send(
+                  JSON.stringify({
+                    t: 'file:reject',
+                    id: msg.id,
+                    reason: '当前会话已禁用文件传输（隐私保护）',
+                  })
+                );
               }
               return;
             }
@@ -289,6 +355,7 @@ export function createFileTransferManager({
             }
             activeIncomingFile = {
               id: msg.id,
+              kind: 'file',
               name: res.finalName || msg.name || 'file',
               expectedSize: Number(msg.size) || 0,
               receivedBytes: 0,
@@ -308,7 +375,33 @@ export function createFileTransferManager({
           incomingFileWriteChain = incomingFileWriteChain.then(async () => {
             const cur = activeIncomingFile;
             if (!cur || cur.id !== msg.id) return;
+            if (cur.timer) clearTimeout(cur.timer);
             activeIncomingFile = null;
+            if (cur.kind === 'clipboard_image') {
+              const merged = concatUint8Arrays(cur.chunks, cur.receivedBytes);
+              const res =
+                airdeskAPI && typeof airdeskAPI.writeClipboardImage === 'function'
+                  ? await airdeskAPI.writeClipboardImage(merged)
+                  : { ok: false, reason: 'clipboard_image_ipc_unavailable' };
+              if (res && res.ok) {
+                if (typeof showNotice === 'function') {
+                  showNotice('已同步远端图片剪贴板 (' + formatFileBytes(cur.receivedBytes) + ')');
+                }
+                if (dc.readyState === 'open') {
+                  dc.send(JSON.stringify({ t: 'file:ack', id: cur.id, ok: true, kind: 'clipboard_image', bytes: cur.receivedBytes }));
+                }
+              } else if (dc.readyState === 'open') {
+                dc.send(
+                  JSON.stringify({
+                    t: 'file:ack',
+                    id: cur.id,
+                    ok: false,
+                    message: (res && res.reason) || '写入图片剪贴板失败',
+                  })
+                );
+              }
+              return;
+            }
             const res = await airdeskAPI.fileRecvEnd(cur.id, true);
             if (res && res.ok) {
               updateFileTransferUi('接收完成：' + (res.finalName || cur.name), 1);
@@ -345,9 +438,12 @@ export function createFileTransferManager({
           incomingFileWriteChain = incomingFileWriteChain.then(async () => {
             const cur = activeIncomingFile;
             if (cur && (!msg.id || cur.id === msg.id)) {
+              if (cur.timer) clearTimeout(cur.timer);
               activeIncomingFile = null;
-              await airdeskAPI.fileRecvEnd(cur.id, false);
-              updateFileTransferUi('对方取消了文件传输：' + cur.name, -1);
+              if (cur.kind !== 'clipboard_image') {
+                await airdeskAPI.fileRecvEnd(cur.id, false);
+                updateFileTransferUi('对方取消了文件传输：' + cur.name, -1);
+              }
             }
           }).catch((err) => {
             console.error('[AirDesk FileRecv] file:cancel error:', err);
@@ -369,6 +465,20 @@ export function createFileTransferManager({
           u8 = new Uint8Array(rawChunk.buffer, rawChunk.byteOffset, rawChunk.byteLength);
         }
         if (!u8) return;
+        if (cur.kind === 'clipboard_image') {
+          const limit = Math.min(MAX_CLIPBOARD_IMAGE_BYTES, cur.expectedSize);
+          if (cur.receivedBytes + u8.byteLength > limit) {
+            if (cur.timer) clearTimeout(cur.timer);
+            activeIncomingFile = null;
+            if (dc.readyState === 'open') {
+              dc.send(JSON.stringify({ t: 'file:cancel', id: cur.id, reason: 'clipboard_image_size_exceeded' }));
+            }
+            return;
+          }
+          cur.chunks.push(new Uint8Array(u8));
+          cur.receivedBytes += u8.byteLength;
+          return;
+        }
         const res = await airdeskAPI.fileRecvChunk(cur.id, u8);
         if (!res || !res.ok) {
           activeIncomingFile = null;
@@ -394,13 +504,86 @@ export function createFileTransferManager({
     };
   }
 
+  async function sendClipboardImageToPeer(rawBytes) {
+    if (!fileDc || fileDc.readyState !== 'open') {
+      return { ok: false, reason: 'channel_not_open' };
+    }
+    if (outgoingFileBusy) {
+      return { ok: false, reason: 'channel_busy' };
+    }
+    const u8 =
+      rawBytes instanceof Uint8Array
+        ? rawBytes
+        : rawBytes instanceof ArrayBuffer
+          ? new Uint8Array(rawBytes)
+          : ArrayBuffer.isView(rawBytes)
+            ? new Uint8Array(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+            : null;
+    if (!u8 || u8.byteLength === 0 || u8.byteLength > MAX_CLIPBOARD_IMAGE_BYTES) {
+      return { ok: false, reason: 'invalid_image_size' };
+    }
+    outgoingFileBusy = true;
+    const transferId = 'clipimg_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    let accepted = false;
+    try {
+      const offerPromise = waitForFileOfferResponse(transferId, 10000);
+      fileDc.send(
+        JSON.stringify({
+          t: 'file:offer',
+          id: transferId,
+          kind: 'clipboard_image',
+          name: 'clipboard.png',
+          size: u8.byteLength,
+          mime: 'image/png',
+        })
+      );
+      await offerPromise;
+      accepted = true;
+
+      let offset = 0;
+      while (offset < u8.byteLength) {
+        if (!fileDc || fileDc.readyState !== 'open') throw new Error('通道已断开');
+        await waitFileChannelDrain(fileDc);
+        const end = Math.min(u8.byteLength, offset + FILE_CHUNK_BYTES);
+        fileDc.send(u8.subarray(offset, end));
+        offset = end;
+      }
+
+      const ackPromise = waitForFileAck(transferId, 15000);
+      fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: u8.byteLength }));
+      await ackPromise;
+      return { ok: true, bytes: u8.byteLength };
+    } catch (err) {
+      if (accepted && fileDc && fileDc.readyState === 'open') {
+        try {
+          fileDc.send(
+            JSON.stringify({
+              t: 'file:cancel',
+              id: transferId,
+              reason: (err && err.message) || 'sender_error',
+            })
+          );
+        } catch {}
+      }
+      return { ok: false, reason: (err && err.message) || 'send_failed' };
+    } finally {
+      outgoingFileBusy = false;
+      if (outgoingFileQueue.length > 0) {
+        processOutgoingFileQueue().catch(() => {});
+      }
+    }
+  }
+
   function cleanupOnDisconnect() {
     rejectPendingOutgoingFileWaiters('连接已关闭');
     outgoingFileQueue.length = 0;
     outgoingFileBusy = false;
     const staleIncoming = activeIncomingFile;
     activeIncomingFile = null;
-    if (staleIncoming && airdeskAPI.fileRecvEnd) {
+    if (staleIncoming && staleIncoming.timer) {
+      clearTimeout(staleIncoming.timer);
+    }
+    if (staleIncoming && staleIncoming.kind !== 'clipboard_image' && airdeskAPI.fileRecvEnd) {
       incomingFileWriteChain = incomingFileWriteChain
         .then(() => airdeskAPI.fileRecvEnd(staleIncoming.id, false))
         .catch(() => {});
@@ -416,6 +599,7 @@ export function createFileTransferManager({
     updateFileTransferUi,
     appendFileTransferLog,
     enqueueFilesForMobile,
+    sendClipboardImageToPeer,
     attachFileTransferChannel,
     cleanupOnDisconnect,
   };

@@ -62,6 +62,8 @@ const airdeskAPI = Object.freeze({
     }
     return ipcRenderer.invoke('airdesk:clipboard-write', text);
   },
+  readClipboardImage: () => ipcRenderer.invoke('airdesk:clipboard-read-image'),
+  writeClipboardImage: (rawData) => ipcRenderer.invoke('airdesk:clipboard-write-image', rawData),
   fileRecvBegin: (meta) => ipcRenderer.invoke('airdesk:file-recv-begin', meta),
   fileRecvChunk: (transferId, chunk) =>
     ipcRenderer.invoke('airdesk:file-recv-chunk', { transferId: String(transferId || ''), chunk }),
@@ -246,6 +248,9 @@ const airdeskAPI = Object.freeze({
     }
     return ipcRenderer.invoke('airdesk:viewer-clipboard-write', text);
   },
+  viewerReadClipboardImage: () => ipcRenderer.invoke('airdesk:viewer-clipboard-read-image'),
+  viewerWriteClipboardImage: (rawData) =>
+    ipcRenderer.invoke('airdesk:viewer-clipboard-write-image', rawData),
   onViewerPopoutConnect: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:viewer-popout-connect', listener);

@@ -354,6 +354,8 @@ const fileTransfer = createFileTransferManager({
   logEl: fileTransferLogEl,
   showNotice,
   airdeskAPI: window.airdeskAPI,
+  isFileTransferAllowed: () => Boolean(activeSessionCapabilities.fileTransfer),
+  isClipboardSyncAllowed: () => Boolean(activeSessionCapabilities.clipboardSync),
 });
 
 const mediaCapture = createMediaCaptureManager({
@@ -2372,7 +2374,7 @@ async function handleOffer(remoteSdp) {
       return;
     }
     if (dc.label === 'file-transfer') {
-      if (!activeSessionCapabilities.fileTransfer) {
+      if (!activeSessionCapabilities.fileTransfer && !activeSessionCapabilities.clipboardSync) {
         dc.onmessage = (evMsg) => {
           if (typeof evMsg.data !== 'string') return;
           try {
@@ -2382,7 +2384,7 @@ async function handleOffer(remoteSdp) {
                 JSON.stringify({
                   t: 'file:reject',
                   id: parsed.id,
-                  reason: '当前会话已禁用文件传输（隐私保护）',
+                  reason: '当前会话已禁用文件传输与剪贴板同步（隐私保护）',
                 })
               );
             }
@@ -2503,6 +2505,17 @@ async function handleOffer(remoteSdp) {
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
         if (!activeSessionCapabilities.clipboardSync) return;
+        const prefer = data.prefer === 'auto' || data.prefer === 'image' ? data.prefer : 'text';
+        if (prefer !== 'text' && window.airdeskAPI && typeof window.airdeskAPI.readClipboardImage === 'function') {
+          const imgRes = await window.airdeskAPI.readClipboardImage();
+          if (imgRes && imgRes.ok && !imgRes.empty && imgRes.buffer) {
+            const sent = await fileTransfer.sendClipboardImageToPeer(imgRes.buffer);
+            if (sent && sent.ok) return;
+            if (prefer === 'image') return;
+          } else if (prefer === 'image') {
+            return;
+          }
+        }
         const res = await window.airdeskAPI.readClipboard();
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: res.text || '' }));
       } else if (data.t === 'audio:set') {

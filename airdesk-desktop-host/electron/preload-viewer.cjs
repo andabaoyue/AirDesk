@@ -57,6 +57,9 @@ const viewerOnlyAPI = Object.freeze({
     }
     return ipcRenderer.invoke('airdesk:viewer-clipboard-write', text);
   },
+  viewerReadClipboardImage: () => ipcRenderer.invoke('airdesk:viewer-clipboard-read-image'),
+  viewerWriteClipboardImage: (rawData) =>
+    ipcRenderer.invoke('airdesk:viewer-clipboard-write-image', rawData),
   onViewerPopoutConnect: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:viewer-popout-connect', listener);
