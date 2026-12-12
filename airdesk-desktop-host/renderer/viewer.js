@@ -7,6 +7,7 @@ import {
 import {
   VIEWER_DC_LABELS,
   VIEWER_LATENCY_MODES,
+  VIEWER_PRESET_GROUPS,
   VIEWER_SCENE_PRESETS,
   buildViewerJoinPayload,
   buildViewerPolicyPayload,
@@ -14,6 +15,7 @@ import {
   computeNormalizedPoint,
   mapMouseButton,
   normalizeCursorShape,
+  normalizeResolution,
   normalizeSignalingWsUrl,
 } from './modules/viewer-protocol.mjs';
 
@@ -45,9 +47,13 @@ const viewerStage = el('viewerStage');
 const viewerVideo = el('viewerVideo');
 const viewerAudio = el('viewerAudio');
 const vHudModeBadge = el('vHudModeBadge');
+const vHudHealthDot = el('vHudHealthDot');
 const vHudStats = el('vHudStats');
 const vHudDisplaySelect = el('vHudDisplaySelect');
 const vHudPresetSelect = el('vHudPresetSelect');
+const vHudQualityBtn = el('vHudQualityBtn');
+const vHudQualityPopover = el('vHudQualityPopover');
+const vHudQualityCloseBtn = el('vHudQualityCloseBtn');
 const vHudResSelect = el('vHudResSelect');
 const vHudFpsSelect = el('vHudFpsSelect');
 const vHudBitrateSelect = el('vHudBitrateSelect');
@@ -57,6 +63,7 @@ const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
+const vHudPinBtn = el('vHudPinBtn');
 const viewerHudBar = el('viewerHudBar');
 const vHudPeekHandle = el('vHudPeekHandle');
 const vHudPopoutBtn = el('vHudPopoutBtn');
@@ -104,6 +111,9 @@ let manualDisconnect = false;
 let controlEnabled = false;
 let audioMuted = false;
 let remoteAudioTrack = null;
+let qualityPopoverOpen = false;
+let hudPinned = false;
+let hudHideTimer = null;
 
 let activeEndpoint = null; // { mode, ip, port, relayUrl, hostId, sessionToken, iceServers }
 let pendingRemoteIce = [];
@@ -165,18 +175,103 @@ function updateHudUi() {
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
     vHudStats.textContent = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText} · ${kbpsText}`;
   }
+  if (vHudHealthDot) {
+    let tier = '';
+    if (latestRttMs !== null || latestJbMs !== null) {
+      const rtt = latestRttMs !== null ? latestRttMs : 0;
+      const jb = latestJbMs !== null ? latestJbMs : 0;
+      if (rtt > 120 || jb > 75) tier = 'poor';
+      else if (rtt > 50 || jb > 35) tier = 'warn';
+      else tier = 'good';
+    }
+    vHudHealthDot.className = tier ? `hud-health-dot ${tier}` : 'hud-health-dot';
+  }
+  if (vHudPinBtn) {
+    vHudPinBtn.classList.toggle('hud-btn-active', hudPinned);
+    vHudPinBtn.textContent = hudPinned ? '已固定顶栏' : '固定顶栏';
+  }
 }
 
 function populatePresetSelect() {
   if (!vHudPresetSelect) return;
   vHudPresetSelect.innerHTML = '';
+  const rendered = new Set();
+  for (const group of VIEWER_PRESET_GROUPS) {
+    const optgroup = document.createElement('optgroup');
+    optgroup.label = group.label;
+    for (const id of group.presetIds) {
+      const preset = VIEWER_SCENE_PRESETS[id];
+      if (!preset) continue;
+      const opt = document.createElement('option');
+      opt.value = preset.id;
+      opt.textContent = preset.label;
+      if (preset.id === viewerPrefs.preset) opt.selected = true;
+      optgroup.appendChild(opt);
+      rendered.add(preset.id);
+    }
+    if (optgroup.children.length > 0) {
+      vHudPresetSelect.appendChild(optgroup);
+    }
+  }
   for (const preset of Object.values(VIEWER_SCENE_PRESETS)) {
+    if (rendered.has(preset.id)) continue;
     const opt = document.createElement('option');
     opt.value = preset.id;
     opt.textContent = preset.label;
     if (preset.id === viewerPrefs.preset) opt.selected = true;
     vHudPresetSelect.appendChild(opt);
   }
+}
+
+function setQualityPopoverOpen(open, { restoreStageFocus = false } = {}) {
+  qualityPopoverOpen = Boolean(open);
+  if (vHudQualityPopover) {
+    vHudQualityPopover.classList.toggle('open', qualityPopoverOpen);
+  }
+  if (vHudQualityBtn) {
+    vHudQualityBtn.classList.toggle('hud-btn-active', qualityPopoverOpen);
+  }
+  if (!qualityPopoverOpen) {
+    if (restoreStageFocus && pc && viewerStage) {
+      viewerStage.focus();
+    }
+    if (isHudAutoHideActive()) {
+      scheduleFloatingHudHide();
+    }
+  }
+}
+
+function isHudAutoHideActive() {
+  return Boolean(
+    IS_POPOUT_WINDOW || (viewerStage && document.fullscreenElement === viewerStage)
+  );
+}
+
+function showFloatingHud() {
+  if (hudHideTimer) {
+    clearTimeout(hudHideTimer);
+    hudHideTimer = null;
+  }
+  if (viewerHudBar) viewerHudBar.classList.remove('hud-hidden');
+}
+
+function scheduleFloatingHudHide() {
+  if (hudHideTimer) {
+    clearTimeout(hudHideTimer);
+    hudHideTimer = null;
+  }
+  if (!isHudAutoHideActive() || hudPinned) {
+    showFloatingHud();
+    return;
+  }
+  hudHideTimer = setTimeout(() => {
+    hudHideTimer = null;
+    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen) return;
+    const activeTag = document.activeElement && document.activeElement.tagName;
+    if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
+    if (viewerHudBar && viewerHudBar.matches(':hover')) return;
+    if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
+  }, 1800);
 }
 
 function sendReliable(obj) {
@@ -200,11 +295,11 @@ function sendUnreliable(obj) {
 }
 
 function syncTuningSelectsFromPrefs() {
-  if (vHudPresetSelect) vHudPresetSelect.value = viewerPrefs.preset || 'office';
-  if (vHudResSelect) vHudResSelect.value = viewerPrefs.resolution || '1080p';
-  if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 30);
-  if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 8000);
-  if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'balanced';
+  if (vHudPresetSelect) vHudPresetSelect.value = viewerPrefs.preset || 'smooth';
+  if (vHudResSelect) vHudResSelect.value = normalizeResolution(viewerPrefs.resolution, '1080p');
+  if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 60);
+  if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 16000);
+  if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'ultra_low';
 }
 
 function applyReceiverLatencyHint() {
@@ -437,6 +532,8 @@ async function cleanupRtc() {
       await document.exitFullscreen();
     } catch {}
   }
+  setQualityPopoverOpen(false);
+  showFloatingHud();
   updateHudUi();
 }
 
@@ -1356,6 +1453,7 @@ function wireStageInputHandlers() {
   );
 
   viewerStage.addEventListener('keydown', (e) => {
+    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     if (!pressedCodes.has(e.code)) {
@@ -1365,6 +1463,7 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('keyup', (e) => {
+    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     pressedCodes.delete(e.code);
@@ -1381,6 +1480,12 @@ function wireStageInputHandlers() {
   document.addEventListener('fullscreenchange', () => {
     syncHotkeyCaptureState();
     updateHudUi();
+    if (document.fullscreenElement === viewerStage) {
+      showFloatingHud();
+      scheduleFloatingHudHide();
+    } else if (!IS_POPOUT_WINDOW) {
+      showFloatingHud();
+    }
   });
 
   // Drag-and-drop local files directly onto remote screen -> file-transfer DataChannel
@@ -1631,9 +1736,11 @@ async function initViewer() {
       });
       syncTuningSelectsFromPrefs();
       sendCurrentPolicy();
+      vHudPresetSelect.blur();
+      if (pc && viewerStage) viewerStage.focus();
     };
   }
-  const onCustomTuningChange = async () => {
+  const onCustomTuningChange = async (evt) => {
     viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
       resolution: vHudResSelect ? vHudResSelect.value : viewerPrefs.resolution,
       fps: vHudFpsSelect ? Number(vHudFpsSelect.value) : viewerPrefs.fps,
@@ -1641,11 +1748,68 @@ async function initViewer() {
       latencyMode: vHudLatencySelect ? vHudLatencySelect.value : viewerPrefs.latencyMode,
     });
     sendCurrentPolicy();
+    if (evt && evt.target && typeof evt.target.blur === 'function') {
+      evt.target.blur();
+    }
   };
   if (vHudResSelect) vHudResSelect.onchange = onCustomTuningChange;
   if (vHudFpsSelect) vHudFpsSelect.onchange = onCustomTuningChange;
   if (vHudBitrateSelect) vHudBitrateSelect.onchange = onCustomTuningChange;
   if (vHudLatencySelect) vHudLatencySelect.onchange = onCustomTuningChange;
+
+  if (vHudQualityBtn && vHudQualityPopover) {
+    vHudQualityBtn.onclick = (e) => {
+      e.stopPropagation();
+      setQualityPopoverOpen(!qualityPopoverOpen, { restoreStageFocus: qualityPopoverOpen });
+    };
+    if (vHudQualityCloseBtn) {
+      vHudQualityCloseBtn.onclick = () => {
+        setQualityPopoverOpen(false, { restoreStageFocus: true });
+      };
+    }
+    vHudQualityPopover.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', (e) => {
+      if (!qualityPopoverOpen) return;
+      if (vHudQualityPopover.contains(e.target) || vHudQualityBtn.contains(e.target)) return;
+      setQualityPopoverOpen(false, { restoreStageFocus: true });
+    });
+    document.addEventListener(
+      'keydown',
+      (e) => {
+        if (qualityPopoverOpen && e.key === 'Escape') {
+          e.preventDefault();
+          e.stopPropagation();
+          setQualityPopoverOpen(false, { restoreStageFocus: true });
+        }
+      },
+      { capture: true }
+    );
+  }
+  if (vHudPinBtn) {
+    vHudPinBtn.onclick = () => {
+      hudPinned = !hudPinned;
+      updateHudUi();
+      if (hudPinned) {
+        showFloatingHud();
+      } else {
+        scheduleFloatingHudHide();
+      }
+      if (pc && viewerStage) viewerStage.focus();
+    };
+  }
+  if (vHudPeekHandle) {
+    vHudPeekHandle.addEventListener('mouseenter', showFloatingHud);
+    vHudPeekHandle.addEventListener('click', showFloatingHud);
+  }
+  if (viewerHudBar) {
+    viewerHudBar.addEventListener('mouseenter', showFloatingHud);
+    viewerHudBar.addEventListener('mouseleave', scheduleFloatingHudHide);
+  }
+  if (viewerStage) {
+    viewerStage.addEventListener('pointermove', (e) => {
+      if (isHudAutoHideActive() && e.clientY <= 12) showFloatingHud();
+    });
+  }
 
   if (vHudDisplaySelect) {
     vHudDisplaySelect.onchange = () => {
@@ -1728,35 +1892,6 @@ async function initViewer() {
   if (IS_POPOUT_WINDOW) {
     document.body.classList.add('viewer-popout-mode');
     if (viewerStageCard) viewerStageCard.style.display = 'flex';
-    let hudHideTimer = null;
-    const showPopoutHud = () => {
-      if (hudHideTimer) {
-        clearTimeout(hudHideTimer);
-        hudHideTimer = null;
-      }
-      if (viewerHudBar) viewerHudBar.classList.remove('hud-hidden');
-    };
-    const schedulePopoutHudHide = () => {
-      if (hudHideTimer) clearTimeout(hudHideTimer);
-      hudHideTimer = setTimeout(() => {
-        if (!pc) return;
-        const activeTag = document.activeElement && document.activeElement.tagName;
-        if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
-        if (viewerHudBar && viewerHudBar.matches(':hover')) return;
-        if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
-      }, 1800);
-    };
-    if (vHudPeekHandle) vHudPeekHandle.addEventListener('mouseenter', showPopoutHud);
-    if (vHudPeekHandle) vHudPeekHandle.addEventListener('click', showPopoutHud);
-    if (viewerHudBar) {
-      viewerHudBar.addEventListener('mouseenter', showPopoutHud);
-      viewerHudBar.addEventListener('mouseleave', schedulePopoutHudHide);
-    }
-    if (viewerStage) {
-      viewerStage.addEventListener('pointermove', (e) => {
-        if (e.clientY <= 10) showPopoutHud();
-      });
-    }
     popoutConnectRunner = (spec) => {
       if (!spec || typeof spec !== 'object') return;
       connectMode = spec.mode === 'relay' ? 'relay' : 'direct';
@@ -1769,9 +1904,9 @@ async function initViewer() {
       updateAuthUi();
       if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
       if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
-      showPopoutHud();
+      showFloatingHud();
       startViewerConnect({ inlineOnly: true })
-        .then(() => schedulePopoutHudHide())
+        .then(() => scheduleFloatingHudHide())
         .catch((e) => setViewerStatus(e.message, true));
     };
     popoutReady = true;

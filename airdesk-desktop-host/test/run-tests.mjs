@@ -3600,6 +3600,112 @@ async function runV0121FixesTests() {
 
 await runV0121FixesTests();
 
+async function runBatch1UiAndQualitySpecTests() {
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const {
+    VIEWER_PRESET_GROUPS,
+    VIEWER_SCENE_PRESETS,
+    normalizeResolution,
+    buildViewerPolicyPayload,
+  } = await import('../renderer/modules/viewer-protocol.mjs');
+
+  // 1. Grouped presets cover all 6 tiers cleanly (LAN/broadband + WAN/cellular)
+  assert.equal(VIEWER_PRESET_GROUPS.length, 2);
+  assert.deepEqual(VIEWER_PRESET_GROUPS[0].presetIds, ['lan_ultra', 'lan_2k', 'smooth']);
+  assert.deepEqual(VIEWER_PRESET_GROUPS[1].presetIds, ['wan_game', 'office', 'wan_eco']);
+
+  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.resolution, '1440p');
+  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.fps, 60);
+  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.maxBitrateKbps, 20000);
+  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.latencyMode, 'ultra_low');
+
+  assert.equal(VIEWER_SCENE_PRESETS.office.resolution, '1080p');
+  assert.equal(VIEWER_SCENE_PRESETS.office.fps, 30);
+  assert.equal(VIEWER_SCENE_PRESETS.office.maxBitrateKbps, 6000);
+  assert.equal(VIEWER_SCENE_PRESETS.office.latencyMode, 'balanced');
+
+  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.resolution, '720p');
+  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.fps, 30);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.maxBitrateKbps, 2500);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.latencyMode, 'balanced');
+
+  // 2. 1440p support + silent legacy 900p -> 1080p migration in protocol & policy builder
+  assert.equal(normalizeResolution('1440p'), '1440p');
+  assert.equal(normalizeResolution('900p'), '1080p');
+  assert.equal(normalizeResolution('invalid', '720p'), '720p');
+
+  const p2k = buildViewerPolicyPayload({ preset: 'lan_2k', latencyMode: 'ultra_low' });
+  assert.equal(p2k.resolution, '1440p');
+  assert.equal(p2k.fps, 60);
+  assert.equal(p2k.maxBitrateKbps, 20000);
+  assert.equal(p2k.playoutDelayHintSec, 0);
+
+  const pLegacy900 = buildViewerPolicyPayload({ preset: 'smooth', resolution: '900p', latencyMode: 'ultra_low' });
+  assert.equal(pLegacy900.resolution, '1080p');
+
+  // 3. sdp-codec tiered bitrate for 1440p
+  assert.deepEqual(
+    computeTieredVideoBitrates({ isRelay: false, lanNoStun: true, activePeerIsOverlay: false, fps: 60, resolution: '1440p' }),
+    { minKbps: 2000, startKbps: 8000, maxKbps: 23000 }
+  );
+
+  // 4. viewer-store persists 1440p and silently migrates legacy 900p on load & updatePrefs
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-batch1-res-'));
+  try {
+    const storePath = path.join(tmpDir, 'viewer-state.json');
+    fs.writeFileSync(
+      storePath,
+      JSON.stringify({
+        hosts: [],
+        tokens: {},
+        prefs: { preset: 'smooth', resolution: '900p', fps: 60, maxBitrateKbps: 16000, latencyMode: 'ultra_low' },
+      }),
+      'utf8'
+    );
+    const s1 = createViewerStore({ userDataDir: tmpDir });
+    assert.equal(s1.getPrefs().resolution, '1080p', 'legacy 900p on disk must silently migrate to 1080p');
+    s1.updatePrefs({ preset: 'lan_2k', resolution: '1440p', fps: 60, maxBitrateKbps: 20000, latencyMode: 'ultra_low' });
+    const s2 = createViewerStore({ userDataDir: tmpDir });
+    assert.equal(s2.getPrefs().resolution, '1440p');
+    assert.equal(s2.getPrefs().maxBitrateKbps, 20000);
+    s2.updatePrefs({ resolution: '900p' });
+    assert.equal(s2.getPrefs().resolution, '1080p', 'updatePrefs(900p) must silently map to 1080p');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 5. media-capture.mjs maps 1440p -> 2560x1440 and legacy 900p -> 1920x1080
+  const captureSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'modules', 'media-capture.mjs'), 'utf8');
+  assert.ok(captureSrc.includes("resPref === '1440p'") && captureSrc.includes('mandatory.maxWidth = 2560;') && captureSrc.includes('mandatory.maxHeight = 1440;'));
+  assert.ok(captureSrc.includes("resPref === '900p' || resPref === '1080p'"));
+
+  // 6. HUD dark capsule, quality popover, health dot, pin toggle, and focus restoration
+  const htmlSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'index.html'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(htmlSrc.includes('id="vHudQualityBtn"') && htmlSrc.includes('id="vHudQualityPopover"'));
+  assert.ok(htmlSrc.includes('id="vHudHealthDot"') && htmlSrc.includes('id="vHudPinBtn"'));
+  assert.ok(htmlSrc.includes('<option value="1440p">2K (2560×1440)</option>'));
+  assert.ok(!htmlSrc.includes('<option value="900p">'), 'UI dropdowns must no longer expose 900p');
+  assert.ok(viewerSrc.includes('VIEWER_PRESET_GROUPS') && viewerSrc.includes("document.createElement('optgroup')"));
+  assert.ok(viewerSrc.includes('setQualityPopoverOpen') && viewerSrc.includes('viewerStage.focus()'));
+  // P1/P2 audit regression guards: HUD key bubble isolation, capture-phase Escape, and floating HUD cleanup
+  const viewerNorm = viewerSrc.replace(/\r\n/g, '\n');
+  assert.ok(
+    viewerNorm.includes("if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;"),
+    'viewerStage keydown/keyup must ignore events originating in .viewer-hud or while quality popover is open'
+  );
+  assert.ok(
+    viewerNorm.includes('{ capture: true }') && viewerNorm.includes('setQualityPopoverOpen(false);\n  showFloatingHud();'),
+    'quality popover Escape must run in capture phase and cleanupRtc must restore floating HUD visibility'
+  );
+  assert.ok(
+    viewerNorm.includes('if (isHudAutoHideActive()) {\n      scheduleFloatingHudHide();\n    }'),
+    'closing quality popover must re-arm floating HUD auto-hide when in popout/fullscreen mode'
+  );
+}
+
+await runBatch1UiAndQualitySpecTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening & v0.12.1 fixes.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes & Batch 1 UI/quality spec.`
 );

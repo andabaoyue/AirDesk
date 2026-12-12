@@ -109,9 +109,96 @@
       outline: none;
     }
     .viewer-hud {
+      position: relative;
+      z-index: 40;
       display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 8px; padding: 8px 12px; background: rgba(11, 16, 26, 0.94);
-      border-bottom: 1px solid var(--border);
+      gap: 8px; padding: 7px 12px;
+      background: rgba(11, 17, 29, 0.88);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
+      transition: transform 0.2s ease, opacity 0.2s ease;
+    }
+    .hud-group {
+      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .hud-divider {
+      width: 1px; height: 16px; background: rgba(148, 163, 184, 0.22); margin: 0 2px;
+    }
+    .hud-stats-pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 3px 9px; border-radius: 999px;
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(51, 65, 85, 0.65);
+    }
+    .hud-health-dot {
+      width: 7px; height: 7px; border-radius: 50%;
+      background: #64748B; flex-shrink: 0;
+      box-shadow: 0 0 6px rgba(100, 116, 139, 0.4);
+      transition: background 0.2s ease, box-shadow 0.2s ease;
+    }
+    .hud-health-dot.good {
+      background: #34D399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    }
+    .hud-health-dot.warn {
+      background: #FBBF24; box-shadow: 0 0 8px rgba(251, 191, 36, 0.7);
+    }
+    .hud-health-dot.poor {
+      background: #F87171; box-shadow: 0 0 8px rgba(248, 113, 113, 0.75);
+    }
+    .hud-quality-wrap {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }
+    .hud-quality-popover {
+      position: absolute;
+      top: calc(100% + 8px);
+      right: 0;
+      z-index: 60;
+      width: 268px;
+      padding: 12px 13px;
+      border-radius: 12px;
+      background: rgba(12, 18, 30, 0.96);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+      display: none;
+      flex-direction: column;
+      gap: 9px;
+    }
+    .hud-quality-popover.open {
+      display: flex;
+    }
+    .hud-quality-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 600;
+      color: #E2E8F0;
+      padding-bottom: 6px;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+    .hud-quality-row {
+      display: grid;
+      grid-template-columns: 62px 1fr;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .hud-quality-row select {
+      padding: 5px 8px;
+      font-size: 11.5px;
+      border-radius: 7px;
+      background: #080C13;
+    }
+    .hud-btn-active {
+      background: rgba(37, 99, 235, 0.28) !important;
+      border-color: rgba(96, 165, 250, 0.7) !important;
+      color: #DBEAFE !important;
     }
     .viewer-video-wrap {
       position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
@@ -243,26 +330,33 @@
       max-height: 100vh;
       object-fit: contain;
     }
-    body.viewer-popout-mode .viewer-hud {
+    body.viewer-popout-mode .viewer-hud,
+    #viewerStage:fullscreen .viewer-hud {
       position: absolute;
-      top: 0;
-      left: 0;
-      right: 0;
+      top: 10px;
+      left: 50%;
+      right: auto;
+      transform: translateX(-50%);
+      max-width: calc(100vw - 24px);
+      width: max-content;
+      border-radius: 14px;
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      background: rgba(11, 17, 29, 0.84);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
       z-index: 40;
-      background: rgba(11, 17, 29, 0.92);
-      backdrop-filter: blur(8px);
-      border-bottom: 1px solid rgba(148, 163, 184, 0.2);
       transition: transform 0.2s ease, opacity 0.2s ease;
     }
-    body.viewer-popout-mode .viewer-hud.hud-hidden {
-      transform: translateY(-100%);
+    body.viewer-popout-mode .viewer-hud.hud-hidden,
+    #viewerStage:fullscreen .viewer-hud.hud-hidden {
+      transform: translate(-50%, calc(-100% - 16px));
       opacity: 0;
       pointer-events: none;
     }
     #vHudPeekHandle {
       display: none;
     }
-    body.viewer-popout-mode #vHudPeekHandle {
+    body.viewer-popout-mode #vHudPeekHandle,
+    #viewerStage:fullscreen #vHudPeekHandle {
       display: flex;
       align-items: center;
       justify-content: center;
@@ -271,11 +365,12 @@
       left: 50%;
       transform: translateX(-50%);
       width: 120px;
-      height: 14px;
+      height: 16px;
       z-index: 45;
       cursor: pointer;
     }
-    body.viewer-popout-mode #vHudPeekHandle::after {
+    body.viewer-popout-mode #vHudPeekHandle::after,
+    #viewerStage:fullscreen #vHudPeekHandle::after {
       content: '';
       width: 48px;
       height: 4px;
@@ -283,11 +378,19 @@
       background: rgba(148, 163, 184, 0.55);
       transition: background 0.15s ease;
     }
-    body.viewer-popout-mode #vHudPeekHandle:hover::after {
+    body.viewer-popout-mode #vHudPeekHandle:hover::after,
+    #viewerStage:fullscreen #vHudPeekHandle:hover::after {
       background: rgba(96, 165, 250, 0.95);
     }
     body.viewer-popout-mode #vHudPopoutBtn {
       display: none !important;
+    }
+    #vHudPinBtn {
+      display: none;
+    }
+    body.viewer-popout-mode #vHudPinBtn,
+    #viewerStage:fullscreen #vHudPinBtn {
+      display: inline-flex;
     }
     @media (max-width: 780px) {
       .hero-grid, .grid-2col { grid-template-columns: 1fr; }
@@ -454,8 +557,8 @@
             <label for="resolutionSelect">采集分辨率上限</label>
             <select id="resolutionSelect">
               <option value="1080p" selected>1080p 清晰推荐（1920×1080）</option>
-              <option value="900p">900p 极速高清（1600×900）</option>
-              <option value="720p">720p 极速（低配/弱网）</option>
+              <option value="1440p">2K 超清（2560×1440）</option>
+              <option value="720p">720p 省流（低配/弱网）</option>
               <option value="native">原生分辨率（2K/4K 极清）</option>
             </select>
           </div>
@@ -671,42 +774,70 @@
         <div id="viewerStage" class="viewer-stage" tabindex="0">
           <div id="vHudPeekHandle" title="移至此处展开顶部工具栏"></div>
           <div id="viewerHudBar" class="viewer-hud">
-            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+            <div class="hud-group">
               <span id="vHudModeBadge" class="pill waiting">只读观看</span>
-              <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
+              <span class="hud-stats-pill">
+                <span id="vHudHealthDot" class="hud-health-dot" title="链路健康指示灯"></span>
+                <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
+              </span>
             </div>
-            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <div class="hud-group">
               <select id="vHudDisplaySelect" style="display:none; width:auto; padding:5px 8px; font-size:11.5px;"></select>
-              <select id="vHudPresetSelect" style="width:auto; padding:5px 8px; font-size:11.5px;"></select>
-              <select id="vHudResSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="分辨率">
-                <option value="720p">720p</option>
-                <option value="900p">900p</option>
-                <option value="1080p" selected>1080p</option>
-                <option value="native">原生</option>
-              </select>
-              <select id="vHudFpsSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="帧率">
-                <option value="30">30 fps</option>
-                <option value="60" selected>60 fps</option>
-              </select>
-              <select id="vHudBitrateSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="码率上限">
-                <option value="2500">2.5M</option>
-                <option value="4000">4M</option>
-                <option value="8000">8M</option>
-                <option value="10000">10M</option>
-                <option value="16000" selected>16M</option>
-                <option value="25000">25M</option>
-                <option value="35000">35M</option>
-              </select>
-              <select id="vHudLatencySelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="延迟与画面策略">
-                <option value="ultra_low" selected>极速低延迟 (0ms)</option>
-                <option value="wan_low">异地低延迟 (15ms)</option>
-                <option value="balanced">均衡流畅 (30ms)</option>
-                <option value="sharp_text">文字锐利 (50ms)</option>
-              </select>
+              <select id="vHudPresetSelect" style="width:auto; padding:5px 9px; font-size:11.5px;" title="按网络环境一键切换画质与延迟预设"></select>
+              <div class="hud-quality-wrap">
+                <button id="vHudQualityBtn" type="button" class="secondary sm" title="展开画质微调（分辨率 / 帧率 / 码率 / 缓冲）">⚙ 画质微调</button>
+                <div id="vHudQualityPopover" class="hud-quality-popover" role="dialog" aria-label="画质微调">
+                  <div class="hud-quality-header">
+                    <span>画质与延迟微调</span>
+                    <button id="vHudQualityCloseBtn" type="button" class="secondary sm" style="padding:2px 7px; font-size:11px;">完成</button>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudResSelect">分辨率</label>
+                    <select id="vHudResSelect" title="分辨率">
+                      <option value="720p">720p (1280×720)</option>
+                      <option value="1080p" selected>1080p (1920×1080)</option>
+                      <option value="1440p">2K (2560×1440)</option>
+                      <option value="native">原生分辨率</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudFpsSelect">帧率</label>
+                    <select id="vHudFpsSelect" title="帧率">
+                      <option value="30">30 fps</option>
+                      <option value="60" selected>60 fps</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudBitrateSelect">码率上限</label>
+                    <select id="vHudBitrateSelect" title="码率上限">
+                      <option value="2500">2.5 Mbps</option>
+                      <option value="4000">4 Mbps</option>
+                      <option value="6000">6 Mbps</option>
+                      <option value="8000">8 Mbps</option>
+                      <option value="10000">10 Mbps</option>
+                      <option value="16000" selected>16 Mbps</option>
+                      <option value="20000">20 Mbps</option>
+                      <option value="25000">25 Mbps</option>
+                      <option value="35000">35 Mbps</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudLatencySelect">缓冲策略</label>
+                    <select id="vHudLatencySelect" title="延迟与画面策略">
+                      <option value="ultra_low" selected>极速低延迟 (0ms)</option>
+                      <option value="wan_low">异地低延迟 (15ms)</option>
+                      <option value="balanced">均衡流畅 (30ms)</option>
+                      <option value="sharp_text">文字锐利 (50ms)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <span class="hud-divider" aria-hidden="true"></span>
               <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板到远端">推送剪贴板</button>
               <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板到本机">拉取剪贴板</button>
               <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
               <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
+              <button id="vHudPinBtn" type="button" class="secondary sm" title="固定顶栏（关闭全屏/独立窗口自动隐藏）">固定顶栏</button>
               <button id="vHudPopoutBtn" type="button" class="secondary sm" title="在独立大窗口中打开远程画面">独立窗口</button>
               <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>
               <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>

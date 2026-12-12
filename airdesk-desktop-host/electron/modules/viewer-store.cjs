@@ -36,6 +36,12 @@ function endpointTokenKey({ ip, port, signalingUrl, hostId } = {}) {
 }
 
 const VALID_AUTH_MODES = new Set(['auto', 'password', 'pin']);
+const VALID_RESOLUTIONS = new Set(['720p', '1080p', '1440p', 'native']);
+
+function normalizeStoredResolution(raw) {
+  if (raw === '900p') return '1080p';
+  return VALID_RESOLUTIONS.has(raw) ? raw : null;
+}
 
 function defaultLastEndpoint() {
   return { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' };
@@ -118,9 +124,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
                 : 'smooth',
             preferHevc: Boolean(parsed.prefs && parsed.prefs.preferHevc),
             resolution:
-              parsed.prefs && ['720p', '900p', '1080p', 'native'].includes(parsed.prefs.resolution)
-                ? parsed.prefs.resolution
-                : '1080p',
+              (parsed.prefs && normalizeStoredResolution(parsed.prefs.resolution)) || '1080p',
             fps: parsed.prefs && Number(parsed.prefs.fps) === 30 ? 30 : 60,
             maxBitrateKbps:
               parsed.prefs &&
@@ -415,8 +419,9 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       if (typeof patch.preferHevc === 'boolean') {
         state.prefs.preferHevc = patch.preferHevc;
       }
-      if (['720p', '900p', '1080p', 'native'].includes(patch.resolution)) {
-        state.prefs.resolution = patch.resolution;
+      const normalizedRes = normalizeStoredResolution(patch.resolution);
+      if (normalizedRes) {
+        state.prefs.resolution = normalizedRes;
       }
       if (Number(patch.fps) === 30 || Number(patch.fps) === 60) {
         state.prefs.fps = Number(patch.fps);

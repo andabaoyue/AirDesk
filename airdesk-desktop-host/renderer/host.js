@@ -2134,10 +2134,15 @@ async function handleOffer(remoteSdp) {
         await mediaCapture.switchActiveDisplay(data.displayId);
       } else if (data.t === 'policy') {
         let needRecapture = false;
-        const validRes = data.resolution === '720p' || data.resolution === '900p' || data.resolution === '1080p' || data.resolution === 'native';
-        if (validRes && resolutionSelect.value !== data.resolution) {
-          resolutionSelect.value = data.resolution;
-          localStorage.setItem(STORAGE_RES_KEY, data.resolution);
+        const normalizedRes = data.resolution === '900p' ? '1080p' : data.resolution;
+        const validRes =
+          normalizedRes === '720p' ||
+          normalizedRes === '1080p' ||
+          normalizedRes === '1440p' ||
+          normalizedRes === 'native';
+        if (validRes && resolutionSelect.value !== normalizedRes) {
+          resolutionSelect.value = normalizedRes;
+          localStorage.setItem(STORAGE_RES_KEY, normalizedRes);
           needRecapture = true;
         }
         const reqFps = Number(data.fps);
@@ -2775,10 +2780,12 @@ async function init() {
   };
 
   const savedRes = localStorage.getItem(STORAGE_RES_KEY);
-  if (savedRes === '720p' || savedRes === '900p' || savedRes === '1080p' || savedRes === 'native') {
+  if (savedRes === '720p' || savedRes === '1080p' || savedRes === '1440p' || savedRes === 'native') {
     resolutionSelect.value = savedRes;
   } else {
+    // Legacy '900p' or unknown values silently migrate to '1080p'.
     resolutionSelect.value = '1080p';
+    if (savedRes === '900p') localStorage.setItem(STORAGE_RES_KEY, '1080p');
   }
   resolutionSelect.onchange = () => {
     localStorage.setItem(STORAGE_RES_KEY, resolutionSelect.value);

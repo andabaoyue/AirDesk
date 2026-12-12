@@ -183,12 +183,13 @@ export function createMediaCaptureManager({
     if (resPref === '720p') {
       mandatory.maxWidth = 1280;
       mandatory.maxHeight = 720;
-    } else if (resPref === '900p') {
-      mandatory.maxWidth = 1600;
-      mandatory.maxHeight = 900;
-    } else if (resPref === '1080p') {
+    } else if (resPref === '900p' || resPref === '1080p') {
+      // Legacy '900p' configs silently map to '1080p'.
       mandatory.maxWidth = 1920;
       mandatory.maxHeight = 1080;
+    } else if (resPref === '1440p') {
+      mandatory.maxWidth = 2560;
+      mandatory.maxHeight = 1440;
     } else if (resPref === 'native') {
       // Legacy chromeMediaSource:'desktop' silently falls back to 720p when maxWidth/maxHeight are omitted.
       const b = src && src.bounds;

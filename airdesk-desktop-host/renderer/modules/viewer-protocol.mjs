@@ -1,48 +1,76 @@
+export const VIEWER_PRESET_GROUPS = Object.freeze([
+  {
+    id: 'lan',
+    label: '局域网 / 高速宽带',
+    presetIds: ['lan_ultra', 'lan_2k', 'smooth'],
+  },
+  {
+    id: 'wan',
+    label: '异地公网 / 蜂窝',
+    presetIds: ['wan_game', 'office', 'wan_eco'],
+  },
+]);
+
 export const VIEWER_SCENE_PRESETS = Object.freeze({
-  office: {
-    id: 'office',
-    label: '流畅办公 (1080p 30fps · 8M)',
-    resolution: '1080p',
-    fps: 30,
-    maxBitrateKbps: 8000,
-    contentHint: 'detail',
-    latencyMode: 'sharp_text',
-  },
-  wan_game: {
-    id: 'wan_game',
-    label: '异地高帧 (1080p 60fps · 8M)',
-    resolution: '1080p',
-    fps: 60,
-    maxBitrateKbps: 8000,
-    contentHint: 'detail',
-    latencyMode: 'wan_low',
-  },
-  smooth: {
-    id: 'smooth',
-    label: '高帧丝滑 (1080p 60fps · 16M)',
-    resolution: '1080p',
-    fps: 60,
-    maxBitrateKbps: 16000,
-    contentHint: 'detail',
-    latencyMode: 'ultra_low',
-  },
   lan_ultra: {
     id: 'lan_ultra',
-    label: '原画低延迟 (原生 60fps · 35M)',
+    group: 'lan',
+    label: '原画极致 (原生 60fps · 35M · 0ms)',
     resolution: 'native',
     fps: 60,
     maxBitrateKbps: 35000,
     contentHint: 'detail',
     latencyMode: 'ultra_low',
   },
+  lan_2k: {
+    id: 'lan_2k',
+    group: 'lan',
+    label: '2K 高帧 (2K 60fps · 20M · 0ms)',
+    resolution: '1440p',
+    fps: 60,
+    maxBitrateKbps: 20000,
+    contentHint: 'detail',
+    latencyMode: 'ultra_low',
+  },
+  smooth: {
+    id: 'smooth',
+    group: 'lan',
+    label: '1080p 高帧 (1080p 60fps · 16M · 0ms)',
+    resolution: '1080p',
+    fps: 60,
+    maxBitrateKbps: 16000,
+    contentHint: 'detail',
+    latencyMode: 'ultra_low',
+  },
+  wan_game: {
+    id: 'wan_game',
+    group: 'wan',
+    label: '异地高帧 (1080p 60fps · 8M · 15ms)',
+    resolution: '1080p',
+    fps: 60,
+    maxBitrateKbps: 8000,
+    contentHint: 'detail',
+    latencyMode: 'wan_low',
+  },
+  office: {
+    id: 'office',
+    group: 'wan',
+    label: '异地办公 (1080p 30fps · 6M · 30ms)',
+    resolution: '1080p',
+    fps: 30,
+    maxBitrateKbps: 6000,
+    contentHint: 'detail',
+    latencyMode: 'balanced',
+  },
   wan_eco: {
     id: 'wan_eco',
-    label: '异地省流 (720p 30fps · 2.5M)',
+    group: 'wan',
+    label: '弱网 / 蜂窝省流 (720p 30fps · 2.5M · 30ms)',
     resolution: '720p',
     fps: 30,
     maxBitrateKbps: 2500,
     contentHint: 'detail',
-    latencyMode: 'wan_low',
+    latencyMode: 'balanced',
   },
 });
 
@@ -181,7 +209,13 @@ export const VIEWER_LATENCY_MODES = Object.freeze({
   },
 });
 
-const VALID_RESOLUTIONS = new Set(['720p', '900p', '1080p', 'native']);
+const VALID_RESOLUTIONS = new Set(['720p', '1080p', '1440p', 'native']);
+
+export function normalizeResolution(raw, fallback = '1080p') {
+  if (raw === '900p') return '1080p';
+  if (VALID_RESOLUTIONS.has(raw)) return raw;
+  return fallback;
+}
 
 export function buildViewerPolicyPayload({
   preset = 'office',
@@ -192,7 +226,7 @@ export function buildViewerPolicyPayload({
 } = {}) {
   const base = VIEWER_SCENE_PRESETS[preset] || VIEWER_SCENE_PRESETS.office;
   const lat = VIEWER_LATENCY_MODES[latencyMode] || VIEWER_LATENCY_MODES.balanced;
-  const finalRes = VALID_RESOLUTIONS.has(resolution) ? resolution : base.resolution;
+  const finalRes = normalizeResolution(resolution, base.resolution);
   const parsedFps = Number(fps);
   const finalFps = parsedFps === 60 || parsedFps === 30 ? parsedFps : base.fps;
   const parsedBitrate = Number(maxBitrateKbps);

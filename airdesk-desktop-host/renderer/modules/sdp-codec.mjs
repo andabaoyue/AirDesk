@@ -83,6 +83,8 @@ export function computeTieredVideoBitrates({
     let maxKbps;
     if (res === 'native') {
       maxKbps = fps >= 60 ? 24000 : 18000;
+    } else if (res === '1440p') {
+      maxKbps = fps >= 60 ? 23000 : 15000;
     } else if (res === '1080p') {
       maxKbps = fps >= 60 ? 22000 : 12000;
     } else if (res === '900p') {
