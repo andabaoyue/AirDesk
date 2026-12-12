@@ -49,9 +49,15 @@ function normalizeScaleMode(raw) {
   return VALID_SCALE_MODES.has(raw) ? raw : 'contain';
 }
 
+function isFiniteNumericInput(raw) {
+  if (typeof raw === 'number') return Number.isFinite(raw);
+  if (typeof raw === 'string' && raw.trim() !== '') return Number.isFinite(Number(raw));
+  return false;
+}
+
 function normalizeRelSensitivity(raw) {
+  if (!isFiniteNumericInput(raw)) return 1;
   const n = Number(raw);
-  if (!Number.isFinite(n)) return 1;
   return Math.round(Math.max(0.2, Math.min(3, n)) * 100) / 100;
 }
 
@@ -491,7 +497,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       if (VALID_SCALE_MODES.has(patch.scaleMode)) {
         state.prefs.scaleMode = patch.scaleMode;
       }
-      if (patch.relSensitivity !== undefined && Number.isFinite(Number(patch.relSensitivity))) {
+      if (isFiniteNumericInput(patch.relSensitivity)) {
         state.prefs.relSensitivity = normalizeRelSensitivity(patch.relSensitivity);
       }
     }

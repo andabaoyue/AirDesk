@@ -453,6 +453,24 @@ function hideFloatingHud() {
   if (vHudPeekHandle) vHudPeekHandle.classList.remove('peek-hidden');
 }
 
+function clampPeekHandlePosition() {
+  if (!vHudPeekHandle) return;
+  const rawLeft = vHudPeekHandle.style.left;
+  if (!rawLeft || !rawLeft.endsWith('px')) return;
+  const currentX = Number.parseFloat(rawLeft);
+  if (!Number.isFinite(currentX)) return;
+  const stageWidth = viewerStage ? viewerStage.clientWidth : window.innerWidth;
+  if (!Number.isFinite(stageWidth) || stageWidth <= 0) return;
+  if (stageWidth <= 96) {
+    vHudPeekHandle.style.left = '50%';
+    return;
+  }
+  const minX = 48;
+  const maxX = Math.max(minX, stageWidth - 48);
+  const clamped = Math.max(minX, Math.min(maxX, currentX));
+  vHudPeekHandle.style.left = `${Math.round(clamped)}px`;
+}
+
 function toggleFloatingHud() {
   if (viewerHudBar && viewerHudBar.classList.contains('hud-hidden')) {
     showFloatingHud();
@@ -2045,15 +2063,25 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('blur', () => {
+    clearPendingPointerFlush();
     if (pc) releaseAllRemoteKeys('stage_blur');
   });
   window.addEventListener('blur', () => {
+    clearPendingPointerFlush();
     if (pc) releaseAllRemoteKeys('window_blur');
   });
-  document.addEventListener('pointerlockchange', updateHudUi);
+  document.addEventListener('pointerlockchange', () => {
+    if (document.pointerLockElement !== viewerVideo) {
+      clearPendingPointerFlush();
+    }
+    updateHudUi();
+  });
+  window.addEventListener('resize', clampPeekHandlePosition);
   document.addEventListener('fullscreenchange', () => {
     syncHotkeyCaptureState();
     updateHudUi();
+    clampPeekHandlePosition();
+    requestAnimationFrame(clampPeekHandlePosition);
     if (document.fullscreenElement === viewerStage) {
       showFloatingHud();
       scheduleFloatingHudHide();
@@ -2514,6 +2542,10 @@ async function initViewer() {
   }
   if (vHudCollapseBtn) {
     vHudCollapseBtn.onclick = () => {
+      if (hudPinned) {
+        hudPinned = false;
+        updateHudUi();
+      }
       hideFloatingHud();
       if (pc && viewerStage) viewerStage.focus();
     };
@@ -2551,19 +2583,22 @@ async function initViewer() {
       const nextX = Math.max(minX, Math.min(maxX, handleStartLeft + dx));
       vHudPeekHandle.style.left = `${Math.round(nextX)}px`;
     });
-    const finishPeekDrag = (e) => {
+    const finishPeekDrag = (e, { allowToggle = true } = {}) => {
       if (!dragActive) return;
       dragActive = false;
       vHudPeekHandle.classList.remove('dragging');
       try {
-        vHudPeekHandle.releasePointerCapture?.(e.pointerId);
+        if (e && e.pointerId !== undefined) {
+          vHudPeekHandle.releasePointerCapture?.(e.pointerId);
+        }
       } catch {}
-      if (!dragMoved) {
+      if (allowToggle && !dragMoved) {
         toggleFloatingHud();
       }
     };
-    vHudPeekHandle.addEventListener('pointerup', finishPeekDrag);
-    vHudPeekHandle.addEventListener('pointercancel', finishPeekDrag);
+    vHudPeekHandle.addEventListener('pointerup', (e) => finishPeekDrag(e, { allowToggle: true }));
+    vHudPeekHandle.addEventListener('pointercancel', (e) => finishPeekDrag(e, { allowToggle: false }));
+    vHudPeekHandle.addEventListener('lostpointercapture', (e) => finishPeekDrag(e, { allowToggle: false }));
     vHudPeekHandle.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
