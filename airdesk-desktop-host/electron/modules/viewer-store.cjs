@@ -39,6 +39,7 @@ function endpointTokenKey({ ip, port, signalingUrl, hostId } = {}) {
 const VALID_AUTH_MODES = new Set(['auto', 'password', 'pin']);
 const VALID_RESOLUTIONS = new Set(['720p', '1080p', '1440p', 'native']);
 const VALID_SCALE_MODES = new Set(['contain', 'cover', 'native']);
+const VALID_PRESETS = new Set(['lan_ultra', 'lan_2k', 'smooth', 'wan_game', 'office', 'wan_eco', 'custom']);
 
 function normalizeStoredResolution(raw) {
   if (raw === '900p') return '1080p';
@@ -171,8 +172,8 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
           lastEndpoint: normalizeLastEndpoint(parsed.lastEndpoint),
           prefs: {
             preset:
-              parsed.prefs && typeof parsed.prefs.preset === 'string'
-                ? parsed.prefs.preset
+              parsed.prefs && typeof parsed.prefs.preset === 'string' && VALID_PRESETS.has(parsed.prefs.preset.trim())
+                ? parsed.prefs.preset.trim()
                 : 'smooth',
             preferHevc: Boolean(parsed.prefs && parsed.prefs.preferHevc),
             resolution:
@@ -471,7 +472,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
   function updatePrefs(patch) {
     const state = ensureLoaded();
     if (patch && typeof patch === 'object') {
-      if (typeof patch.preset === 'string' && patch.preset.trim()) {
+      if (typeof patch.preset === 'string' && VALID_PRESETS.has(patch.preset.trim())) {
         state.prefs.preset = patch.preset.trim();
       }
       if (typeof patch.preferHevc === 'boolean') {

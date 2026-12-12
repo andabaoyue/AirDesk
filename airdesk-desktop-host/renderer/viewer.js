@@ -16,6 +16,7 @@ import {
   isModifierKeyCode,
   mapMouseButton,
   normalizeCursorShape,
+  normalizeRelSensitivity,
   normalizeResolution,
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
@@ -354,7 +355,7 @@ function resolveMatchingPresetId(prefs = {}) {
   const bitrate = Number(prefs.maxBitrateKbps);
   const lat = prefs.latencyMode || 'ultra_low';
   for (const preset of Object.values(VIEWER_SCENE_PRESETS)) {
-    const presetLat = preset.latencyMode || (preset.id === 'office' ? 'sharp_text' : 'ultra_low');
+    const presetLat = preset.latencyMode || 'balanced';
     if (
       preset.resolution === res &&
       preset.fps === fps &&
@@ -544,12 +545,6 @@ function applyViewerScaleMode() {
     vHudScaleHint.style.display = mode === 'cover' ? 'flex' : 'none';
   }
   invalidateCachedVideoRect();
-}
-
-function normalizeRelSensitivity(raw) {
-  const n = Number(raw);
-  if (!Number.isFinite(n)) return 1;
-  return Math.round(Math.max(0.2, Math.min(3, n)) * 100) / 100;
 }
 
 function syncTuningSelectsFromPrefs() {

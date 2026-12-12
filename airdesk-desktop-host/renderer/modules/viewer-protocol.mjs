@@ -336,6 +336,22 @@ export const VALID_CURSOR_SHAPES = Object.freeze([
 
 const CURSOR_SHAPE_SET = new Set(VALID_CURSOR_SHAPES);
 
+export const REL_SENSITIVITY_MIN = 0.2;
+export const REL_SENSITIVITY_MAX = 3;
+
+export function normalizeRelSensitivity(raw) {
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw)) return 1;
+    return Math.round(Math.max(REL_SENSITIVITY_MIN, Math.min(REL_SENSITIVITY_MAX, raw)) * 100) / 100;
+  }
+  if (typeof raw === 'string' && raw.trim() !== '') {
+    const n = Number(raw);
+    if (!Number.isFinite(n)) return 1;
+    return Math.round(Math.max(REL_SENSITIVITY_MIN, Math.min(REL_SENSITIVITY_MAX, n)) * 100) / 100;
+  }
+  return 1;
+}
+
 export function normalizeCursorShape(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   return CURSOR_SHAPE_SET.has(s) ? s : 'default';
