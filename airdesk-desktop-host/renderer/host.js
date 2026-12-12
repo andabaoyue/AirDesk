@@ -19,6 +19,13 @@ import { createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
 import { createSignalingClient } from './modules/signaling-client.mjs';
+import {
+  AGENT_RPC_DC_LABEL,
+  canRenegotiateInPlace,
+  createAgentRpcTransport,
+  hasVideoMediaInSdp,
+  normalizeAgentBridgeMode,
+} from './modules/agent-rpc.mjs';
 
 const signalingModeSelect = document.getElementById('signalingMode');
 const serverInput = document.getElementById('serverUrl');
@@ -157,7 +164,27 @@ let activeSignalingChannel = null; // 'lan' | 'relay' | null
 let activeSignalingWs = null;
 let pendingApprovalChannel = null;
 let activeSessionEphemeral = false;
-let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+let activeSessionMediaMode = 'av'; // 'av' | 'data_only'
+let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
+let agentDc = null;
+
+const hostAgentRpc = createAgentRpcTransport({
+  role: 'host',
+  onRequest: async ({ tool }) => {
+    const mode = normalizeAgentBridgeMode(
+      activeSessionCapabilities.agentBridge,
+      activeSessionEphemeral
+    );
+    if (mode === 'off') {
+      const err = new Error('当前会话未开启 AI 远程代理通道');
+      err.code = 'AGENT_BRIDGE_DISABLED';
+      throw err;
+    }
+    const err = new Error(`Agent tool "${tool}" executor not attached yet (Phase 2)`);
+    err.code = 'NOT_IMPLEMENTED';
+    throw err;
+  },
+});
 
 function syncSessionCapabilitiesToMain() {
   if (window.airdeskAPI && typeof window.airdeskAPI.setSessionCapabilities === 'function') {
@@ -1157,11 +1184,19 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   lastSyncedClipboardText = '';
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
-    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+    activeSessionMediaMode = 'av';
+    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
     syncSessionCapabilitiesToMain();
   }
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
+  hostAgentRpc.detachChannel('peer_cleanup');
+  if (agentDc) {
+    try {
+      agentDc.close();
+    } catch {}
+    agentDc = null;
+  }
   rtcStatsEl.textContent = '';
   pendingIceCandidates = [];
   hasActivePeer = false;
@@ -1808,6 +1843,8 @@ async function handleSignalingMessage(channel, msg, sock) {
     }
     if (msg.iceRestart === true && pc && pc.signalingState !== 'closed') {
       await handleIceRestartOffer(msg.sdp);
+    } else if (msg.renegotiate === true && canRenegotiateInPlace(pc)) {
+      await handleMediaUpgradeOffer(msg.sdp);
     } else {
       await handleOffer(msg.sdp);
     }
@@ -1931,9 +1968,180 @@ async function handleIceRestartOffer(remoteSdp) {
   statusEl.textContent = '收到手机端切网 iceRestart 请求，正在原地刷新通道...';
 }
 
+async function attachMediaTracksToPc(targetPc, remoteSdp, localStream) {
+  const vTrack = localStream.getVideoTracks()[0];
+  if (vTrack && 'contentHint' in vTrack) {
+    vTrack.contentHint = mediaCapture.initialTrackContentHint();
+  }
+  lastAppliedVideoParams = null;
+  // Decouple video and audio into separate MediaStreams (distinct SDP msid) so
+  // Chromium RtpStreamsSynchronizer never lets audio NetEQ spikes drag video jbMinMs.
+  const videoStream = new MediaStream([vTrack]);
+  videoSender = targetPc.addTrack(vTrack, videoStream);
+
+  const audioTransceiver = targetPc
+    .getTransceivers()
+    .find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'audio')
+    );
+  const wantAudio = Boolean(enableAudioCheckbox && enableAudioCheckbox.checked);
+  if (wantAudio) {
+    await mediaCapture.maybeRouteVirtualAudioForStream();
+    const curAudioTrack = mediaCapture.getLocalAudioTrack();
+    if (!curAudioTrack || curAudioTrack.readyState !== 'live') {
+      await mediaCapture.ensureDesktopAudioTrack();
+    }
+  }
+  const aTrack = wantAudio ? mediaCapture.getLocalAudioTrack() || localStream.getAudioTracks()[0] || null : null;
+  const audioStream = aTrack ? new MediaStream([aTrack]) : new MediaStream();
+  if (audioTransceiver) {
+    // Prevent Unified Plan from negotiating a=inactive when audio is initially muted
+    audioTransceiver.direction = 'sendonly';
+    audioSender = audioTransceiver.sender;
+    if (audioSender) {
+      if (typeof audioSender.setStreams === 'function') {
+        audioSender.setStreams(audioStream);
+      }
+      await audioSender.replaceTrack(aTrack).catch(() => {});
+    }
+  } else {
+    // Legacy / embedded Web PWA fallback when offer lacks an audio transceiver
+    audioSender = aTrack ? targetPc.addTrack(aTrack, audioStream) : null;
+  }
+
+  const videoTransceiver = targetPc.getTransceivers().find((t) => t.sender === videoSender);
+  if (videoTransceiver) {
+    const preferHevc = Boolean(codecSelect && codecSelect.value === 'hevc') || sdpPrefersHevc(remoteSdp);
+    const capabilitySources = [
+      ['sender', typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
+        ? () => RTCRtpSender.getCapabilities('video') : null],
+      ['receiver', typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities
+        ? () => RTCRtpReceiver.getCapabilities('video') : null],
+    ];
+
+    let applied = false;
+    for (let idx = 0; idx < capabilitySources.length; idx++) {
+      const [sourceName, getCaps] = capabilitySources[idx];
+      if (!getCaps || applied) continue;
+      let caps = null;
+      try {
+        caps = getCaps();
+      } catch {
+        continue;
+      }
+      if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) continue;
+      const preferred = sortPreferredVideoCodecs(caps.codecs, preferHevc);
+      if (!preferred.length) continue;
+      try {
+        videoTransceiver.setCodecPreferences(preferred);
+        applied = true;
+      } catch (err) {
+        const hasMoreSources = capabilitySources.slice(idx + 1).some(([, fn]) => Boolean(fn));
+        console.warn(
+          `[AirDesk] Codec preference rejected via ${sourceName} capabilities:`,
+          err.name,
+          err.message,
+          hasMoreSources ? '(trying next source)' : '(no more sources)'
+        );
+      }
+    }
+    if (!applied) {
+      console.warn('[AirDesk] Codec preference could not be applied from any capability source; keeping defaults');
+    }
+  }
+}
+
+async function handleMediaUpgradeOffer(remoteSdp) {
+  if (!canRenegotiateInPlace(pc) || !activeSignalingWs || activeSignalingWs.readyState !== WebSocket.OPEN) {
+    return handleOffer(remoteSdp);
+  }
+  const currentPc = pc;
+  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  mediaCapture.cancelIdleCaptureRelease();
+
+  let localStream = null;
+  if (wantsVideo && !videoSender) {
+    // Acquire screen capture BEFORE touching signalingState so lock-screen / UAC
+    // capture failures leave currentPc cleanly in 'stable' (never wedged in have-remote-offer).
+    try {
+      await mediaCapture.ensureLocalCaptureReady();
+    } catch (err) {
+      showNotice('原地升轨画面失败（数据通道保持活跃）：' + (err && err.message ? err.message : err));
+      return;
+    }
+    localStream = mediaCapture.getLocalStream();
+    if (pc !== currentPc || !isHosting || !localStream) {
+      return;
+    }
+  }
+
+  try {
+    const tier = computeTieredVideoBitrates();
+    const boostedOfferSdp = wantsVideo
+      ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
+      : remoteSdp;
+    const offerExt = wantsVideo ? ensurePlayoutDelayExtInSdp(boostedOfferSdp) : { sdp: boostedOfferSdp, extId: null };
+    const tunedOfferSdp = wantsVideo ? enhanceAudioOpusSdp(offerExt.sdp) : offerExt.sdp;
+    try {
+      await currentPc.setRemoteDescription({ type: 'offer', sdp: tunedOfferSdp });
+    } catch (err) {
+      console.warn('[AirDesk] Renegotiate boosted SDP rejected, falling back:', err.message);
+      await currentPc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
+    }
+    if (pc !== currentPc) return;
+
+    if (wantsVideo && !videoSender && localStream) {
+      await attachMediaTracksToPc(currentPc, remoteSdp, localStream);
+      if (pc !== currentPc) return;
+    }
+
+    for (const cand of pendingIceCandidates) {
+      await currentPc.addIceCandidate(cand).catch(() => {});
+    }
+    pendingIceCandidates = [];
+
+    const answer = await currentPc.createAnswer();
+    const ansExt = wantsVideo ? ensurePlayoutDelayExtInSdp(answer.sdp, offerExt.extId) : { sdp: answer.sdp };
+    const tunedAnswerSdp = wantsVideo ? enhanceAudioOpusSdp(ansExt.sdp) : ansExt.sdp;
+    let sentAnswer = answer;
+    try {
+      const tweakedAnswer = { type: answer.type, sdp: tunedAnswerSdp };
+      await currentPc.setLocalDescription(tweakedAnswer);
+      sentAnswer = tweakedAnswer;
+    } catch (err) {
+      console.warn('[AirDesk] Renegotiate answer SDP rejected, falling back:', err.message);
+      await currentPc.setLocalDescription(answer);
+    }
+    if (pc !== currentPc) return;
+    if (!sendOnActiveSignaling({ type: 'rtc:answer', sdp: sentAnswer.sdp, renegotiate: true })) {
+      return;
+    }
+
+    if (wantsVideo) {
+      activeSessionMediaMode = 'av';
+      await window.airdeskAPI.setSessionActive({ active: true, mediaMode: 'av' });
+      resetAdaptiveBitrate(tier.maxKbps);
+      await applyVideoParameters(abr.state.currentTargetKbps, captureMaxFps());
+      startRtcStatsMonitor();
+      setLivePill('live', '串流中');
+      statusEl.textContent = '已从纯数据通道原地升轨至画面串流（AI 通道保持不中断）';
+    }
+  } catch (err) {
+    if (pc === currentPc && currentPc.signalingState === 'have-remote-offer') {
+      await currentPc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    showNotice('原地升轨画面失败（数据通道保持活跃）：' + (err && err.message ? err.message : err));
+  }
+}
+
 async function handleOffer(remoteSdp) {
   mediaCapture.cancelIdleCaptureRelease();
   cleanupPeerConnection(false, { preserveSessionPolicy: true });
+
+  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  activeSessionMediaMode = wantsVideo ? 'av' : 'data_only';
 
   const resolvedIceServers = buildIceServers();
   const currentPc = new RTCPeerConnection({
@@ -1953,22 +2161,30 @@ async function handleOffer(remoteSdp) {
     window.airdeskAPI.setSessionActive(false).catch(() => {});
   };
 
-  try {
-    await mediaCapture.ensureLocalCaptureReady();
-  } catch (err) {
+  let localStream = null;
+  if (wantsVideo) {
+    try {
+      await mediaCapture.ensureLocalCaptureReady();
+    } catch (err) {
+      if (pc === currentPc) {
+        clearFailedOfferSession(false);
+      }
+      showNotice('启动屏幕采集失败：' + (err && err.message ? err.message : err));
+      return;
+    }
+    localStream = mediaCapture.getLocalStream();
+    if (pc !== currentPc || !isHosting || !localStream) {
+      if (pc === currentPc) {
+        clearFailedOfferSession(false);
+      }
+      if (!isHosting) {
+        mediaCapture.releaseLocalCaptureMedia();
+      }
+      return;
+    }
+  } else if (pc !== currentPc || !isHosting) {
     if (pc === currentPc) {
       clearFailedOfferSession(false);
-    }
-    showNotice('启动屏幕采集失败：' + (err && err.message ? err.message : err));
-    return;
-  }
-  const localStream = mediaCapture.getLocalStream();
-  if (pc !== currentPc || !isHosting || !localStream) {
-    if (pc === currentPc) {
-      clearFailedOfferSession(false);
-    }
-    if (!isHosting) {
-      mediaCapture.releaseLocalCaptureMedia();
     }
     return;
   }
@@ -2014,8 +2230,11 @@ async function handleOffer(remoteSdp) {
         disconnectGraceTimer = null;
       }
       hasActivePeer = true;
-      setLivePill('live', '串流中');
-      await window.airdeskAPI.setSessionActive(true);
+      setLivePill('live', activeSessionMediaMode === 'data_only' ? '纯数据通道' : '串流中');
+      await window.airdeskAPI.setSessionActive({
+        active: true,
+        mediaMode: activeSessionMediaMode,
+      });
       updateControlButtonUi();
     } else if (state === 'disconnected') {
       if (!disconnectGraceTimer) {
@@ -2059,6 +2278,32 @@ async function handleOffer(remoteSdp) {
 
   pc.ondatachannel = (ev) => {
     const dc = ev.channel;
+    if (dc.label === AGENT_RPC_DC_LABEL) {
+      agentDc = dc;
+      hostAgentRpc.attachChannel(dc);
+      const sendAgentHello = () => {
+        const bridgeMode = normalizeAgentBridgeMode(
+          activeSessionCapabilities.agentBridge,
+          activeSessionEphemeral
+        );
+        hostAgentRpc
+          .sendHello({
+            mode: bridgeMode,
+            mediaMode: activeSessionMediaMode,
+          })
+          .catch(() => {});
+      };
+      if (dc.readyState === 'open') {
+        sendAgentHello();
+      } else {
+        const prevOnOpen = dc.onopen;
+        dc.onopen = (openEv) => {
+          if (typeof prevOnOpen === 'function') prevOnOpen(openEv);
+          sendAgentHello();
+        };
+      }
+      return;
+    }
     if (dc.label === 'file-transfer') {
       if (!activeSessionCapabilities.fileTransfer) {
         dc.onmessage = (evMsg) => {
@@ -2216,9 +2461,11 @@ async function handleOffer(remoteSdp) {
 
   try {
     const tier = computeTieredVideoBitrates();
-    const boostedOfferSdp = boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps);
-    const offerExt = ensurePlayoutDelayExtInSdp(boostedOfferSdp);
-    const tunedOfferSdp = enhanceAudioOpusSdp(offerExt.sdp);
+    const boostedOfferSdp = wantsVideo
+      ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
+      : remoteSdp;
+    const offerExt = wantsVideo ? ensurePlayoutDelayExtInSdp(boostedOfferSdp) : { sdp: boostedOfferSdp, extId: null };
+    const tunedOfferSdp = wantsVideo ? enhanceAudioOpusSdp(offerExt.sdp) : offerExt.sdp;
     try {
       await pc.setRemoteDescription({ type: 'offer', sdp: tunedOfferSdp });
     } catch (err) {
@@ -2226,98 +2473,8 @@ async function handleOffer(remoteSdp) {
       await pc.setRemoteDescription({ type: 'offer', sdp: remoteSdp });
     }
 
-    const vTrack = localStream.getVideoTracks()[0];
-    if (vTrack && 'contentHint' in vTrack) {
-      vTrack.contentHint = mediaCapture.initialTrackContentHint();
-    }
-    lastAppliedVideoParams = null;
-    // Decouple video and audio into separate MediaStreams (distinct SDP msid) so
-    // Chromium RtpStreamsSynchronizer never lets audio NetEQ spikes drag video jbMinMs.
-    const videoStream = new MediaStream([vTrack]);
-    videoSender = pc.addTrack(vTrack, videoStream);
-
-    const audioTransceiver = pc
-      .getTransceivers()
-      .find(
-        (t) =>
-          (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
-          (t.sender && t.sender.track && t.sender.track.kind === 'audio')
-      );
-    const wantAudio = Boolean(enableAudioCheckbox && enableAudioCheckbox.checked);
-    if (wantAudio) {
-      await mediaCapture.maybeRouteVirtualAudioForStream();
-      const curAudioTrack = mediaCapture.getLocalAudioTrack();
-      if (!curAudioTrack || curAudioTrack.readyState !== 'live') {
-        await mediaCapture.ensureDesktopAudioTrack();
-      }
-    }
-    const aTrack = wantAudio ? mediaCapture.getLocalAudioTrack() || localStream.getAudioTracks()[0] || null : null;
-    const audioStream = aTrack ? new MediaStream([aTrack]) : new MediaStream();
-    if (audioTransceiver) {
-      // Prevent Unified Plan from negotiating a=inactive when audio is initially muted
-      audioTransceiver.direction = 'sendonly';
-      audioSender = audioTransceiver.sender;
-      if (audioSender) {
-        if (typeof audioSender.setStreams === 'function') {
-          audioSender.setStreams(audioStream);
-        }
-        await audioSender.replaceTrack(aTrack).catch(() => {});
-      }
-    } else {
-      // Legacy / embedded Web PWA fallback when offer lacks an audio transceiver
-      audioSender = aTrack ? pc.addTrack(aTrack, audioStream) : null;
-    }
-
-    const videoTransceiver = pc.getTransceivers().find((t) => t.sender === videoSender);
-    if (videoTransceiver) {
-      const preferHevc = Boolean(codecSelect && codecSelect.value === 'hevc') || sdpPrefersHevc(remoteSdp);
-
-      // Try the sender's codec list first, then fall back to the receiver's.
-      // Electron 33's sender list carries an H.264 profile (640032) that the
-      // receiver list does not, so setCodecPreferences() throws
-      // InvalidModificationError on every connection. The old code swallowed
-      // that and kept Chromium's default order, which meant the host silently
-      // lost all say over the codec — whichever codec the viewer's offer put
-      // first won. Retrying with the receiver list (the set this API accepts)
-      // restores the preference instead of giving up.
-      // Verified 2026-12-10 against a real session; see PR #18 for the
-      // pre-fix behaviour where this threw on every connect.
-      const capabilitySources = [
-        ['sender', typeof RTCRtpSender !== 'undefined' && RTCRtpSender.getCapabilities
-          ? () => RTCRtpSender.getCapabilities('video') : null],
-        ['receiver', typeof RTCRtpReceiver !== 'undefined' && RTCRtpReceiver.getCapabilities
-          ? () => RTCRtpReceiver.getCapabilities('video') : null],
-      ];
-
-      let applied = false;
-      for (let idx = 0; idx < capabilitySources.length; idx++) {
-        const [sourceName, getCaps] = capabilitySources[idx];
-        if (!getCaps || applied) continue;
-        let caps = null;
-        try {
-          caps = getCaps();
-        } catch {
-          continue;
-        }
-        if (!caps || !Array.isArray(caps.codecs) || !caps.codecs.length) continue;
-        const preferred = sortPreferredVideoCodecs(caps.codecs, preferHevc);
-        if (!preferred.length) continue;
-        try {
-          videoTransceiver.setCodecPreferences(preferred);
-          applied = true;
-        } catch (err) {
-          const hasMoreSources = capabilitySources.slice(idx + 1).some(([, fn]) => Boolean(fn));
-          console.warn(
-            `[AirDesk] Codec preference rejected via ${sourceName} capabilities:`,
-            err.name,
-            err.message,
-            hasMoreSources ? '(trying next source)' : '(no more sources)'
-          );
-        }
-      }
-      if (!applied) {
-        console.warn('[AirDesk] Codec preference could not be applied from any capability source; keeping defaults');
-      }
+    if (wantsVideo && localStream) {
+      await attachMediaTracksToPc(pc, remoteSdp, localStream);
     }
     for (const cand of pendingIceCandidates) {
       await pc.addIceCandidate(cand).catch(() => {});
@@ -2325,8 +2482,8 @@ async function handleOffer(remoteSdp) {
     pendingIceCandidates = [];
 
     const answer = await pc.createAnswer();
-    const ansExt = ensurePlayoutDelayExtInSdp(answer.sdp, offerExt.extId);
-    const tunedAnswerSdp = enhanceAudioOpusSdp(ansExt.sdp);
+    const ansExt = wantsVideo ? ensurePlayoutDelayExtInSdp(answer.sdp, offerExt.extId) : { sdp: answer.sdp };
+    const tunedAnswerSdp = wantsVideo ? enhanceAudioOpusSdp(ansExt.sdp) : ansExt.sdp;
     let sentAnswer = answer;
     try {
       const tweakedAnswer = { type: answer.type, sdp: tunedAnswerSdp };
@@ -2346,18 +2503,26 @@ async function handleOffer(remoteSdp) {
       currentControlEnabled = preservedControlEnabled;
       audioRenegotiatePreserveCtrlUntil = 0;
     }
-    await window.airdeskAPI.setSessionActive(true);
+    await window.airdeskAPI.setSessionActive({
+      active: true,
+      mediaMode: activeSessionMediaMode,
+    });
     await window.airdeskAPI.setControlPermission(currentControlEnabled);
     updateControlButtonUi();
-    resetAdaptiveBitrate(tier.maxKbps);
-    await applyVideoParameters(abr.state.currentTargetKbps, captureMaxFps());
-    startRtcStatsMonitor();
-    setLivePill('live', '串流中');
-    statusEl.textContent = activePeerIsOverlay
-      ? 'WebRTC 异地组网串流已建立（支持全局快捷键切屏/切权与系统级操控）'
-      : getEffectiveChannel() === 'lan'
-        ? 'WebRTC 局域网 0 流量直连已建立（最高 35Mbps · 支持全局快捷键切屏/切权）'
-        : 'WebRTC 公网串流已建立（支持全局快捷键切屏/切权与系统级操控）';
+    if (wantsVideo) {
+      resetAdaptiveBitrate(tier.maxKbps);
+      await applyVideoParameters(abr.state.currentTargetKbps, captureMaxFps());
+      startRtcStatsMonitor();
+      setLivePill('live', '串流中');
+      statusEl.textContent = activePeerIsOverlay
+        ? 'WebRTC 异地组网串流已建立（支持全局快捷键切屏/切权与系统级操控）'
+        : getEffectiveChannel() === 'lan'
+          ? 'WebRTC 局域网 0 流量直连已建立（最高 35Mbps · 支持全局快捷键切屏/切权）'
+          : 'WebRTC 公网串流已建立（支持全局快捷键切屏/切权与系统级操控）';
+    } else {
+      setLivePill('live', '纯数据通道');
+      statusEl.textContent = 'WebRTC 无画面纯数据通道已建立（零 GPU 编码，按需可原地升轨画面）';
+    }
   } catch (err) {
     if (pc === currentPc) {
       clearFailedOfferSession(true);
@@ -2380,14 +2545,17 @@ async function approveRequest(mode) {
   const isEphemeral = Boolean(
     (approvalEphemeralCheck && approvalEphemeralCheck.checked) || clientMeta.sessionKind === 'ephemeral'
   );
+  const reqMediaMode = clientMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
   const capabilities = {
     fileTransfer: approvalAllowFileCheck ? Boolean(approvalAllowFileCheck.checked) : !isEphemeral,
     clipboardSync: approvalAllowClipCheck ? Boolean(approvalAllowClipCheck.checked) : !isEphemeral,
+    agentBridge: 'off',
   };
   activeSessionEphemeral = isEphemeral;
+  activeSessionMediaMode = reqMediaMode;
   activeSessionCapabilities = capabilities;
   await syncSessionCapabilitiesToMain();
-  await window.airdeskAPI.setSessionActive(true);
+  await window.airdeskAPI.setSessionActive({ active: true, mediaMode: reqMediaMode });
   await window.airdeskAPI.setControlPermission(currentControlEnabled);
   updateControlButtonUi();
   const decisionPayload = {

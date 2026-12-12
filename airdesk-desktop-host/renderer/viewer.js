@@ -20,6 +20,11 @@ import {
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
 } from './modules/viewer-protocol.mjs';
+import {
+  canRenegotiateInPlace,
+  createAgentRpcTransport,
+  normalizeAgentBridgeMode,
+} from './modules/agent-rpc.mjs';
 
 const el = (id) => document.getElementById(id);
 
@@ -127,6 +132,17 @@ let latestFps = null;
 let latestKbps = null;
 let iceRestartAttempts = 0;
 let iceRestartInFlight = false;
+let agentDc = null;
+let activeMediaMode = 'av'; // 'av' | 'data_only'
+let activeAgentBridgeMode = 'off';
+let mediaUpgradeInFlight = false;
+let pendingMediaUpgrade = false;
+const viewerAgentRpc = createAgentRpcTransport({
+  role: 'viewer',
+  onHello: (msg) => {
+    activeAgentBridgeMode = normalizeAgentBridgeMode(msg && msg.mode, Boolean(activeEndpoint && activeEndpoint.ephemeral));
+  },
+});
 const pressedCodes = new Set();
 const pressedMouseButtons = new Set();
 let capturedPointerId = null;
@@ -507,6 +523,17 @@ async function cleanupRtc() {
     } catch {}
     fileDc = null;
   }
+  viewerAgentRpc.detachChannel('viewer_cleanup');
+  if (agentDc) {
+    try {
+      agentDc.close();
+    } catch {}
+    agentDc = null;
+  }
+  activeMediaMode = 'av';
+  activeAgentBridgeMode = 'off';
+  mediaUpgradeInFlight = false;
+  pendingMediaUpgrade = false;
   videoReceiver = null;
   audioReceiver = null;
   clearPendingPointerFlush();
@@ -632,11 +659,58 @@ function prioritizeOfferSdp(sdp) {
   return (ext && typeof ext.sdp === 'string') ? ext.sdp : out;
 }
 
-async function startRtc(iceServers = [], { initialControlEnabled = false } = {}) {
+async function upgradeDataOnlyToAv() {
+  if (!pc || activeMediaMode !== 'data_only' || mediaUpgradeInFlight) return false;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
+  mediaUpgradeInFlight = true;
+  try {
+    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    try {
+      if (
+        typeof RTCRtpReceiver !== 'undefined' &&
+        typeof RTCRtpReceiver.getCapabilities === 'function' &&
+        typeof videoTransceiver.setCodecPreferences === 'function'
+      ) {
+        const caps = RTCRtpReceiver.getCapabilities('video');
+        if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
+          const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
+          if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
+        }
+      }
+    } catch {}
+    pc.addTransceiver('audio', { direction: 'recvonly' });
+    const rawOffer = await pc.createOffer();
+    const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
+    await pc.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
+    pendingMediaUpgrade = true;
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true });
+    setViewerStatus('正在原地升轨至画面串流（AI 通道保持不中断）...');
+    return true;
+  } catch (err) {
+    pendingMediaUpgrade = false;
+    if (pc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    setViewerStatus('升轨画面失败（数据通道保持活跃）：' + (err && err.message ? err.message : err), true);
+    return false;
+  } finally {
+    mediaUpgradeInFlight = false;
+  }
+}
+
+async function startRtc(
+  iceServers = [],
+  { initialControlEnabled = false, mediaMode = 'av', agentBridge = 'off' } = {}
+) {
   const myRtcGen = ++rtcGen;
   await cleanupRtc();
   if (manualDisconnect || rtcGen !== myRtcGen) return;
   controlEnabled = Boolean(initialControlEnabled);
+  activeMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
+  activeAgentBridgeMode = normalizeAgentBridgeMode(
+    agentBridge,
+    Boolean(activeEndpoint && activeEndpoint.ephemeral)
+  );
 
   const peer = new RTCPeerConnection({
     iceServers: Array.isArray(iceServers) ? iceServers : [],
@@ -691,27 +765,33 @@ async function startRtc(iceServers = [], { initialControlEnabled = false } = {})
     });
   };
 
-  const videoTransceiver = peer.addTransceiver('video', { direction: 'recvonly' });
-  try {
-    if (
-      typeof RTCRtpReceiver !== 'undefined' &&
-      typeof RTCRtpReceiver.getCapabilities === 'function' &&
-      typeof videoTransceiver.setCodecPreferences === 'function'
-    ) {
-      const caps = RTCRtpReceiver.getCapabilities('video');
-      if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
-        const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
-        if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
+  if (activeMediaMode !== 'data_only') {
+    const videoTransceiver = peer.addTransceiver('video', { direction: 'recvonly' });
+    try {
+      if (
+        typeof RTCRtpReceiver !== 'undefined' &&
+        typeof RTCRtpReceiver.getCapabilities === 'function' &&
+        typeof videoTransceiver.setCodecPreferences === 'function'
+      ) {
+        const caps = RTCRtpReceiver.getCapabilities('video');
+        if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
+          const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
+          if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
+        }
       }
-    }
-  } catch {}
-  peer.addTransceiver('audio', { direction: 'recvonly' });
+    } catch {}
+    peer.addTransceiver('audio', { direction: 'recvonly' });
+  }
 
   reliableDc = peer.createDataChannel(VIEWER_DC_LABELS.reliable, { ordered: true });
   unreliableDc = peer.createDataChannel(VIEWER_DC_LABELS.unreliable, {
     ordered: false,
     maxRetransmits: 0,
   });
+  if (activeMediaMode === 'data_only' || activeAgentBridgeMode !== 'off') {
+    agentDc = peer.createDataChannel(VIEWER_DC_LABELS.agent, { ordered: true });
+    viewerAgentRpc.attachChannel(agentDc);
+  }
   unreliableDc.onmessage = (evt) => {
     if (isStale() || typeof evt.data !== 'string') return;
     try {
@@ -926,6 +1006,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       hostId: ep.hostId,
       authMode: ep.sessionKind === 'ephemeral' ? '' : ep.authMode,
       sessionKind: ep.sessionKind || '',
+      mediaMode: ep.mediaMode || '',
       attachExisting,
     });
     sock.send(JSON.stringify(joinPayload));
@@ -1027,9 +1108,23 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       const iceServers = Array.isArray(msg.iceServers)
         ? msg.iceServers
         : parseIceServerInput('');
-      await startRtc(iceServers, { initialControlEnabled: msg.mode === 'full_control' });
+      const resolvedMediaMode =
+        msg.mediaMode === 'data_only' || ep.mediaMode === 'data_only' ? 'data_only' : 'av';
+      const resolvedAgentBridge = normalizeAgentBridgeMode(
+        msg.capabilities && msg.capabilities.agentBridge,
+        isEphemeral
+      );
+      await startRtc(iceServers, {
+        initialControlEnabled: msg.mode === 'full_control',
+        mediaMode: resolvedMediaMode,
+        agentBridge: resolvedAgentBridge,
+      });
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+      if (msg.renegotiate === true || pendingMediaUpgrade) {
+        pendingMediaUpgrade = false;
+        activeMediaMode = 'av';
+      }
       for (const cand of pendingRemoteIce) {
         await pc.addIceCandidate(cand).catch(() => {});
       }

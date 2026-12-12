@@ -987,7 +987,7 @@ async function run() {
         const [eApproved, eRotated] = await Promise.all([eApprovedP, eRotatedP]);
         assert.equal(eApproved.ephemeral, true);
         assert.equal(eApproved.sessionToken, undefined);
-        assert.deepEqual(eApproved.capabilities, { fileTransfer: false, clipboardSync: false });
+        assert.deepEqual(eApproved.capabilities, { fileTransfer: false, clipboardSync: false, agentBridge: 'off' });
         assert.equal(eRotated.reason, 'ephemeral_consumed');
         assert.notEqual(eRotated.code, eCreated.code);
 

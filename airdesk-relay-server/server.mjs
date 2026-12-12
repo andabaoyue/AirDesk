@@ -632,6 +632,7 @@ export function createRelayServer(options = {}) {
             deviceLabel: clientMeta.deviceLabel,
             platformHint: clientMeta.platformHint,
             ipMasked: maskedIp,
+            mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
             createdAt: Date.now(),
             nonceIssued: false,
             responseSent: false,
@@ -683,6 +684,7 @@ export function createRelayServer(options = {}) {
             ws,
             sessionToken: msg.sessionToken,
             attachExisting,
+            mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
             deviceLabel: clientMeta.deviceLabel,
             platformHint: clientMeta.platformHint,
             ipMasked: maskedIp,
@@ -743,6 +745,7 @@ export function createRelayServer(options = {}) {
             type: 'client:approved',
             protoVersion: 2,
             mode: tokenRecord.mode,
+            mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
             sessionToken: msg.sessionToken,
@@ -780,11 +783,13 @@ export function createRelayServer(options = {}) {
         room.failedAttempts = 0;
         room.pendingClientWs = ws;
         const requestedSessionKind = msg.sessionKind === 'ephemeral' ? 'ephemeral' : 'persistent';
+        const requestedMediaMode = msg.mediaMode === 'data_only' ? 'data_only' : 'av';
         room.pendingClientMeta = {
           deviceLabel: String(msg.deviceLabel || '远程移动设备').slice(0, 64),
           platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
           ipMasked: maskedIp,
           sessionKind: requestedSessionKind,
+          mediaMode: requestedMediaMode,
         };
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, { type: 'client:waiting_approval', hostLabel: room.hostLabel });
@@ -796,6 +801,7 @@ export function createRelayServer(options = {}) {
             platformHint: room.pendingClientMeta.platformHint,
             ipMasked: maskedIp,
             sessionKind: requestedSessionKind,
+            mediaMode: requestedMediaMode,
             requestedAt: Date.now(),
           },
         });
@@ -934,6 +940,7 @@ export function createRelayServer(options = {}) {
           type: 'client:approved',
           protoVersion: 2,
           mode: approvedMode,
+          mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
@@ -994,6 +1001,7 @@ export function createRelayServer(options = {}) {
           type: 'client:approved',
           protoVersion: 2,
           mode: approvedMode,
+          mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
@@ -1028,6 +1036,12 @@ export function createRelayServer(options = {}) {
         room.activeClientWs = pending;
         const approvedMode = msg.mode || 'view_only';
         const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
+        const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
+        const rawAgentBridge = msg.capabilities && msg.capabilities.agentBridge;
+        const agentBridge =
+          !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
+            ? rawAgentBridge
+            : 'off';
         const capabilities = {
           fileTransfer:
             msg.capabilities && typeof msg.capabilities.fileTransfer === 'boolean'
@@ -1037,6 +1051,7 @@ export function createRelayServer(options = {}) {
             msg.capabilities && typeof msg.capabilities.clipboardSync === 'boolean'
               ? msg.capabilities.clipboardSync
               : !isEphemeral,
+          agentBridge,
         };
         if (isEphemeral) {
           room.activeSessionToken = null;
@@ -1048,6 +1063,7 @@ export function createRelayServer(options = {}) {
             mode: approvedMode,
             ephemeral: true,
             capabilities,
+            mediaMode: approvedMediaMode,
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
             iceServers: getIceServers(),
@@ -1081,6 +1097,7 @@ export function createRelayServer(options = {}) {
           mode: approvedMode,
           ephemeral: false,
           capabilities,
+          mediaMode: approvedMediaMode,
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,

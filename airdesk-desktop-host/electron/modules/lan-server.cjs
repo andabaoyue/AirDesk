@@ -390,7 +390,7 @@ function createLanServerManager({
         tokenRecord,
         maskedIp,
         isOverlayPeer,
-        { attachExisting = false } = {}
+        { attachExisting = false, mediaMode = 'av' } = {}
       ) {
         const canReattach = Boolean(
           attachExisting &&
@@ -408,15 +408,17 @@ function createLanServerManager({
         }
         room.activeClientWs = ws;
         room.activeSessionToken = sessionToken;
+        const requestedMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
         if (!canReattach) {
           room.activeSessionEphemeral = false;
-          room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+          room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
         }
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, {
           type: 'client:approved',
           protoVersion: 2,
           mode: tokenRecord.mode,
+          mediaMode: requestedMediaMode,
           hostId: getPublicHostId(),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
@@ -1178,6 +1180,7 @@ function createLanServerManager({
                 if (touched.ok) {
                   bindClientToRoom(liveRoom, ws, msg.sessionToken, touched.record, maskedIp, isOverlayPeer, {
                     attachExisting: msg.attachExisting === true,
+                    mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
                   });
                   return;
                 }
@@ -1211,12 +1214,14 @@ function createLanServerManager({
             room.failedAttempts = 0;
             room.pendingClientWs = ws;
             const requestedSessionKind = msg.sessionKind === 'ephemeral' ? 'ephemeral' : 'persistent';
+            const requestedMediaMode = msg.mediaMode === 'data_only' ? 'data_only' : 'av';
             room.pendingClientMeta = {
               deviceLabel: String(msg.deviceLabel || '局域网移动设备').slice(0, 64),
               platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
               ipMasked: maskedIp,
               isOverlayPeer,
               sessionKind: requestedSessionKind,
+              mediaMode: requestedMediaMode,
             };
             socketRoom.set(ws, { room, role: 'client' });
             sendWs(ws, { type: 'client:waiting_approval', hostLabel: room.hostLabel });
@@ -1229,6 +1234,7 @@ function createLanServerManager({
                 ipMasked: maskedIp,
                 isOverlayPeer,
                 sessionKind: requestedSessionKind,
+                mediaMode: requestedMediaMode,
                 requestedAt: Date.now(),
               },
             });
@@ -1266,6 +1272,12 @@ function createLanServerManager({
             room.activeClientWs = pending;
             const approvedMode = msg.mode || 'view_only';
             const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
+            const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
+            const rawAgentBridge = msg.capabilities && msg.capabilities.agentBridge;
+            const agentBridge =
+              !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
+                ? rawAgentBridge
+                : 'off';
             const capabilities = {
               fileTransfer:
                 msg.capabilities && typeof msg.capabilities.fileTransfer === 'boolean'
@@ -1275,6 +1287,7 @@ function createLanServerManager({
                 msg.capabilities && typeof msg.capabilities.clipboardSync === 'boolean'
                   ? msg.capabilities.clipboardSync
                   : !isEphemeral,
+              agentBridge,
             };
             room.activeSessionCapabilities = capabilities;
             if (isEphemeral) {
@@ -1289,6 +1302,7 @@ function createLanServerManager({
                 mode: approvedMode,
                 ephemeral: true,
                 capabilities,
+                mediaMode: approvedMediaMode,
                 hostId: getPublicHostId(),
                 hostLabel: room.hostLabel,
                 audioEnabled: Boolean(room.audioEnabled),
@@ -1311,6 +1325,7 @@ function createLanServerManager({
               mode: approvedMode,
               ephemeral: false,
               capabilities,
+              mediaMode: approvedMediaMode,
               hostId: getPublicHostId(),
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),

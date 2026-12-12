@@ -12,8 +12,16 @@ const airdeskAPI = Object.freeze({
     }
     return ipcRenderer.invoke('airdesk:set-active-display', displayId);
   },
-  setSessionActive: (active) =>
-    ipcRenderer.invoke('airdesk:set-session-active', Boolean(active)),
+  setSessionActive: (activeOrOpts) =>
+    ipcRenderer.invoke(
+      'airdesk:set-session-active',
+      activeOrOpts && typeof activeOrOpts === 'object'
+        ? {
+            active: Boolean(activeOrOpts.active),
+            mediaMode: activeOrOpts.mediaMode === 'data_only' ? 'data_only' : 'av',
+          }
+        : Boolean(activeOrOpts)
+    ),
   setSessionCapabilities: (opts) =>
     ipcRenderer.invoke(
       'airdesk:set-session-capabilities',

@@ -1017,10 +1017,13 @@ ipcMain.handle('airdesk:set-hosting-active', (event, active) => {
   return { isHostingActive };
 });
 
-ipcMain.handle('airdesk:set-session-active', (event, active) => {
+ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
   validateIpcSender(event);
   return mainLoopWatchdog.traceSync('airdesk:set-session-active', () => {
-    hasActiveSession = Boolean(active);
+    const isObj = Boolean(activeOrOpts && typeof activeOrOpts === 'object');
+    hasActiveSession = isObj ? Boolean(activeOrOpts.active) : Boolean(activeOrOpts);
+    const mediaMode =
+      hasActiveSession && isObj && activeOrOpts.mediaMode === 'data_only' ? 'data_only' : 'av';
     mainLoopWatchdog.setSessionActive(hasActiveSession);
     syncBackgroundThrottling();
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
@@ -1038,10 +1041,11 @@ ipcMain.handle('airdesk:set-session-active', (event, active) => {
     } else {
       startHeartbeatWatchdog();
       startPowerSaveBlockerIfNeeded();
-      syncStreamingProcessPriority(true);
-      helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: true });
+      const wantsVideoBoost = mediaMode !== 'data_only';
+      syncStreamingProcessPriority(wantsVideoBoost);
+      helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: wantsVideoBoost });
     }
-    return { hasActiveSession, controlEnabled: authoritativeControlEnabled };
+    return { hasActiveSession, mediaMode, controlEnabled: authoritativeControlEnabled };
   });
 });
 

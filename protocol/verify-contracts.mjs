@@ -23,6 +23,7 @@ const allDataChannelTypes = new Set([
   ...contract.dataChannels['ctrl-reliable'],
   ...contract.dataChannels['input-unreliable'],
   ...contract.dataChannels['file-transfer'],
+  ...(contract.dataChannels['agent-rpc'] || []),
 ]);
 
 const errors = [];
@@ -66,12 +67,14 @@ const signalingClientSrc = readRel('airdesk-desktop-host/renderer/modules/signal
 const webPwaSrc = readRel('airdesk-desktop-host/electron/modules/web-client-template.cjs');
 const androidRtcSrc = readRel('airdesk-android/lib/services/webrtc_session_service.dart');
 const fileTransferSrc = readRel('airdesk-desktop-host/renderer/modules/file-transfer.mjs');
+const agentRpcSrc = readRel('airdesk-desktop-host/renderer/modules/agent-rpc.mjs');
 const inputRouterSrc = readRel('airdesk-desktop-host/electron/modules/input-router.cjs');
 
-// Filter out non-signaling object `type:` literals (e.g. WebRTC SDP 'offer'/'answer', dgram 'udp4')
+// Filter out non-signaling object `type:` literals (e.g. WebRTC SDP 'offer'/'answer'/'rollback', dgram 'udp4')
 const NON_SIGNALING_TYPE_LITERALS = new Set([
   'offer',
   'answer',
+  'rollback',
   'udp4',
   'udp6',
   'text/html',
@@ -161,6 +164,7 @@ for (const [label, src] of [
   ['renderer/host.js', hostJsSrc],
   ['renderer/viewer.js', viewerJsSrc],
   ['renderer/modules/file-transfer.mjs', fileTransferSrc],
+  ['renderer/modules/agent-rpc.mjs', agentRpcSrc],
   ['electron/modules/input-router.cjs', inputRouterSrc],
 ]) {
   for (const t of extractDcTypes(src)) {

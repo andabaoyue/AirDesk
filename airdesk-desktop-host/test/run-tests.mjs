@@ -2582,7 +2582,7 @@ async function runViewerControlRegressionTests() {
 
   // The approved branch must actually pass the mode through.
   assert.ok(
-    /startRtc\(iceServers, \{ initialControlEnabled: msg\.mode === 'full_control' \}\)/.test(
+    /startRtc\(iceServers,\s*\{[\s\S]{0,120}?initialControlEnabled:\s*msg\.mode === 'full_control'/.test(
       viewerSrc
     ),
     "client:approved must forward full_control into startRtc's initialControlEnabled"
@@ -3035,7 +3035,7 @@ async function runDualModeEphemeralTests() {
     const [approved, rotated] = await Promise.all([approvedP, rotatedP]);
     assert.equal(approved.ephemeral, true);
     assert.equal(approved.sessionToken, undefined, 'ephemeral approval must NOT issue a sessionToken');
-    assert.deepEqual(approved.capabilities, { fileTransfer: false, clipboardSync: false });
+    assert.deepEqual(approved.capabilities, { fileTransfer: false, clipboardSync: false, agentBridge: 'off' });
     assert.equal(trustStore.listTrustedDevices().length, 0, 'ephemeral approval must NOT persist any trusted device');
     assert.equal(rotated.reason, 'ephemeral_consumed');
     assert.notEqual(rotated.code, created.code, 'one-time code must be burned immediately on ephemeral approval');
@@ -3959,6 +3959,271 @@ async function runBatch1UiAndQualitySpecTests() {
 
 await runBatch1UiAndQualitySpecTests();
 
+async function runV013Phase1AgentRpcAndHeadlessTests() {
+  const agentRpc = await import('../renderer/modules/agent-rpc.mjs');
+  const vp = await import('../renderer/modules/viewer-protocol.mjs');
+  const sessionGuard = require('../electron/modules/session-guard.cjs');
+
+  // 1. SDP & in-place renegotiation helpers
+  const dataOnlySdp = [
+    'v=0',
+    'o=- 123 2 IN IP4 127.0.0.1',
+    's=-',
+    't=0 0',
+    'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+  ].join('\r\n');
+  const avSdp = dataOnlySdp + '\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\n';
+  assert.equal(agentRpc.hasVideoMediaInSdp(dataOnlySdp), false);
+  assert.equal(agentRpc.hasVideoMediaInSdp(avSdp), true);
+  assert.equal(agentRpc.hasVideoMediaInSdp(''), false);
+
+  assert.equal(agentRpc.canRenegotiateInPlace({ signalingState: 'stable', connectionState: 'connected' }), true);
+  assert.equal(agentRpc.canRenegotiateInPlace({ signalingState: 'stable', connectionState: 'closed' }), false);
+  assert.equal(agentRpc.canRenegotiateInPlace({ signalingState: 'stable', connectionState: 'failed' }), false);
+  assert.equal(agentRpc.canRenegotiateInPlace({ signalingState: 'have-local-offer', connectionState: 'connected' }), false);
+  assert.equal(agentRpc.canRenegotiateInPlace(null), false);
+
+  // 2. Ephemeral sessions MUST force agentBridge='off' in both helper and session-guard
+  assert.equal(agentRpc.normalizeAgentBridgeMode('full', false), 'full');
+  assert.equal(agentRpc.normalizeAgentBridgeMode('readonly', false), 'readonly');
+  assert.equal(agentRpc.normalizeAgentBridgeMode('full', true), 'off');
+  assert.equal(agentRpc.normalizeAgentBridgeMode('invalid', false), 'off');
+
+  const capState = sessionGuard.createSessionCapabilityState();
+  assert.equal(capState.getAgentBridgeMode(), 'off');
+  capState.update({ ephemeral: false, capabilities: { agentBridge: 'full' } });
+  assert.equal(capState.getAgentBridgeMode(), 'full');
+  capState.update({ ephemeral: true, capabilities: { agentBridge: 'full' } });
+  assert.equal(capState.getAgentBridgeMode(), 'off', 'ephemeral session must lock agentBridge to off');
+  capState.reset();
+  assert.equal(capState.getAgentBridgeMode(), 'off');
+
+  // 3. viewer-protocol mediaMode backward compatibility
+  assert.equal(vp.VIEWER_DC_LABELS.agent, 'agent-rpc');
+  const defaultJoin = vp.buildViewerJoinPayload({ pinCode: '123456' });
+  assert.equal('mediaMode' in defaultJoin, false, 'default join payload must omit mediaMode for backward compatibility');
+  const dataOnlyJoin = vp.buildViewerJoinPayload({ pinCode: '123456', mediaMode: 'data_only' });
+  assert.equal(dataOnlyJoin.mediaMode, 'data_only');
+
+  // 4. End-to-end paired in-memory DataChannel tests for agent-rpc (chunking, mux, cancel, size cap, upgrade continuity)
+  function createMockDcPair() {
+    const framesAtoB = [];
+    const framesBtoA = [];
+    const dcA = {
+      label: 'agent-rpc',
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(data) {
+        if (this.readyState !== 'open') throw new Error('dcA closed');
+        framesAtoB.push(data);
+        queueMicrotask(() => {
+          if (dcB.readyState === 'open' && typeof dcB.onmessage === 'function') {
+            dcB.onmessage({ data });
+          }
+        });
+      },
+      close() {
+        this.readyState = 'closed';
+        if (typeof this.onclose === 'function') this.onclose();
+        if (dcB.readyState !== 'closed') {
+          dcB.readyState = 'closed';
+          if (typeof dcB.onclose === 'function') dcB.onclose();
+        }
+      },
+    };
+    const dcB = {
+      label: 'agent-rpc',
+      readyState: 'open',
+      bufferedAmount: 0,
+      bufferedAmountLowThreshold: 0,
+      onopen: null,
+      onclose: null,
+      onerror: null,
+      onmessage: null,
+      send(data) {
+        if (this.readyState !== 'open') throw new Error('dcB closed');
+        framesBtoA.push(data);
+        queueMicrotask(() => {
+          if (dcA.readyState === 'open' && typeof dcA.onmessage === 'function') {
+            dcA.onmessage({ data });
+          }
+        });
+      },
+      close() {
+        this.readyState = 'closed';
+        if (typeof this.onclose === 'function') this.onclose();
+        if (dcA.readyState !== 'closed') {
+          dcA.readyState = 'closed';
+          if (typeof dcA.onclose === 'function') dcA.onclose();
+        }
+      },
+    };
+    return { dcA, dcB, framesAtoB, framesBtoA };
+  }
+
+  const { dcA: viewerDc, dcB: hostDc, framesAtoB, framesBtoA } = createMockDcPair();
+  let abortedReqIds = [];
+  let releaseSlowHandler = null;
+  const hostErrors = [];
+
+  const hostRpc = agentRpc.createAgentRpcTransport({
+    role: 'host',
+    chunkBytes: 16384,
+    maxMessageBytes: 256 * 1024,
+    onRequest: async ({ reqId, tool, args, signal }) => {
+      if (tool === 'echo') {
+        return { echoed: args.payload, len: String(args.payload || '').length };
+      }
+      if (tool === 'delayed') {
+        await new Promise((r) => setTimeout(r, args.delayMs || 10));
+        return { id: args.id };
+      }
+      if (tool === 'wait_upgrade') {
+        await new Promise((resolve, reject) => {
+          releaseSlowHandler = () => resolve({ survivedUpgrade: true });
+          signal.addEventListener('abort', () => {
+            abortedReqIds.push(reqId);
+            reject(new Error('aborted'));
+          });
+        });
+        return { survivedUpgrade: true };
+      }
+      if (tool === 'cancellable') {
+        await new Promise((_, reject) => {
+          signal.addEventListener('abort', () => {
+            abortedReqIds.push(reqId);
+            reject(new Error('cancelled_in_handler'));
+          });
+        });
+      }
+      throw new Error('unknown tool');
+    },
+  });
+
+  const viewerRpc = agentRpc.createAgentRpcTransport({
+    role: 'viewer',
+    chunkBytes: 16384,
+    maxMessageBytes: 256 * 1024,
+    onError: (errMsg) => hostErrors.push(errMsg),
+  });
+
+  hostRpc.attachChannel(hostDc);
+  viewerRpc.attachChannel(viewerDc);
+
+  // 4a. Large payload (>16KB) chunking & reassembly both ways + strict wire UTF-8 <= 16KB for CJK/escaped/emoji text
+  const largePayload = 'X'.repeat(48000);
+  const echoRes = await viewerRpc.sendRequest('echo', { payload: largePayload });
+  assert.equal(echoRes.len, 48000);
+  assert.equal(echoRes.echoed, largePayload);
+  assert.ok(
+    framesAtoB.some((f) => JSON.parse(f).t === 'agent:chunk') &&
+      framesBtoA.some((f) => JSON.parse(f).t === 'agent:chunk'),
+    'payloads > 16KB must use agent:chunk framing in both directions'
+  );
+
+  const cjkAndEscapedPayload = '台式机日志\\路径\\引号"换行\n制表\t🚀测试内容'.repeat(900);
+  const preCountA = framesAtoB.length;
+  const preCountB = framesBtoA.length;
+  const cjkRes = await viewerRpc.sendRequest('echo', { payload: cjkAndEscapedPayload });
+  assert.equal(cjkRes.echoed, cjkAndEscapedPayload, 'CJK + escaped + emoji payload must round-trip losslessly');
+  const cjkFrames = [...framesAtoB.slice(preCountA), ...framesBtoA.slice(preCountB)];
+  assert.ok(cjkFrames.length >= 4, 'CJK payload must split into multiple chunks');
+  for (const frame of cjkFrames) {
+    const wireBytes = Buffer.byteLength(frame, 'utf8');
+    assert.ok(
+      wireBytes <= 16384,
+      `every agent:chunk wire frame must stay <= 16384 UTF-8 bytes, got ${wireBytes}`
+    );
+  }
+
+  // 4b. Multiplexed concurrent out-of-order responses
+  const [r1, r2, r3] = await Promise.all([
+    viewerRpc.sendRequest('delayed', { id: 'first', delayMs: 35 }),
+    viewerRpc.sendRequest('delayed', { id: 'second', delayMs: 5 }),
+    viewerRpc.sendRequest('delayed', { id: 'third', delayMs: 20 }),
+  ]);
+  assert.equal(r1.id, 'first');
+  assert.equal(r2.id, 'second');
+  assert.equal(r3.id, 'third');
+
+  // 4c. Cancellation via AbortController triggers server handler signal.abort
+  const ac = new AbortController();
+  const cancelPromise = viewerRpc.sendRequest('cancellable', {}, { reqId: 'req_cancel_1', signal: ac.signal });
+  setTimeout(() => ac.abort(), 15);
+  await assert.rejects(cancelPromise, (err) => err && err.code === 'CANCELLED');
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(abortedReqIds.includes('req_cancel_1'), 'agent:cancel must abort server-side handler');
+
+  // 4d. Simulated data_only -> av in-place renegotiation preserves open agent-rpc and in-flight request
+  const mockPc = { signalingState: 'stable', connectionState: 'connected', tracks: [] };
+  const inFlightDuringUpgrade = viewerRpc.sendRequest('wait_upgrade', {}, { reqId: 'req_upgrade_1' });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(agentRpc.canRenegotiateInPlace(mockPc), true);
+  // In-place upgrade adds media tracks onto existing PC without closing agent-rpc DataChannel
+  mockPc.tracks.push('video', 'audio');
+  assert.equal(viewerRpc.isOpen(), true, 'agent-rpc must stay open during in-place AV upgrade');
+  assert.equal(hostRpc.isOpen(), true);
+  releaseSlowHandler();
+  const upgradeRes = await inFlightDuringUpgrade;
+  assert.equal(upgradeRes.survivedUpgrade, true);
+
+  // 4e. Oversized reassembly is rejected with PAYLOAD_TOO_LARGE
+  const hugeChunk = 'Z'.repeat(150 * 1024);
+  viewerDc.send(JSON.stringify({ t: 'agent:chunk', reqId: 'req_huge', msgType: 'agent:req', seq: 0, total: 2, eof: false, data: hugeChunk }));
+  viewerDc.send(JSON.stringify({ t: 'agent:chunk', reqId: 'req_huge', msgType: 'agent:req', seq: 1, total: 2, eof: true, data: hugeChunk }));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(
+    hostErrors.some((e) => e && e.reqId === 'req_huge' && e.code === 'PAYLOAD_TOO_LARGE'),
+    'reassembly exceeding maxMessageBytes must emit PAYLOAD_TOO_LARGE error'
+  );
+
+  // 4f. Verify main.cjs set-session-active skips priority boost on data_only while keeping throttling off
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const mainSrc = fs.readFileSync(path.resolve(testDir, '../electron/main.cjs'), 'utf8');
+  assert.ok(
+    mainSrc.includes("activeOrOpts.mediaMode === 'data_only'") &&
+      mainSrc.includes("const wantsVideoBoost = mediaMode !== 'data_only'") &&
+      mainSrc.includes('syncStreamingProcessPriority(wantsVideoBoost)'),
+    'main.cjs must keep backgroundThrottling/powerSaveBlocker active on data_only while skipping GPU priority boost'
+  );
+
+  // 4g. Verify P1-1 fixes: strict msg.renegotiate routing, capture-before-SRD with rollback, and answer-gated viewer mode flip
+  const hostSrc = fs.readFileSync(path.resolve(testDir, '../renderer/host.js'), 'utf8');
+  assert.ok(
+    hostSrc.includes('else if (msg.renegotiate === true && canRenegotiateInPlace(pc))') &&
+      !hostSrc.includes("msg.renegotiate === true || activeSessionMediaMode === 'data_only'"),
+    'host.js must route to handleMediaUpgradeOffer ONLY when msg.renegotiate === true'
+  );
+  const upgStart = hostSrc.indexOf('async function handleMediaUpgradeOffer(');
+  const upgEnd = hostSrc.indexOf('async function handleOffer(', upgStart);
+  const upgBody = hostSrc.slice(upgStart, upgEnd);
+  assert.ok(
+    upgBody.indexOf('mediaCapture.ensureLocalCaptureReady()') > 0 &&
+      upgBody.indexOf('mediaCapture.ensureLocalCaptureReady()') < upgBody.indexOf('currentPc.setRemoteDescription(') &&
+      upgBody.includes("setLocalDescription({ type: 'rollback' })"),
+    'handleMediaUpgradeOffer must acquire capture before setRemoteDescription and rollback on error'
+  );
+  const viewerSrcNow = fs.readFileSync(path.resolve(testDir, '../renderer/viewer.js'), 'utf8');
+  const vUpgStart = viewerSrcNow.indexOf('async function upgradeDataOnlyToAv(');
+  const vUpgEnd = viewerSrcNow.indexOf('async function startRtc(', vUpgStart);
+  const vUpgBody = viewerSrcNow.slice(vUpgStart, vUpgEnd);
+  assert.ok(
+    !vUpgBody.includes("activeMediaMode = 'av'") &&
+      vUpgBody.includes('pendingMediaUpgrade = true') &&
+      vUpgBody.includes("setLocalDescription({ type: 'rollback' })"),
+    'upgradeDataOnlyToAv must wait for rtc:answer before flipping activeMediaMode and rollback on local error'
+  );
+
+  viewerDc.close();
+}
+
+await runV013Phase1AgentRpcAndHeadlessTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes & Batch 1 UI/quality spec.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec & v0.13 Phase 1 agent-rpc/headless.`
 );

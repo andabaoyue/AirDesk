@@ -4,6 +4,13 @@
  * viewerPopoutWindow to invoke only Viewer-scoped IPCs.
  */
 
+const VALID_AGENT_BRIDGE_MODES = new Set(['off', 'readonly', 'full']);
+
+function normalizeAgentBridgeMode(raw, isEphemeral = false) {
+  if (isEphemeral) return 'off';
+  return typeof raw === 'string' && VALID_AGENT_BRIDGE_MODES.has(raw) ? raw : 'off';
+}
+
 function normalizeSessionCapabilities(raw, isEphemeral = false) {
   const src = raw && typeof raw === 'object' ? raw : {};
   return {
@@ -11,6 +18,7 @@ function normalizeSessionCapabilities(raw, isEphemeral = false) {
       typeof src.fileTransfer === 'boolean' ? src.fileTransfer : !isEphemeral,
     clipboardSync:
       typeof src.clipboardSync === 'boolean' ? src.clipboardSync : !isEphemeral,
+    agentBridge: normalizeAgentBridgeMode(src.agentBridge, isEphemeral),
   };
 }
 
@@ -54,7 +62,7 @@ function createIpcSenderValidator({
 
 function createSessionCapabilityState() {
   let ephemeral = false;
-  let capabilities = { fileTransfer: true, clipboardSync: true };
+  let capabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
 
   function get() {
     return {
@@ -62,6 +70,7 @@ function createSessionCapabilityState() {
       capabilities: {
         fileTransfer: capabilities.fileTransfer,
         clipboardSync: capabilities.clipboardSync,
+        agentBridge: capabilities.agentBridge,
       },
     };
   }
@@ -75,7 +84,7 @@ function createSessionCapabilityState() {
 
   function reset() {
     ephemeral = false;
-    capabilities = { fileTransfer: true, clipboardSync: true };
+    capabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
     return get();
   }
 
@@ -85,10 +94,12 @@ function createSessionCapabilityState() {
     reset,
     isFileTransferAllowed: () => Boolean(capabilities.fileTransfer),
     isClipboardSyncAllowed: () => Boolean(capabilities.clipboardSync),
+    getAgentBridgeMode: () => capabilities.agentBridge,
   };
 }
 
 module.exports = {
+  normalizeAgentBridgeMode,
   normalizeSessionCapabilities,
   createIpcSenderValidator,
   createSessionCapabilityState,

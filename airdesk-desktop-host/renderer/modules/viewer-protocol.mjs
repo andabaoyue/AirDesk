@@ -99,6 +99,7 @@ export function buildViewerJoinPayload({
   hostId = '',
   authMode = '',
   sessionKind = '',
+  mediaMode = '',
   attachExisting = false,
 } = {}) {
   const payload = {
@@ -107,6 +108,9 @@ export function buildViewerJoinPayload({
     deviceLabel: String(deviceLabel || 'AirDesk Desktop').slice(0, 64),
     platformHint: String(platformHint || 'Desktop Viewer').slice(0, 32),
   };
+  if (mediaMode === 'data_only') {
+    payload.mediaMode = 'data_only';
+  }
   const cleanToken = String(sessionToken || '').trim();
   const cleanHostId = String(hostId || '').trim();
   const isEphemeral = sessionKind === 'ephemeral';
@@ -216,6 +220,7 @@ export const VIEWER_DC_LABELS = Object.freeze({
   reliable: 'ctrl-reliable',
   unreliable: 'input-unreliable',
   file: 'file-transfer',
+  agent: 'agent-rpc',
 });
 
 export const VIEWER_LATENCY_MODES = Object.freeze({

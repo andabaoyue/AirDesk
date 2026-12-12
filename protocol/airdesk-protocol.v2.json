@@ -52,7 +52,7 @@
       },
       "client:join": {
         "direction": "client->server",
-        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "deviceLabel", "platformHint", "attachExisting", "protoVersion"]
+        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "mediaMode", "deviceLabel", "platformHint", "attachExisting", "protoVersion"]
       },
       "client:waiting_approval": {
         "direction": "server->client",
@@ -61,7 +61,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "iceServers", "reconnected", "reattached"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -78,11 +78,13 @@
       },
       "rtc:offer": {
         "direction": "bidirectional",
-        "requiredFields": ["sdp"]
+        "requiredFields": ["sdp"],
+        "optionalFields": ["iceRestart", "renegotiate"]
       },
       "rtc:answer": {
         "direction": "bidirectional",
-        "requiredFields": ["sdp"]
+        "requiredFields": ["sdp"],
+        "optionalFields": ["iceRestart", "renegotiate"]
       },
       "rtc:ice": {
         "direction": "bidirectional",
@@ -198,6 +200,15 @@
       "file:done",
       "file:ack",
       "file:cancel"
+    ],
+    "agent-rpc": [
+      "agent:hello",
+      "agent:req",
+      "agent:res",
+      "agent:chunk",
+      "agent:event",
+      "agent:cancel",
+      "agent:error"
     ]
   },
   "clientCapabilities": {
@@ -205,25 +216,33 @@
       "ephemeral": "supported",
       "cursorShape": "supported",
       "passwordChallenge": "supported",
-      "relayProbe": "na"
+      "relayProbe": "na",
+      "dataOnly": "supported",
+      "agentBridge": "supported"
     },
     "desktopViewer": {
       "ephemeral": "supported",
       "cursorShape": "supported",
       "passwordChallenge": "supported",
-      "relayProbe": "planned"
+      "relayProbe": "planned",
+      "dataOnly": "supported",
+      "agentBridge": "supported"
     },
     "android": {
       "ephemeral": "planned",
       "cursorShape": "planned",
       "passwordChallenge": "supported",
-      "relayProbe": "supported"
+      "relayProbe": "supported",
+      "dataOnly": "na",
+      "agentBridge": "na"
     },
     "webPwa": {
       "ephemeral": "planned",
       "cursorShape": "planned",
       "passwordChallenge": "planned",
-      "relayProbe": "na"
+      "relayProbe": "na",
+      "dataOnly": "na",
+      "agentBridge": "na"
     }
   }
 }
