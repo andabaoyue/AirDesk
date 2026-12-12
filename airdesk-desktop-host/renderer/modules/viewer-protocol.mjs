@@ -149,22 +149,34 @@ export function computeNormalizedPoint({
   rect,
   videoWidth,
   videoHeight,
+  scaleMode = 'contain',
 }) {
   if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const mode = scaleMode === 'cover' || scaleMode === 'native' ? scaleMode : 'contain';
   let renderX = rect.left;
   let renderY = rect.top;
   let renderW = rect.width;
   let renderH = rect.height;
 
-  if (videoWidth > 0 && videoHeight > 0) {
+  if (mode !== 'native' && videoWidth > 0 && videoHeight > 0) {
     const videoRatio = videoWidth / videoHeight;
     const boxRatio = rect.width / rect.height;
-    if (boxRatio > videoRatio) {
-      renderW = rect.height * videoRatio;
-      renderX = rect.left + (rect.width - renderW) / 2;
-    } else if (boxRatio < videoRatio) {
-      renderH = rect.width / videoRatio;
-      renderY = rect.top + (rect.height - renderH) / 2;
+    if (mode === 'cover') {
+      if (boxRatio > videoRatio) {
+        renderH = rect.width / videoRatio;
+        renderY = rect.top + (rect.height - renderH) / 2;
+      } else if (boxRatio < videoRatio) {
+        renderW = rect.height * videoRatio;
+        renderX = rect.left + (rect.width - renderW) / 2;
+      }
+    } else {
+      if (boxRatio > videoRatio) {
+        renderW = rect.height * videoRatio;
+        renderX = rect.left + (rect.width - renderW) / 2;
+      } else if (boxRatio < videoRatio) {
+        renderH = rect.width / videoRatio;
+        renderY = rect.top + (rect.height - renderH) / 2;
+      }
     }
   }
 

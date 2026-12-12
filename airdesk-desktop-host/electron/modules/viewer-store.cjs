@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { createSecretCodec } = require('./secret-codec.cjs');
+const { parseMacAddress, isAllowedWolBroadcast } = require('./wol.cjs');
 
 function normalizeHostId(raw) {
   return typeof raw === 'string' ? raw.trim() : '';
@@ -37,10 +38,45 @@ function endpointTokenKey({ ip, port, signalingUrl, hostId } = {}) {
 
 const VALID_AUTH_MODES = new Set(['auto', 'password', 'pin']);
 const VALID_RESOLUTIONS = new Set(['720p', '1080p', '1440p', 'native']);
+const VALID_SCALE_MODES = new Set(['contain', 'cover', 'native']);
 
 function normalizeStoredResolution(raw) {
   if (raw === '900p') return '1080p';
   return VALID_RESOLUTIONS.has(raw) ? raw : null;
+}
+
+function normalizeScaleMode(raw) {
+  return VALID_SCALE_MODES.has(raw) ? raw : 'contain';
+}
+
+function normalizeMacAddress(raw) {
+  const parsed = parseMacAddress(raw);
+  return parsed ? parsed.mac : '';
+}
+
+function normalizeWolBroadcast(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  return isAllowedWolBroadcast(trimmed) ? trimmed : '';
+}
+
+function normalizeHostEntry(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    ...raw,
+    hostId: normalizeHostId(raw.hostId),
+    hostLabel:
+      typeof raw.hostLabel === 'string' && raw.hostLabel.trim()
+        ? raw.hostLabel.trim().slice(0, 64)
+        : normalizeHostId(raw.hostId) || normalizeEndpointIp(raw.lastLanIp) || '远程电脑',
+    lastLanIp: normalizeEndpointIp(raw.lastLanIp),
+    lastLanPort: normalizePort(raw.lastLanPort),
+    lastSignalingUrl: normalizeRelayUrl(raw.lastSignalingUrl),
+    lastMode: raw.lastMode === 'relay' ? 'relay' : 'direct',
+    lastUsedMs: Number(raw.lastUsedMs) || 0,
+    macAddress: normalizeMacAddress(raw.macAddress),
+    wolBroadcast: normalizeWolBroadcast(raw.wolBroadcast),
+  };
 }
 
 function defaultLastEndpoint() {
@@ -83,6 +119,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         fps: 60,
         maxBitrateKbps: 16000,
         latencyMode: 'ultra_low',
+        scaleMode: 'contain',
       },
     };
   }
@@ -114,7 +151,9 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
           }
         }
         cached = {
-          hosts: Array.isArray(parsed.hosts) ? parsed.hosts : [],
+          hosts: Array.isArray(parsed.hosts)
+            ? parsed.hosts.map(normalizeHostEntry).filter(Boolean)
+            : [],
           tokens: decodedTokens,
           lastEndpoint: normalizeLastEndpoint(parsed.lastEndpoint),
           prefs: {
@@ -137,6 +176,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
               parsed.prefs && ['ultra_low', 'wan_low', 'balanced', 'sharp_text'].includes(parsed.prefs.latencyMode)
                 ? parsed.prefs.latencyMode
                 : 'ultra_low',
+            scaleMode: normalizeScaleMode(parsed.prefs && parsed.prefs.scaleMode),
           },
         };
         return cached;
@@ -223,6 +263,8 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       typeof profile.hostLabel === 'string' && profile.hostLabel.trim()
         ? profile.hostLabel.trim().slice(0, 64)
         : existing.hostLabel || hostId || lastLanIp || '远程电脑';
+    const cleanMac = normalizeMacAddress(profile.macAddress);
+    const cleanWolBroadcast = normalizeWolBroadcast(profile.wolBroadcast);
     const merged = {
       hostId: hostId || existing.hostId || '',
       hostLabel,
@@ -231,6 +273,8 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       lastSignalingUrl: lastSignalingUrl || existing.lastSignalingUrl || '',
       lastMode: profile.lastMode === 'relay' ? 'relay' : (profile.lastMode === 'direct' ? 'direct' : (existing.lastMode || 'direct')),
       lastUsedMs: Number(profile.lastUsedMs) || Date.now(),
+      macAddress: cleanMac || normalizeMacAddress(existing.macAddress),
+      wolBroadcast: cleanWolBroadcast || normalizeWolBroadcast(existing.wolBroadcast),
     };
 
     if (matchIdx >= 0) {
@@ -435,6 +479,9 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       }
       if (['ultra_low', 'wan_low', 'balanced', 'sharp_text'].includes(patch.latencyMode)) {
         state.prefs.latencyMode = patch.latencyMode;
+      }
+      if (VALID_SCALE_MODES.has(patch.scaleMode)) {
+        state.prefs.scaleMode = patch.scaleMode;
       }
     }
     persist();

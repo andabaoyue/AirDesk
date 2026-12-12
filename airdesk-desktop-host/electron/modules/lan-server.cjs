@@ -8,6 +8,7 @@ const { execFile } = require('child_process');
 const { getInputDiagnostics } = require('./input-router.cjs');
 const { getEncoderDiagnostics } = require('./encoder-diagnostics.cjs');
 const { getMainLoopDiagnostics } = require('./main-loop-watchdog.cjs');
+const { pickPrimaryPhysicalMac } = require('./wol.cjs');
 
 function execFileAsync(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -423,6 +424,10 @@ function createLanServerManager({
           };
         }
         socketRoom.set(ws, { room, role: 'client' });
+        const reconnectPreferredIp =
+          (ws && ws._socket && typeof ws._socket.localAddress === 'string' && ws._socket.localAddress) ||
+          getPreferredLanIp();
+        const reconnectMac = pickPrimaryPhysicalMac(os.networkInterfaces(), reconnectPreferredIp);
         sendWs(ws, {
           type: 'client:approved',
           protoVersion: 2,
@@ -435,6 +440,7 @@ function createLanServerManager({
           sessionToken,
           reconnected: true,
           reattached: canReattach,
+          ...(reconnectMac ? { macAddress: reconnectMac } : {}),
         });
         sendWs(room.hostWs, {
           type: canReattach ? 'host:client_reattached' : 'host:client_reconnected',
@@ -1329,6 +1335,10 @@ function createLanServerManager({
             const sessionToken = issued.sessionToken;
             room.activeSessionToken = sessionToken;
             room.activeSessionEphemeral = false;
+            const approvedPreferredIp =
+              (pending && pending._socket && typeof pending._socket.localAddress === 'string' && pending._socket.localAddress) ||
+              getPreferredLanIp();
+            const approvedMac = pickPrimaryPhysicalMac(os.networkInterfaces(), approvedPreferredIp);
             sendWs(pending, {
               type: 'client:approved',
               protoVersion: 2,
@@ -1340,6 +1350,7 @@ function createLanServerManager({
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),
               sessionToken,
+              ...(approvedMac ? { macAddress: approvedMac } : {}),
             });
             return;
           }

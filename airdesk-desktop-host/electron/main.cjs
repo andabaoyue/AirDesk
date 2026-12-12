@@ -32,6 +32,7 @@ const { createProcessPriorityManager } = require('./modules/process-priority.cjs
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
 const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
+const { sendWakeOnLan, isAllowedWolBroadcast } = require('./modules/wol.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor } = require('./modules/agent-executor.cjs');
@@ -1547,6 +1548,35 @@ ipcMain.handle('airdesk:viewer-discover-lan', async (event, opts) => {
     port: Number(o.port) || 47820,
     timeoutMs: Number(o.timeoutMs) || 1200,
     excludeHostId: selfIdentity && selfIdentity.hostId ? selfIdentity.hostId : '',
+  });
+});
+
+ipcMain.handle('airdesk:viewer-send-wol', async (event, opts) => {
+  validateIpcSender(event, 'viewer');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  let broadcastAddresses = null;
+  if (o.broadcastAddresses !== undefined && o.broadcastAddresses !== null) {
+    const rawList = Array.isArray(o.broadcastAddresses)
+      ? o.broadcastAddresses
+      : [o.broadcastAddresses];
+    const cleaned = rawList
+      .map((v) => (typeof v === 'string' ? v.trim() : ''))
+      .filter(Boolean);
+    if (cleaned.length > 0) {
+      for (const addr of cleaned) {
+        if (!isAllowedWolBroadcast(addr)) {
+          return { ok: false, reason: 'invalid_broadcast_address', rejectedAddress: addr };
+        }
+      }
+      broadcastAddresses = cleaned;
+    }
+  }
+  return sendWakeOnLan({
+    macAddress: typeof o.macAddress === 'string' ? o.macAddress : '',
+    broadcastAddresses,
+    port: Number(o.port) === 7 ? 7 : 9,
+    repeats: Number(o.repeats) || 3,
+    intervalMs: Number.isFinite(Number(o.intervalMs)) ? Number(o.intervalMs) : 80,
   });
 });
 

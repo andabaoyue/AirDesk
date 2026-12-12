@@ -236,6 +236,8 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
   viewerDiscoverLan: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-discover-lan', opts && typeof opts === 'object' ? opts : {}),
+  viewerSendWol: (opts) =>
+    ipcRenderer.invoke('airdesk:viewer-send-wol', opts && typeof opts === 'object' ? opts : {}),
   viewerOpenWindow: (connectSpec) =>
     ipcRenderer.invoke(
       'airdesk:viewer-open-window',

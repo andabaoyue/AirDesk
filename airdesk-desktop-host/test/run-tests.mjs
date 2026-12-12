@@ -4980,6 +4980,316 @@ async function runV014PhaseAClipboardImageTests() {
 
 await runV014PhaseAClipboardImageTests();
 
+// v0.14 Phase B (Wake-on-LAN) & Phase C (Aspect Ratio & Letterboxing Adaptation)
+async function runV014PhaseBAndCTests() {
+  const wol = require('../electron/modules/wol.cjs');
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const { computeNormalizedPoint } = await import('../renderer/modules/viewer-protocol.mjs');
+  const {
+    parseMacAddress,
+    buildMagicPacket,
+    isAllowedWolBroadcast,
+    pickPrimaryPhysicalMac,
+    sendWakeOnLan,
+  } = wol;
+
+  // --- Phase B: Wake-on-LAN ---
+  // 1. MAC parsing & 102-byte Magic Packet
+  const parsedColon = parseMacAddress('aa:bb:cc:dd:ee:ff');
+  assert.equal(parsedColon.mac, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(parseMacAddress('11-22-33-44-55-66').mac, '11:22:33:44:55:66');
+  assert.equal(parseMacAddress('aabbccddeeff').mac, 'AA:BB:CC:DD:EE:FF');
+  assert.equal(parseMacAddress('00:00:00:00:00:00'), null, 'all-zero MAC must be rejected');
+  assert.equal(parseMacAddress('FF:FF:FF:FF:FF:FF'), null, 'broadcast MAC must be rejected');
+  assert.equal(parseMacAddress('not-a-mac'), null);
+
+  const packet = buildMagicPacket('AA:BB:CC:DD:EE:FF');
+  assert.equal(packet.length, 102, 'WoL magic packet must be strictly 102 bytes');
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(packet[i], 0xff, `byte ${i} must be 0xFF`);
+  }
+  const macBytes = Buffer.from([0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]);
+  for (let r = 0; r < 16; r += 1) {
+    assert.ok(packet.subarray(6 + r * 6, 6 + (r + 1) * 6).equals(macBytes), `repeat ${r} must match MAC`);
+  }
+  assert.throws(() => buildMagicPacket('bad-mac'), /invalid_mac/);
+
+  // 2. Virtual NIC filtering & physical priority (preferredIpv4 -> Ethernet -> Wi-Fi)
+  const mockIfaces = {
+    Tailscale: [{ family: 'IPv4', internal: false, address: '100.127.63.64', mac: '02:00:00:00:00:01' }],
+    'Clash Meta': [{ family: 'IPv4', internal: false, address: '198.18.0.1', mac: '02:00:00:00:00:02' }],
+    Mihomo: [{ family: 'IPv4', internal: false, address: '172.19.0.1', mac: '02:00:00:00:00:03' }],
+    'vEthernet (WSL)': [{ family: 'IPv4', internal: false, address: '172.25.16.1', mac: '00:15:5D:11:22:33' }],
+    'VMware Network Adapter VMnet8': [{ family: 'IPv4', internal: false, address: '192.168.184.1', mac: '00:50:56:C0:00:08' }],
+    'Wi-Fi': [{ family: 'IPv4', internal: false, address: '192.168.1.55', mac: 'AA:11:22:33:44:55' }],
+    '以太网': [{ family: 'IPv4', internal: false, address: '192.168.1.10', mac: 'BB:11:22:33:44:55' }],
+  };
+  assert.equal(pickPrimaryPhysicalMac(mockIfaces), 'BB:11:22:33:44:55', 'wired Ethernet must beat Wi-Fi and virtual NICs');
+  assert.equal(
+    pickPrimaryPhysicalMac(mockIfaces, '192.168.1.55'),
+    'AA:11:22:33:44:55',
+    'preferredIpv4 must select matching physical Wi-Fi NIC'
+  );
+  assert.equal(
+    pickPrimaryPhysicalMac({
+      Tailscale: mockIfaces.Tailscale,
+      'Clash Meta': mockIfaces['Clash Meta'],
+      'vEthernet (WSL)': mockIfaces['vEthernet (WSL)'],
+    }),
+    '',
+    'must return empty string when only virtual adapters exist'
+  );
+
+  // 3. RFC1918 / 255.255.255.255 broadcast allowlist
+  assert.equal(isAllowedWolBroadcast('255.255.255.255'), true);
+  assert.equal(isAllowedWolBroadcast('192.168.1.255'), true);
+  assert.equal(isAllowedWolBroadcast('10.255.255.255'), true);
+  assert.equal(isAllowedWolBroadcast('172.16.0.255'), true);
+  assert.equal(isAllowedWolBroadcast('172.31.255.255'), true);
+  assert.equal(isAllowedWolBroadcast('8.8.8.8'), false, 'public IP must be blocked');
+  assert.equal(isAllowedWolBroadcast('100.64.0.255'), false, 'Tailscale CGNAT must be blocked');
+  assert.equal(isAllowedWolBroadcast('198.18.0.255'), false, 'Clash TUN range must be blocked');
+  assert.equal(isAllowedWolBroadcast('127.0.0.1'), false, 'loopback must be blocked');
+  assert.equal(isAllowedWolBroadcast('172.32.0.255'), false, 'non-RFC1918 172.32 must be blocked');
+
+  const rejectedWol = await sendWakeOnLan({
+    macAddress: 'AA:BB:CC:DD:EE:FF',
+    broadcastAddresses: ['8.8.8.8'],
+  });
+  assert.equal(rejectedWol.ok, false);
+  assert.equal(rejectedWol.reason, 'invalid_broadcast_address');
+  const invalidMacWol = await sendWakeOnLan({ macAddress: '00:00:00:00:00:00' });
+  assert.equal(invalidMacWol.ok, false);
+  assert.equal(invalidMacWol.reason, 'invalid_mac');
+
+  // 4. viewer-store legacy migration & Phase B/C persistence
+  const tmpWolDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v014-bc-'));
+  try {
+    const legacyState = {
+      hosts: [
+        {
+          hostId: 'host-legacy-1',
+          hostLabel: 'OldDesk',
+          lastLanIp: '192.168.1.88',
+          lastLanPort: 47820,
+          lastSignalingUrl: '',
+          lastMode: 'direct',
+          lastUsedMs: 1700000000000,
+        },
+      ],
+      tokens: {},
+      prefs: {
+        preset: 'smooth',
+        resolution: '1080p',
+        fps: 60,
+        maxBitrateKbps: 16000,
+        latencyMode: 'ultra_low',
+        scaleMode: 'invalid_mode',
+      },
+    };
+    fs.writeFileSync(path.join(tmpWolDir, 'viewer-state.json'), JSON.stringify(legacyState), 'utf8');
+    const vStore = createViewerStore({ userDataDir: tmpWolDir });
+    const loadedHosts = vStore.listHosts();
+    assert.equal(loadedHosts.length, 1);
+    assert.equal(loadedHosts[0].macAddress, '', 'legacy host must default macAddress to empty string');
+    assert.equal(loadedHosts[0].wolBroadcast, '', 'legacy host must default wolBroadcast to empty string');
+    assert.equal(vStore.getPrefs().scaleMode, 'contain', 'invalid legacy scaleMode must fallback to contain');
+
+    vStore.upsertHost({
+      hostId: 'host-legacy-1',
+      macAddress: 'aa-bb-cc-dd-ee-ff',
+      wolBroadcast: '192.168.1.255',
+    });
+    assert.equal(vStore.listHosts()[0].macAddress, 'AA:BB:CC:DD:EE:FF');
+    assert.equal(vStore.listHosts()[0].wolBroadcast, '192.168.1.255');
+    // Re-upsert without macAddress must preserve previously learned MAC
+    vStore.upsertHost({ hostId: 'host-legacy-1', lastLanIp: '192.168.1.89' });
+    assert.equal(vStore.listHosts()[0].macAddress, 'AA:BB:CC:DD:EE:FF');
+
+    // scaleMode prefs validation
+    assert.equal(vStore.updatePrefs({ scaleMode: 'cover' }).scaleMode, 'cover');
+    assert.equal(vStore.updatePrefs({ scaleMode: 'native' }).scaleMode, 'native');
+    assert.equal(vStore.updatePrefs({ scaleMode: 'bogus' }).scaleMode, 'native', 'bogus scaleMode must be ignored');
+  } finally {
+    fs.rmSync(tmpWolDir, { recursive: true, force: true });
+  }
+
+  // 5. Phase B security boundaries in lan-server.cjs / main.cjs / preloads
+  const lanSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/modules/lan-server.cjs'),
+    'utf8'
+  );
+  const hereIdx = lanSrcBC.indexOf("t: 'airdesk:here'");
+  assert.ok(hereIdx > 0);
+  const hereSnippet = lanSrcBC.slice(hereIdx, hereIdx + 400);
+  assert.equal(hereSnippet.includes('macAddress'), false, 'airdesk:here UDP broadcast must NEVER expose macAddress');
+  const ephemIdx = lanSrcBC.indexOf('ephemeral: true,');
+  assert.ok(ephemIdx > 0);
+  const ephemSnippet = lanSrcBC.slice(ephemIdx, ephemIdx + 350);
+  assert.equal(ephemSnippet.includes('macAddress'), false, 'ephemeral client:approved must NEVER expose macAddress');
+
+  const mainSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/main.cjs'),
+    'utf8'
+  );
+  assert.ok(
+    /ipcMain\.handle\('airdesk:viewer-send-wol'[\s\S]{0,400}validateIpcSender\(event, 'viewer'\)[\s\S]{0,600}isAllowedWolBroadcast/.test(
+      mainSrcBC
+    ),
+    'airdesk:viewer-send-wol must enforce validateIpcSender(viewer) and isAllowedWolBroadcast'
+  );
+  const preloadSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload.cjs'),
+    'utf8'
+  );
+  const preloadViewerSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload-viewer.cjs'),
+    'utf8'
+  );
+  assert.ok(preloadSrcBC.includes('viewerSendWol') && preloadViewerSrcBC.includes('viewerSendWol'));
+
+  // --- Phase C: Cross-Machine Aspect Ratio & Letterboxing Adaptation ---
+  // 6a. contain mode (default) with 16:9 video in 4:3 box (letterbox) & 21:9 box (pillarbox)
+  const containCenter = computeNormalizedPoint({
+    clientX: 400,
+    clientY: 300,
+    rect: { left: 0, top: 0, width: 800, height: 600 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'contain',
+  });
+  assert.deepEqual(containCenter, { x: 0.5, y: 0.5 });
+  // Top black bar in 4:3 box (video height = 800/(16/9) = 450, top margin = 75) -> clamped to y=0
+  const containTopBar = computeNormalizedPoint({
+    clientX: 400,
+    clientY: 20,
+    rect: { left: 0, top: 0, width: 800, height: 600 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'contain',
+  });
+  assert.deepEqual(containTopBar, { x: 0.5, y: 0 });
+
+  // 6b. cover mode: 16:9 video in 1:1 square box (left/right cropped)
+  const coverSquareCenter = computeNormalizedPoint({
+    clientX: 500,
+    clientY: 500,
+    rect: { left: 0, top: 0, width: 1000, height: 1000 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'cover',
+  });
+  assert.deepEqual(coverSquareCenter, { x: 0.5, y: 0.5 });
+  const coverSquareLeft = computeNormalizedPoint({
+    clientX: 0,
+    clientY: 500,
+    rect: { left: 0, top: 0, width: 1000, height: 1000 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'cover',
+  });
+  assert.equal(coverSquareLeft.x, 0.21875);
+  assert.equal(coverSquareLeft.y, 0.5);
+  const coverSquareRight = computeNormalizedPoint({
+    clientX: 1000,
+    clientY: 500,
+    rect: { left: 0, top: 0, width: 1000, height: 1000 },
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'cover',
+  });
+  assert.equal(coverSquareRight.x, 0.78125);
+
+  // 6c. cover mode extreme aspect ratios: 21:9 ultrawide & 9:16 portrait in 16:9 box
+  const cover21x9Center = computeNormalizedPoint({
+    clientX: 960,
+    clientY: 540,
+    rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    videoWidth: 3440,
+    videoHeight: 1440,
+    scaleMode: 'cover',
+  });
+  assert.deepEqual(cover21x9Center, { x: 0.5, y: 0.5 });
+  const cover21x9Left = computeNormalizedPoint({
+    clientX: 0,
+    clientY: 540,
+    rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    videoWidth: 3440,
+    videoHeight: 1440,
+    scaleMode: 'cover',
+  });
+  assert.ok(cover21x9Left.x > 0.12 && cover21x9Left.x < 0.14, '21:9 cover left edge should map inside cropped region');
+
+  const cover9x16Top = computeNormalizedPoint({
+    clientX: 960,
+    clientY: 0,
+    rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    videoWidth: 1080,
+    videoHeight: 1920,
+    scaleMode: 'cover',
+  });
+  const cover9x16Bottom = computeNormalizedPoint({
+    clientX: 960,
+    clientY: 1080,
+    rect: { left: 0, top: 0, width: 1920, height: 1080 },
+    videoWidth: 1080,
+    videoHeight: 1920,
+    scaleMode: 'cover',
+  });
+  assert.equal(cover9x16Top.x, 0.5);
+  assert.ok(Math.abs(cover9x16Top.y + cover9x16Bottom.y - 1) < 0.0001, '9:16 cover top/bottom crop must be symmetric');
+  assert.ok(cover9x16Top.y > 0.34 && cover9x16Top.y < 0.35);
+
+  // 6d. native mode: scrolled container with negative rect.left & rect.top
+  const nativeScrolledCenter = computeNormalizedPoint({
+    clientX: 880,
+    clientY: 470,
+    rect: { left: -400, top: -250, width: 2560, height: 1440 },
+    videoWidth: 2560,
+    videoHeight: 1440,
+    scaleMode: 'native',
+  });
+  assert.deepEqual(nativeScrolledCenter, { x: 0.5, y: 0.5 });
+  const nativeScrolledOrigin = computeNormalizedPoint({
+    clientX: 0,
+    clientY: 0,
+    rect: { left: -400, top: -250, width: 2560, height: 1440 },
+    videoWidth: 2560,
+    videoHeight: 1440,
+    scaleMode: 'native',
+  });
+  assert.equal(nativeScrolledOrigin.x, 0.15625);
+  assert.equal(nativeScrolledOrigin.y, 0.17361);
+  // Out-of-bounds clamp in native mode
+  const nativeClamped = computeNormalizedPoint({
+    clientX: 3000,
+    clientY: -500,
+    rect: { left: -400, top: -250, width: 2560, height: 1440 },
+    videoWidth: 2560,
+    videoHeight: 1440,
+    scaleMode: 'native',
+  });
+  assert.deepEqual(nativeClamped, { x: 1, y: 0 });
+
+  // 7. UI & wiring checks for Phase B & Phase C
+  const htmlSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/index.html'),
+    'utf8'
+  );
+  assert.ok(htmlSrcBC.includes('id="vHudScaleModeSelect"'));
+  assert.ok(htmlSrcBC.includes('id="vHudScaleHint"'));
+  assert.ok(htmlSrcBC.includes('data-scale-mode="native"'));
+  const viewerSrcBC = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/viewer.js'),
+    'utf8'
+  );
+  assert.ok(viewerSrcBC.includes('局域网唤醒 (WoL)'));
+  assert.ok(viewerSrcBC.includes('scaleMode: normalizeViewerScaleMode(viewerPrefs.scaleMode)'));
+  assert.ok(viewerSrcBC.includes("viewerVideoWrap.addEventListener('scroll', invalidateVideoRect"));
+}
+
+await runV014PhaseBAndCTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A image clipboard.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C.`
 );

@@ -59,6 +59,7 @@ const vMcpInfoLine = el('vMcpInfoLine');
 
 const viewerStageCard = el('viewerStageCard');
 const viewerStage = el('viewerStage');
+const viewerVideoWrap = el('viewerVideoWrap');
 const viewerVideo = el('viewerVideo');
 const viewerAudio = el('viewerAudio');
 const vHudModeBadge = el('vHudModeBadge');
@@ -66,6 +67,8 @@ const vHudHealthDot = el('vHudHealthDot');
 const vHudStats = el('vHudStats');
 const vHudDisplaySelect = el('vHudDisplaySelect');
 const vHudPresetSelect = el('vHudPresetSelect');
+const vHudScaleModeSelect = el('vHudScaleModeSelect');
+const vHudScaleHint = el('vHudScaleHint');
 const vHudQualityBtn = el('vHudQualityBtn');
 const vHudQualityPopover = el('vHudQualityPopover');
 const vHudQualityCloseBtn = el('vHudQualityCloseBtn');
@@ -100,6 +103,7 @@ let viewerPrefs = {
   fps: 30,
   maxBitrateKbps: 8000,
   latencyMode: 'ultra_low',
+  scaleMode: 'contain',
 };
 
 let ws = null;
@@ -122,6 +126,7 @@ const VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES = 16384;
 let latestDecodeMs = null;
 let latestJbMs = null;
 let clearPendingPointerFlush = () => {};
+let invalidateCachedVideoRect = () => {};
 let pingTimer = null;
 let statsTimer = null;
 let wsReconnectTimer = null;
@@ -396,12 +401,41 @@ function sendUnreliable(obj) {
   return sendReliable(obj);
 }
 
+function normalizeViewerScaleMode(raw) {
+  return raw === 'cover' || raw === 'native' ? raw : 'contain';
+}
+
+function applyViewerScaleMode() {
+  const mode = normalizeViewerScaleMode(viewerPrefs.scaleMode);
+  if (viewerVideoWrap) {
+    viewerVideoWrap.dataset.scaleMode = mode;
+  }
+  if (viewerVideo) {
+    if (mode === 'native' && viewerVideo.videoWidth > 0 && viewerVideo.videoHeight > 0) {
+      const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+      viewerVideo.style.width = `${Math.max(1, Math.round(viewerVideo.videoWidth / dpr))}px`;
+      viewerVideo.style.height = `${Math.max(1, Math.round(viewerVideo.videoHeight / dpr))}px`;
+    } else {
+      viewerVideo.style.width = '';
+      viewerVideo.style.height = '';
+    }
+  }
+  if (vHudScaleModeSelect) {
+    vHudScaleModeSelect.value = mode;
+  }
+  if (vHudScaleHint) {
+    vHudScaleHint.style.display = mode === 'cover' ? 'flex' : 'none';
+  }
+  invalidateCachedVideoRect();
+}
+
 function syncTuningSelectsFromPrefs() {
   if (vHudPresetSelect) vHudPresetSelect.value = viewerPrefs.preset || 'smooth';
   if (vHudResSelect) vHudResSelect.value = normalizeResolution(viewerPrefs.resolution, '1080p');
   if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 60);
   if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 16000);
   if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'ultra_low';
+  applyViewerScaleMode();
 }
 
 function applyReceiverLatencyHint() {
@@ -570,6 +604,35 @@ function renderSavedHosts() {
     };
 
     btns.appendChild(btnGo);
+    if (h.macAddress && window.airdeskAPI && typeof window.airdeskAPI.viewerSendWol === 'function') {
+      const btnWol = document.createElement('button');
+      btnWol.type = 'button';
+      btnWol.className = 'secondary sm';
+      btnWol.textContent = '局域网唤醒 (WoL)';
+      btnWol.title = `仅限同局域网发送 Wake-on-LAN 魔术包（MAC: ${h.macAddress}）`;
+      btnWol.onclick = async () => {
+        btnWol.disabled = true;
+        const prevText = btnWol.textContent;
+        btnWol.textContent = '发送中…';
+        try {
+          const res = await window.airdeskAPI.viewerSendWol({
+            macAddress: h.macAddress,
+            broadcastAddresses: h.wolBroadcast ? [h.wolBroadcast] : undefined,
+          });
+          if (res && res.ok) {
+            setViewerStatus(`已向 ${h.hostLabel || h.macAddress} 发送局域网唤醒魔术包 (${h.macAddress})`);
+          } else {
+            setViewerStatus(`局域网唤醒发送失败：${(res && res.reason) || '未知错误'}`);
+          }
+        } catch (err) {
+          setViewerStatus(`局域网唤醒异常：${(err && err.message) || err}`);
+        } finally {
+          btnWol.disabled = false;
+          btnWol.textContent = prevText;
+        }
+      };
+      btns.appendChild(btnWol);
+    }
     btns.appendChild(btnDel);
     row.appendChild(info);
     row.appendChild(btns);
@@ -1280,6 +1343,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           lastSignalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
           lastMode: ep.mode,
           lastUsedMs: Date.now(),
+          macAddress: typeof msg.macAddress === 'string' ? msg.macAddress : '',
         });
         renderSavedHosts();
 
@@ -1640,13 +1704,25 @@ function wireStageInputHandlers() {
   const invalidateVideoRect = () => {
     cachedVideoRect = null;
   };
+  invalidateCachedVideoRect = invalidateVideoRect;
   if (typeof ResizeObserver !== 'undefined') {
     try {
       new ResizeObserver(invalidateVideoRect).observe(viewerVideo);
     } catch {}
   }
-  window.addEventListener('resize', invalidateVideoRect, { passive: true });
+  window.addEventListener('resize', () => {
+    applyViewerScaleMode();
+  }, { passive: true });
   window.addEventListener('scroll', invalidateVideoRect, { passive: true });
+  if (viewerVideoWrap) {
+    viewerVideoWrap.addEventListener('scroll', invalidateVideoRect, { passive: true });
+  }
+  viewerVideo.addEventListener('loadedmetadata', () => {
+    applyViewerScaleMode();
+  });
+  viewerVideo.addEventListener('resize', () => {
+    applyViewerScaleMode();
+  });
 
   // Leading-edge immediate send + 8ms throttle + trailing flush so pointer moves
   // never stall waiting for 60Hz VSync (saving ~8-16.7ms input latency) while still
@@ -1698,6 +1774,7 @@ function wireStageInputHandlers() {
         rect: getCachedVideoRect(reliable),
         videoWidth: viewerVideo.videoWidth,
         videoHeight: viewerVideo.videoHeight,
+        scaleMode: normalizeViewerScaleMode(viewerPrefs.scaleMode),
       });
       if (pt) {
         if (reliable) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
@@ -2197,6 +2274,31 @@ async function initViewer() {
       sendCurrentPolicy();
       vHudPresetSelect.blur();
       if (pc && viewerStage) viewerStage.focus();
+    };
+  }
+  const updateScaleModePref = async (nextMode) => {
+    const normalized = normalizeViewerScaleMode(nextMode);
+    viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ scaleMode: normalized });
+    applyViewerScaleMode();
+    if (pc && viewerStage) viewerStage.focus();
+  };
+  if (vHudScaleModeSelect) {
+    vHudScaleModeSelect.onchange = () => {
+      const next = vHudScaleModeSelect.value;
+      vHudScaleModeSelect.blur();
+      updateScaleModePref(next).catch(() => {});
+    };
+  }
+  if (vHudScaleHint) {
+    const revertToContain = () => {
+      updateScaleModePref('contain').catch(() => {});
+    };
+    vHudScaleHint.onclick = revertToContain;
+    vHudScaleHint.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        revertToContain();
+      }
     };
   }
   const onCustomTuningChange = async (evt) => {
