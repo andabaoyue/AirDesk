@@ -115,6 +115,7 @@ let tray = null;
 let isQuitting = false;
 let powerBlockerId = null;
 let registeredShortcuts = [];
+const boostedPriorityPids = new Set();
 
 // Authoritative security & anti-stuck-key state owned strictly by Main Process
 let authoritativeControlEnabled = false;
@@ -640,6 +641,36 @@ function stopPowerSaveBlockerIfActive() {
   }
 }
 
+function syncStreamingProcessPriority(active) {
+  if (process.platform !== 'win32' || typeof os.setPriority !== 'function') return;
+  const prio = os.constants && os.constants.priority ? os.constants.priority : null;
+  if (!prio) return;
+  if (active) {
+    const targetPids = new Set([process.pid]);
+    try {
+      const metrics = typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [];
+      for (const m of metrics) {
+        if (m && typeof m.pid === 'number' && (m.type === 'GPU' || m.type === 'Tab')) {
+          targetPids.add(m.pid);
+        }
+      }
+    } catch {}
+    for (const pid of targetPids) {
+      try {
+        os.setPriority(pid, prio.PRIORITY_ABOVE_NORMAL);
+        boostedPriorityPids.add(pid);
+      } catch {}
+    }
+  } else {
+    for (const pid of Array.from(boostedPriorityPids)) {
+      try {
+        os.setPriority(pid, prio.PRIORITY_NORMAL);
+      } catch {}
+      boostedPriorityPids.delete(pid);
+    }
+  }
+}
+
 app.whenReady().then(async () => {
   activeDisplayId = String(screen.getPrimaryDisplay().id);
   mainLoopWatchdog.start();
@@ -692,6 +723,16 @@ app.on('window-all-closed', () => {
   }
 });
 
+app.on('child-process-gone', (_event, details) => {
+  if (hasActiveSession && details && (details.type === 'GPU' || details.type === 'Tab')) {
+    setTimeout(() => {
+      if (hasActiveSession && !isQuitting) {
+        syncStreamingProcessPriority(true);
+      }
+    }, 1000);
+  }
+});
+
 app.on('before-quit', () => {
   isQuitting = true;
 });
@@ -707,6 +748,7 @@ app.on('will-quit', () => {
   lanServerManager.stopLocalSignalingServer();
   globalShortcut.unregisterAll();
   stopPowerSaveBlockerIfActive();
+  syncStreamingProcessPriority(false);
   helperManager.shutdown();
   mainLoopWatchdog.stop();
 });
@@ -992,6 +1034,7 @@ ipcMain.handle('airdesk:set-session-active', (event, active) => {
     if (!hasActiveSession) {
       stopHeartbeatWatchdog();
       stopPowerSaveBlockerIfActive();
+      syncStreamingProcessPriority(false);
       inputRouter.clearCursorSyncTimer();
       authoritativeControlEnabled = false;
       sessionCapabilities.reset();
@@ -1002,6 +1045,7 @@ ipcMain.handle('airdesk:set-session-active', (event, active) => {
     } else {
       startHeartbeatWatchdog();
       startPowerSaveBlockerIfNeeded();
+      syncStreamingProcessPriority(true);
       helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: true });
     }
     return { hasActiveSession, controlEnabled: authoritativeControlEnabled };

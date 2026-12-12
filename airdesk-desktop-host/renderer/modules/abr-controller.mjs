@@ -11,6 +11,8 @@ export function createAbrController() {
     congestedStreak: 0,
     healthyStreak: 0,
     lastAdjustAtMs: 0,
+    lastStepDownAtMs: 0,
+    wanBackoffActive: false,
     state: 'normal',
   };
 
@@ -27,6 +29,8 @@ export function createAbrController() {
     state.congestedStreak = 0;
     state.healthyStreak = 0;
     state.lastAdjustAtMs = 0;
+    state.lastStepDownAtMs = 0;
+    state.wanBackoffActive = false;
     state.state = 'normal';
     prevAbrClientDropped = null;
     prevAbrClientFreezes = null;
@@ -74,6 +78,7 @@ export function createAbrController() {
     }
 
     const rttLimit = isLanLike ? 60 : 180;
+    const freezeRttThreshold = isLanLike ? 120 : rttLimit;
     const rttCongested =
       rttMs !== null &&
       rttMs > rttLimit &&
@@ -85,16 +90,38 @@ export function createAbrController() {
     // (dropped frames, elevated jitter buffer, high RTT, or encoder/network limit).
     const isStaticIdleStream =
       typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested;
+    // Host-side capture starvation (e.g., 3D game GPU contention dropping txFps) must NOT
+    // trigger bitrate slashing when network & encoder signals are all healthy (0 drops,
+    // no BW/CPU limit, low encode time, normal RTT, and normal jitter buffer <= 60ms).
+    const isCaptureStarved =
+      typeof txFps === 'number' &&
+      captureMaxFps > 0 &&
+      txFps < captureMaxFps * 0.75 &&
+      deltaDropped === 0 &&
+      !limitCongested &&
+      (encodeMs === null || encodeMs < 10) &&
+      (rttMs === null || rttMs <= freezeRttThreshold) &&
+      (clientJbMs === null || clientJbMs <= 60);
     const hasRealFreezeSignal =
       deltaDropped > 0 ||
       (clientJbMs !== null && clientJbMs > 60) ||
-      (rttMs !== null && rttMs > 120) ||
+      (rttMs !== null && rttMs > freezeRttThreshold) ||
       limitCongested;
-    const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
+    const effectiveFreezes =
+      !isStaticIdleStream && !isCaptureStarved && hasRealFreezeSignal ? deltaFreezes : 0;
     const clientCongested =
       freshClient &&
       (deltaDropped >= 3 || effectiveFreezes > 0 || (clientJbMs !== null && clientJbMs > 75));
-    const freezeDetected = freshClient && effectiveFreezes > 0;
+    // On LAN keep immediate single-tick freeze response; on WAN require either severe freeze
+    // (>=2 freezes, >=3 drops, or jbMs > 75) or 2 consecutive congested ticks to prevent
+    // single-spike false throttling.
+    const freezeDetected =
+      freshClient &&
+      (isLanLike
+        ? effectiveFreezes > 0
+        : effectiveFreezes >= 2 ||
+          (effectiveFreezes > 0 &&
+            (deltaDropped >= 3 || (clientJbMs !== null && clientJbMs > 75))));
     const isCongested = limitCongested || rttCongested || clientCongested;
 
     if (isCongested) {
@@ -121,6 +148,9 @@ export function createAbrController() {
           state.currentTargetKbps < state.baseMaxKbps || state.adaptiveFpsCap !== null
             ? 'throttled'
             : 'normal';
+        state.wanBackoffActive =
+          !isLanLike && state.lastStepDownAtMs > 0 && nowMs - state.lastStepDownAtMs <= 60000;
+        state.lastStepDownAtMs = nowMs;
         state.lastAdjustAtMs = nowMs;
         state.congestedStreak = 0;
         if (state.currentTargetKbps !== prevKbps || state.adaptiveFpsCap !== prevFpsCap) {
@@ -147,21 +177,27 @@ export function createAbrController() {
     state.congestedStreak = 0;
     state.healthyStreak++;
 
+    const requiredHealthyTicks = isLanLike ? 4 : 6;
+    const rampCooldownMs = isLanLike ? 6000 : state.wanBackoffActive ? 24000 : 12000;
+
     if (
       (state.currentTargetKbps < state.baseMaxKbps || state.adaptiveFpsCap !== null) &&
-      state.healthyStreak >= 4 &&
-      nowMs - state.lastAdjustAtMs >= 6000
+      state.healthyStreak >= requiredHealthyTicks &&
+      nowMs - state.lastAdjustAtMs >= rampCooldownMs
     ) {
       const prevKbps = state.currentTargetKbps;
       const prevFpsCap = state.adaptiveFpsCap;
       if (state.adaptiveFpsCap !== null) {
         state.adaptiveFpsCap = null;
       } else {
-        const step = Math.max(1200, Math.round(state.currentTargetKbps * 0.15));
+        const step = isLanLike
+          ? Math.max(1200, Math.round(state.currentTargetKbps * 0.15))
+          : Math.max(300, Math.min(1200, Math.round(state.baseMaxKbps * 0.12)));
         state.currentTargetKbps = Math.min(state.baseMaxKbps, state.currentTargetKbps + step);
       }
       if (state.currentTargetKbps >= state.baseMaxKbps && state.adaptiveFpsCap === null) {
         state.state = 'normal';
+        state.wanBackoffActive = false;
       }
       state.lastAdjustAtMs = nowMs;
       state.healthyStreak = 0;

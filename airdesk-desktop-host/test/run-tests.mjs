@@ -3757,6 +3757,111 @@ async function runBatch1UiAndQualitySpecTests() {
       winHelperSrc.includes('ResolveCaptionButtonHit'),
     'win-input-helper.cs must resolve native DWM caption buttons via WM_GETTITLEBARINFOEX'
   );
+
+  // 10. WAN ABR anti-sawtooth, capture-starvation guard (with jbMs<=60 boundary), and main.cjs priority boost
+  const wanAbr = createAbrController();
+  wanAbr.reset({ baseMaxOverride: 2500, isLanLike: false });
+  const wanBase = {
+    hasActivePeer: true,
+    hasPc: true,
+    hasVideoSender: true,
+    isIdleThrottled: false,
+    hostInSecureDesktop: false,
+    isLanLike: false,
+    captureMaxFps: 30,
+    limitReason: 'none',
+    encodeMs: 2.9,
+    rttMs: 60,
+    txFps: 29,
+    lastClientDiag: { jbMs: 30, dropped: 0, freezes: 0 },
+    lastClientDiagAt: 9500,
+  };
+  // Seed baseline freeze counter
+  assert.equal(wanAbr.evaluate({ ...wanBase, nowMs: 10000 }), null);
+  // Capture starvation (txFps=14 < 22.5, 0 drops, encodeMs<10, rtt<=180, jb<=60) must NOT throttle
+  assert.equal(
+    wanAbr.evaluate({
+      ...wanBase,
+      txFps: 14,
+      lastClientDiag: { jbMs: 45, dropped: 0, freezes: 2 },
+      lastClientDiagAt: 11500,
+      nowMs: 12000,
+    }),
+    null
+  );
+  assert.equal(wanAbr.state.currentTargetKbps, 2500);
+  // Real cellular queue congestion (jbMs=80 > 60) even with low txFps & 0 drops MUST still throttle
+  const cellDrop = wanAbr.evaluate({
+    ...wanBase,
+    txFps: 14,
+    lastClientDiag: { jbMs: 80, dropped: 0, freezes: 4 },
+    lastClientDiagAt: 13500,
+    nowMs: 14000,
+  });
+  assert.deepEqual(cellDrop, { action: 'step_down', targetKbps: 1875, fps: 30 });
+  assert.equal(wanAbr.state.wanBackoffActive, false);
+  // WAN ramp-up requires 6 healthy ticks + >=12s cooldown and steps proportionally (+300k, not +1200k jump)
+  for (let i = 0; i < 5; i++) {
+    assert.equal(
+      wanAbr.evaluate({
+        ...wanBase,
+        lastClientDiag: { jbMs: 30, dropped: 0, freezes: 4 },
+        lastClientDiagAt: 15500 + i * 2000,
+        nowMs: 16000 + i * 2000,
+      }),
+      null
+    );
+  }
+  const wanRamp = wanAbr.evaluate({
+    ...wanBase,
+    lastClientDiag: { jbMs: 30, dropped: 0, freezes: 4 },
+    lastClientDiagAt: 25500,
+    nowMs: 26000,
+  });
+  assert.deepEqual(wanRamp, { action: 'ramp_up', targetKbps: 2175, fps: 30 });
+  // Second step-down within 60s activates 24s WAN backoff; reset() must clear both fields
+  const secondDrop = wanAbr.evaluate({
+    ...wanBase,
+    lastClientDiag: { jbMs: 85, dropped: 0, freezes: 6 },
+    lastClientDiagAt: 31500,
+    nowMs: 32000,
+  });
+  assert.deepEqual(secondDrop, { action: 'step_down', targetKbps: 1631, fps: 30 });
+  assert.equal(wanAbr.state.wanBackoffActive, true);
+  assert.equal(wanAbr.state.lastStepDownAtMs, 32000);
+  // 12s later (44000ms) is still blocked by 24s backoff even after 6 healthy ticks
+  for (let i = 0; i < 6; i++) {
+    assert.equal(
+      wanAbr.evaluate({
+        ...wanBase,
+        lastClientDiag: { jbMs: 30, dropped: 0, freezes: 6 },
+        lastClientDiagAt: 33500 + i * 2000,
+        nowMs: 34000 + i * 2000,
+      }),
+      null
+    );
+  }
+  // At 56000ms (24s after 32000ms), backoff allows ramp-up
+  const afterBackoff = wanAbr.evaluate({
+    ...wanBase,
+    lastClientDiag: { jbMs: 30, dropped: 0, freezes: 6 },
+    lastClientDiagAt: 55500,
+    nowMs: 56000,
+  });
+  assert.deepEqual(afterBackoff, { action: 'ramp_up', targetKbps: 1931, fps: 30 });
+  wanAbr.reset({ baseMaxOverride: 2500, isLanLike: false });
+  assert.equal(wanAbr.state.lastStepDownAtMs, 0);
+  assert.equal(wanAbr.state.wanBackoffActive, false);
+
+  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(
+    mainSrc.includes('boostedPriorityPids') &&
+      mainSrc.includes('PRIORITY_ABOVE_NORMAL') &&
+      mainSrc.includes('PRIORITY_NORMAL') &&
+      mainSrc.includes("app.on('child-process-gone'") &&
+      mainSrc.includes('syncStreamingProcessPriority(false)'),
+    'main.cjs must boost streaming process priority on Windows, handle child respawn, and restore on session end/quit'
+  );
 }
 
 await runBatch1UiAndQualitySpecTests();
