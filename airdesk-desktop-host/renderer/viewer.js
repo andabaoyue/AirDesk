@@ -76,6 +76,7 @@ const vHudResSelect = el('vHudResSelect');
 const vHudFpsSelect = el('vHudFpsSelect');
 const vHudBitrateSelect = el('vHudBitrateSelect');
 const vHudLatencySelect = el('vHudLatencySelect');
+const vHudRelSensSelect = el('vHudRelSensSelect');
 const vHudClipPushBtn = el('vHudClipPushBtn');
 const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
@@ -83,8 +84,10 @@ const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
 const vHudPrivacyBtn = el('vHudPrivacyBtn');
 const vHudPinBtn = el('vHudPinBtn');
+const vHudCollapseBtn = el('vHudCollapseBtn');
 const viewerHudBar = el('viewerHudBar');
 const vHudPeekHandle = el('vHudPeekHandle');
+const vHudPeekDot = el('vHudPeekDot');
 const vHudPopoutBtn = el('vHudPopoutBtn');
 const vHudFullscreenBtn = el('vHudFullscreenBtn');
 const vHudDisconnectBtn = el('vHudDisconnectBtn');
@@ -105,6 +108,7 @@ let viewerPrefs = {
   maxBitrateKbps: 8000,
   latencyMode: 'ultra_low',
   scaleMode: 'contain',
+  relSensitivity: 1,
 };
 
 let ws = null;
@@ -275,7 +279,10 @@ function updateHudUi() {
     vHudModeBadge.className = 'pill ' + (controlEnabled ? 'live' : 'waiting');
   }
   if (vHudAudioBtn) {
-    vHudAudioBtn.textContent = audioMuted ? '声音：静音' : '声音：开启';
+    vHudAudioBtn.textContent = '声音';
+    vHudAudioBtn.classList.toggle('hud-audio-on', !audioMuted);
+    vHudAudioBtn.classList.toggle('hud-audio-off', audioMuted);
+    vHudAudioBtn.title = audioMuted ? '远端声音已关闭（点击开启）' : '远端声音已开启（点击关闭）';
   }
   if (vHudPrivacyBtn) {
     const st = remotePrivacyState || {};
@@ -288,17 +295,17 @@ function updateHudUi() {
       if (st.active) {
         vHudPrivacyBtn.disabled = false;
         vHudPrivacyBtn.className = 'danger sm';
-        vHudPrivacyBtn.textContent = '隐私幕布：已开启';
+        vHudPrivacyBtn.textContent = '幕布已开';
         vHudPrivacyBtn.title = '点击立即关闭被控端隐私幕布';
       } else if (st.allowRemote && controlEnabled && !isEphemeral) {
         vHudPrivacyBtn.disabled = false;
         vHudPrivacyBtn.className = 'secondary sm';
-        vHudPrivacyBtn.textContent = '隐私幕布';
+        vHudPrivacyBtn.textContent = '幕布';
         vHudPrivacyBtn.title = '隐藏被控端物理显示器画面（动被控端鼠标秒撤）';
       } else {
         vHudPrivacyBtn.disabled = true;
         vHudPrivacyBtn.className = 'secondary sm';
-        vHudPrivacyBtn.textContent = !st.allowRemote ? '隐私幕布（未授权）' : '隐私幕布';
+        vHudPrivacyBtn.textContent = !st.allowRemote ? '幕布(未授权)' : '幕布';
         vHudPrivacyBtn.title = !st.allowRemote
           ? '需在被控端勾选「允许远端开启隐私幕布」后才可远程开启'
           : '仅非临时会话的音视频操控模式下可用';
@@ -307,7 +314,8 @@ function updateHudUi() {
   }
   if (vHudPointerLockBtn) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
-    vHudPointerLockBtn.textContent = locked ? '相对指针 (ESC退出)' : '锁定指针 (FPS)';
+    vHudPointerLockBtn.textContent = locked ? '已归一(ESC)' : '归一';
+    vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
   }
   if (vHudStats) {
     const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
@@ -315,9 +323,10 @@ function updateHudUi() {
     const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
     const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
-    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText} · ${kbpsText}`;
+    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
+    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText} · ${kbpsText}`;
   }
-  if (vHudHealthDot) {
+  if (vHudHealthDot || vHudPeekDot) {
     let tier = '';
     if (latestRttMs !== null || latestJbMs !== null) {
       const rtt = latestRttMs !== null ? latestRttMs : 0;
@@ -326,17 +335,42 @@ function updateHudUi() {
       else if (rtt > 50 || jb > 35) tier = 'warn';
       else tier = 'good';
     }
-    vHudHealthDot.className = tier ? `hud-health-dot ${tier}` : 'hud-health-dot';
+    if (vHudHealthDot) {
+      vHudHealthDot.className = tier ? `hud-health-dot ${tier}` : 'hud-health-dot';
+    }
+    if (vHudPeekDot) {
+      vHudPeekDot.className = tier ? `peek-dot ${tier}` : 'peek-dot';
+    }
   }
   if (vHudPinBtn) {
     vHudPinBtn.classList.toggle('hud-btn-active', hudPinned);
-    vHudPinBtn.textContent = hudPinned ? '已固定顶栏' : '固定顶栏';
+    vHudPinBtn.textContent = hudPinned ? '已固定' : '固定';
   }
+}
+
+function resolveMatchingPresetId(prefs = {}) {
+  const res = normalizeResolution(prefs.resolution, '1080p');
+  const fps = Number(prefs.fps);
+  const bitrate = Number(prefs.maxBitrateKbps);
+  const lat = prefs.latencyMode || 'ultra_low';
+  for (const preset of Object.values(VIEWER_SCENE_PRESETS)) {
+    const presetLat = preset.latencyMode || (preset.id === 'office' ? 'sharp_text' : 'ultra_low');
+    if (
+      preset.resolution === res &&
+      preset.fps === fps &&
+      preset.maxBitrateKbps === bitrate &&
+      presetLat === lat
+    ) {
+      return preset.id;
+    }
+  }
+  return 'custom';
 }
 
 function populatePresetSelect() {
   if (!vHudPresetSelect) return;
   vHudPresetSelect.innerHTML = '';
+  const activePreset = resolveMatchingPresetId(viewerPrefs);
   const rendered = new Set();
   for (const group of VIEWER_PRESET_GROUPS) {
     const optgroup = document.createElement('optgroup');
@@ -347,7 +381,7 @@ function populatePresetSelect() {
       const opt = document.createElement('option');
       opt.value = preset.id;
       opt.textContent = preset.label;
-      if (preset.id === viewerPrefs.preset) opt.selected = true;
+      if (preset.id === activePreset) opt.selected = true;
       optgroup.appendChild(opt);
       rendered.add(preset.id);
     }
@@ -360,9 +394,14 @@ function populatePresetSelect() {
     const opt = document.createElement('option');
     opt.value = preset.id;
     opt.textContent = preset.label;
-    if (preset.id === viewerPrefs.preset) opt.selected = true;
+    if (preset.id === activePreset) opt.selected = true;
     vHudPresetSelect.appendChild(opt);
   }
+  const customOpt = document.createElement('option');
+  customOpt.value = 'custom';
+  customOpt.textContent = '自定义';
+  if (activePreset === 'custom') customOpt.selected = true;
+  vHudPresetSelect.appendChild(customOpt);
 }
 
 function setQualityPopoverOpen(open, { restoreStageFocus = false } = {}) {
@@ -395,6 +434,31 @@ function showFloatingHud() {
     hudHideTimer = null;
   }
   if (viewerHudBar) viewerHudBar.classList.remove('hud-hidden');
+  if (vHudPeekHandle) vHudPeekHandle.classList.add('peek-hidden');
+}
+
+function hideFloatingHud() {
+  if (hudHideTimer) {
+    clearTimeout(hudHideTimer);
+    hudHideTimer = null;
+  }
+  if (!isHudAutoHideActive() || hudPinned) {
+    showFloatingHud();
+    return;
+  }
+  if (qualityPopoverOpen) {
+    setQualityPopoverOpen(false);
+  }
+  if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
+  if (vHudPeekHandle) vHudPeekHandle.classList.remove('peek-hidden');
+}
+
+function toggleFloatingHud() {
+  if (viewerHudBar && viewerHudBar.classList.contains('hud-hidden')) {
+    showFloatingHud();
+  } else {
+    hideFloatingHud();
+  }
 }
 
 function scheduleFloatingHudHide() {
@@ -412,7 +476,7 @@ function scheduleFloatingHudHide() {
     const activeTag = document.activeElement && document.activeElement.tagName;
     if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
     if (viewerHudBar && viewerHudBar.matches(':hover')) return;
-    if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
+    hideFloatingHud();
   }, 1800);
 }
 
@@ -464,12 +528,19 @@ function applyViewerScaleMode() {
   invalidateCachedVideoRect();
 }
 
+function normalizeRelSensitivity(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0.2, Math.min(3, n)) * 100) / 100;
+}
+
 function syncTuningSelectsFromPrefs() {
-  if (vHudPresetSelect) vHudPresetSelect.value = viewerPrefs.preset || 'smooth';
+  if (vHudPresetSelect) vHudPresetSelect.value = resolveMatchingPresetId(viewerPrefs);
   if (vHudResSelect) vHudResSelect.value = normalizeResolution(viewerPrefs.resolution, '1080p');
   if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 60);
   if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 16000);
   if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'ultra_low';
+  if (vHudRelSensSelect) vHudRelSensSelect.value = String(normalizeRelSensitivity(viewerPrefs.relSensitivity));
   applyViewerScaleMode();
 }
 
@@ -1784,6 +1855,8 @@ function wireStageInputHandlers() {
   let pendingAbsClient = null;
   let pendingRelDx = 0;
   let pendingRelDy = 0;
+  let relFracX = 0;
+  let relFracY = 0;
   let pointerFlushTimer = null;
   let lastPointerSentAt = 0;
 
@@ -1795,6 +1868,8 @@ function wireStageInputHandlers() {
     pendingAbsClient = null;
     pendingRelDx = 0;
     pendingRelDy = 0;
+    relFracX = 0;
+    relFracY = 0;
     lastPointerSentAt = 0;
   };
 
@@ -1807,16 +1882,25 @@ function wireStageInputHandlers() {
       pendingAbsClient = null;
       pendingRelDx = 0;
       pendingRelDy = 0;
+      relFracX = 0;
+      relFracY = 0;
       return;
     }
     let sent = false;
     if (pendingRelDx !== 0 || pendingRelDy !== 0) {
-      const dx = pendingRelDx;
-      const dy = pendingRelDy;
+      const sens = normalizeRelSensitivity(viewerPrefs.relSensitivity);
+      relFracX += pendingRelDx * sens;
+      relFracY += pendingRelDy * sens;
       pendingRelDx = 0;
       pendingRelDy = 0;
-      sendUnreliable({ t: 'm:rel', dx, dy });
-      sent = true;
+      const dx = Math.trunc(relFracX);
+      const dy = Math.trunc(relFracY);
+      relFracX -= dx;
+      relFracY -= dy;
+      if (dx !== 0 || dy !== 0) {
+        sendUnreliable({ t: 'm:rel', dx, dy });
+        sent = true;
+      }
     }
     if (pendingAbsClient) {
       const { clientX, clientY } = pendingAbsClient;
@@ -2315,6 +2399,11 @@ async function initViewer() {
   }
   if (vHudPresetSelect) {
     vHudPresetSelect.onchange = async () => {
+      if (vHudPresetSelect.value === 'custom') {
+        viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ preset: 'custom' });
+        vHudPresetSelect.blur();
+        return;
+      }
       const p = VIEWER_SCENE_PRESETS[vHudPresetSelect.value] || VIEWER_SCENE_PRESETS.smooth;
       viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
         preset: p.id,
@@ -2355,12 +2444,15 @@ async function initViewer() {
     };
   }
   const onCustomTuningChange = async (evt) => {
-    viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({
+    const nextPatch = {
       resolution: vHudResSelect ? vHudResSelect.value : viewerPrefs.resolution,
       fps: vHudFpsSelect ? Number(vHudFpsSelect.value) : viewerPrefs.fps,
       maxBitrateKbps: vHudBitrateSelect ? Number(vHudBitrateSelect.value) : viewerPrefs.maxBitrateKbps,
       latencyMode: vHudLatencySelect ? vHudLatencySelect.value : viewerPrefs.latencyMode,
-    });
+    };
+    nextPatch.preset = resolveMatchingPresetId(nextPatch);
+    viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs(nextPatch);
+    syncTuningSelectsFromPrefs();
     sendCurrentPolicy();
     if (evt && evt.target && typeof evt.target.blur === 'function') {
       evt.target.blur();
@@ -2370,6 +2462,15 @@ async function initViewer() {
   if (vHudFpsSelect) vHudFpsSelect.onchange = onCustomTuningChange;
   if (vHudBitrateSelect) vHudBitrateSelect.onchange = onCustomTuningChange;
   if (vHudLatencySelect) vHudLatencySelect.onchange = onCustomTuningChange;
+  if (vHudRelSensSelect) {
+    vHudRelSensSelect.onchange = async () => {
+      const nextSens = normalizeRelSensitivity(vHudRelSensSelect.value);
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ relSensitivity: nextSens });
+      vHudRelSensSelect.value = String(normalizeRelSensitivity(viewerPrefs.relSensitivity));
+      vHudRelSensSelect.blur();
+      if (pc && viewerStage) viewerStage.focus();
+    };
+  }
 
   if (vHudQualityBtn && vHudQualityPopover) {
     vHudQualityBtn.onclick = (e) => {
@@ -2411,17 +2512,80 @@ async function initViewer() {
       if (pc && viewerStage) viewerStage.focus();
     };
   }
+  if (vHudCollapseBtn) {
+    vHudCollapseBtn.onclick = () => {
+      hideFloatingHud();
+      if (pc && viewerStage) viewerStage.focus();
+    };
+  }
   if (vHudPeekHandle) {
-    vHudPeekHandle.addEventListener('mouseenter', showFloatingHud);
-    vHudPeekHandle.addEventListener('click', showFloatingHud);
+    let dragActive = false;
+    let dragMoved = false;
+    let dragStartX = 0;
+    let handleStartLeft = 0;
+    vHudPeekHandle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      dragActive = true;
+      dragMoved = false;
+      dragStartX = e.clientX;
+      const stageRect = viewerStage ? viewerStage.getBoundingClientRect() : null;
+      const handleRect = vHudPeekHandle.getBoundingClientRect();
+      handleStartLeft = stageRect
+        ? handleRect.left - stageRect.left + handleRect.width / 2
+        : handleRect.left + handleRect.width / 2;
+      vHudPeekHandle.setPointerCapture?.(e.pointerId);
+    });
+    vHudPeekHandle.addEventListener('pointermove', (e) => {
+      if (!dragActive) return;
+      const dx = e.clientX - dragStartX;
+      if (!dragMoved && Math.abs(dx) > 4) {
+        dragMoved = true;
+        vHudPeekHandle.classList.add('dragging');
+      }
+      if (!dragMoved) return;
+      const stageWidth = viewerStage ? viewerStage.clientWidth : window.innerWidth;
+      const minX = 48;
+      const maxX = Math.max(minX, stageWidth - 48);
+      const nextX = Math.max(minX, Math.min(maxX, handleStartLeft + dx));
+      vHudPeekHandle.style.left = `${Math.round(nextX)}px`;
+    });
+    const finishPeekDrag = (e) => {
+      if (!dragActive) return;
+      dragActive = false;
+      vHudPeekHandle.classList.remove('dragging');
+      try {
+        vHudPeekHandle.releasePointerCapture?.(e.pointerId);
+      } catch {}
+      if (!dragMoved) {
+        toggleFloatingHud();
+      }
+    };
+    vHudPeekHandle.addEventListener('pointerup', finishPeekDrag);
+    vHudPeekHandle.addEventListener('pointercancel', finishPeekDrag);
+    vHudPeekHandle.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        toggleFloatingHud();
+      }
+    });
   }
   if (viewerHudBar) {
     viewerHudBar.addEventListener('mouseenter', showFloatingHud);
     viewerHudBar.addEventListener('mouseleave', scheduleFloatingHudHide);
   }
-  if (viewerStage) {
-    viewerStage.addEventListener('pointermove', (e) => {
-      if (isHudAutoHideActive() && e.clientY <= 12) showFloatingHud();
+  if (viewerVideo) {
+    viewerVideo.addEventListener('pointerdown', () => {
+      if (
+        isHudAutoHideActive() &&
+        !hudPinned &&
+        !qualityPopoverOpen &&
+        viewerHudBar &&
+        !viewerHudBar.classList.contains('hud-hidden')
+      ) {
+        hideFloatingHud();
+      }
     });
   }
 
@@ -2489,8 +2653,21 @@ async function initViewer() {
       if (!viewerVideo) return;
       if (document.pointerLockElement === viewerVideo) {
         document.exitPointerLock();
-      } else {
-        viewerVideo.requestPointerLock?.();
+      } else if (typeof viewerVideo.requestPointerLock === 'function') {
+        try {
+          const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
+          if (maybePromise && typeof maybePromise.catch === 'function') {
+            maybePromise.catch(() => {
+              try {
+                viewerVideo.requestPointerLock();
+              } catch {}
+            });
+          }
+        } catch {
+          try {
+            viewerVideo.requestPointerLock();
+          } catch {}
+        }
       }
     };
   }

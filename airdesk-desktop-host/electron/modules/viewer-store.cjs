@@ -49,6 +49,12 @@ function normalizeScaleMode(raw) {
   return VALID_SCALE_MODES.has(raw) ? raw : 'contain';
 }
 
+function normalizeRelSensitivity(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0.2, Math.min(3, n)) * 100) / 100;
+}
+
 function normalizeMacAddress(raw) {
   const parsed = parseMacAddress(raw);
   return parsed ? parsed.mac : '';
@@ -120,6 +126,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         maxBitrateKbps: 16000,
         latencyMode: 'ultra_low',
         scaleMode: 'contain',
+        relSensitivity: 1,
       },
     };
   }
@@ -177,6 +184,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
                 ? parsed.prefs.latencyMode
                 : 'ultra_low',
             scaleMode: normalizeScaleMode(parsed.prefs && parsed.prefs.scaleMode),
+            relSensitivity: normalizeRelSensitivity(parsed.prefs && parsed.prefs.relSensitivity),
           },
         };
         return cached;
@@ -482,6 +490,9 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       }
       if (VALID_SCALE_MODES.has(patch.scaleMode)) {
         state.prefs.scaleMode = patch.scaleMode;
+      }
+      if (patch.relSensitivity !== undefined && Number.isFinite(Number(patch.relSensitivity))) {
+        state.prefs.relSensitivity = normalizeRelSensitivity(patch.relSensitivity);
       }
     }
     persist();

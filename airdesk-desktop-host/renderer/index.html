@@ -6,29 +6,30 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: http: https:; img-src 'self' data:;"
   />
-  <title>AirDesk Desktop v0.12.1</title>
+  <title>AirDesk Desktop v0.14.0</title>
   <style>
     * { box-sizing: border-box; }
     :root {
-      --bg: #060911;
-      --card: rgba(15, 22, 36, 0.88);
-      --card-solid: #0F1624;
-      --card-inner: #090E18;
+      --bg: #050810;
+      --card: rgba(14, 21, 36, 0.82);
+      --card-solid: #0E1524;
+      --card-inner: #080D18;
       --border: rgba(148, 163, 184, 0.14);
-      --border-soft: rgba(148, 163, 184, 0.24);
+      --border-soft: rgba(148, 163, 184, 0.26);
       --text: #F1F5F9;
       --muted: #94A3B8;
-      --blue: #2563EB;
+      --blue: #3B82F6;
       --blue-soft: #60A5FA;
-      --green: #059669;
+      --green: #10B981;
       --green-soft: #34D399;
-      --red: #DC2626;
+      --red: #EF4444;
       --amber: #FBBF24;
     }
     body {
       margin: 0;
       background:
-        radial-gradient(ellipse 80% 42% at 50% -12%, rgba(37, 99, 235, 0.16), transparent 70%),
+        radial-gradient(ellipse 75% 42% at 22% -10%, rgba(59, 130, 246, 0.18), transparent 68%),
+        radial-gradient(ellipse 65% 38% at 82% -8%, rgba(99, 102, 241, 0.14), transparent 68%),
         var(--bg);
       color: var(--text);
       font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -85,25 +86,36 @@
     .pill.waiting { color: #93C5FD; border-color: rgba(59, 130, 246, 0.55); background: rgba(37, 99, 235, 0.14); }
     .pill.waiting .pill-dot { background: #60A5FA; }
     .pill.live { color: #34D399; border-color: rgba(16, 185, 129, 0.55); background: rgba(5, 150, 105, 0.14); }
-    .pill.live .pill-dot { background: #34D399; }
+    .pill.live .pill-dot { background: #34D399; box-shadow: 0 0 8px rgba(52, 211, 153, 0.8); animation: livePulse 2s ease-in-out infinite; }
+    @keyframes livePulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.55; transform: scale(0.88); }
+    }
     .brand-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
 
     .actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 
     button {
-      background: linear-gradient(180deg, #2B6BF3, #2563EB); color: #fff;
-      border: 1px solid rgba(255,255,255,0.1);
+      background: linear-gradient(180deg, #3B82F6, #2563EB); color: #fff;
+      border: 1px solid rgba(255,255,255,0.14);
       border-radius: 9px; padding: 8px 14px; cursor: pointer;
       font-weight: 600; font-size: 12.5px;
-      transition: filter 0.15s ease, opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 2px 8px rgba(37, 99, 235, 0.22);
+      transition: transform 0.12s ease, filter 0.15s ease, opacity 0.15s ease, border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
     }
-    button:hover:not(:disabled) { filter: brightness(1.1); }
-    button.secondary { background: rgba(25, 34, 50, 0.9); color: #CBD5E1; border-color: rgba(71, 85, 105, 0.5); }
-    button.secondary:hover:not(:disabled) { border-color: rgba(148, 163, 184, 0.45); background: rgba(30, 41, 59, 0.95); }
-    button.danger { background: linear-gradient(180deg, #E11D48, #DC2626); }
-    button.emerald { background: linear-gradient(180deg, #10B981, #059669); }
-    button.sm { padding: 5px 10px; font-size: 11.5px; border-radius: 7px; white-space: nowrap; flex-shrink: 0; }
-    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    button:hover:not(:disabled) { filter: brightness(1.09); transform: translateY(-0.5px); }
+    button:active:not(:disabled) { transform: scale(0.98); }
+    button.secondary {
+      background: rgba(24, 33, 52, 0.88);
+      color: #CBD5E1;
+      border-color: rgba(148, 163, 184, 0.22);
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.05);
+    }
+    button.secondary:hover:not(:disabled) { border-color: rgba(148, 163, 184, 0.45); background: rgba(34, 46, 70, 0.96); color: #F8FAFC; }
+    button.danger { background: linear-gradient(180deg, #F43F5E, #DC2626); box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 2px 8px rgba(220, 38, 38, 0.28); }
+    button.emerald { background: linear-gradient(180deg, #10B981, #059669); box-shadow: inset 0 1px 0 rgba(255,255,255,0.14), 0 2px 8px rgba(5, 150, 105, 0.26); }
+    button.sm { padding: 5px 10px; font-size: 11.5px; border-radius: 8px; white-space: nowrap; flex-shrink: 0; }
+    button:disabled { opacity: 0.42; cursor: not-allowed; box-shadow: none; }
     .mode-switch {
       display: inline-flex; align-items: center; gap: 4px;
       padding: 3px; border-radius: 10px;
@@ -142,25 +154,27 @@
     .viewer-hud {
       position: relative;
       z-index: 40;
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 8px; padding: 7px 12px;
-      background: rgba(11, 17, 29, 0.88);
-      backdrop-filter: blur(12px);
-      -webkit-backdrop-filter: blur(12px);
-      border-bottom: 1px solid rgba(148, 163, 184, 0.16);
-      transition: transform 0.2s ease, opacity 0.2s ease;
+      display: flex; flex-wrap: nowrap; align-items: center; justify-content: space-between;
+      gap: 8px; padding: 6px 10px;
+      background: rgba(10, 16, 29, 0.88);
+      backdrop-filter: blur(18px) saturate(150%);
+      -webkit-backdrop-filter: blur(18px) saturate(150%);
+      border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+      transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
     }
     .hud-group {
-      display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; min-width: 0;
     }
     .hud-divider {
-      width: 1px; height: 16px; background: rgba(148, 163, 184, 0.22); margin: 0 2px;
+      width: 1px; height: 15px; background: rgba(148, 163, 184, 0.22); margin: 0 1px; flex-shrink: 0;
     }
     .hud-stats-pill {
       display: inline-flex; align-items: center; gap: 6px;
       padding: 3px 9px; border-radius: 999px;
-      background: rgba(15, 23, 42, 0.78);
-      border: 1px solid rgba(51, 65, 85, 0.65);
+      background: rgba(15, 23, 42, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.18);
+      white-space: nowrap;
     }
     .hud-health-dot {
       width: 7px; height: 7px; border-radius: 50%;
@@ -184,17 +198,17 @@
     }
     .hud-quality-popover {
       position: absolute;
-      top: calc(100% + 8px);
+      top: calc(100% + 10px);
       right: 0;
       z-index: 60;
-      width: 268px;
-      padding: 12px 13px;
-      border-radius: 12px;
-      background: rgba(12, 18, 30, 0.96);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      width: 308px;
+      padding: 13px 14px;
+      border-radius: 14px;
+      background: rgba(11, 17, 30, 0.96);
+      backdrop-filter: blur(18px) saturate(140%);
+      -webkit-backdrop-filter: blur(18px) saturate(140%);
       border: 1px solid rgba(148, 163, 184, 0.24);
-      box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 18px 42px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.06);
       display: none;
       flex-direction: column;
       gap: 9px;
@@ -230,6 +244,37 @@
       background: rgba(37, 99, 235, 0.28) !important;
       border-color: rgba(96, 165, 250, 0.7) !important;
       color: #DBEAFE !important;
+    }
+    .hud-audio-on {
+      background: rgba(16, 185, 129, 0.22) !important;
+      border-color: rgba(52, 211, 153, 0.65) !important;
+      color: #6EE7B7 !important;
+    }
+    .hud-audio-on:hover:not(:disabled) {
+      background: rgba(16, 185, 129, 0.32) !important;
+      border-color: rgba(52, 211, 153, 0.85) !important;
+    }
+    .hud-audio-off {
+      position: relative;
+      overflow: hidden;
+      background: rgba(239, 68, 68, 0.18) !important;
+      border-color: rgba(248, 113, 113, 0.65) !important;
+      color: #FCA5A5 !important;
+    }
+    .hud-audio-off::after {
+      content: '';
+      position: absolute;
+      left: 14%;
+      right: 14%;
+      top: 50%;
+      height: 1.5px;
+      background: rgba(248, 113, 113, 0.94);
+      transform: rotate(-22deg);
+      pointer-events: none;
+    }
+    .hud-audio-off:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.28) !important;
+      border-color: rgba(248, 113, 113, 0.85) !important;
     }
     .viewer-video-wrap {
       position: relative; width: 100%; aspect-ratio: 16 / 9; background: #000;
@@ -268,27 +313,46 @@
       background: rgba(245, 158, 11, 0.22);
     }
     .tab-btn {
-      background: transparent; border: 0; color: var(--muted);
+      background: transparent; border: 1px solid transparent; color: var(--muted);
       padding: 8px 12px; border-radius: 9px; font-size: 13px; font-weight: 600;
+      box-shadow: none;
     }
-    .tab-btn.active { background: var(--blue); color: #fff; }
+    .tab-btn:hover:not(.active) {
+      color: #E2E8F0;
+      background: rgba(30, 41, 59, 0.45);
+      transform: none;
+    }
+    .tab-btn.active {
+      background: linear-gradient(180deg, #3B82F6, #2563EB);
+      border-color: rgba(255, 255, 255, 0.14);
+      color: #fff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 14px rgba(37, 99, 235, 0.34);
+    }
     .tab-panel { display: none; flex-direction: column; gap: 12px; }
     .tab-panel.active { display: flex; }
 
     .card {
-      background: var(--card); border: 1px solid var(--border);
-      border-radius: 15px; padding: 16px 18px;
-      box-shadow: 0 6px 20px rgba(0, 0, 0, 0.2);
+      background: var(--card);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border: 1px solid var(--border);
+      border-radius: 16px; padding: 16px 18px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.045);
+      transition: border-color 0.2s ease;
+    }
+    .card:hover {
+      border-color: rgba(148, 163, 184, 0.22);
     }
     .card-accent {
-      background: linear-gradient(135deg, rgba(16, 24, 40, 0.94), rgba(14, 21, 35, 0.88));
-      border-color: rgba(59, 130, 246, 0.24);
+      background: linear-gradient(135deg, rgba(18, 28, 48, 0.92), rgba(12, 19, 34, 0.86));
+      border-color: rgba(59, 130, 246, 0.28);
+      box-shadow: 0 12px 32px rgba(2, 6, 23, 0.42), inset 0 1px 0 rgba(96, 165, 250, 0.12);
     }
     .card-head {
       display: flex; align-items: center; justify-content: space-between;
       gap: 10px; margin-bottom: 10px; flex-wrap: wrap;
     }
-    .card-title { font-weight: 600; font-size: 13.5px; color: #E2E8F0; letter-spacing: -0.01em; }
+    .card-title { font-weight: 600; font-size: 13.5px; color: #F1F5F9; letter-spacing: -0.01em; }
 
     /* Collapsible Advanced Drawers */
     details.adv-drawer {
@@ -349,7 +413,13 @@
     label.toggle-chip {
       display: inline-flex; align-items: center; gap: 7px;
       padding: 6px 11px; border-radius: 9px; font-size: 12.5px; color: #CBD5E1;
-      background: var(--card-inner); border: 1px solid #233044; cursor: pointer;
+      background: rgba(8, 13, 24, 0.85); border: 1px solid rgba(148, 163, 184, 0.2); cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+    }
+    label.toggle-chip:hover {
+      border-color: rgba(96, 165, 250, 0.45);
+      background: rgba(15, 23, 42, 0.92);
+      color: #F8FAFC;
     }
     label.toggle-chip input { accent-color: var(--blue); cursor: pointer; }
 
@@ -486,18 +556,22 @@
       left: 50%;
       right: auto;
       transform: translateX(-50%);
-      max-width: calc(100vw - 24px);
+      max-width: calc(100vw - 20px);
       width: max-content;
-      border-radius: 14px;
-      border: 1px solid rgba(148, 163, 184, 0.22);
-      background: rgba(11, 17, 29, 0.84);
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+      padding: 5px 9px;
+      border-radius: 13px;
+      border: 1px solid rgba(148, 163, 184, 0.24);
+      background: rgba(9, 14, 26, 0.86);
+      backdrop-filter: blur(20px) saturate(160%);
+      -webkit-backdrop-filter: blur(20px) saturate(160%);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.08);
       z-index: 40;
-      transition: transform 0.2s ease, opacity 0.2s ease;
+      overflow: visible;
+      transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.18s ease;
     }
     body.viewer-popout-mode .viewer-hud.hud-hidden,
     #viewerStage:fullscreen .viewer-hud.hud-hidden {
-      transform: translate(-50%, calc(-100% - 16px));
+      transform: translate(-50%, calc(-100% - 18px));
       opacity: 0;
       pointer-events: none;
     }
@@ -506,39 +580,74 @@
     }
     body.viewer-popout-mode #vHudPeekHandle,
     #viewerStage:fullscreen #vHudPeekHandle {
-      display: flex;
+      display: inline-flex;
       align-items: center;
       justify-content: center;
+      gap: 5px;
       position: absolute;
       top: 0;
       left: 50%;
       transform: translateX(-50%);
-      width: 120px;
-      height: 16px;
+      height: 20px;
+      padding: 0 11px;
+      border-radius: 0 0 10px 10px;
+      background: rgba(10, 16, 29, 0.68);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      border: 1px solid rgba(148, 163, 184, 0.22);
+      border-top: none;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.38);
+      color: rgba(203, 213, 225, 0.82);
+      font-size: 10.5px;
+      font-weight: 600;
+      letter-spacing: 0.02em;
       z-index: 45;
       cursor: pointer;
+      user-select: none;
+      opacity: 0.48;
+      transition: opacity 0.18s ease, background 0.18s ease, border-color 0.18s ease, transform 0.18s ease;
     }
-    body.viewer-popout-mode #vHudPeekHandle::after,
-    #viewerStage:fullscreen #vHudPeekHandle::after {
-      content: '';
-      width: 48px;
-      height: 4px;
-      border-radius: 99px;
-      background: rgba(148, 163, 184, 0.55);
-      transition: background 0.15s ease;
+    body.viewer-popout-mode #vHudPeekHandle:hover,
+    #viewerStage:fullscreen #vHudPeekHandle:hover {
+      opacity: 0.96;
+      background: rgba(15, 23, 42, 0.92);
+      border-color: rgba(96, 165, 250, 0.55);
+      color: #F8FAFC;
     }
-    body.viewer-popout-mode #vHudPeekHandle:hover::after,
-    #viewerStage:fullscreen #vHudPeekHandle:hover::after {
-      background: rgba(96, 165, 250, 0.95);
+    body.viewer-popout-mode #vHudPeekHandle.dragging,
+    #viewerStage:fullscreen #vHudPeekHandle.dragging {
+      cursor: grabbing;
+      opacity: 0.96;
+      border-color: rgba(96, 165, 250, 0.75);
     }
+    body.viewer-popout-mode #vHudPeekHandle.peek-hidden,
+    #viewerStage:fullscreen #vHudPeekHandle.peek-hidden {
+      opacity: 0;
+      transform: translate(-50%, -100%);
+      pointer-events: none;
+    }
+    .peek-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: #60A5FA;
+      box-shadow: 0 0 6px rgba(96, 165, 250, 0.75);
+      flex-shrink: 0;
+    }
+    .peek-dot.good { background: #34D399; box-shadow: 0 0 6px rgba(52, 211, 153, 0.75); }
+    .peek-dot.warn { background: #FBBF24; box-shadow: 0 0 6px rgba(251, 191, 36, 0.75); }
+    .peek-dot.poor { background: #F87171; box-shadow: 0 0 6px rgba(248, 113, 113, 0.8); }
     body.viewer-popout-mode #vHudPopoutBtn {
       display: none !important;
     }
-    #vHudPinBtn {
+    #vHudPinBtn,
+    #vHudCollapseBtn {
       display: none;
     }
     body.viewer-popout-mode #vHudPinBtn,
-    #viewerStage:fullscreen #vHudPinBtn {
+    #viewerStage:fullscreen #vHudPinBtn,
+    body.viewer-popout-mode #vHudCollapseBtn,
+    #viewerStage:fullscreen #vHudCollapseBtn {
       display: inline-flex;
     }
     @media (max-width: 780px) {
@@ -555,7 +664,7 @@
         <div>
           <div class="brand-title">
             <span>AirDesk Host</span>
-            <span id="appVersionBadge" class="badge-ver">v0.12.1</span>
+            <span id="appVersionBadge" class="badge-ver">v0.14.0</span>
             <span id="livePill" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
           </div>
           <div class="brand-sub">局域网热点 0 流量直连 · Tailscale 异地组网 · 公网 WSS 中继</div>
@@ -997,7 +1106,10 @@
 
       <div id="viewerStageCard" class="card viewer-stage-card" style="display:none;">
         <div id="viewerStage" class="viewer-stage" tabindex="0">
-          <div id="vHudPeekHandle" title="移至此处展开顶部工具栏"></div>
+          <div id="vHudPeekHandle" class="peek-hidden" role="button" tabindex="0" title="点击展开工具栏 · 可左右拖动调整位置">
+            <span id="vHudPeekDot" class="peek-dot"></span>
+            <span>▾</span>
+          </div>
           <div id="viewerHudBar" class="viewer-hud">
             <div class="hud-group">
               <span id="vHudModeBadge" class="pill waiting">只读观看</span>
@@ -1007,19 +1119,25 @@
               </span>
             </div>
             <div class="hud-group">
-              <select id="vHudDisplaySelect" style="display:none; width:auto; padding:5px 8px; font-size:11.5px;"></select>
-              <select id="vHudPresetSelect" style="width:auto; padding:5px 9px; font-size:11.5px;" title="按网络环境一键切换画质与延迟预设"></select>
-              <select id="vHudScaleModeSelect" style="width:auto; padding:5px 8px; font-size:11.5px;" title="切换画面比例与黑边适配模式">
-                <option value="contain">画面：完整适配</option>
-                <option value="cover">画面：铺满（可能裁切边缘）</option>
-                <option value="native">画面：1:1 原生像素</option>
-              </select>
+              <select id="vHudDisplaySelect" style="display:none; width:auto; padding:4px 8px; font-size:11.5px;"></select>
               <div class="hud-quality-wrap">
-                <button id="vHudQualityBtn" type="button" class="secondary sm" title="展开画质微调（分辨率 / 帧率 / 码率 / 缓冲）">⚙ 画质微调</button>
-                <div id="vHudQualityPopover" class="hud-quality-popover" role="dialog" aria-label="画质微调">
+                <button id="vHudQualityBtn" type="button" class="secondary sm" title="画质预设、画面比例与延迟微调">⚙ 画质</button>
+                <div id="vHudQualityPopover" class="hud-quality-popover" role="dialog" aria-label="画质与画面设置">
                   <div class="hud-quality-header">
-                    <span>画质与延迟微调</span>
+                    <span>画质与画面设置</span>
                     <button id="vHudQualityCloseBtn" type="button" class="secondary sm" style="padding:2px 7px; font-size:11px;">完成</button>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudPresetSelect">场景预设</label>
+                    <select id="vHudPresetSelect" title="按网络环境一键切换画质与延迟预设"></select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudScaleModeSelect">画面比例</label>
+                    <select id="vHudScaleModeSelect" title="切换画面比例与黑边适配模式">
+                      <option value="contain">完整适配（保持比例）</option>
+                      <option value="cover">铺满窗口（可能裁切边缘）</option>
+                      <option value="native">1:1 原生像素</option>
+                    </select>
                   </div>
                   <div class="hud-quality-row">
                     <label for="vHudResSelect">分辨率</label>
@@ -1060,18 +1178,31 @@
                       <option value="sharp_text">文字锐利 (50ms)</option>
                     </select>
                   </div>
+                  <div class="hud-quality-row">
+                    <label for="vHudRelSensSelect">归一灵敏度</label>
+                    <select id="vHudRelSensSelect" title="鼠标归一锁定模式下的指针移动灵敏度（已启用原始无加速输入）">
+                      <option value="0.25">0.25x（极稳）</option>
+                      <option value="0.5">0.5x（偏稳）</option>
+                      <option value="0.75">0.75x（柔和）</option>
+                      <option value="1" selected>1.0x（原速）</option>
+                      <option value="1.25">1.25x（略快）</option>
+                      <option value="1.5">1.5x（较快）</option>
+                      <option value="2">2.0x（高速）</option>
+                    </select>
+                  </div>
                 </div>
               </div>
               <span class="hud-divider" aria-hidden="true"></span>
-              <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板到远端">推送剪贴板</button>
-              <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板到本机">拉取剪贴板</button>
-              <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
-              <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
-              <button id="vHudPrivacyBtn" type="button" class="secondary sm" style="display:none;" title="隐藏被控端物理显示器画面（动被控端鼠标秒撤）">隐私幕布</button>
-              <button id="vHudPinBtn" type="button" class="secondary sm" title="固定顶栏（关闭全屏/独立窗口自动隐藏）">固定顶栏</button>
+              <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板（文字/图片）到远端">推送</button>
+              <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板（文字/图片）到本机">拉取</button>
+              <button id="vHudPointerLockBtn" type="button" class="secondary sm" title="将本机鼠标指针锁定归入远端桌面（按 ESC 退出）">归一</button>
+              <button id="vHudAudioBtn" type="button" class="secondary sm hud-audio-on" title="远端声音已开启（点击关闭）">声音</button>
+              <button id="vHudPrivacyBtn" type="button" class="secondary sm" style="display:none;" title="隐藏被控端物理显示器画面（动被控端鼠标秒撤）">幕布</button>
+              <button id="vHudPinBtn" type="button" class="secondary sm" title="固定顶栏（关闭自动隐藏）">固定</button>
               <button id="vHudPopoutBtn" type="button" class="secondary sm" title="在独立大窗口中打开远程画面">独立窗口</button>
               <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>
               <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>
+              <button id="vHudCollapseBtn" type="button" class="secondary sm" style="padding:5px 7px;" title="收起顶部工具栏">▴</button>
             </div>
           </div>
           <div id="vHudTransferBar" class="mono" style="display:none; padding:5px 12px; background:#0F172A; border-bottom:1px solid var(--border); color:#93C5FD;"></div>
