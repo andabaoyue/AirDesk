@@ -91,14 +91,11 @@ namespace AirDeskWinHelper
         }
 
         // On Windows 10/11 Electron/Chromium native frames, WM_NCHITTEST returns HTCAPTION (2)
-        // across the entire titlebar including Minimize/Maximize/Close because DWM owns the
-        // caption buttons. Query WM_GETTITLEBARINFOEX to resolve the exact caption button rect.
+        // in normal state and shifts caption hitboxes right by ~45px when maximized (causing
+        // Restore center to report HTMINBUTTON). Always prefer WM_GETTITLEBARINFOEX rgrect
+        // first and fall back to fallbackHt only if rgrect is unavailable or unhit.
         static int ResolveCaptionButtonHit(IntPtr root, POINT pt, int fallbackHt)
         {
-            if (fallbackHt == HTMINBUTTON || fallbackHt == HTMAXBUTTON || fallbackHt == HTCLOSE)
-            {
-                return fallbackHt;
-            }
             IntPtr buf = IntPtr.Zero;
             try
             {

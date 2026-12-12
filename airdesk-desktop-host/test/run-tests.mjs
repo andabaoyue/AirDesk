@@ -3854,14 +3854,66 @@ async function runBatch1UiAndQualitySpecTests() {
   assert.equal(wanAbr.state.lastStepDownAtMs, 0);
   assert.equal(wanAbr.state.wanBackoffActive, false);
 
-  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  // Behavioral tests for Windows process-priority manager (P1-1 PID+creationTime, P1-2 native GPU -7 fidelity)
+  const { createProcessPriorityManager } = require('../electron/modules/process-priority.cjs');
+  const fakePrios = new Map([
+    [100, 0], // main process (NORMAL)
+    [200, -7], // GPU process natively ABOVE_NORMAL (-7) on Electron 33
+    [300, 0], // Tab renderer (NORMAL)
+    [400, 10], // Unrelated OS process that later reuses PID 300
+  ]);
+  const setCalls = [];
+  let fakeMetrics = [
+    { pid: 200, type: 'GPU', creationTime: 1001 },
+    { pid: 300, type: 'Tab', creationTime: 1002 },
+  ];
+  const fakeOs = {
+    constants: { priority: { PRIORITY_ABOVE_NORMAL: -7, PRIORITY_NORMAL: 0 } },
+    getPriority(pid) {
+      if (!fakePrios.has(pid)) throw new Error('ESRCH');
+      return fakePrios.get(pid);
+    },
+    setPriority(pid, val) {
+      setCalls.push([pid, val]);
+      fakePrios.set(pid, val);
+    },
+  };
+  const pm = createProcessPriorityManager({
+    platform: 'win32',
+    osModule: fakeOs,
+    appModule: { getAppMetrics: () => fakeMetrics },
+    selfPid: 100,
+  });
+  pm.sync(true);
+  // Main(100) and Tab(300) boosted to -7; GPU(200) already at -7 must NOT be touched or tracked
+  assert.equal(fakePrios.get(100), -7);
+  assert.equal(fakePrios.get(300), -7);
+  assert.equal(fakePrios.get(200), -7);
+  assert.equal(pm.boosted.has(200), false);
+  assert.equal(setCalls.some(([pid]) => pid === 200), false);
+
+  // Simulate Tab(300) crashing and Windows reusing PID 300 with a different creationTime (9999)
+  fakeMetrics = [
+    { pid: 200, type: 'GPU', creationTime: 1001 },
+    { pid: 300, type: 'Tab', creationTime: 9999 },
+  ];
+  fakePrios.set(300, 10); // unrelated process priority
+  pm.pruneExitedChildren();
+  assert.equal(pm.boosted.has(300), false, 'reused PID with different creationTime must be pruned');
+  pm.sync(false);
+  // Main(100) restored to 0; GPU(200) still native -7; reused PID 300 untouched at 10
+  assert.equal(fakePrios.get(100), 0);
+  assert.equal(fakePrios.get(200), -7);
+  assert.equal(fakePrios.get(300), 10);
+
+  // Verify ResolveCaptionButtonHit checks rgrect BEFORE returning fallbackHt (P1-3 maximized Restore fix)
+  const resolveIdx = winHelperSrc.indexOf('static int ResolveCaptionButtonHit(');
+  const resolveBlock = winHelperSrc.slice(resolveIdx, resolveIdx + 1400);
+  const rgrectIdx = resolveBlock.indexOf('PointInRect(tb.rgrect[3], pt)');
+  const fallbackRetIdx = resolveBlock.indexOf('return fallbackHt;');
   assert.ok(
-    mainSrc.includes('boostedPriorityPids') &&
-      mainSrc.includes('PRIORITY_ABOVE_NORMAL') &&
-      mainSrc.includes('PRIORITY_NORMAL') &&
-      mainSrc.includes("app.on('child-process-gone'") &&
-      mainSrc.includes('syncStreamingProcessPriority(false)'),
-    'main.cjs must boost streaming process priority on Windows, handle child respawn, and restore on session end/quit'
+    rgrectIdx > 0 && fallbackRetIdx > rgrectIdx && !resolveBlock.includes('if (fallbackHt == HTMINBUTTON'),
+    'ResolveCaptionButtonHit must check WM_GETTITLEBARINFOEX rgrect before falling back to fallbackHt'
   );
 
   // 11. Viewer wheel normalization (no double-negation & detent scaling), pointer capture, and key repeat

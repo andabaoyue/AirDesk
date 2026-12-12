@@ -84,31 +84,19 @@ export function createAbrController() {
       rttMs > rttLimit &&
       ((encodeMs !== null && encodeMs > 16) || (clientJbMs !== null && clientJbMs > 25));
     const limitCongested = limitReason === 'bandwidth' || limitReason === 'cpu';
-    // On desktop/emulator capture, static or animated inter-frame gaps > 150-200ms
-    // increment WebRTC inbound freezeCount even with zero packet loss. Only treat
-    // freezes as real congestion when accompanied by a real congestion signal
-    // (dropped frames, elevated jitter buffer, high RTT, or encoder/network limit).
+    // On desktop/emulator/game capture, static frames or host GPU contention can create
+    // inter-frame gaps > 150-200ms that increment WebRTC inbound freezeCount even with zero
+    // packet loss. Only treat freezes as real network congestion when accompanied by a real
+    // congestion signal (dropped frames, jitter buffer > 60ms, RTT > freezeRttThreshold, or
+    // encoder/network limit).
     const isStaticIdleStream =
       typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested;
-    // Host-side capture starvation (e.g., 3D game GPU contention dropping txFps) must NOT
-    // trigger bitrate slashing when network & encoder signals are all healthy (0 drops,
-    // no BW/CPU limit, low encode time, normal RTT, and normal jitter buffer <= 60ms).
-    const isCaptureStarved =
-      typeof txFps === 'number' &&
-      captureMaxFps > 0 &&
-      txFps < captureMaxFps * 0.75 &&
-      deltaDropped === 0 &&
-      !limitCongested &&
-      (encodeMs === null || encodeMs < 10) &&
-      (rttMs === null || rttMs <= freezeRttThreshold) &&
-      (clientJbMs === null || clientJbMs <= 60);
     const hasRealFreezeSignal =
       deltaDropped > 0 ||
       (clientJbMs !== null && clientJbMs > 60) ||
       (rttMs !== null && rttMs > freezeRttThreshold) ||
       limitCongested;
-    const effectiveFreezes =
-      !isStaticIdleStream && !isCaptureStarved && hasRealFreezeSignal ? deltaFreezes : 0;
+    const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
     const clientCongested =
       freshClient &&
       (deltaDropped >= 3 || effectiveFreezes > 0 || (clientJbMs !== null && clientJbMs > 75));

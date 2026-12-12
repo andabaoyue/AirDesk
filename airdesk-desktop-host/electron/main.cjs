@@ -28,6 +28,7 @@ const { createInputRouter } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
 const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
+const { createProcessPriorityManager } = require('./modules/process-priority.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
 const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
@@ -115,7 +116,13 @@ let tray = null;
 let isQuitting = false;
 let powerBlockerId = null;
 let registeredShortcuts = [];
-const boostedPriorityPids = new Set();
+let priorityReboostTimer = null;
+const processPriorityManager = createProcessPriorityManager({
+  platform: process.platform,
+  osModule: os,
+  appModule: app,
+  selfPid: process.pid,
+});
 
 // Authoritative security & anti-stuck-key state owned strictly by Main Process
 let authoritativeControlEnabled = false;
@@ -641,34 +648,16 @@ function stopPowerSaveBlockerIfActive() {
   }
 }
 
-function syncStreamingProcessPriority(active) {
-  if (process.platform !== 'win32' || typeof os.setPriority !== 'function') return;
-  const prio = os.constants && os.constants.priority ? os.constants.priority : null;
-  if (!prio) return;
-  if (active) {
-    const targetPids = new Set([process.pid]);
-    try {
-      const metrics = typeof app.getAppMetrics === 'function' ? app.getAppMetrics() : [];
-      for (const m of metrics) {
-        if (m && typeof m.pid === 'number' && (m.type === 'GPU' || m.type === 'Tab')) {
-          targetPids.add(m.pid);
-        }
-      }
-    } catch {}
-    for (const pid of targetPids) {
-      try {
-        os.setPriority(pid, prio.PRIORITY_ABOVE_NORMAL);
-        boostedPriorityPids.add(pid);
-      } catch {}
-    }
-  } else {
-    for (const pid of Array.from(boostedPriorityPids)) {
-      try {
-        os.setPriority(pid, prio.PRIORITY_NORMAL);
-      } catch {}
-      boostedPriorityPids.delete(pid);
-    }
+function clearPriorityReboostTimer() {
+  if (priorityReboostTimer !== null) {
+    clearTimeout(priorityReboostTimer);
+    priorityReboostTimer = null;
   }
+}
+
+function syncStreamingProcessPriority(active) {
+  if (!active) clearPriorityReboostTimer();
+  processPriorityManager.sync(Boolean(active));
 }
 
 app.whenReady().then(async () => {
@@ -724,12 +713,12 @@ app.on('window-all-closed', () => {
 });
 
 app.on('child-process-gone', (_event, details) => {
-  if (details) {
-    if (typeof details.osProcessId === 'number') boostedPriorityPids.delete(details.osProcessId);
-    if (typeof details.pid === 'number') boostedPriorityPids.delete(details.pid);
-  }
+  // Electron's child-process-gone details does not carry a PID; prune exited entries via getAppMetrics().
+  processPriorityManager.pruneExitedChildren();
   if (hasActiveSession && details && (details.type === 'GPU' || details.type === 'Tab')) {
-    setTimeout(() => {
+    clearPriorityReboostTimer();
+    priorityReboostTimer = setTimeout(() => {
+      priorityReboostTimer = null;
       if (hasActiveSession && !isQuitting) {
         syncStreamingProcessPriority(true);
       }
