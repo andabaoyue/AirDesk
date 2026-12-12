@@ -2,7 +2,7 @@
 
 <p align="left">
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg" />
-  <img alt="Version: v0.13.0" src="https://img.shields.io/badge/Release-v0.13.0-emerald.svg" />
+  <img alt="Version: v0.14.0" src="https://img.shields.io/badge/Release-v0.14.0-emerald.svg" />
   <img alt="Desktop: Windows / macOS" src="https://img.shields.io/badge/Host-Windows%20%7C%20macOS-0EA5E9.svg" />
   <img alt="Client: Desktop / Android / Web PWA" src="https://img.shields.io/badge/Client-Desktop%20%7C%20Android%20%7C%20Web%20PWA-34D399.svg" />
 </p>
@@ -10,9 +10,9 @@
 **AirDesk** 是一款面向个人自用与开源社区的**超低延迟跨端屏幕串流、远程桌面控制与 AI 远程代理通道（Built-in MCP）工具**，基于 WebRTC（H.264 / H.265 硬编硬解协商、零缓冲 Playout 控制）与原生 OS 输入注入构建，支持**局域网 / 手机热点 / USB 有线 0 流量直连**、**Tailscale / ZeroTier 异地组网直连**与**自托管公网 WSS + STUN/TURN 中继穿透**。
 
 > **当前版本与实测边界说明（诚实披露）**
-> - **当前公测版本**：`v0.13.0`（Desktop Host/Viewer `v0.13.0` · Android APK `v0.12.1` · Relay Server `v1.0.0` · 协议 `protoVersion=2` 向后兼容）
-> - **已真机实测**：局域网 Wi-Fi / 手机热点 / Tailscale 桌面端互连、独立远程窗口、无画面纯数据通道（`data_only`）+ 原地升轨音视频、内置本地 MCP 服务与 `airdesk-mcp-stdio` 转发链路均已完成实测与全量回归测试。
-> - **待社区共同验证**：自托管公网中继链路（`airdesk-relay-server` + STUN/TURN）已通过协议级 11 项自动化冒烟测试，尚未经过大规模公网真实 NAT 环境长时压测；**不引入虚拟显示器驱动（VDD）**，依赖真实连接显示器（或硬件显卡欺骗器）进行屏幕采集。
+> - **当前公测版本**：`v0.14.0`（Desktop Host/Viewer `v0.14.0` · Android APK `v0.12.1` · Relay Server `v1.0.0` · 协议 `protoVersion=2` 向后兼容）
+> - **已真机实测**：局域网 Wi-Fi / 手机热点 / Tailscale 桌面端互连、独立远程窗口、无画面纯数据通道（`data_only`）+ 原地升轨音视频、内置本地 MCP 服务与 `airdesk-mcp-stdio` 转发链路，以及 v0.14.0 全量自动化回归测试均已通过。
+> - **待社区共同验证**：自托管公网中继链路（`airdesk-relay-server` + STUN/TURN）已通过协议级 11 项自动化冒烟测试，尚未经过大规模公网真实 NAT 环境长时压测；**不引入虚拟显示器驱动（VDD）与内核级手柄驱动**，坚持零内核驱动安全底线。
 
 ---
 
@@ -30,6 +30,11 @@
 - **双向文件传输 & 实用控制能力**：
   - 支持基于 WebRTC `file-transfer` DataChannel（Android ↔ Host 16KB 分片 / 最高 500MB；桌面 Viewer 64KB 分片；内置 Web PWA 上限 100MB）与局域网 HTTP 快传（Android 端安全落盘 `Download/AirDesk`）；
   - 按需桌面音频同步（免密无缝重协商）、多显示器切换、剪贴板手动/自动同步、7 天免密可信设备管理与急停断权释放全按键。
+- **跨机体验套件（v0.14.0 · 图片剪贴板 / 局域网唤醒 / 画面适配 / 隐私幕布）**：
+  - **双向纯内存 PNG 图片剪贴板**：复用 `file-transfer` 通道 16KB 分片与通道互斥锁，接收端全程纯内存聚合（8MB 硬上限 + 8 字节 PNG 魔数校验，不落盘不建 `.part` 文件），旧版客户端自动向后兼容回落纯文本；
+  - **局域网唤醒（Wake-on-LAN）**：仅在鉴权通过且非临时会话的 `client:approved` 下发物理网卡 MAC（自动过滤 Tailscale / Clash / Hyper-V / VMware 等虚拟网卡，无鉴权 UDP 发现广播不暴露 MAC），主进程严格限制仅向 `255.255.255.255` 或 RFC1918 私有网段发 102 字节魔术包；
+  - **三档跨机画面比例适配**：Viewer 顶栏支持「完整适配（`contain`）」「铺满裁切（`cover`，附一键切回提示）」「1:1 原生像素（`native`，自动按 `devicePixelRatio` 渲染并支持滚动）」，三种模式含 21:9 / 9:16 极端比例与滚动负偏移全链路精确反算鼠标坐标；
+  - **Windows 10 2004+ 隐私幕布（`WDA_EXCLUDEFROMCAPTURE`）**：被控端物理显示器纯黑防窥而远端画面完全穿透；默认关闭远端开启权限（Host 侧显式授权），并内置 6 层防锁死自动撤幕（动被控端实体鼠标秒撤、`Ctrl+Alt+Esc` 急停、进 UAC/锁屏安全桌面自动撤、切回只读、断连/临时/无画面会话拦截、退出与异常同步 `win.destroy()`）。
 - **AI 远程代理通道（v0.13.0 · 内置 MCP + 无画面纯数据直连）**：
   - **无画面纯数据模式（Headless `data_only`）**：仅建立加密 WebRTC DataChannel，不拉起音视频编解码（极省电省流、无视锁屏采集限制），随时可一键**原地升轨开启画面**且不中断在途 AI 任务；
   - **开箱即用本地 MCP Server**：Viewer 端一键启动仅监听 `127.0.0.1` 的 Streamable HTTP MCP 服务（256-bit 随机 Bearer Token + DNS Rebinding 防护 + 多 `Mcp-Session-Id` 并发 + `airdesk-mcp-stdio.mjs` 薄转发器），Cursor / Claude Code / Claude Desktop 零配置 SSH 即可直接调用远端 10 项结构化工具（系统信息、列目录、分页读/写/改文件、命令执行、后台任务管理与按需单帧截屏）；
