@@ -3526,6 +3526,13 @@ async function runV0121FixesTests() {
     encDiag.clearEncoderDiagnostics();
     fs.rmSync(telDir, { recursive: true, force: true });
   }
+
+  // 6. Manual exe launch must show main window even when autoHostOnStartup=true (only --autostart/--hidden starts minimized)
+  assert.ok(
+    mainSrc.includes("process.argv.includes('--autostart')") &&
+      mainSrc.includes('isAutoStartLaunch && Boolean(hostSettings.autoHostOnStartup)'),
+    'main.cjs must only start minimized to tray on --autostart/--hidden launch'
+  );
 }
 
 await runV0121FixesTests();

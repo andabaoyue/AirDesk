@@ -657,7 +657,8 @@ app.whenReady().then(async () => {
   }
 
   const hostSettings = trustStore.getHostSettings();
-  const startMinimizedToTray = Boolean(hostSettings.autoHostOnStartup);
+  const isAutoStartLaunch = process.argv.includes('--autostart') || process.argv.includes('--hidden');
+  const startMinimizedToTray = isAutoStartLaunch && Boolean(hostSettings.autoHostOnStartup);
   createWindow(startMinimizedToTray);
   createTray();
   if (startMinimizedToTray && !tray && mainWindow && !mainWindow.isDestroyed()) {
