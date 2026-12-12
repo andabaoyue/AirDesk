@@ -1,7 +1,9 @@
-// --- 编码器诊断快照（只读，排障用）---
-// 目的：手机端看得到「编码器是谁、硬编还是软编」，但这条信息原本只通过
-// `diag:tx` 发给手机，桌面上要判断「为什么码率上不去」时无从下手。
-// 这里把渲染进程观测到的 outbound-rtp 字段留一份快照，由 /api/health 只读暴露。
+const fs = require('fs');
+const path = require('path');
+
+// --- 编码器与串流遥测诊断快照 + 环形 JSONL 日志（只读，排障用）---
+// 目的：把渲染进程每 2s 观测到的 outbound-rtp + 接收端 diag:rx 留一份快照（由 /api/health 暴露），
+// 并异步环形落盘到 userData/stream-telemetry.jsonl，方便事后复盘延迟飙升/卡顿瞬间。
 //
 // 只记录事实，不做判定：是否回退软编、要不要切 contentHint，仍由渲染进程决定。
 const EMPTY = {
@@ -16,11 +18,18 @@ const EMPTY = {
   fps: null,
   encodeMs: null,
   txKbps: null,
+  rttMs: null,
+  abrKbps: null,
+  abrState: null,
   qualityLimitationReason: null,
   contentHint: null,
+  rx: null, // 接收端回传的解码/缓冲遥测（rxFps/decodeMs/decoder/hw/jbMs/jbTargetMs/jbMinMs/dropped/freezes/rxKbps/rttMs）
 };
 
 let snapshot = Object.assign({}, EMPTY);
+let telemetryLogPath = null;
+let telemetryMaxBytes = 512 * 1024; // 默认上限 512KB（约 1.5 小时 2s 采样）
+let writeCount = 0;
 
 function isNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
@@ -33,8 +42,75 @@ function strOrNull(v, maxLen = 64) {
   return t.length > maxLen ? t.slice(0, maxLen) : t;
 }
 
+function sanitizeRxDiag(rx) {
+  if (!rx || typeof rx !== 'object') return null;
+  return {
+    rxFps: isNum(rx.rxFps) ? Math.round(rx.rxFps) : null,
+    decodeMs: isNum(rx.decodeMs) ? rx.decodeMs : null,
+    decoder: strOrNull(rx.decoder, 64),
+    hw: typeof rx.hw === 'boolean' ? rx.hw : null,
+    jbMs: isNum(rx.jbMs) ? Math.round(rx.jbMs) : null,
+    jbTargetMs: isNum(rx.jbTargetMs) ? Math.round(rx.jbTargetMs) : null,
+    jbMinMs: isNum(rx.jbMinMs) ? Math.round(rx.jbMinMs) : null,
+    dropped: isNum(rx.dropped) ? Math.round(rx.dropped) : null,
+    freezes: isNum(rx.freezes) ? Math.round(rx.freezes) : null,
+    rxKbps: isNum(rx.rxKbps) ? Math.round(rx.rxKbps) : null,
+    rttMs: isNum(rx.rttMs) ? Math.round(rx.rttMs) : null,
+  };
+}
+
+function configureTelemetryLog(filePath, { maxBytes = 512 * 1024 } = {}) {
+  telemetryLogPath = typeof filePath === 'string' && filePath.trim() ? filePath.trim() : null;
+  telemetryMaxBytes = isNum(maxBytes) && maxBytes >= 4096 ? Math.round(maxBytes) : 512 * 1024;
+  writeCount = 0;
+  return telemetryLogPath;
+}
+
+function trimTelemetryLogIfNeeded() {
+  if (!telemetryLogPath) return;
+  try {
+    const stat = fs.statSync(telemetryLogPath);
+    if (stat.size <= telemetryMaxBytes) return;
+    const raw = fs.readFileSync(telemetryLogPath, 'utf8');
+    const keepFrom = Math.max(0, raw.length - Math.floor(telemetryMaxBytes * 0.6));
+    const nlIdx = raw.indexOf('\n', keepFrom);
+    const trimmed = nlIdx >= 0 ? raw.slice(nlIdx + 1) : raw.slice(keepFrom);
+    fs.writeFileSync(telemetryLogPath, trimmed, 'utf8');
+  } catch {
+    // Non-fatal: logging must never disturb streaming
+  }
+}
+
+function appendTelemetryRecord(snap) {
+  if (!telemetryLogPath) return;
+  try {
+    const dir = path.dirname(telemetryLogPath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+    const entry = {
+      ts: new Date(snap.at).toISOString(),
+      w: snap.frameWidth,
+      h: snap.frameHeight,
+      txFps: snap.fps,
+      encMs: snap.encodeMs,
+      txKbps: snap.txKbps,
+      rttMs: snap.rttMs,
+      abrKbps: snap.abrKbps,
+      abr: snap.abrState,
+      limit: snap.qualityLimitationReason,
+      rx: snap.rx,
+    };
+    fs.appendFileSync(telemetryLogPath, JSON.stringify(entry) + '\n', 'utf8');
+    writeCount += 1;
+    if (writeCount % 20 === 0 || telemetryMaxBytes <= 16384) {
+      trimTelemetryLogIfNeeded();
+    }
+  } catch {
+    // Non-fatal: logging must never disturb streaming
+  }
+}
+
 /**
- * Record one encoder observation from the renderer.
+ * Record one encoder + stream telemetry observation from the renderer.
  * Returns the stored snapshot so the caller can confirm what landed.
  */
 function updateEncoderDiagnostics(payload) {
@@ -56,22 +132,28 @@ function updateEncoderDiagnostics(payload) {
     fps: isNum(payload.txFps) ? Math.round(payload.txFps) : null,
     encodeMs: isNum(payload.encodeMs) ? payload.encodeMs : null,
     txKbps: isNum(payload.txKbps) ? Math.round(payload.txKbps) : null,
+    rttMs: isNum(payload.rttMs) ? Math.round(payload.rttMs) : null,
+    abrKbps: isNum(payload.abrKbps) ? Math.round(payload.abrKbps) : null,
+    abrState: strOrNull(payload.abrState, 32),
     qualityLimitationReason: strOrNull(payload.limit),
     contentHint: strOrNull(payload.contentHint),
+    rx: sanitizeRxDiag(payload.rx),
   };
-  return Object.assign({}, snapshot);
+  appendTelemetryRecord(snapshot);
+  return getEncoderDiagnostics();
 }
 
 function getEncoderDiagnostics() {
-  return Object.assign({}, snapshot);
+  return Object.assign({}, snapshot, { logPath: telemetryLogPath });
 }
 
 function clearEncoderDiagnostics() {
   snapshot = Object.assign({}, EMPTY);
-  return Object.assign({}, snapshot);
+  return getEncoderDiagnostics();
 }
 
 module.exports = {
+  configureTelemetryLog,
   updateEncoderDiagnostics,
   getEncoderDiagnostics,
   clearEncoderDiagnostics,

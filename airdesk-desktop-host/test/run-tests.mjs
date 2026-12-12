@@ -3482,6 +3482,50 @@ async function runV0121FixesTests() {
   assert.ok(pointerUpIdx > 0, 'viewer.js must bind pointerup');
   const pointerUpBlock = viewerSrc.slice(pointerUpIdx, pointerUpIdx + 360);
   assert.ok(pointerUpBlock.includes('flushPendingPointerMove'), 'pointerup must flush pending pointer coordinates before click up');
+
+  // 5. Stream telemetry ring log (encoder-diagnostics.cjs): appends JSONL, preserves rx snapshot, and trims when over maxBytes
+  const encDiag = require('../electron/modules/encoder-diagnostics.cjs');
+  const telDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-telemetry-'));
+  const telFile = path.join(telDir, 'stream-telemetry.jsonl');
+  try {
+    encDiag.configureTelemetryLog(telFile, { maxBytes: 4096 });
+    const snap = encDiag.updateEncoderDiagnostics({
+      encoder: 'MediaFoundationVideoEncodeAccelerator',
+      hw: true,
+      codec: 'H264',
+      profile: '42001f',
+      w: 1920,
+      h: 1080,
+      txFps: 60,
+      encodeMs: 3.2,
+      txKbps: 5200,
+      rttMs: 42,
+      abrKbps: 16000,
+      abrState: 'normal',
+      limit: 'none',
+      contentHint: 'detail',
+      rx: { rxFps: 59, decodeMs: 0.6, decoder: 'D3D11VideoDecoder', hw: true, jbMs: 6, jbTargetMs: 15, jbMinMs: 0, dropped: 0, freezes: 0, rxKbps: 5100, rttMs: 42 },
+    });
+    assert.equal(snap.rttMs, 42);
+    assert.equal(snap.rx.jbMs, 6);
+    assert.equal(snap.rx.decoder, 'D3D11VideoDecoder');
+    assert.equal(snap.logPath, telFile);
+    assert.ok(fs.existsSync(telFile), 'telemetry log file must be created on update');
+    for (let i = 0; i < 40; i++) {
+      encDiag.updateEncoderDiagnostics({ txFps: 60, encodeMs: 3.0, txKbps: 5000 + i, rttMs: 40 + (i % 10), rx: { jbMs: 5 + i } });
+    }
+    const statAfter = fs.statSync(telFile);
+    assert.ok(statAfter.size <= 4096, `telemetry log must stay bounded <= 4096 bytes, got ${statAfter.size}`);
+    const lines = fs.readFileSync(telFile, 'utf8').trim().split('\n');
+    assert.ok(lines.length > 0, 'trimmed telemetry log must retain recent entries');
+    const lastEntry = JSON.parse(lines[lines.length - 1]);
+    assert.equal(lastEntry.txKbps, 5039);
+    assert.equal(lastEntry.rx.jbMs, 44);
+  } finally {
+    encDiag.configureTelemetryLog(null);
+    encDiag.clearEncoderDiagnostics();
+    fs.rmSync(telDir, { recursive: true, force: true });
+  }
 }
 
 await runV0121FixesTests();

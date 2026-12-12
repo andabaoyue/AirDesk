@@ -227,6 +227,7 @@ const inputRouter = createInputRouter({
 });
 
 const mainLoopWatchdog = createMainLoopWatchdog({ userDataDir: app.getPath('userData') });
+encoderDiagnostics.configureTelemetryLog(path.join(app.getPath('userData'), 'stream-telemetry.jsonl'));
 
 const trustStore = createTrustStore({
   userDataDir: app.getPath('userData'),

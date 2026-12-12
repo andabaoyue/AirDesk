@@ -1065,8 +1065,12 @@ function startRtcStatsMonitor() {
             w: frameW,
             h: frameH,
             txKbps,
+            rttMs,
+            abrKbps: abr.state.currentTargetKbps,
+            abrState: abr.state.state,
             limit: limitReason,
             contentHint: (activeVtDiag && activeVtDiag.contentHint) || '',
+            rx: lastClientDiag && Date.now() - lastClientDiagAt < 5000 ? lastClientDiag : null,
           })
           .catch(() => {});
       }
