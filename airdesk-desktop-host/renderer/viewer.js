@@ -87,6 +87,7 @@ let reliableDc = null;
 let unreliableDc = null;
 let fileDc = null;
 let videoReceiver = null;
+let audioReceiver = null;
 let remoteDisplays = [];
 let pendingFileOffer = null;
 let pendingFileAck = null;
@@ -206,16 +207,19 @@ function syncTuningSelectsFromPrefs() {
 }
 
 function applyReceiverLatencyHint() {
-  if (!videoReceiver) return;
   const lat = VIEWER_LATENCY_MODES[viewerPrefs.latencyMode] || VIEWER_LATENCY_MODES.balanced;
-  try {
-    if ('playoutDelayHint' in videoReceiver) {
-      videoReceiver.playoutDelayHint = lat.playoutDelayHintSec;
-    }
-    if ('jitterBufferTarget' in videoReceiver) {
-      videoReceiver.jitterBufferTarget = Math.round(lat.playoutDelayHintSec * 1000);
-    }
-  } catch {}
+  const targetMs = Math.round(lat.playoutDelayHintSec * 1000);
+  for (const receiver of [videoReceiver, audioReceiver]) {
+    if (!receiver) continue;
+    try {
+      if ('playoutDelayHint' in receiver) {
+        receiver.playoutDelayHint = lat.playoutDelayHintSec;
+      }
+      if ('jitterBufferTarget' in receiver) {
+        receiver.jitterBufferTarget = targetMs;
+      }
+    } catch {}
+  }
 }
 
 function sendCurrentPolicy() {
@@ -377,6 +381,7 @@ async function cleanupRtc() {
     fileDc = null;
   }
   videoReceiver = null;
+  audioReceiver = null;
   clearPendingPointerFlush();
   remoteDisplays = [];
   renderRemoteDisplays();
@@ -520,8 +525,10 @@ async function startRtc(iceServers = [], { initialControlEnabled = false } = {})
   peer.ontrack = (evt) => {
     if (isStale()) return;
     if (evt.track.kind === 'audio') {
+      audioReceiver = evt.receiver || null;
       remoteAudioTrack = evt.track;
       evt.track.enabled = !audioMuted;
+      applyReceiverLatencyHint();
       return;
     }
     if (evt.track.kind === 'video' && viewerVideo) {

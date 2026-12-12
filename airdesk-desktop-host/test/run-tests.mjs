@@ -2715,15 +2715,30 @@ async function runPopoutAndSmoothnessTests() {
   assert.equal(idleRes, null, 'ABR must ignore static-desktop freezeCount when txFps < 6 and dropped === 0');
   assert.equal(abr.state.currentTargetKbps, 8000, 'ABR target bitrate must remain intact on static desktop');
 
-  // Active stream (txFps >= 6) with freezes MUST still step down
-  const activeRes = abr.evaluate({
+  // Active stream (txFps >= 6) with 0 drops, healthy JB/RTT, and limit='none' MUST NOT step down on false-positive freezes
+  const benignFreezeRes = abr.evaluate({
     ...baseArgs,
     txFps: 30,
-    lastClientDiag: { jbMs: 12, dropped: 0, freezes: 9 },
+    rttMs: 45,
+    limitReason: 'none',
+    lastClientDiag: { jbMs: 25, dropped: 0, freezes: 9 },
     nowMs: 20000,
     lastClientDiagAt: 19500,
   });
-  assert.ok(activeRes && activeRes.action === 'step_down', 'ABR must still step down on active-stream freezes');
+  assert.equal(benignFreezeRes, null, 'ABR must ignore freezes when dropped===0, jbMs<=60, rttMs<=120, and limit===none');
+  assert.equal(abr.state.currentTargetKbps, 8000, 'ABR target bitrate must remain intact on benign freezes');
+
+  // Active stream freezes accompanied by real congestion (e.g. jbMs > 60) MUST still step down
+  const activeRes = abr.evaluate({
+    ...baseArgs,
+    txFps: 30,
+    rttMs: 45,
+    limitReason: 'none',
+    lastClientDiag: { jbMs: 65, dropped: 0, freezes: 11 },
+    nowMs: 25000,
+    lastClientDiagAt: 24500,
+  });
+  assert.ok(activeRes && activeRes.action === 'step_down', 'ABR must still step down when freezes accompany real congestion');
 
   // 2. Standalone pop-out window IPC & security whitelist checks
   const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
@@ -3532,6 +3547,13 @@ async function runV0121FixesTests() {
     mainSrc.includes("process.argv.includes('--autostart')") &&
       mainSrc.includes('isAutoStartLaunch && Boolean(hostSettings.autoHostOnStartup)'),
     'main.cjs must only start minimized to tray on --autostart/--hidden launch'
+  );
+
+  // 7. viewer.js must apply latency hint to both videoReceiver and audioReceiver
+  assert.ok(
+    viewerSrc.includes('let audioReceiver = null;') &&
+      viewerSrc.includes('[videoReceiver, audioReceiver]'),
+    'viewer.js must apply playoutDelayHint/jitterBufferTarget to both videoReceiver and audioReceiver'
   );
 }
 

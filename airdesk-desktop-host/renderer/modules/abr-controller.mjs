@@ -79,13 +79,18 @@ export function createAbrController() {
       rttMs > rttLimit &&
       ((encodeMs !== null && encodeMs > 16) || (clientJbMs !== null && clientJbMs > 25));
     const limitCongested = limitReason === 'bandwidth' || limitReason === 'cpu';
-    // On a static desktop, Chromium desktop capture drops to 0-2 fps and WebRTC
-    // counts inter-frame gaps > 200ms as inbound freezeCount even with zero loss.
-    // Only treat freezes as real congestion when the sender is actively pushing frames
-    // or frames are actually being dropped.
+    // On desktop/emulator capture, static or animated inter-frame gaps > 150-200ms
+    // increment WebRTC inbound freezeCount even with zero packet loss. Only treat
+    // freezes as real congestion when accompanied by a real congestion signal
+    // (dropped frames, elevated jitter buffer, high RTT, or encoder/network limit).
     const isStaticIdleStream =
       typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested;
-    const effectiveFreezes = isStaticIdleStream ? 0 : deltaFreezes;
+    const hasRealFreezeSignal =
+      deltaDropped > 0 ||
+      (clientJbMs !== null && clientJbMs > 60) ||
+      (rttMs !== null && rttMs > 120) ||
+      limitCongested;
+    const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
     const clientCongested =
       freshClient &&
       (deltaDropped >= 3 || effectiveFreezes > 0 || (clientJbMs !== null && clientJbMs > 75));
