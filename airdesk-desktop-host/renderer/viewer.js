@@ -13,10 +13,12 @@ import {
   buildViewerPolicyPayload,
   clampWheelDelta,
   computeNormalizedPoint,
+  isModifierKeyCode,
   mapMouseButton,
   normalizeCursorShape,
   normalizeResolution,
   normalizeSignalingWsUrl,
+  normalizeWheelDelta,
 } from './modules/viewer-protocol.mjs';
 
 const el = (id) => document.getElementById(id);
@@ -126,6 +128,8 @@ let latestKbps = null;
 let iceRestartAttempts = 0;
 let iceRestartInFlight = false;
 const pressedCodes = new Set();
+const pressedMouseButtons = new Set();
+let capturedPointerId = null;
 
 function setViewerStatus(text, isError = false) {
   if (vStatusLine) {
@@ -366,6 +370,32 @@ function syncHotkeyCaptureState() {
   window.airdeskAPI.viewerSetHotkeyCapture(shouldCapture).catch(() => {});
 }
 
+function releaseLocalPointerCapture() {
+  if (capturedPointerId === null) return;
+  const pid = capturedPointerId;
+  capturedPointerId = null;
+  if (viewerVideo && typeof viewerVideo.releasePointerCapture === 'function') {
+    try {
+      if (typeof viewerVideo.hasPointerCapture !== 'function' || viewerVideo.hasPointerCapture(pid)) {
+        viewerVideo.releasePointerCapture(pid);
+      }
+    } catch {}
+  }
+}
+
+function releasePressedMouseButtons(sendRemoteUp = true) {
+  if (pressedMouseButtons.size > 0) {
+    const buttons = Array.from(pressedMouseButtons);
+    pressedMouseButtons.clear();
+    if (sendRemoteUp && pc) {
+      for (const button of buttons) {
+        sendReliable({ t: 'm:btn', button, state: 'up' });
+      }
+    }
+  }
+  releaseLocalPointerCapture();
+}
+
 function releaseAllRemoteKeys(reason = 'viewer_blur') {
   if (pressedCodes.size > 0) {
     for (const code of Array.from(pressedCodes)) {
@@ -373,6 +403,7 @@ function releaseAllRemoteKeys(reason = 'viewer_blur') {
     }
     pressedCodes.clear();
   }
+  releasePressedMouseButtons(false);
   sendReliable({ t: 'k:release_all', reason });
 }
 
@@ -532,6 +563,7 @@ async function cleanupRtc() {
       await document.exitFullscreen();
     } catch {}
   }
+  releasePressedMouseButtons(false);
   setQualityPopoverOpen(false);
   showFloatingHud();
   updateHudUi();
@@ -1416,7 +1448,14 @@ function wireStageInputHandlers() {
     viewerStage.focus();
     const button = mapMouseButton(e.button);
     if (!button) return;
+    pressedMouseButtons.add(button);
     if (document.pointerLockElement !== viewerVideo) {
+      if (typeof viewerVideo.setPointerCapture === 'function') {
+        try {
+          viewerVideo.setPointerCapture(e.pointerId);
+          capturedPointerId = e.pointerId;
+        } catch {}
+      }
       pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
       flushPendingPointerMove(true);
     } else {
@@ -1426,16 +1465,40 @@ function wireStageInputHandlers() {
   });
 
   viewerVideo.addEventListener('pointerup', (e) => {
-    if (!controlEnabled || !pc) return;
     const button = mapMouseButton(e.button);
-    if (!button) return;
+    if (!pc) {
+      if (button) pressedMouseButtons.delete(button);
+      if (pressedMouseButtons.size === 0) releaseLocalPointerCapture();
+      return;
+    }
+    const wasPressed = Boolean(button && pressedMouseButtons.has(button));
+    if (!button || (!controlEnabled && !wasPressed)) return;
+    // Delete from pressedMouseButtons BEFORE releasePointerCapture so lostpointercapture
+    // does not re-emit a duplicate m:btn up for this button.
+    pressedMouseButtons.delete(button);
+    if (pressedMouseButtons.size === 0) {
+      releaseLocalPointerCapture();
+    }
     if (document.pointerLockElement !== viewerVideo) {
-      pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
-      flushPendingPointerMove(true);
-    } else {
+      if (controlEnabled) {
+        pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
+        flushPendingPointerMove(true);
+      }
+    } else if (controlEnabled) {
       flushPendingPointerMove(false);
     }
     sendReliable({ t: 'm:btn', button, state: 'up' });
+  });
+
+  viewerVideo.addEventListener('pointercancel', () => {
+    releasePressedMouseButtons(true);
+  });
+
+  viewerVideo.addEventListener('lostpointercapture', () => {
+    capturedPointerId = null;
+    if (pressedMouseButtons.size > 0) {
+      releasePressedMouseButtons(true);
+    }
   });
 
   viewerVideo.addEventListener(
@@ -1443,8 +1506,8 @@ function wireStageInputHandlers() {
     (e) => {
       if (!controlEnabled || !pc) return;
       e.preventDefault();
-      const dx = clampWheelDelta(-e.deltaX);
-      const dy = clampWheelDelta(-e.deltaY);
+      const dx = normalizeWheelDelta(e.deltaX, e.deltaMode);
+      const dy = normalizeWheelDelta(e.deltaY, e.deltaMode);
       if (dx !== 0 || dy !== 0) {
         sendUnreliable({ t: 'm:whl', dx, dy });
       }
@@ -1456,7 +1519,7 @@ function wireStageInputHandlers() {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
-    if (!pressedCodes.has(e.code)) {
+    if (!pressedCodes.has(e.code) || (e.repeat && !isModifierKeyCode(e.code))) {
       pressedCodes.add(e.code);
       sendReliable({ t: 'k:down', code: e.code });
     }
@@ -1630,7 +1693,7 @@ async function initViewer() {
       }
       if (!controlEnabled || !evt.code) return;
       if (evt.type === 'keyDown') {
-        if (!pressedCodes.has(evt.code)) {
+        if (!pressedCodes.has(evt.code) || (evt.isAutoRepeat && !isModifierKeyCode(evt.code))) {
           pressedCodes.add(evt.code);
           sendReliable({ t: 'k:down', code: evt.code });
         }

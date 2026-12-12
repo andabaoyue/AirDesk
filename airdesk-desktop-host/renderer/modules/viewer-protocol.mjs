@@ -176,6 +176,42 @@ export function clampWheelDelta(v) {
   return Math.max(-500, Math.min(500, Math.round(n)));
 }
 
+// Convert DOM WheelEvent delta into Host wheel detents (1.0 detent = 120 Windows WHEEL_DELTA).
+// Preserves DOM sign convention: dy > 0 = scroll down, dx > 0 = scroll right.
+export function normalizeWheelDelta(delta, deltaMode = 0) {
+  const n = Number(delta);
+  if (!Number.isFinite(n) || n === 0) return 0;
+  let detents;
+  if (deltaMode === 1) {
+    detents = n / 3;
+  } else if (deltaMode === 2) {
+    detents = n * 3;
+  } else {
+    detents = n / 100;
+  }
+  const clamped = Math.max(-20, Math.min(20, detents));
+  const rounded = Math.round(clamped * 100) / 100;
+  if (rounded === 0) {
+    return clamped > 0 ? 0.05 : -0.05;
+  }
+  return rounded;
+}
+
+const MODIFIER_KEY_CODES = new Set([
+  'ControlLeft',
+  'ControlRight',
+  'ShiftLeft',
+  'ShiftRight',
+  'AltLeft',
+  'AltRight',
+  'MetaLeft',
+  'MetaRight',
+]);
+
+export function isModifierKeyCode(code) {
+  return typeof code === 'string' && MODIFIER_KEY_CODES.has(code);
+}
+
 export const VIEWER_DC_LABELS = Object.freeze({
   reliable: 'ctrl-reliable',
   unreliable: 'input-unreliable',

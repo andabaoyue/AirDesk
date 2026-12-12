@@ -3495,7 +3495,8 @@ async function runV0121FixesTests() {
   assert.ok(viewerSrc.includes('clearPendingPointerFlush();'), 'cleanupRtc must clear pending pointer timer');
   const pointerUpIdx = viewerSrc.indexOf("viewerVideo.addEventListener('pointerup'");
   assert.ok(pointerUpIdx > 0, 'viewer.js must bind pointerup');
-  const pointerUpBlock = viewerSrc.slice(pointerUpIdx, pointerUpIdx + 360);
+  const pointerUpEnd = viewerSrc.indexOf("sendReliable({ t: 'm:btn', button, state: 'up' });", pointerUpIdx);
+  const pointerUpBlock = viewerSrc.slice(pointerUpIdx, pointerUpEnd > pointerUpIdx ? pointerUpEnd : pointerUpIdx + 1200);
   assert.ok(pointerUpBlock.includes('flushPendingPointerMove'), 'pointerup must flush pending pointer coordinates before click up');
 
   // 5. Stream telemetry ring log (encoder-diagnostics.cjs): appends JSONL, preserves rx snapshot, and trims when over maxBytes
@@ -3861,6 +3862,46 @@ async function runBatch1UiAndQualitySpecTests() {
       mainSrc.includes("app.on('child-process-gone'") &&
       mainSrc.includes('syncStreamingProcessPriority(false)'),
     'main.cjs must boost streaming process priority on Windows, handle child respawn, and restore on session end/quit'
+  );
+
+  // 11. Viewer wheel normalization (no double-negation & detent scaling), pointer capture, and key repeat
+  const vp = await import('../renderer/modules/viewer-protocol.mjs');
+  assert.equal(vp.normalizeWheelDelta(100, 0), 1);
+  assert.equal(vp.normalizeWheelDelta(-100, 0), -1);
+  assert.equal(vp.normalizeWheelDelta(3, 1), 1);
+  assert.equal(vp.normalizeWheelDelta(-1, 2), -3);
+  assert.equal(vp.normalizeWheelDelta(0.2, 0), 0.05);
+  assert.equal(vp.normalizeWheelDelta(-0.2, 0), -0.05);
+  assert.equal(vp.normalizeWheelDelta(9999, 0), 20);
+  assert.equal(vp.normalizeWheelDelta(-9999, 0), -20);
+  assert.equal(vp.normalizeWheelDelta(0, 0), 0);
+  assert.equal(vp.normalizeWheelDelta(NaN, 0), 0);
+  assert.equal(vp.isModifierKeyCode('ControlLeft'), true);
+  assert.equal(vp.isModifierKeyCode('ShiftRight'), true);
+  assert.equal(vp.isModifierKeyCode('AltLeft'), true);
+  assert.equal(vp.isModifierKeyCode('MetaLeft'), true);
+  assert.equal(vp.isModifierKeyCode('Backspace'), false);
+  assert.equal(vp.isModifierKeyCode('ArrowDown'), false);
+
+  assert.ok(
+    viewerSrc.includes('normalizeWheelDelta(e.deltaX, e.deltaMode)') &&
+      viewerSrc.includes('normalizeWheelDelta(e.deltaY, e.deltaMode)') &&
+      !viewerSrc.includes('clampWheelDelta(-e.deltaY)'),
+    'viewer.js must use normalizeWheelDelta without negating DOM deltaX/deltaY'
+  );
+  assert.ok(
+    viewerSrc.includes('viewerVideo.setPointerCapture(e.pointerId)') &&
+      viewerSrc.includes("viewerVideo.addEventListener('pointercancel'") &&
+      viewerSrc.includes("viewerVideo.addEventListener('lostpointercapture'") &&
+      viewerSrc.includes('e.repeat && !isModifierKeyCode(e.code)') &&
+      viewerSrc.includes('evt.isAutoRepeat && !isModifierKeyCode(evt.code)'),
+    'viewer.js must capture pointer on drag, release on cancel/lostcapture, and allow non-modifier key repeat'
+  );
+  const delIdx = viewerSrc.indexOf('pressedMouseButtons.delete(button);');
+  const relIdx = viewerSrc.indexOf('releaseLocalPointerCapture();', delIdx);
+  assert.ok(
+    delIdx > 0 && relIdx > delIdx,
+    'pointerup must delete button from pressedMouseButtons before releasing pointer capture'
   );
 }
 
