@@ -724,6 +724,10 @@ app.on('window-all-closed', () => {
 });
 
 app.on('child-process-gone', (_event, details) => {
+  if (details) {
+    if (typeof details.osProcessId === 'number') boostedPriorityPids.delete(details.osProcessId);
+    if (typeof details.pid === 'number') boostedPriorityPids.delete(details.pid);
+  }
   if (hasActiveSession && details && (details.type === 'GPU' || details.type === 'Tab')) {
     setTimeout(() => {
       if (hasActiveSession && !isQuitting) {
