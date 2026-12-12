@@ -481,6 +481,8 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       autoStartOnBoot: true,
       autoHostOnStartup: true,
       enableLocalLanAlongsideRelay: true,
+      agentBridgeMode: 'off',
+      agentAllowedRoots: [],
     });
     const verifiedNever = store1.verifyAndTouchToken(issued7d.sessionToken, { ipMasked: '5.6.7.8' });
     assert.equal(verifiedNever.ok, true);
@@ -4224,6 +4226,260 @@ async function runV013Phase1AgentRpcAndHeadlessTests() {
 
 await runV013Phase1AgentRpcAndHeadlessTests();
 
+async function runV013Phase2AgentExecutorTests() {
+  const { createAgentAuditLogger, redactSensitiveText } = require('../electron/modules/agent-audit.cjs');
+  const {
+    resolveAndValidatePath,
+    createAgentExecutor,
+  } = require('../electron/modules/agent-executor.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-agent-p2-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeUserData = path.join(tmpRoot, 'userdata');
+  const outsideDir = path.join(tmpRoot, 'outside');
+  fs.mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true });
+  fs.mkdirSync(path.join(fakeHome, '.aws'), { recursive: true });
+  fs.mkdirSync(fakeUserData, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, '.ssh', 'id_ed25519'), 'PRIVATE_KEY', 'utf8');
+  fs.writeFileSync(path.join(fakeHome, '.aws', 'credentials'), 'AWS_SECRET', 'utf8');
+  fs.writeFileSync(path.join(fakeUserData, 'trusted-tokens.json'), '{"tok":1}', 'utf8');
+  fs.writeFileSync(path.join(outsideDir, 'ext.txt'), 'outside', 'utf8');
+
+  try {
+    // 1. trust-store migration & defaults
+    fs.writeFileSync(
+      path.join(fakeUserData, 'host-settings.json'),
+      JSON.stringify({ trustTtlOption: '30d', autoStartOnBoot: false }),
+      'utf8'
+    );
+    const ts = createTrustStore({ userDataDir: fakeUserData });
+    const legacySettings = ts.getHostSettings();
+    assert.equal(legacySettings.agentBridgeMode, 'off', 'legacy host-settings.json must default agentBridgeMode to off');
+    assert.deepEqual(legacySettings.agentAllowedRoots, []);
+    const badUpdate = ts.updateHostSettings({ agentBridgeMode: 'root_admin' });
+    assert.equal(badUpdate.agentBridgeMode, 'off', 'invalid agentBridgeMode must clamp to off');
+    const goodUpdate = ts.updateHostSettings({ agentBridgeMode: 'readonly', agentAllowedRoots: [fakeHome, '  '] });
+    assert.equal(goodUpdate.agentBridgeMode, 'readonly');
+    assert.deepEqual(goodUpdate.agentAllowedRoots, [fakeHome]);
+
+    // 2. Path security: empty roots -> homeDir only; sensitive deny-list ALWAYS enforced even with ["*"]
+    assert.throws(
+      () => resolveAndValidatePath(path.join(outsideDir, 'ext.txt'), { allowedRoots: [], homeDir: fakeHome, userDataDir: fakeUserData }),
+      (err) => err && err.code === 'PATH_OUT_OF_BOUNDS'
+    );
+    assert.equal(
+      resolveAndValidatePath(path.join(outsideDir, 'ext.txt'), { allowedRoots: ['*'], homeDir: fakeHome, userDataDir: fakeUserData }),
+      fs.realpathSync(path.join(outsideDir, 'ext.txt'))
+    );
+    for (const sensitiveTarget of [
+      path.join(fakeHome, '.ssh', 'id_ed25519'),
+      path.join(fakeHome, '.aws', 'credentials'),
+      path.join(fakeUserData, 'trusted-tokens.json'),
+    ]) {
+      assert.throws(
+        () => resolveAndValidatePath(sensitiveTarget, { allowedRoots: ['*'], homeDir: fakeHome, userDataDir: fakeUserData }),
+        (err) => err && err.code === 'PATH_SENSITIVE_DENIED',
+        `sensitive path must be blocked even with ["*"]: ${sensitiveTarget}`
+      );
+    }
+
+    // 3. Audit redaction
+    const redacted = redactSensitiveText('curl -H "Authorization: Bearer abcdef1234567890" --token=mysecret99 sk-1234567890abcdef1234');
+    assert.equal(redacted.includes('abcdef1234567890'), false);
+    assert.equal(redacted.includes('mysecret99'), false);
+    assert.equal(redacted.includes('sk-1234567890abcdef1234'), false);
+
+    // 4. Executor tier enforcement + 9 primitives
+    let currentPolicy = { mode: 'off', allowedRoots: [] };
+    const auditLogger = createAgentAuditLogger({ userDataDir: fakeUserData });
+    const executor = createAgentExecutor({
+      getPolicy: () => currentPolicy,
+      userDataDir: fakeUserData,
+      homeDir: fakeHome,
+      auditLogger,
+      captureScreenshot: async ({ maxWidth, quality }) => ({
+        mimeType: 'image/jpeg',
+        width: maxWidth,
+        height: 720,
+        quality,
+        dataBase64: 'ZmFrZQ==',
+      }),
+    });
+
+    // off rejects everything
+    await assert.rejects(
+      executor.execute({ tool: 'sys_info', args: {} }),
+      (err) => err && err.code === 'AGENT_BRIDGE_DISABLED'
+    );
+
+    // readonly allows sys_info / list_dir / read_file / remote_screenshot, blocks write/edit/exec/start_job
+    currentPolicy = { mode: 'readonly', allowedRoots: [] };
+    const sysInfo = await executor.execute({ tool: 'sys_info', args: {} });
+    assert.equal(sysInfo.agentMode, 'readonly');
+    assert.deepEqual(sysInfo.allowedRoots, [fakeHome]);
+
+    const shot = await executor.execute({ tool: 'remote_screenshot', args: { maxWidth: 800, quality: 70 } });
+    assert.equal(shot.mimeType, 'image/jpeg');
+    assert.equal(shot.width, 800);
+
+    const listRes = await executor.execute({ tool: 'list_dir', args: { path: fakeHome } });
+    assert.equal(
+      listRes.entries.some((e) => e.name === '.ssh' || e.name === '.aws'),
+      false,
+      'list_dir must hide sensitive directories'
+    );
+
+    for (const fullTool of ['write_file', 'edit_file', 'exec', 'start_job']) {
+      await assert.rejects(
+        executor.execute({ tool: fullTool, args: {} }),
+        (err) => err && err.code === 'PERMISSION_DENIED'
+      );
+    }
+
+    // full mode: write_file into non-existent nested dirs (ancestor realpathSync, no ENOENT) + edit_file + read_file pagination
+    currentPolicy = { mode: 'full', allowedRoots: [] };
+    const nestedFile = path.join(fakeHome, 'proj', 'sub', 'demo.txt');
+    const writeRes = await executor.execute({
+      tool: 'write_file',
+      args: { path: nestedFile, content: 'line1\nline2\nline3\nline4\nline5', createDirs: true, mode: 'create_only' },
+    });
+    assert.ok(writeRes.bytes > 0);
+    await assert.rejects(
+      executor.execute({ tool: 'write_file', args: { path: nestedFile, content: 'dup', mode: 'create_only' } }),
+      (err) => err && err.code === 'FILE_EXISTS'
+    );
+
+    await assert.rejects(
+      executor.execute({ tool: 'edit_file', args: { path: nestedFile, oldText: 'not_found', newText: 'x' } }),
+      (err) => err && err.code === 'EDIT_MATCH_MISMATCH'
+    );
+    const editRes = await executor.execute({
+      tool: 'edit_file',
+      args: { path: nestedFile, oldText: 'line3', newText: 'LINE_THREE' },
+    });
+    assert.equal(editRes.matchesReplaced, 1);
+
+    const readRes = await executor.execute({
+      tool: 'read_file',
+      args: { path: nestedFile, startLine: 2, endLine: 4 },
+    });
+    assert.equal(readRes.totalLines, 5);
+    assert.equal(readRes.content, 'line2\nLINE_THREE\nline4');
+
+    // 5. Flood output truncation without pipe deadlock (>200KB stdout capped to 4KB)
+    const floodRes = await executor.execute({
+      tool: 'exec',
+      args: {
+        command: `"${process.execPath}" -e "process.stdout.write('A'.repeat(210000))"`,
+        cwd: fakeHome,
+        maxOutputBytes: 4096,
+        timeoutMs: 15000,
+      },
+    });
+    assert.equal(floodRes.exitCode, 0);
+    assert.equal(floodRes.truncated, true);
+    assert.ok(floodRes.stdoutTotalBytes >= 210000);
+    assert.ok(Buffer.byteLength(floodRes.stdout, 'utf8') <= 4096);
+
+    // 6. Async job + real child process tree termination (parent shell -> child node process)
+    const pidFile = path.join(fakeHome, 'child.pid');
+    const childScript = path.join(fakeHome, 'sleeper.cjs');
+    fs.writeFileSync(
+      childScript,
+      `const fs=require('fs');fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));console.log('CHILD_READY');setInterval(()=>{}, 1000);`,
+      'utf8'
+    );
+    const started = await executor.execute({
+      tool: 'start_job',
+      args: { command: `"${process.execPath}" "${childScript}"`, cwd: fakeHome, timeoutMs: 60000 },
+    });
+    assert.ok(started.jobId);
+    let childPid = 0;
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(pidFile)) {
+        const rawPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+        if (Number.isInteger(rawPid) && rawPid > 0) {
+          childPid = rawPid;
+          break;
+        }
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(childPid > 0, 'child process must start and write its PID');
+
+    const jobOut = await executor.execute({
+      tool: 'get_job_output',
+      args: { jobId: started.jobId, offset: 0 },
+    });
+    assert.ok(jobOut.output.includes('CHILD_READY'));
+
+    await executor.execute({ tool: 'stop_job', args: { jobId: started.jobId } });
+    // Verify grandchild node process is truly dead (no orphan)
+    let childAlive = true;
+    for (let i = 0; i < 20; i += 1) {
+      try {
+        process.kill(childPid, 0);
+        await new Promise((r) => setTimeout(r, 50));
+      } catch (err) {
+        if (err && err.code === 'ESRCH') {
+          childAlive = false;
+          break;
+        }
+      }
+    }
+    assert.equal(childAlive, false, 'stop_job must kill the entire process tree including child node process');
+
+    // 7. Oversized file guard (read_file & edit_file reject before readFileSync) + will-quit killAll
+    const cappedExecutor = createAgentExecutor({
+      getPolicy: () => ({ mode: 'full', allowedRoots: [] }),
+      userDataDir: fakeUserData,
+      homeDir: fakeHome,
+      maxReadSourceBytes: 1024,
+      maxWriteBytes: 512,
+    });
+    const bigFile = path.join(fakeHome, 'too-big.log');
+    fs.writeFileSync(bigFile, 'B'.repeat(2048), 'utf8');
+    await assert.rejects(
+      cappedExecutor.execute({ tool: 'read_file', args: { path: bigFile } }),
+      (err) => err && err.code === 'FILE_TOO_LARGE',
+      'read_file must reject oversized files before reading into memory'
+    );
+    await assert.rejects(
+      cappedExecutor.execute({ tool: 'edit_file', args: { path: bigFile, oldText: 'B', newText: 'C' } }),
+      (err) => err && err.code === 'FILE_TOO_LARGE',
+      'edit_file must reject oversized source files before reading into memory'
+    );
+    const mainSrcP2 = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/main.cjs'),
+      'utf8'
+    );
+    const willQuitIdx = mainSrcP2.indexOf("app.on('will-quit'");
+    const willQuitBlock = mainSrcP2.slice(willQuitIdx, willQuitIdx + 600);
+    assert.ok(
+      willQuitBlock.includes("agentExecutor.killAll('app_quit')"),
+      'will-quit must kill all active agent jobs/execs to prevent orphan processes'
+    );
+
+    // 8. Audit log file persisted with redacted entries
+    await executor.execute({
+      tool: 'exec',
+      args: { command: `"${process.execPath}" -e "console.log('ok')" --token=supersecret999`, cwd: fakeHome },
+    });
+    const recentAudit = auditLogger.readRecent(20);
+    assert.ok(recentAudit.length >= 5);
+    const rawAuditText = fs.readFileSync(auditLogger.logPath, 'utf8');
+    assert.equal(rawAuditText.includes('supersecret999'), false, 'audit log must redact secrets');
+  } finally {
+    try {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    } catch {}
+  }
+}
+
+await runV013Phase2AgentExecutorTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec & v0.13 Phase 1 agent-rpc/headless.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1 agent-rpc/headless & Phase 2 agent executor.`
 );

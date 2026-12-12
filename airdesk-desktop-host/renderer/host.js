@@ -48,6 +48,11 @@ const relayAccessKeyInput = document.getElementById('relayAccessKey');
 const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
 const trustTtlSelect = document.getElementById('trustTtlSelect');
+const agentBridgeModeSelect = document.getElementById('agentBridgeModeSelect');
+const agentAllowedRootsInput = document.getElementById('agentAllowedRootsInput');
+const btnSaveAgentRoots = document.getElementById('btnSaveAgentRoots');
+const btnKillAgentJobs = document.getElementById('btnKillAgentJobs');
+const agentStatusBadge = document.getElementById('agentStatusBadge');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
 const btnToggleCtrl = document.getElementById('btnToggleCtrl');
@@ -165,12 +170,32 @@ let activeSignalingWs = null;
 let pendingApprovalChannel = null;
 let activeSessionEphemeral = false;
 let activeSessionMediaMode = 'av'; // 'av' | 'data_only'
+let currentHostAgentBridgeMode = 'off';
+let activeRemoteDeviceLabel = 'remote';
 let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
 let agentDc = null;
 
+function renderAgentStatusBadge(st) {
+  if (!agentStatusBadge) return;
+  const mode = (st && st.mode) || currentHostAgentBridgeMode || 'off';
+  const running = (st && st.runningJobs) || 0;
+  const active = (st && st.activeExecs) || 0;
+  const label =
+    running > 0 || active > 0
+      ? `执行中 (${running} 后台 / ${active} 命令)`
+      : mode === 'full'
+        ? '完整执行已开'
+        : mode === 'readonly'
+          ? '只读模式已开'
+          : '已关闭';
+  agentStatusBadge.className =
+    'pill ' + (running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
+  agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+}
+
 const hostAgentRpc = createAgentRpcTransport({
   role: 'host',
-  onRequest: async ({ tool }) => {
+  onRequest: async ({ reqId, tool, args, signal }) => {
     const mode = normalizeAgentBridgeMode(
       activeSessionCapabilities.agentBridge,
       activeSessionEphemeral
@@ -180,9 +205,45 @@ const hostAgentRpc = createAgentRpcTransport({
       err.code = 'AGENT_BRIDGE_DISABLED';
       throw err;
     }
-    const err = new Error(`Agent tool "${tool}" executor not attached yet (Phase 2)`);
-    err.code = 'NOT_IMPLEMENTED';
-    throw err;
+    if (!window.airdeskAPI || typeof window.airdeskAPI.agentExecute !== 'function') {
+      const err = new Error('Agent executor IPC unavailable');
+      err.code = 'NOT_IMPLEMENTED';
+      throw err;
+    }
+    const onAbort = () => {
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentCancel === 'function') {
+        window.airdeskAPI.agentCancel(reqId).catch(() => {});
+      }
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        const err = new Error('Request cancelled');
+        err.code = 'CANCELLED';
+        throw err;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    try {
+      const res = await window.airdeskAPI.agentExecute({
+        reqId,
+        tool,
+        args,
+        caller: activeRemoteDeviceLabel || 'remote',
+      });
+      if (!res || !res.ok) {
+        const err = new Error((res && res.error && res.error.message) || 'Agent execution failed');
+        err.code = (res && res.error && res.error.code) || 'EXECUTION_FAILED';
+        throw err;
+      }
+      return res.result;
+    } finally {
+      if (signal) {
+        try {
+          signal.removeEventListener('abort', onAbort);
+        } catch {}
+      }
+    }
   },
 });
 
@@ -1876,7 +1937,13 @@ async function handleSignalingMessage(channel, msg, sock) {
   } else if (msg.type === 'host:client_reconnected') {
     evictExistingSessionIfNeeded(channel, '已信任设备通过另一通道接管会话');
     activeSessionEphemeral = false;
-    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true };
+    activeRemoteDeviceLabel = String(msg.deviceLabel || 'trusted_device').slice(0, 64);
+    activeSessionCapabilities = {
+      fileTransfer: true,
+      clipboardSync: true,
+      agentBridge: normalizeAgentBridgeMode(currentHostAgentBridgeMode, false),
+    };
+    await syncSessionCapabilitiesToMain();
     activeSignalingChannel = channel;
     activeSignalingWs = sock;
     hasActivePeer = true;
@@ -2546,10 +2613,11 @@ async function approveRequest(mode) {
     (approvalEphemeralCheck && approvalEphemeralCheck.checked) || clientMeta.sessionKind === 'ephemeral'
   );
   const reqMediaMode = clientMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
+  activeRemoteDeviceLabel = String(clientMeta.deviceLabel || 'remote').slice(0, 64);
   const capabilities = {
     fileTransfer: approvalAllowFileCheck ? Boolean(approvalAllowFileCheck.checked) : !isEphemeral,
     clipboardSync: approvalAllowClipCheck ? Boolean(approvalAllowClipCheck.checked) : !isEphemeral,
-    agentBridge: 'off',
+    agentBridge: normalizeAgentBridgeMode(currentHostAgentBridgeMode, isEphemeral),
   };
   activeSessionEphemeral = isEphemeral;
   activeSessionMediaMode = reqMediaMode;
@@ -3154,6 +3222,68 @@ async function init() {
             : '7 天';
       showNotice('已将免密设备有效期设为：' + label + '（新批准或重连时生效）');
     };
+  }
+  currentHostAgentBridgeMode = normalizeAgentBridgeMode(hostSettings.agentBridgeMode, false);
+  renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
+  if (agentBridgeModeSelect) {
+    agentBridgeModeSelect.value = currentHostAgentBridgeMode;
+    agentBridgeModeSelect.onchange = async () => {
+      const nextMode = normalizeAgentBridgeMode(agentBridgeModeSelect.value, false);
+      const res = await window.airdeskAPI.updateHostSettings({ agentBridgeMode: nextMode });
+      currentHostAgentBridgeMode = normalizeAgentBridgeMode(
+        res && res.settings ? res.settings.agentBridgeMode : nextMode,
+        false
+      );
+      agentBridgeModeSelect.value = currentHostAgentBridgeMode;
+      activeSessionCapabilities.agentBridge = normalizeAgentBridgeMode(
+        currentHostAgentBridgeMode,
+        activeSessionEphemeral
+      );
+      await syncSessionCapabilitiesToMain();
+      if (hostAgentRpc.isOpen()) {
+        hostAgentRpc
+          .sendHello({
+            mode: activeSessionCapabilities.agentBridge,
+            mediaMode: activeSessionMediaMode,
+          })
+          .catch(() => {});
+      }
+      renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
+      showNotice('已将 AI 远程代理通道设为：' + currentHostAgentBridgeMode);
+    };
+  }
+  if (agentAllowedRootsInput) {
+    agentAllowedRootsInput.value = Array.isArray(hostSettings.agentAllowedRoots)
+      ? hostSettings.agentAllowedRoots.join(', ')
+      : '';
+  }
+  if (btnSaveAgentRoots && agentAllowedRootsInput) {
+    btnSaveAgentRoots.onclick = async () => {
+      const roots = agentAllowedRootsInput.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await window.airdeskAPI.updateHostSettings({ agentAllowedRoots: roots });
+      if (res && res.settings && Array.isArray(res.settings.agentAllowedRoots)) {
+        agentAllowedRootsInput.value = res.settings.agentAllowedRoots.join(', ');
+      }
+      showNotice(
+        roots.length === 0
+          ? '已保存：留空默认严格仅放行当前用户主目录'
+          : '已保存 AI 允许目录白名单（' + roots.length + ' 项）'
+      );
+    };
+  }
+  if (btnKillAgentJobs) {
+    btnKillAgentJobs.onclick = async () => {
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentKillAll === 'function') {
+        const res = await window.airdeskAPI.agentKillAll('manual_ui_stop');
+        showNotice('已急停全部 AI 后台任务（终止进程数：' + ((res && res.killed) || 0) + '）');
+      }
+    };
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onAgentStatus === 'function') {
+    window.airdeskAPI.onAgentStatus((st) => renderAgentStatusBadge(st));
   }
   if (enableAutoStartCheckbox) {
     enableAutoStartCheckbox.checked = Boolean(hostSettings.autoStartOnBoot);

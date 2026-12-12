@@ -409,9 +409,18 @@ function createLanServerManager({
         room.activeClientWs = ws;
         room.activeSessionToken = sessionToken;
         const requestedMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
+        const hostSettings = trustStore.getHostSettings();
+        const hostAgentBridge =
+          hostSettings && (hostSettings.agentBridgeMode === 'readonly' || hostSettings.agentBridgeMode === 'full')
+            ? hostSettings.agentBridgeMode
+            : 'off';
         if (!canReattach) {
           room.activeSessionEphemeral = false;
-          room.activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
+          room.activeSessionCapabilities = {
+            fileTransfer: true,
+            clipboardSync: true,
+            agentBridge: hostAgentBridge,
+          };
         }
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, {
@@ -419,6 +428,7 @@ function createLanServerManager({
           protoVersion: 2,
           mode: tokenRecord.mode,
           mediaMode: requestedMediaMode,
+          capabilities: room.activeSessionCapabilities,
           hostId: getPublicHostId(),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),

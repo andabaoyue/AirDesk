@@ -803,6 +803,28 @@
 
       <div class="card">
         <div class="card-head">
+          <div class="card-title">AI 远程代理通道（MCP · 默认关闭）</div>
+          <div class="row" style="margin-top:0;">
+            <span id="agentStatusBadge" class="pill"><span class="pill-dot"></span><span>已关闭</span></span>
+            <select id="agentBridgeModeSelect" style="width:auto; padding:5px 9px; font-size:12px;" title="控制远端已信任设备是否可通过结构化 AI 通道操作本机">
+              <option value="off" selected>关闭（默认）</option>
+              <option value="readonly">只读（信息/列目录/分页读文件/单帧截屏）</option>
+              <option value="full">完整执行（含改写文件与 Shell 命令）</option>
+            </select>
+            <button id="btnKillAgentJobs" type="button" class="danger sm">急停 AI 任务</button>
+          </div>
+        </div>
+        <div class="row" style="margin-top:6px;">
+          <input id="agentAllowedRootsInput" type="text" placeholder="允许目录白名单（逗号分隔；留空严格仅放行用户主目录，填 * 放开全盘）" style="flex:1;" />
+          <button id="btnSaveAgentRoots" type="button" class="secondary sm">保存目录</button>
+        </div>
+        <div class="mono" style="margin-top:6px; font-size:11px; color:#94A3B8; line-height:1.55;">
+          安全边界说明：目录白名单仅约束文件原语（read/write/edit/list_dir）与命令初始 cwd；<strong>完整执行模式（full）下的 exec / start_job 等价于当前系统用户的 Shell 权限</strong>，并非操作系统沙箱。临时协助（ephemeral）访客强制关闭 AI 通道；任何模式下均强制屏蔽 .ssh / .aws / .gnupg 及 AirDesk 凭证目录，所有调用写入脱敏审计日志。
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <div class="card-title">全局快捷键（关闭窗口最小化到托盘后依然可用）</div>
         </div>
         <div id="hotkeyList" class="hk-grid"></div>

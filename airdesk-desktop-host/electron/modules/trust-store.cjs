@@ -155,6 +155,25 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     return cachedIdentity;
   }
 
+  function normalizeAgentBridgeSetting(rawMode) {
+    return rawMode === 'readonly' || rawMode === 'full' ? rawMode : 'off';
+  }
+
+  function normalizeAgentAllowedRoots(rawRoots) {
+    if (!Array.isArray(rawRoots)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawRoots) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed.slice(0, 512));
+      if (out.length >= 32) break;
+    }
+    return out;
+  }
+
   function normalizeSettings(raw) {
     const ttlOpt =
       raw && Object.prototype.hasOwnProperty.call(TRUST_TTL_OPTIONS, raw.trustTtlOption)
@@ -168,13 +187,23 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         raw && typeof raw.enableLocalLanAlongsideRelay === 'boolean'
           ? raw.enableLocalLanAlongsideRelay
           : true,
+      agentBridgeMode: normalizeAgentBridgeSetting(raw && raw.agentBridgeMode),
+      agentAllowedRoots: normalizeAgentAllowedRoots(raw && raw.agentAllowedRoots),
     };
   }
 
   function getHostSettings() {
-    if (cachedSettings) return { ...cachedSettings };
+    if (cachedSettings) {
+      return {
+        ...cachedSettings,
+        agentAllowedRoots: [...cachedSettings.agentAllowedRoots],
+      };
+    }
     cachedSettings = normalizeSettings(readJsonSafe(settingsPath));
-    return { ...cachedSettings };
+    return {
+      ...cachedSettings,
+      agentAllowedRoots: [...cachedSettings.agentAllowedRoots],
+    };
   }
 
   function updateHostSettings(patch = {}) {
@@ -190,10 +219,17 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         patch.enableLocalLanAlongsideRelay !== undefined
           ? patch.enableLocalLanAlongsideRelay
           : cur.enableLocalLanAlongsideRelay,
+      agentBridgeMode:
+        patch.agentBridgeMode !== undefined ? patch.agentBridgeMode : cur.agentBridgeMode,
+      agentAllowedRoots:
+        patch.agentAllowedRoots !== undefined ? patch.agentAllowedRoots : cur.agentAllowedRoots,
     });
     cachedSettings = next;
     atomicWriteJson(settingsPath, next);
-    return { ...next };
+    return {
+      ...next,
+      agentAllowedRoots: [...next.agentAllowedRoots],
+    };
   }
 
   function computeExpiresAt(nowTs = Date.now()) {

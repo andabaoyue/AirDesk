@@ -118,6 +118,19 @@ const airdeskAPI = Object.freeze({
       'airdesk:update-host-settings',
       patch && typeof patch === 'object' ? patch : {}
     ),
+  agentExecute: (payload) =>
+    ipcRenderer.invoke(
+      'airdesk:agent-execute',
+      payload && typeof payload === 'object' ? payload : {}
+    ),
+  agentCancel: (reqId) => ipcRenderer.invoke('airdesk:agent-cancel', String(reqId || '')),
+  agentKillAll: (reason) => ipcRenderer.invoke('airdesk:agent-kill-all', String(reason || 'manual_stop')),
+  agentGetStatus: () => ipcRenderer.invoke('airdesk:agent-get-status'),
+  onAgentStatus: (cb) => {
+    const listener = (_e, st) => cb(st);
+    ipcRenderer.on('airdesk:agent-status', listener);
+    return () => ipcRenderer.removeListener('airdesk:agent-status', listener);
+  },
   issueRelayTrustedToken: (opts) =>
     ipcRenderer.invoke(
       'airdesk:issue-relay-trusted-token',

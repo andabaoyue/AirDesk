@@ -33,6 +33,8 @@ const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
 const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
+const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
+const { createAgentExecutor } = require('./modules/agent-executor.cjs');
 const {
   createIpcSenderValidator,
   createSessionCapabilityState,
@@ -247,6 +249,80 @@ const trustStore = createTrustStore({
   },
 });
 
+const AGENT_MODE_RANK = Object.freeze({ off: 0, readonly: 1, full: 2 });
+const activeAgentAbortControllers = new Map(); // reqId -> AbortController
+
+function getEffectiveAgentPolicy() {
+  const settings = trustStore.getHostSettings();
+  const sess = sessionCapabilities.get();
+  if (!hasActiveSession || sess.ephemeral) {
+    return { mode: 'off', allowedRoots: settings.agentAllowedRoots };
+  }
+  const hostMode = settings.agentBridgeMode || 'off';
+  const sessMode = (sess.capabilities && sess.capabilities.agentBridge) || 'off';
+  const minRank = Math.min(AGENT_MODE_RANK[hostMode] || 0, AGENT_MODE_RANK[sessMode] || 0);
+  const mode = minRank === 2 ? 'full' : minRank === 1 ? 'readonly' : 'off';
+  return { mode, allowedRoots: settings.agentAllowedRoots };
+}
+
+const agentAuditLogger = createAgentAuditLogger({
+  userDataDir: app.getPath('userData'),
+});
+
+const agentExecutor = createAgentExecutor({
+  getPolicy: getEffectiveAgentPolicy,
+  userDataDir: app.getPath('userData'),
+  auditLogger: agentAuditLogger,
+  captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75 } = {}) => {
+    try {
+      const targetHeight = Math.round((maxWidth * 9) / 16);
+      const sources = await desktopCapturer.getSources({
+        types: ['screen'],
+        thumbnailSize: { width: maxWidth, height: targetHeight },
+      });
+      if (!sources || sources.length === 0) {
+        const err = new Error('No screen source available (lock screen or headless)');
+        err.code = 'SCREENSHOT_FAILED';
+        throw err;
+      }
+      const picked =
+        (displayId && sources.find((s) => s.id === displayId || String(s.display_id) === String(displayId))) ||
+        sources[0];
+      const jpegBuf = picked.thumbnail.toJPEG(quality);
+      const size = picked.thumbnail.getSize();
+      return {
+        mimeType: 'image/jpeg',
+        width: size.width,
+        height: size.height,
+        displayId: picked.id,
+        bytes: jpegBuf.length,
+        dataBase64: jpegBuf.toString('base64'),
+      };
+    } catch (err) {
+      if (err && err.code) throw err;
+      const wrapped = new Error('Failed to capture screenshot: ' + (err && err.message ? err.message : err));
+      wrapped.code = 'SCREENSHOT_FAILED';
+      throw wrapped;
+    }
+  },
+  onStatusChanged: (st) => {
+    if (tray && !tray.isDestroyed()) {
+      const suffix =
+        st.runningJobs > 0 || st.activeExecs > 0
+          ? ` [AI 执行中: ${st.runningJobs} 后台 / ${st.activeExecs} 命令]`
+          : st.mode !== 'off'
+            ? ` [AI 通道: ${st.mode}]`
+            : '';
+      try {
+        tray.setToolTip(`AirDesk 电脑端 v${APP_VERSION}${suffix}`);
+      } catch {}
+    }
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:agent-status', st);
+    }
+  },
+});
+
 const viewerStore = createViewerStore({
   userDataDir: app.getPath('userData'),
   secretCodec,
@@ -301,6 +377,13 @@ function wakeHostForReconnect() {
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
   sessionCapabilities.reset();
+  agentExecutor.killAll(reason || 'emergency_stop_hotkey');
+  for (const ctrl of activeAgentAbortControllers.values()) {
+    try {
+      ctrl.abort();
+    } catch {}
+  }
+  activeAgentAbortControllers.clear();
   virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
   abortAllActiveFileReceives();
   lanServerManager.revokeAllTrustedTokens();
@@ -733,6 +816,13 @@ app.on('before-quit', () => {
 app.on('will-quit', () => {
   stopHeartbeatWatchdog();
   inputRouter.clearCursorSyncTimer();
+  agentExecutor.killAll('app_quit');
+  for (const ctrl of activeAgentAbortControllers.values()) {
+    try {
+      ctrl.abort();
+    } catch {}
+  }
+  activeAgentAbortControllers.clear();
   helperManager.sendToHelper({ t: 'sys:session_state', active: false });
   helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
   virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
@@ -892,6 +982,9 @@ ipcMain.handle('airdesk:update-host-settings', (event, patch) => {
   validateIpcSender(event);
   const safePatch = patch && typeof patch === 'object' ? patch : {};
   const next = trustStore.updateHostSettings(safePatch);
+  if (next.agentBridgeMode !== 'full') {
+    agentExecutor.killAll('policy_downgraded');
+  }
   let loginItemResult = null;
   if (Object.prototype.hasOwnProperty.call(safePatch, 'autoStartOnBoot')) {
     loginItemResult = applyLoginItemSetting(next.autoStartOnBoot);
@@ -1034,6 +1127,13 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
       inputRouter.clearCursorSyncTimer();
       authoritativeControlEnabled = false;
       sessionCapabilities.reset();
+      agentExecutor.killAll('session_inactive');
+      for (const ctrl of activeAgentAbortControllers.values()) {
+        try {
+          ctrl.abort();
+        } catch {}
+      }
+      activeAgentAbortControllers.clear();
       virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
       abortAllActiveFileReceives();
       helperManager.releaseAllInputs('session_inactive');
@@ -1055,7 +1155,67 @@ ipcMain.handle('airdesk:set-session-capabilities', (event, opts) => {
   if (!next.capabilities.fileTransfer) {
     abortAllActiveFileReceives();
   }
+  if (next.capabilities.agentBridge !== 'full') {
+    agentExecutor.killAll('session_capability_downgraded');
+  }
   return next;
+});
+
+ipcMain.handle('airdesk:agent-execute', async (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const reqId = typeof p.reqId === 'string' && p.reqId ? p.reqId.slice(0, 64) : `ipc_${Date.now()}`;
+  const controller = new AbortController();
+  activeAgentAbortControllers.set(reqId, controller);
+  try {
+    const result = await agentExecutor.execute({
+      reqId,
+      tool: typeof p.tool === 'string' ? p.tool : '',
+      args: p.args && typeof p.args === 'object' ? p.args : {},
+      caller: typeof p.caller === 'string' ? p.caller : 'remote',
+      signal: controller.signal,
+    });
+    return { ok: true, result };
+  } catch (err) {
+    return {
+      ok: false,
+      error: {
+        code: (err && err.code) || 'EXECUTION_FAILED',
+        message: (err && err.message) || String(err || 'Execution failed'),
+      },
+    };
+  } finally {
+    activeAgentAbortControllers.delete(reqId);
+  }
+});
+
+ipcMain.handle('airdesk:agent-cancel', (event, reqId) => {
+  validateIpcSender(event, 'host');
+  const id = typeof reqId === 'string' ? reqId : '';
+  const ctrl = activeAgentAbortControllers.get(id);
+  if (ctrl) {
+    try {
+      ctrl.abort();
+    } catch {}
+    return { ok: true, cancelled: true };
+  }
+  return { ok: true, cancelled: false };
+});
+
+ipcMain.handle('airdesk:agent-kill-all', (event, reason) => {
+  validateIpcSender(event, 'host');
+  for (const ctrl of activeAgentAbortControllers.values()) {
+    try {
+      ctrl.abort();
+    } catch {}
+  }
+  activeAgentAbortControllers.clear();
+  return agentExecutor.killAll(typeof reason === 'string' ? reason : 'manual_stop');
+});
+
+ipcMain.handle('airdesk:agent-get-status', (event) => {
+  validateIpcSender(event, 'host');
+  return agentExecutor.getStatus();
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {
