@@ -359,6 +359,11 @@
     }
 
     
+    .viewer-stage-card {
+      flex-direction: column;
+      gap: 10px;
+      padding: 12px;
+    }
     body.viewer-popout-mode {
       margin: 0;
       padding: 0;
@@ -372,8 +377,9 @@
       display: block !important;
       position: fixed;
       inset: 0;
-      margin: 0;
-      padding: 0;
+      margin: 0 !important;
+      padding: 0 !important;
+      max-width: none !important;
       width: 100vw;
       height: 100vh;
     }
@@ -384,33 +390,42 @@
       display: flex !important;
       position: fixed;
       inset: 0;
-      margin: 0;
-      padding: 0;
+      margin: 0 !important;
+      padding: 0 !important;
+      gap: 0 !important;
       border: none;
       border-radius: 0;
       background: #000;
       width: 100vw;
       height: 100vh;
+      box-shadow: none;
     }
-    body.viewer-popout-mode #viewerStage {
+    body.viewer-popout-mode #viewerStage,
+    #viewerStage:fullscreen {
       position: relative;
       width: 100%;
       height: 100%;
-      min-height: 100vh;
+      min-height: 0;
       border: none;
       border-radius: 0;
       background: #000;
     }
-    body.viewer-popout-mode .viewer-video-wrap {
+    body.viewer-popout-mode .viewer-video-wrap,
+    #viewerStage:fullscreen .viewer-video-wrap {
       width: 100%;
       height: 100%;
-      min-height: 100vh;
+      min-height: 0;
+      aspect-ratio: auto;
+      flex: 1;
+      overflow: hidden;
       background: #000;
     }
-    body.viewer-popout-mode #viewerVideo {
+    body.viewer-popout-mode #viewerVideo,
+    #viewerStage:fullscreen #viewerVideo {
       width: 100%;
       height: 100%;
-      max-height: 100vh;
+      max-width: 100%;
+      max-height: 100%;
       object-fit: contain;
     }
     body.viewer-popout-mode .viewer-hud,
@@ -881,7 +896,7 @@
         <div id="vDiscoveredHostsList" class="hk-grid" style="display:none; margin-top:10px;"></div>
       </div>
 
-      <div id="viewerStageCard" class="card" style="display:none; flex-direction:column; gap:10px; padding:12px;">
+      <div id="viewerStageCard" class="card viewer-stage-card" style="display:none;">
         <div id="viewerStage" class="viewer-stage" tabindex="0">
           <div id="vHudPeekHandle" title="移至此处展开顶部工具栏"></div>
           <div id="viewerHudBar" class="viewer-hud">

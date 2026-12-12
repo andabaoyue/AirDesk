@@ -50,6 +50,7 @@ namespace AirDeskWinHelper
         private const int ERROR_ACCESS_DENIED = 5;
 
         private const uint WM_NCHITTEST = 0x0084;
+        private const uint WM_GETTITLEBARINFOEX = 0x033F;
         private const uint WM_SYSCOMMAND = 0x0112;
         private const uint WM_CLOSE = 0x0010;
         private const int SC_MINIMIZE = 0xF020;
@@ -67,6 +68,66 @@ namespace AirDeskWinHelper
 
         [StructLayout(LayoutKind.Sequential)]
         struct POINT { public int X; public int Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct TITLEBARINFOEX
+        {
+            public uint cbSize;
+            public RECT rcTitleBar;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            public uint[] rgstate;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            public RECT[] rgrect;
+        }
+
+        static bool PointInRect(RECT r, POINT pt)
+        {
+            return r.Right > r.Left && r.Bottom > r.Top &&
+                   pt.X >= r.Left && pt.X < r.Right &&
+                   pt.Y >= r.Top && pt.Y < r.Bottom;
+        }
+
+        // On Windows 10/11 Electron/Chromium native frames, WM_NCHITTEST returns HTCAPTION (2)
+        // across the entire titlebar including Minimize/Maximize/Close because DWM owns the
+        // caption buttons. Query WM_GETTITLEBARINFOEX to resolve the exact caption button rect.
+        static int ResolveCaptionButtonHit(IntPtr root, POINT pt, int fallbackHt)
+        {
+            if (fallbackHt == HTMINBUTTON || fallbackHt == HTMAXBUTTON || fallbackHt == HTCLOSE)
+            {
+                return fallbackHt;
+            }
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                int size = Marshal.SizeOf(typeof(TITLEBARINFOEX));
+                TITLEBARINFOEX tb = new TITLEBARINFOEX();
+                tb.cbSize = (uint)size;
+                tb.rgstate = new uint[6];
+                tb.rgrect = new RECT[6];
+                buf = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(tb, buf, false);
+                IntPtr res;
+                if (SendMessageTimeout(root, WM_GETTITLEBARINFOEX, IntPtr.Zero, buf, SMTO_ABORTIFHUNG, 50, out res) != IntPtr.Zero)
+                {
+                    tb = (TITLEBARINFOEX)Marshal.PtrToStructure(buf, typeof(TITLEBARINFOEX));
+                    if (tb.rgrect != null && tb.rgrect.Length >= 6)
+                    {
+                        if (PointInRect(tb.rgrect[2], pt)) return HTMINBUTTON;
+                        if (PointInRect(tb.rgrect[3], pt)) return HTMAXBUTTON;
+                        if (PointInRect(tb.rgrect[5], pt)) return HTCLOSE;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            }
+            return fallbackHt;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         struct ANIMATIONINFO
@@ -225,7 +286,7 @@ namespace AirDeskWinHelper
                 {
                     return false;
                 }
-                int ht = hitResult.ToInt32();
+                int ht = ResolveCaptionButtonHit(root, pt, hitResult.ToInt32());
                 if (ht == HTMINBUTTON)
                 {
                     PostMessage(root, WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);

@@ -3744,6 +3744,19 @@ async function runBatch1UiAndQualitySpecTests() {
       hostSrc.includes('if (!target) return;'),
     'host.js tab switcher must only bind .tabs .tab-btn[data-tab] and ignore missing data-tab'
   );
+  // 9. Popout/fullscreen video container must not clip via inline padding or fixed 16:9 aspect-ratio;
+  //    win-input-helper must resolve Minimize/Maximize/Close via WM_GETTITLEBARINFOEX
+  assert.ok(
+    htmlSrc.includes('id="viewerStageCard" class="card viewer-stage-card" style="display:none;"') &&
+      htmlSrc.includes('aspect-ratio: auto;'),
+    'popout viewerStageCard must avoid inline padding and reset aspect-ratio so full desktop fits without clipping'
+  );
+  const winHelperSrc = fs.readFileSync(path.join(rootDir, 'native', 'win-input-helper.cs'), 'utf8');
+  assert.ok(
+    winHelperSrc.includes('WM_GETTITLEBARINFOEX') &&
+      winHelperSrc.includes('ResolveCaptionButtonHit'),
+    'win-input-helper.cs must resolve native DWM caption buttons via WM_GETTITLEBARINFOEX'
+  );
 }
 
 await runBatch1UiAndQualitySpecTests();
