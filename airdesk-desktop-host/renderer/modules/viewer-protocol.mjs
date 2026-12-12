@@ -148,6 +148,12 @@ export const VIEWER_LATENCY_MODES = Object.freeze({
     contentHint: '',
     playoutDelayHintSec: 0,
   },
+  wan_low: {
+    id: 'wan_low',
+    label: '异地低延迟 (15ms 缓冲)',
+    contentHint: '',
+    playoutDelayHintSec: 0.015,
+  },
   balanced: {
     id: 'balanced',
     label: '均衡流畅 (30ms 缓冲)',

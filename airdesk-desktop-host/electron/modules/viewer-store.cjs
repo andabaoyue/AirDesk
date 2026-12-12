@@ -130,7 +130,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
                 ? Math.round(Number(parsed.prefs.maxBitrateKbps))
                 : 16000,
             latencyMode:
-              parsed.prefs && ['ultra_low', 'balanced', 'sharp_text'].includes(parsed.prefs.latencyMode)
+              parsed.prefs && ['ultra_low', 'wan_low', 'balanced', 'sharp_text'].includes(parsed.prefs.latencyMode)
                 ? parsed.prefs.latencyMode
                 : 'ultra_low',
           },
@@ -428,7 +428,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       ) {
         state.prefs.maxBitrateKbps = Math.round(Number(patch.maxBitrateKbps));
       }
-      if (['ultra_low', 'balanced', 'sharp_text'].includes(patch.latencyMode)) {
+      if (['ultra_low', 'wan_low', 'balanced', 'sharp_text'].includes(patch.latencyMode)) {
         state.prefs.latencyMode = patch.latencyMode;
       }
     }

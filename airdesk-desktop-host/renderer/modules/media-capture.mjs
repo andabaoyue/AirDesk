@@ -189,6 +189,14 @@ export function createMediaCaptureManager({
     } else if (resPref === '1080p') {
       mandatory.maxWidth = 1920;
       mandatory.maxHeight = 1080;
+    } else if (resPref === 'native') {
+      // Legacy chromeMediaSource:'desktop' silently falls back to 720p when maxWidth/maxHeight are omitted.
+      const b = src && src.bounds;
+      const sf = src && Number.isFinite(Number(src.scaleFactor)) && Number(src.scaleFactor) > 0 ? Number(src.scaleFactor) : 1;
+      const physW = b && b.width > 0 ? Math.round(b.width * sf) : 3840;
+      const physH = b && b.height > 0 ? Math.round(b.height * sf) : 2160;
+      mandatory.maxWidth = Math.max(1280, Math.min(7680, physW));
+      mandatory.maxHeight = Math.max(720, Math.min(4320, physH));
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,

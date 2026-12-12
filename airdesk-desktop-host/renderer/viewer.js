@@ -93,6 +93,7 @@ let pendingFileAck = null;
 let fileSending = false;
 let latestDecodeMs = null;
 let latestJbMs = null;
+let clearPendingPointerFlush = () => {};
 let pingTimer = null;
 let statsTimer = null;
 let wsReconnectTimer = null;
@@ -376,6 +377,7 @@ async function cleanupRtc() {
     fileDc = null;
   }
   videoReceiver = null;
+  clearPendingPointerFlush();
   remoteDisplays = [];
   renderRemoteDisplays();
   setTransferBanner('');
@@ -1203,17 +1205,31 @@ function wireStageInputHandlers() {
   window.addEventListener('resize', invalidateVideoRect, { passive: true });
   window.addEventListener('scroll', invalidateVideoRect, { passive: true });
 
-  // Coalesce high-polling mouse moves (125-1000Hz) to display refresh rate via rAF
-  // so Tailscale/WAN links and Windows SendInput queues are never flooded.
+  // Leading-edge immediate send + 8ms throttle + trailing flush so pointer moves
+  // never stall waiting for 60Hz VSync (saving ~8-16.7ms input latency) while still
+  // capping high-polling mice (~125Hz) so Tailscale/WAN links and SendInput queues stay clean.
+  const POINTER_THROTTLE_MS = 8;
   let pendingAbsClient = null;
   let pendingRelDx = 0;
   let pendingRelDy = 0;
-  let pointerFlushRaf = 0;
+  let pointerFlushTimer = null;
+  let lastPointerSentAt = 0;
+
+  clearPendingPointerFlush = () => {
+    if (pointerFlushTimer) {
+      clearTimeout(pointerFlushTimer);
+      pointerFlushTimer = null;
+    }
+    pendingAbsClient = null;
+    pendingRelDx = 0;
+    pendingRelDy = 0;
+    lastPointerSentAt = 0;
+  };
 
   const flushPendingPointerMove = (reliable = false) => {
-    if (pointerFlushRaf) {
-      cancelAnimationFrame(pointerFlushRaf);
-      pointerFlushRaf = 0;
+    if (pointerFlushTimer) {
+      clearTimeout(pointerFlushTimer);
+      pointerFlushTimer = null;
     }
     if (!controlEnabled || !pc) {
       pendingAbsClient = null;
@@ -1221,12 +1237,14 @@ function wireStageInputHandlers() {
       pendingRelDy = 0;
       return;
     }
+    let sent = false;
     if (pendingRelDx !== 0 || pendingRelDy !== 0) {
       const dx = pendingRelDx;
       const dy = pendingRelDy;
       pendingRelDx = 0;
       pendingRelDy = 0;
       sendUnreliable({ t: 'm:rel', dx, dy });
+      sent = true;
     }
     if (pendingAbsClient) {
       const { clientX, clientY } = pendingAbsClient;
@@ -1241,16 +1259,28 @@ function wireStageInputHandlers() {
       if (pt) {
         if (reliable) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
         else sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
+        sent = true;
       }
+    }
+    if (sent) {
+      lastPointerSentAt = performance.now();
     }
   };
 
   const schedulePointerFlush = () => {
-    if (pointerFlushRaf) return;
-    pointerFlushRaf = requestAnimationFrame(() => {
-      pointerFlushRaf = 0;
+    const now = performance.now();
+    const elapsed = now - lastPointerSentAt;
+    if (elapsed >= POINTER_THROTTLE_MS) {
       flushPendingPointerMove(false);
-    });
+      return;
+    }
+    if (!pointerFlushTimer) {
+      const remainingMs = Math.max(1, Math.ceil(POINTER_THROTTLE_MS - elapsed));
+      pointerFlushTimer = setTimeout(() => {
+        pointerFlushTimer = null;
+        flushPendingPointerMove(false);
+      }, remainingMs);
+    }
   };
 
   viewerVideo.addEventListener('pointermove', (e) => {
@@ -1285,6 +1315,12 @@ function wireStageInputHandlers() {
     if (!controlEnabled || !pc) return;
     const button = mapMouseButton(e.button);
     if (!button) return;
+    if (document.pointerLockElement !== viewerVideo) {
+      pendingAbsClient = { clientX: e.clientX, clientY: e.clientY };
+      flushPendingPointerMove(true);
+    } else {
+      flushPendingPointerMove(false);
+    }
     sendReliable({ t: 'm:btn', button, state: 'up' });
   });
 

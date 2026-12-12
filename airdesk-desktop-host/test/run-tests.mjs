@@ -2746,11 +2746,11 @@ async function runPopoutAndSmoothnessTests() {
     'host.js must skip Host init() when loaded inside viewerPopout window'
   );
   assert.ok(
-    viewerSrc.includes('requestAnimationFrame') &&
+    viewerSrc.includes('POINTER_THROTTLE_MS') &&
       viewerSrc.includes('flushPendingPointerMove') &&
       viewerSrc.includes('IS_POPOUT_WINDOW') &&
       viewerSrc.includes('if (dEmit >= 1)'),
-    'viewer.js must coalesce pointermove via rAF, support IS_POPOUT_WINDOW, and report jbMs at dEmit >= 1'
+    'viewer.js must throttle pointermove via POINTER_THROTTLE_MS + flushPendingPointerMove, support IS_POPOUT_WINDOW, and report jbMs at dEmit >= 1'
   );
 }
 
@@ -3441,6 +3441,47 @@ async function runV0121FixesTests() {
   assert.ok(onPopoutRegIdx > initViewerDefIdx, 'onViewerPopoutConnect must exist');
   assert.ok(onPopoutRegIdx < initViewerCallIdx, 'onViewerPopoutConnect must be registered before initViewer() runs');
   assert.ok(viewerSrc.includes('pendingPopoutSpec'), 'viewer.js must buffer early popout connect spec before init completes');
+
+  // 4. WAN low-latency optimization regressions:
+  // (a) main.cjs force-fieldtrials must not force pacing_factor:10.0 and must have balanced slash pairs
+  const ftMatch = mainSrc.match(/'force-fieldtrials',\s*([\s\S]*?)\);/);
+  assert.ok(ftMatch, 'main.cjs must configure force-fieldtrials');
+  const ftExpr = ftMatch[1];
+  assert.ok(!ftExpr.includes('pacing_factor:10.0'), 'force-fieldtrials must not hardcode pacing_factor:10.0');
+  const ftMerged = Array.from(ftExpr.matchAll(/'([^']*)'/g)).map((m) => m[1]).join('');
+  assert.ok(ftMerged.includes('WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/'), 'must preserve ForceSendPlayoutDelay');
+  assert.ok(ftMerged.includes('WebRTC-Pacer-DrainQueue/Enabled/'), 'must preserve Pacer-DrainQueue');
+  assert.ok(ftMerged.includes('WebRTC-Pacer-KeyframeFlushing/Enabled/'), 'must preserve Pacer-KeyframeFlushing');
+  const ftParts = ftMerged.split('/').filter((s) => s.length > 0);
+  assert.equal(ftParts.length % 2, 0, 'force-fieldtrials must have even Trial/Group pairs');
+  assert.ok(ftMerged.endsWith('/'), 'force-fieldtrials must end with trailing slash');
+
+  // (b) VIEWER_LATENCY_MODES.wan_low must exist with 15ms playoutDelayHintSec
+  const { VIEWER_LATENCY_MODES, buildViewerPolicyPayload } = await import('../renderer/modules/viewer-protocol.mjs');
+  assert.ok(VIEWER_LATENCY_MODES.wan_low, 'VIEWER_LATENCY_MODES must define wan_low');
+  assert.equal(VIEWER_LATENCY_MODES.wan_low.playoutDelayHintSec, 0.015, 'wan_low must use 15ms (0.015s) buffer');
+  const wanPolicy = buildViewerPolicyPayload({ preset: 'smooth', latencyMode: 'wan_low' });
+  assert.equal(wanPolicy.playoutDelayHintSec, 0.015, 'buildViewerPolicyPayload must propagate wan_low 0.015s');
+
+  // (c) media-capture.mjs native branch must explicitly set maxWidth / maxHeight
+  const mediaCapSrc = fs.readFileSync(
+    path.join(path.resolve(__dirname, '..'), 'renderer', 'modules', 'media-capture.mjs'),
+    'utf8'
+  );
+  const nativeIdx = mediaCapSrc.indexOf("resPref === 'native'");
+  assert.ok(nativeIdx > 0, 'media-capture.mjs must handle native resolution explicitly');
+  const nativeBlock = mediaCapSrc.slice(nativeIdx, nativeIdx + 700);
+  assert.ok(nativeBlock.includes('mandatory.maxWidth'), 'native branch must set mandatory.maxWidth');
+  assert.ok(nativeBlock.includes('mandatory.maxHeight'), 'native branch must set mandatory.maxHeight');
+
+  // (d) viewer.js must use leading-edge + 8ms throttle + trailing flush and flush on pointerup & cleanupRtc
+  assert.ok(viewerSrc.includes('const POINTER_THROTTLE_MS = 8;'), 'viewer.js must throttle pointermove at 8ms');
+  assert.ok(!viewerSrc.includes('pointerFlushRaf'), 'viewer.js must not stall pointermove on rAF');
+  assert.ok(viewerSrc.includes('clearPendingPointerFlush();'), 'cleanupRtc must clear pending pointer timer');
+  const pointerUpIdx = viewerSrc.indexOf("viewerVideo.addEventListener('pointerup'");
+  assert.ok(pointerUpIdx > 0, 'viewer.js must bind pointerup');
+  const pointerUpBlock = viewerSrc.slice(pointerUpIdx, pointerUpIdx + 360);
+  assert.ok(pointerUpBlock.includes('flushPendingPointerMove'), 'pointerup must flush pending pointer coordinates before click up');
 }
 
 await runV0121FixesTests();
