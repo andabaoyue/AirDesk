@@ -56,6 +56,8 @@ const agentStatusBadge = document.getElementById('agentStatusBadge');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
 const btnToggleCtrl = document.getElementById('btnToggleCtrl');
+const btnTogglePrivacyCurtain = document.getElementById('btnTogglePrivacyCurtain');
+const allowRemotePrivacyCurtainCheckbox = document.getElementById('allowRemotePrivacyCurtain');
 const livePillEl = document.getElementById('livePill');
 const firewallBadgeEl = document.getElementById('firewallBadge');
 const btnFixFirewall = document.getElementById('btnFixFirewall');
@@ -271,6 +273,13 @@ if (approvalEphemeralCheck) {
 let relayPairCode = '';
 let localPairCode = '';
 let enableLocalLanAlongsideRelay = true;
+let currentPrivacyCurtainState = {
+  supported: false,
+  allowRemote: false,
+  active: false,
+  openedBy: '',
+  reason: '',
+};
 let activeLocalSignalingUrl = '';
 let pc = null;
 let videoSender = null;
@@ -652,6 +661,7 @@ function updateControlButtonUi() {
     btnToggleCtrl.textContent = '当前：仅观看（只读）（按 Ctrl+Alt+L 切操控）';
     btnToggleCtrl.className = 'secondary';
   }
+  renderPrivacyCurtainUi();
 }
 
 function syncSignalingInputState() {
@@ -805,6 +815,41 @@ function pushUiConfigToClient() {
       audioEnabled: Boolean(enableAudioCheckbox && enableAudioCheckbox.checked),
     })
   );
+}
+
+function renderPrivacyCurtainUi() {
+  if (!btnTogglePrivacyCurtain) return;
+  const st = currentPrivacyCurtainState || {};
+  if (!st.supported) {
+    btnTogglePrivacyCurtain.style.display = 'none';
+    return;
+  }
+  btnTogglePrivacyCurtain.style.display = '';
+  const hasSession = Boolean(pc && reliableDc && reliableDc.readyState === 'open');
+  const canEnable =
+    hasSession &&
+    currentControlEnabled &&
+    !activeSessionEphemeral &&
+    activeSessionMediaMode === 'av';
+  btnTogglePrivacyCurtain.disabled = !st.active && !canEnable;
+  btnTogglePrivacyCurtain.textContent = st.active ? '隐私幕布：已开启（点击撤幕）' : '隐私幕布：关闭';
+  btnTogglePrivacyCurtain.className = st.active ? 'danger' : 'secondary';
+}
+
+function pushPrivacyStateToClient(stateOverride = null) {
+  if (!reliableDc || reliableDc.readyState !== 'open') return;
+  const st = stateOverride || currentPrivacyCurtainState || {};
+  try {
+    reliableDc.send(
+      JSON.stringify({
+        t: 'privacy:state',
+        supported: Boolean(st.supported),
+        allowRemote: Boolean(st.allowRemote),
+        active: Boolean(st.active),
+        reason: typeof st.reason === 'string' ? st.reason : '',
+      })
+    );
+  } catch {}
 }
 
 function sendSecureDesktopToClient() {
@@ -2400,6 +2445,20 @@ async function handleOffer(remoteSdp) {
       const onReliableOpen = () => {
         pushDisplaysListToClient();
         pushUiConfigToClient();
+        if (window.airdeskAPI && typeof window.airdeskAPI.getPrivacyCurtainState === 'function') {
+          window.airdeskAPI
+            .getPrivacyCurtainState()
+            .then((st) => {
+              if (st) {
+                currentPrivacyCurtainState = st;
+                renderPrivacyCurtainUi();
+                pushPrivacyStateToClient(st);
+              }
+            })
+            .catch(() => {});
+        } else {
+          pushPrivacyStateToClient();
+        }
         if (dc.readyState === 'open') {
           dc.send(JSON.stringify({ t: 'perm', controlEnabled: currentControlEnabled }));
           if (hostInSecureDesktop) {
@@ -2531,6 +2590,21 @@ async function handleOffer(remoteSdp) {
           return;
         }
         await mediaCapture.setDesktopAudioEnabled(Boolean(data.enabled), true);
+      } else if (data.t === 'privacy:set') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.setPrivacyCurtain === 'function') {
+          const res = await window.airdeskAPI.setPrivacyCurtain({
+            enabled: Boolean(data.enabled),
+            source: 'remote',
+          });
+          if (res && res.state) {
+            currentPrivacyCurtainState = res.state;
+            renderPrivacyCurtainUi();
+            pushPrivacyStateToClient({
+              ...res.state,
+              reason: res.ok ? res.state.reason || '' : res.reason || res.state.reason || '',
+            });
+          }
+        }
       } else if (data.t === 'video:pli') {
         lastPliHandledAt = Date.now();
       } else {
@@ -2691,6 +2765,37 @@ async function init() {
   enableLocalLanAlongsideRelay = hostSettings.enableLocalLanAlongsideRelay !== false;
   if (enableLocalLanAlongsideRelayCheckbox) {
     enableLocalLanAlongsideRelayCheckbox.checked = enableLocalLanAlongsideRelay;
+  }
+  if (allowRemotePrivacyCurtainCheckbox) {
+    allowRemotePrivacyCurtainCheckbox.checked = Boolean(hostSettings.allowRemotePrivacyCurtain);
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.getPrivacyCurtainState === 'function') {
+    window.airdeskAPI
+      .getPrivacyCurtainState()
+      .then((st) => {
+        if (st) {
+          currentPrivacyCurtainState = st;
+          renderPrivacyCurtainUi();
+        }
+      })
+      .catch(() => {});
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onPrivacyCurtainChanged === 'function') {
+    window.airdeskAPI.onPrivacyCurtainChanged((st) => {
+      if (!st) return;
+      currentPrivacyCurtainState = st;
+      renderPrivacyCurtainUi();
+      pushPrivacyStateToClient(st);
+      if (!st.active && st.reason && st.reason !== 'host_manual' && st.reason !== 'remote_manual') {
+        if (st.reason === 'physical_mouse_override') {
+          showNotice('检测到本机物理鼠标移动：隐私幕布已自动关闭');
+        } else if (st.reason === 'secure_desktop_entered') {
+          showNotice('进入 UAC/锁屏安全桌面：隐私幕布已自动关闭');
+        } else if (st.reason === 'remote_policy_disabled') {
+          showNotice('已关闭远端隐私幕布权限：当前隐私幕布已自动撤幕');
+        }
+      }
+    });
   }
   displaysMeta = info.displays || [];
   localSignalingInfo = info.localSignaling || null;
@@ -3173,6 +3278,34 @@ async function init() {
         window.airdeskAPI.setSessionActive(false).catch(() => {});
       }
     });
+  }
+  if (allowRemotePrivacyCurtainCheckbox) {
+    allowRemotePrivacyCurtainCheckbox.onchange = async () => {
+      const want = Boolean(allowRemotePrivacyCurtainCheckbox.checked);
+      const res = await window.airdeskAPI.updateHostSettings({ allowRemotePrivacyCurtain: want });
+      const actual = Boolean(res && res.settings && res.settings.allowRemotePrivacyCurtain);
+      allowRemotePrivacyCurtainCheckbox.checked = actual;
+      showNotice(
+        actual
+          ? '已允许远端授权设备开启隐私幕布（动本机鼠标或按 Ctrl+Alt+Esc 随时秒撤）'
+          : '已关闭远端隐私幕布权限（默认安全模式）'
+      );
+    };
+  }
+  if (btnTogglePrivacyCurtain) {
+    btnTogglePrivacyCurtain.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.setPrivacyCurtain !== 'function') return;
+      const want = !(currentPrivacyCurtainState && currentPrivacyCurtainState.active);
+      const res = await window.airdeskAPI.setPrivacyCurtain({ enabled: want, source: 'host' });
+      if (res && res.state) {
+        currentPrivacyCurtainState = res.state;
+        renderPrivacyCurtainUi();
+        pushPrivacyStateToClient(res.state);
+      }
+      if (!res || !res.ok) {
+        showNotice('隐私幕布开启受限：' + ((res && res.reason) || '需处于已授权音视频操控会话'));
+      }
+    };
   }
   if (enableLocalLanAlongsideRelayCheckbox) {
     enableLocalLanAlongsideRelayCheckbox.onchange = async () => {

@@ -184,6 +184,8 @@
       "video:pli",
       "cursor:shape",
       "host:secure_desktop",
+      "privacy:set",
+      "privacy:state",
       "ping",
       "pong"
     ],

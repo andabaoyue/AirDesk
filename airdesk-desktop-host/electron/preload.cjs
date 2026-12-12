@@ -210,6 +210,17 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:secure-desktop', listener);
     return () => ipcRenderer.removeListener('airdesk:secure-desktop', listener);
   },
+  getPrivacyCurtainState: () => ipcRenderer.invoke('airdesk:privacy-curtain-get-state'),
+  setPrivacyCurtain: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:privacy-curtain-set',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  onPrivacyCurtainChanged: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:privacy-curtain-changed', listener);
+    return () => ipcRenderer.removeListener('airdesk:privacy-curtain-changed', listener);
+  },
   onWakeHostForReconnect: (cb) => {
     const listener = () => cb();
     ipcRenderer.on('airdesk:wake-host-for-reconnect', listener);

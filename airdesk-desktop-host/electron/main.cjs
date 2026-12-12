@@ -41,6 +41,7 @@ const {
   readClipboardImagePng,
   writeClipboardImagePng,
 } = require('./modules/clipboard-image.cjs');
+const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
 const {
   createIpcSenderValidator,
   createSessionCapabilityState,
@@ -86,6 +87,9 @@ process.on('uncaughtException', (err) => {
   recordMainProcessError('uncaughtException', err);
   try {
     authoritativeControlEnabled = false;
+    if (typeof privacyCurtain !== 'undefined' && privacyCurtain && typeof privacyCurtain.disable === 'function') {
+      privacyCurtain.disable('uncaught_exception');
+    }
     if (typeof sessionCapabilities !== 'undefined' && sessionCapabilities && typeof sessionCapabilities.reset === 'function') {
       sessionCapabilities.reset();
     }
@@ -135,6 +139,7 @@ const processPriorityManager = createProcessPriorityManager({
 // Authoritative security & anti-stuck-key state owned strictly by Main Process
 let authoritativeControlEnabled = false;
 let hasActiveSession = false;
+let activeSessionMediaMode = 'av';
 let isHostingActive = false;
 let heartbeatWatchdogTimer = null;
 let physicalMouseSilencedUntil = 0;
@@ -217,9 +222,36 @@ const helperManager = createNativeHelperManager({
   getHasActiveSession: () => hasActiveSession,
   onPhysicalOverride: (silencedUntil) => {
     physicalMouseSilencedUntil = silencedUntil;
+    if (typeof privacyCurtain !== 'undefined' && privacyCurtain) {
+      privacyCurtain.disable('physical_mouse_override');
+    }
+  },
+  onSecureDesktop: (active) => {
+    if (active && typeof privacyCurtain !== 'undefined' && privacyCurtain) {
+      privacyCurtain.disable('secure_desktop_entered');
+    }
   },
   activePressedKeys,
   activePressedMouseButtons,
+});
+
+const privacyCurtain = createPrivacyCurtainManager({
+  BrowserWindow,
+  screen,
+  platform: process.platform,
+  osRelease: os.release(),
+  getSessionGate: () => ({
+    hasActiveSession,
+    authoritativeControlEnabled,
+    ephemeral: Boolean(sessionCapabilities.get().ephemeral),
+    mediaMode: activeSessionMediaMode,
+  }),
+  getAllowRemote: () => Boolean(trustStore.getHostSettings().allowRemotePrivacyCurtain),
+  onStateChanged: (state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:privacy-curtain-changed', state);
+    }
+  },
 });
 
 const virtualAudioManager = createVirtualAudioManager({
@@ -416,6 +448,7 @@ function wakeHostForReconnect() {
 
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
+  privacyCurtain.disable(reason || 'emergency_stop_hotkey');
   sessionCapabilities.reset();
   agentExecutor.killAll(reason || 'emergency_stop_hotkey');
   for (const ctrl of activeAgentAbortControllers.values()) {
@@ -443,6 +476,7 @@ function toggleAuthoritativeControlFromHotkey() {
   }
   authoritativeControlEnabled = !authoritativeControlEnabled;
   if (!authoritativeControlEnabled) {
+    privacyCurtain.disable('hotkey_switched_to_view_only');
     abortAllActiveFileReceives();
     helperManager.releaseAllInputs('hotkey_switched_to_view_only');
   }
@@ -854,6 +888,7 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  privacyCurtain.disable('app_quit');
   stopHeartbeatWatchdog();
   inputRouter.clearCursorSyncTimer();
   agentExecutor.killAll('app_quit');
@@ -1027,6 +1062,9 @@ ipcMain.handle('airdesk:update-host-settings', (event, patch) => {
   if (next.agentBridgeMode !== 'full') {
     agentExecutor.killAll('policy_downgraded');
   }
+  if (Object.prototype.hasOwnProperty.call(safePatch, 'allowRemotePrivacyCurtain')) {
+    privacyCurtain.notifyPolicyChanged();
+  }
   let loginItemResult = null;
   if (Object.prototype.hasOwnProperty.call(safePatch, 'autoStartOnBoot')) {
     loginItemResult = applyLoginItemSetting(next.autoStartOnBoot);
@@ -1159,10 +1197,12 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
     hasActiveSession = isObj ? Boolean(activeOrOpts.active) : Boolean(activeOrOpts);
     const mediaMode =
       hasActiveSession && isObj && activeOrOpts.mediaMode === 'data_only' ? 'data_only' : 'av';
+    activeSessionMediaMode = hasActiveSession ? mediaMode : 'av';
     mainLoopWatchdog.setSessionActive(hasActiveSession);
     syncBackgroundThrottling();
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
     if (!hasActiveSession) {
+      privacyCurtain.disable('session_inactive');
       stopHeartbeatWatchdog();
       stopPowerSaveBlockerIfActive();
       syncStreamingProcessPriority(false);
@@ -1181,6 +1221,9 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
       helperManager.releaseAllInputs('session_inactive');
       helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
     } else {
+      if (activeSessionMediaMode !== 'av') {
+        privacyCurtain.disable('data_only_mode');
+      }
       startHeartbeatWatchdog();
       startPowerSaveBlockerIfNeeded();
       const wantsVideoBoost = mediaMode !== 'data_only';
@@ -1194,6 +1237,9 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
 ipcMain.handle('airdesk:set-session-capabilities', (event, opts) => {
   validateIpcSender(event);
   const next = sessionCapabilities.update(opts);
+  if (next.ephemeral) {
+    privacyCurtain.disable('ephemeral_session');
+  }
   if (!next.capabilities.fileTransfer) {
     abortAllActiveFileReceives();
   }
@@ -1269,6 +1315,7 @@ ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {
     }
     authoritativeControlEnabled = Boolean(enabled);
     if (!authoritativeControlEnabled) {
+      privacyCurtain.disable('switched_to_view_only');
       abortAllActiveFileReceives();
       helperManager.releaseAllInputs('switched_to_view_only');
     }
@@ -1277,6 +1324,21 @@ ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {
     );
     return { controlEnabled: authoritativeControlEnabled };
   });
+});
+
+ipcMain.handle('airdesk:privacy-curtain-get-state', (event) => {
+  validateIpcSender(event, 'host');
+  return privacyCurtain.getState();
+});
+
+ipcMain.handle('airdesk:privacy-curtain-set', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const source = o.source === 'remote' ? 'remote' : 'host';
+  if (!o.enabled) {
+    return privacyCurtain.disable(source === 'remote' ? 'remote_manual' : 'host_manual');
+  }
+  return privacyCurtain.enable({ source });
 });
 
 ipcMain.handle('airdesk:heartbeat', (event) => {

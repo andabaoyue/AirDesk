@@ -81,6 +81,7 @@ const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
+const vHudPrivacyBtn = el('vHudPrivacyBtn');
 const vHudPinBtn = el('vHudPinBtn');
 const viewerHudBar = el('viewerHudBar');
 const vHudPeekHandle = el('vHudPeekHandle');
@@ -116,6 +117,12 @@ let fileDc = null;
 let videoReceiver = null;
 let audioReceiver = null;
 let remoteDisplays = [];
+let remotePrivacyState = {
+  supported: false,
+  allowRemote: false,
+  active: false,
+  reason: '',
+};
 let pendingFileOffer = null;
 let pendingFileAck = null;
 let fileSending = false;
@@ -269,6 +276,34 @@ function updateHudUi() {
   }
   if (vHudAudioBtn) {
     vHudAudioBtn.textContent = audioMuted ? '声音：静音' : '声音：开启';
+  }
+  if (vHudPrivacyBtn) {
+    const st = remotePrivacyState || {};
+    const isEphemeral = Boolean(activeEndpoint && activeEndpoint.ephemeral);
+    const isDataOnly = activeMediaMode === 'data_only';
+    if (!st.supported || isDataOnly) {
+      vHudPrivacyBtn.style.display = 'none';
+    } else {
+      vHudPrivacyBtn.style.display = '';
+      if (st.active) {
+        vHudPrivacyBtn.disabled = false;
+        vHudPrivacyBtn.className = 'danger sm';
+        vHudPrivacyBtn.textContent = '隐私幕布：已开启';
+        vHudPrivacyBtn.title = '点击立即关闭被控端隐私幕布';
+      } else if (st.allowRemote && controlEnabled && !isEphemeral) {
+        vHudPrivacyBtn.disabled = false;
+        vHudPrivacyBtn.className = 'secondary sm';
+        vHudPrivacyBtn.textContent = '隐私幕布';
+        vHudPrivacyBtn.title = '隐藏被控端物理显示器画面（动被控端鼠标秒撤）';
+      } else {
+        vHudPrivacyBtn.disabled = true;
+        vHudPrivacyBtn.className = 'secondary sm';
+        vHudPrivacyBtn.textContent = !st.allowRemote ? '隐私幕布（未授权）' : '隐私幕布';
+        vHudPrivacyBtn.title = !st.allowRemote
+          ? '需在被控端勾选「允许远端开启隐私幕布」后才可远程开启'
+          : '仅非临时会话的音视频操控模式下可用';
+      }
+    }
   }
   if (vHudPointerLockBtn) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
@@ -722,6 +757,7 @@ async function cleanupRtc() {
   remoteAudioTrack = null;
   pendingRemoteIce = [];
   controlEnabled = false;
+  remotePrivacyState = { supported: false, allowRemote: false, active: false, reason: '' };
   latestRttMs = null;
   latestFps = null;
   latestKbps = null;
@@ -1095,6 +1131,23 @@ async function startRtc(
         controlEnabled = Boolean(msg.controlEnabled);
         syncHotkeyCaptureState();
         updateHudUi();
+      } else if (msg.t === 'privacy:state') {
+        remotePrivacyState = {
+          supported: Boolean(msg.supported),
+          allowRemote: Boolean(msg.allowRemote),
+          active: Boolean(msg.active),
+          reason: typeof msg.reason === 'string' ? msg.reason : '',
+        };
+        updateHudUi();
+        if (remotePrivacyState.reason === 'remote_privacy_not_allowed') {
+          setViewerStatus('被控端未开启「允许远端开启隐私幕布」权限', true);
+        } else if (remotePrivacyState.reason === 'physical_mouse_override') {
+          setViewerStatus('被控端检测到物理鼠标移动，隐私幕布已自动关闭');
+        } else if (remotePrivacyState.reason === 'secure_desktop_entered') {
+          setViewerStatus('被控端进入 UAC/锁屏安全桌面，隐私幕布已自动关闭');
+        } else if (remotePrivacyState.reason === 'remote_policy_disabled') {
+          setViewerStatus('被控端已关闭远端隐私幕布授权，当前幕布已自动撤幕');
+        }
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
         latestRttMs = Math.max(0, Date.now() - msg.ts);
         updateHudUi();
@@ -2420,6 +2473,15 @@ async function initViewer() {
       if (remoteAudioTrack) remoteAudioTrack.enabled = !audioMuted;
       if (viewerAudio) viewerAudio.muted = audioMuted;
       updateHudUi();
+    };
+  }
+  if (vHudPrivacyBtn) {
+    vHudPrivacyBtn.onclick = () => {
+      if (!reliableDc || reliableDc.readyState !== 'open') return;
+      const wantEnable = !(remotePrivacyState && remotePrivacyState.active);
+      sendReliable({ t: 'privacy:set', enabled: wantEnable });
+      vHudPrivacyBtn.blur();
+      if (pc && viewerStage) viewerStage.focus();
     };
   }
   if (vHudPointerLockBtn) {

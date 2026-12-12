@@ -23,6 +23,7 @@ function createNativeHelperManager({
   getAuthoritativeControl,
   getHasActiveSession,
   onPhysicalOverride,
+  onSecureDesktop = null,
   activePressedKeys,
   activePressedMouseButtons,
   elevatedReconnectDelaysMs = [2000, 4000, 8000, 15000, 30000, 30000],
@@ -243,6 +244,11 @@ function createNativeHelperManager({
       );
       if (active) {
         releaseAllInputs('secure_desktop_entered');
+      }
+      if (typeof onSecureDesktop === 'function') {
+        try {
+          onSecureDesktop(active);
+        } catch {}
       }
       if (win && !win.isDestroyed()) {
         win.webContents.send('airdesk:secure-desktop', {

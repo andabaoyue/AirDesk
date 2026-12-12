@@ -189,6 +189,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
           : true,
       agentBridgeMode: normalizeAgentBridgeSetting(raw && raw.agentBridgeMode),
       agentAllowedRoots: normalizeAgentAllowedRoots(raw && raw.agentAllowedRoots),
+      allowRemotePrivacyCurtain: Boolean(raw && raw.allowRemotePrivacyCurtain),
     };
   }
 
@@ -223,6 +224,10 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         patch.agentBridgeMode !== undefined ? patch.agentBridgeMode : cur.agentBridgeMode,
       agentAllowedRoots:
         patch.agentAllowedRoots !== undefined ? patch.agentAllowedRoots : cur.agentAllowedRoots,
+      allowRemotePrivacyCurtain:
+        patch.allowRemotePrivacyCurtain !== undefined
+          ? patch.allowRemotePrivacyCurtain
+          : cur.allowRemotePrivacyCurtain,
     });
     cachedSettings = next;
     atomicWriteJson(settingsPath, next);

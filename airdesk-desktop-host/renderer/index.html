@@ -565,6 +565,7 @@
         <button id="btnStart">启动串流与配对 (Ctrl+Alt+S)</button>
         <button id="btnStop" class="danger" disabled>停止共享</button>
         <button id="btnToggleCtrl" class="secondary" disabled>当前：仅观看（只读）(Ctrl+Alt+L)</button>
+        <button id="btnTogglePrivacyCurtain" type="button" class="secondary" style="display:none;" disabled title="隐藏本机物理显示器画面（仅 Windows 10 2004+，远端不受影响；移动本机鼠标或按 Ctrl+Alt+Esc 秒撤）">隐私幕布：关闭</button>
       </div>
     </header>
 
@@ -804,6 +805,10 @@
             <label class="toggle-chip" title="启动后自动恢复上次选中的局域网/公网共享模式并隐藏窗口到托盘">
               <input id="enableAutoHostOnStart" type="checkbox" />
               <span>启动后自动开启上次共享模式并最小化到托盘</span>
+            </label>
+            <label class="toggle-chip" title="允许已授权的非临时远端主控端一键开启本机隐私幕布（默认关闭；远端随时可关闭幕布，动本机鼠标秒撤）">
+              <input id="allowRemotePrivacyCurtain" type="checkbox" />
+              <span>允许远端开启隐私幕布（默认关闭）</span>
             </label>
           </div>
           <details class="adv-drawer">
@@ -1062,6 +1067,7 @@
               <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板到本机">拉取剪贴板</button>
               <button id="vHudPointerLockBtn" type="button" class="secondary sm">锁定指针 (FPS)</button>
               <button id="vHudAudioBtn" type="button" class="secondary sm">声音：开启</button>
+              <button id="vHudPrivacyBtn" type="button" class="secondary sm" style="display:none;" title="隐藏被控端物理显示器画面（动被控端鼠标秒撤）">隐私幕布</button>
               <button id="vHudPinBtn" type="button" class="secondary sm" title="固定顶栏（关闭全屏/独立窗口自动隐藏）">固定顶栏</button>
               <button id="vHudPopoutBtn" type="button" class="secondary sm" title="在独立大窗口中打开远程画面">独立窗口</button>
               <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>

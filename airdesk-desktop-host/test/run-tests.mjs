@@ -483,6 +483,7 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       enableLocalLanAlongsideRelay: true,
       agentBridgeMode: 'off',
       agentAllowedRoots: [],
+      allowRemotePrivacyCurtain: false,
     });
     const verifiedNever = store1.verifyAndTouchToken(issued7d.sessionToken, { ipMasked: '5.6.7.8' });
     assert.equal(verifiedNever.ok, true);
@@ -5290,6 +5291,204 @@ async function runV014PhaseBAndCTests() {
 
 await runV014PhaseBAndCTests();
 
+// v0.14 Phase D: Privacy Curtain (WDA_EXCLUDEFROMCAPTURE, opt-in remote policy, 6-layer anti-lockout)
+async function runV014PhaseDPrivacyCurtainTests() {
+  const {
+    parseWindowsBuild,
+    isPrivacyCurtainSupported,
+    createPrivacyCurtainManager,
+  } = require('../electron/modules/privacy-curtain.cjs');
+
+  // 1. OS & Windows build gating (>= 19041)
+  assert.equal(parseWindowsBuild('10.0.19041'), 19041);
+  assert.equal(parseWindowsBuild('10.0.22631'), 22631);
+  assert.equal(parseWindowsBuild('6.1.7601'), 0);
+  assert.equal(isPrivacyCurtainSupported({ platform: 'win32', osRelease: '10.0.19041' }), true);
+  assert.equal(isPrivacyCurtainSupported({ platform: 'win32', osRelease: '10.0.22631' }), true);
+  assert.equal(isPrivacyCurtainSupported({ platform: 'win32', osRelease: '10.0.18363' }), false);
+  assert.equal(isPrivacyCurtainSupported({ platform: 'darwin', osRelease: '10.0.22631' }), false);
+
+  // 2. Full 6-layer gate & synchronous destroy() verification with multi-monitor mock
+  const createdWindows = [];
+  class MockCurtainWindow {
+    constructor(opts) {
+      this.opts = opts;
+      this.contentProtection = false;
+      this.ignoreMouse = false;
+      this.alwaysOnTopArgs = null;
+      this.shownInactive = false;
+      this.destroyed = false;
+      this.closed = false;
+      createdWindows.push(this);
+    }
+    setContentProtection(v) {
+      this.contentProtection = Boolean(v);
+    }
+    setIgnoreMouseEvents(v) {
+      this.ignoreMouse = Boolean(v);
+    }
+    setAlwaysOnTop(v, level) {
+      this.alwaysOnTopArgs = [v, level];
+    }
+    setBounds(b) {
+      this.bounds = b;
+    }
+    loadURL(u) {
+      this.url = u;
+      return Promise.resolve();
+    }
+    showInactive() {
+      this.shownInactive = true;
+    }
+    isDestroyed() {
+      return this.destroyed;
+    }
+    destroy() {
+      this.destroyed = true;
+    }
+    close() {
+      this.closed = true;
+    }
+  }
+
+  const displayListeners = new Map();
+  const mockScreen = {
+    getAllDisplays: () => [
+      { id: 1, bounds: { x: 0, y: 0, width: 2560, height: 1440 } },
+      { id: 2, bounds: { x: 2560, y: 0, width: 1920, height: 1080 } },
+    ],
+    on: (evt, fn) => {
+      displayListeners.set(evt, fn);
+    },
+    removeListener: (evt, fn) => {
+      if (displayListeners.get(evt) === fn) displayListeners.delete(evt);
+    },
+  };
+
+  let gate = {
+    hasActiveSession: false,
+    authoritativeControlEnabled: false,
+    ephemeral: false,
+    mediaMode: 'av',
+  };
+  let allowRemote = false;
+  const stateEvents = [];
+  const mgr = createPrivacyCurtainManager({
+    BrowserWindow: MockCurtainWindow,
+    screen: mockScreen,
+    platform: 'win32',
+    osRelease: '10.0.22631',
+    getSessionGate: () => gate,
+    getAllowRemote: () => allowRemote,
+    onStateChanged: (st) => stateEvents.push(st),
+  });
+
+  // Gate checks
+  assert.equal(mgr.enable({ source: 'host' }).reason, 'no_active_session');
+  gate.hasActiveSession = true;
+  gate.mediaMode = 'data_only';
+  gate.authoritativeControlEnabled = true;
+  assert.equal(mgr.enable({ source: 'host' }).reason, 'data_only_mode');
+  gate.mediaMode = 'av';
+  gate.authoritativeControlEnabled = false;
+  assert.equal(mgr.enable({ source: 'host' }).reason, 'view_only_mode');
+  gate.authoritativeControlEnabled = true;
+  gate.ephemeral = true;
+  assert.equal(mgr.enable({ source: 'host' }).reason, 'ephemeral_session');
+  gate.ephemeral = false;
+
+  // Remote opt-in gate (default false)
+  assert.equal(mgr.enable({ source: 'remote' }).reason, 'remote_privacy_not_allowed');
+  assert.equal(mgr.getActiveWindowCount(), 0);
+
+  // Host local enable works even when allowRemote=false
+  const hostOn = mgr.enable({ source: 'host' });
+  assert.equal(hostOn.ok, true);
+  assert.equal(mgr.getActiveWindowCount(), 2, 'must cover every display');
+  assert.equal(createdWindows.length, 2);
+  for (const w of createdWindows) {
+    assert.equal(w.contentProtection, true, 'WDA_EXCLUDEFROMCAPTURE via setContentProtection(true) is mandatory');
+    assert.equal(w.ignoreMouse, true);
+    assert.deepEqual(w.alwaysOnTopArgs, [true, 'screen-saver']);
+    assert.equal(w.shownInactive, true);
+  }
+  assert.equal(displayListeners.size, 3);
+
+  // Remote unconditional dismiss must work even when allowRemote=false, and must use synchronous destroy()
+  const dismissed = mgr.disable('remote_manual');
+  assert.equal(dismissed.ok, true);
+  assert.equal(mgr.getState().active, false);
+  assert.equal(mgr.getActiveWindowCount(), 0);
+  assert.equal(displayListeners.size, 0, 'display listeners must be cleaned up on disable');
+  for (const w of createdWindows) {
+    assert.equal(w.destroyed, true, 'must call synchronous win.destroy()');
+    assert.equal(w.closed, false, 'must not rely on async win.close()');
+  }
+
+  // Remote enable when allowRemote=true, then instant auto-dismiss when Host flips allowRemote -> false
+  allowRemote = true;
+  const remoteOn = mgr.enable({ source: 'remote' });
+  assert.equal(remoteOn.ok, true);
+  assert.equal(mgr.getState().active, true);
+  assert.equal(mgr.getState().openedBy, 'remote');
+  allowRemote = false;
+  const afterPolicyOff = mgr.notifyPolicyChanged();
+  assert.equal(afterPolicyOff.active, false, 'turning off allowRemotePrivacyCurtain must immediately dismiss active curtain');
+  assert.equal(afterPolicyOff.reason, 'remote_policy_disabled');
+  assert.equal(mgr.getActiveWindowCount(), 0);
+
+  // 3. trust-store.cjs default allowRemotePrivacyCurtain === false
+  const tmpTrustDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v014-d-'));
+  try {
+    const tStore = createTrustStore({ userDataDir: tmpTrustDir });
+    assert.equal(tStore.getHostSettings().allowRemotePrivacyCurtain, false, 'allowRemotePrivacyCurtain must default to false');
+    assert.equal(tStore.updateHostSettings({ allowRemotePrivacyCurtain: true }).allowRemotePrivacyCurtain, true);
+    assert.equal(tStore.updateHostSettings({ allowRemotePrivacyCurtain: false }).allowRemotePrivacyCurtain, false);
+  } finally {
+    fs.rmSync(tmpTrustDir, { recursive: true, force: true });
+  }
+
+  // 4. Main-process 6-layer wiring & least-privilege preload isolation
+  const mainSrcD = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/main.cjs'),
+    'utf8'
+  );
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('uncaught_exception')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('app_quit')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('physical_mouse_override')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('secure_desktop_entered')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('session_inactive')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('ephemeral_session')"));
+  assert.ok(mainSrcD.includes("privacyCurtain.disable('switched_to_view_only')"));
+  assert.ok(mainSrcD.includes('privacyCurtain.notifyPolicyChanged()'));
+  assert.ok(mainSrcD.includes('trustStore.getHostSettings().allowRemotePrivacyCurtain'));
+
+  const preloadSrcD = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload.cjs'),
+    'utf8'
+  );
+  const preloadViewerSrcD = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../electron/preload-viewer.cjs'),
+    'utf8'
+  );
+  assert.ok(preloadSrcD.includes('getPrivacyCurtainState') && preloadSrcD.includes('setPrivacyCurtain'));
+  assert.equal(preloadViewerSrcD.includes('setPrivacyCurtain'), false, 'popout preload must NOT expose host privacy curtain IPC');
+  assert.equal(preloadViewerSrcD.includes('airdesk:privacy-curtain-set'), false);
+
+  const hostSrcD = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/host.js'),
+    'utf8'
+  );
+  assert.ok(hostSrcD.includes("data.t === 'privacy:set'") && hostSrcD.includes("t: 'privacy:state'"));
+  const viewerSrcD = fs.readFileSync(
+    path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../renderer/viewer.js'),
+    'utf8'
+  );
+  assert.ok(viewerSrcD.includes("msg.t === 'privacy:state'") && viewerSrcD.includes("t: 'privacy:set'"));
+}
+
+await runV014PhaseDPrivacyCurtainTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D.`
 );
