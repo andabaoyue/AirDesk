@@ -31,6 +31,9 @@ const SENSITIVE_KEY_RE =
 
 const SAFE_HOST_SETTINGS_WHITELIST = Object.freeze([
   'trustTtl',
+  'trustTtlOption',
+  'autoHostOnStartup',
+  'enableLocalLanAlongsideRelay',
   'agentBridgeMode',
   'agentAllowedRoots',
   'agentAllowWssFallback',
@@ -134,16 +137,20 @@ function sanitizeManagedRelayStatus(raw) {
 
 function sanitizeTailscaleStatus(raw) {
   if (!raw || typeof raw !== 'object') return null;
-  const ports = Array.isArray(raw.activeFunnelPorts)
-    ? raw.activeFunnelPorts.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
+  const occupiedPorts = Array.isArray(raw.occupiedPorts)
+    ? raw.occupiedPorts.filter((p) => Number.isInteger(p) && p > 0 && p <= 65535)
     : [];
   return {
-    installed: Boolean(raw.installed),
-    running: Boolean(raw.running),
-    funnelEnabled: Boolean(raw.funnelEnabled),
-    activeFunnelPorts: ports,
-    managedPortExposed: Boolean(raw.managedPortExposed),
-    dnsName: typeof raw.dnsName === 'string' ? redactDiagText(raw.dnsName, 128) : '',
+    ok: Boolean(raw.ok),
+    available: Boolean(raw.available),
+    code: typeof raw.code === 'string' ? redactDiagText(raw.code, 64) : '',
+    managedPort: Number.isInteger(raw.managedPort) ? raw.managedPort : 0,
+    occupiedPorts,
+    port443Occupied: Boolean(raw.port443Occupied),
+    ownedFunnelPort: Number.isInteger(raw.ownedFunnelPort) ? raw.ownedFunnelPort : null,
+    recommendedPort: Number.isInteger(raw.recommendedPort) ? raw.recommendedPort : null,
+    hasActivePublicUrl: Boolean(raw.activePublicUrl),
+    hasDnsName: Boolean(raw.dnsName),
     error: typeof raw.error === 'string' ? redactDiagText(raw.error, 256) : '',
   };
 }

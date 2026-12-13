@@ -7007,6 +7007,7 @@ async function runV017PhaseCDiagBundleTests() {
     buildDiagnosticBundle,
     formatDiagBundleFilename,
   } = require('../electron/modules/diag-bundle.cjs');
+  const { parseTailscaleServeStatus } = require('../electron/modules/tailscale-funnel.cjs');
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v017-diag-'));
   try {
@@ -7030,6 +7031,9 @@ async function runV017PhaseCDiagBundleTests() {
       path.join(tmpDir, 'host-settings.json'),
       JSON.stringify({
         trustTtl: '30d',
+        trustTtlOption: '30d',
+        autoHostOnStartup: true,
+        enableLocalLanAlongsideRelay: true,
         agentBridgeMode: 'confirm',
         agentAllowedRoots: ['D:\\Workspace'],
         agentAllowWssFallback: true,
@@ -7059,6 +7063,27 @@ async function runV017PhaseCDiagBundleTests() {
       'utf8'
     );
 
+    const realParsedTs = parseTailscaleServeStatus(
+      {
+        TCP: {
+          '443': { HTTPS: true },
+          '8443': { HTTPS: true },
+        },
+        Web: {
+          'desk.tailnet.ts.net:443': {
+            Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } },
+          },
+          'desk.tailnet.ts.net:8443': {
+            Handlers: { '/': { Proxy: 'http://127.0.0.1:47821' } },
+          },
+        },
+        AllowFunnel: {
+          'desk.tailnet.ts.net:8443': true,
+        },
+      },
+      { managedPort: 47821, dnsName: 'desk.tailnet.ts.net' }
+    );
+
     const bundle = buildDiagnosticBundle({
       appVersion: '0.16.0',
       userDataDir: tmpDir,
@@ -7077,12 +7102,9 @@ async function runV017PhaseCDiagBundleTests() {
         cloudflareTurnApiToken: 'cf-api-token-secret-666',
       },
       tailscaleStatus: {
-        installed: true,
-        running: true,
-        funnelEnabled: true,
-        activeFunnelPorts: [443, 8443],
-        managedPortExposed: true,
-        dnsName: 'desk.tailnet.ts.net',
+        ok: true,
+        available: true,
+        ...realParsedTs,
       },
       agentAuditEntries: [
         {
@@ -7108,12 +7130,26 @@ async function runV017PhaseCDiagBundleTests() {
     const parsed = JSON.parse(jsonText);
     assert.equal(parsed.schemaVersion, 1);
     assert.equal(parsed.hostSettings.agentBridgeMode, 'confirm');
+    assert.equal(parsed.hostSettings.trustTtlOption, '30d');
+    assert.equal(parsed.hostSettings.autoHostOnStartup, true);
+    assert.equal(parsed.hostSettings.enableLocalLanAlongsideRelay, true);
     assert.equal(parsed.hostSettings.passwordHash, undefined);
     assert.equal(parsed.hostSettings.hostSecret, undefined);
     assert.equal(parsed.managedRelay.running, true);
     assert.equal(parsed.managedRelay.hasAccessKey, true);
     assert.equal(parsed.managedRelay.accessKey, undefined, 'managedRelay.accessKey must be stripped');
     assert.equal(parsed.managedRelay.turnPendingRestart, true);
+    assert.equal(parsed.tailscaleFunnel.ok, true);
+    assert.equal(parsed.tailscaleFunnel.available, true);
+    assert.equal(parsed.tailscaleFunnel.managedPort, 47821);
+    assert.deepEqual(parsed.tailscaleFunnel.occupiedPorts, [443, 8443]);
+    assert.equal(parsed.tailscaleFunnel.port443Occupied, true);
+    assert.equal(parsed.tailscaleFunnel.ownedFunnelPort, 8443);
+    assert.equal(parsed.tailscaleFunnel.recommendedPort, 8443);
+    assert.equal(parsed.tailscaleFunnel.hasActivePublicUrl, true);
+    assert.equal(parsed.tailscaleFunnel.hasDnsName, true);
+    assert.equal(parsed.tailscaleFunnel.dnsName, undefined);
+    assert.equal(parsed.tailscaleFunnel.activePublicUrl, undefined);
     assert.equal(parsed.logs.mainProcessErrors.length, 6);
     assert.equal(parsed.logs.mainFreezeDiag.length, 1);
 
