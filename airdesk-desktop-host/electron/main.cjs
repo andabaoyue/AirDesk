@@ -289,8 +289,9 @@ const trustStore = createTrustStore({
   },
 });
 
-const AGENT_MODE_RANK = Object.freeze({ off: 0, readonly: 1, full: 2 });
+const AGENT_MODE_RANK = Object.freeze({ off: 0, readonly: 1, confirm: 2, full: 3 });
 const activeAgentAbortControllers = new Map(); // reqId -> AbortController
+const pendingAgentConfirmApprovals = new Map(); // confirmId -> { resolve }
 
 function getEffectiveAgentPolicy() {
   const settings = trustStore.getHostSettings();
@@ -301,7 +302,7 @@ function getEffectiveAgentPolicy() {
   const hostMode = settings.agentBridgeMode || 'off';
   const sessMode = (sess.capabilities && sess.capabilities.agentBridge) || 'off';
   const minRank = Math.min(AGENT_MODE_RANK[hostMode] || 0, AGENT_MODE_RANK[sessMode] || 0);
-  const mode = minRank === 2 ? 'full' : minRank === 1 ? 'readonly' : 'off';
+  const mode = minRank === 3 ? 'full' : minRank === 2 ? 'confirm' : minRank === 1 ? 'readonly' : 'off';
   return { mode, allowedRoots: settings.agentAllowedRoots };
 }
 
@@ -357,6 +358,53 @@ const agentExecutor = createAgentExecutor({
   getPolicy: getEffectiveAgentPolicy,
   userDataDir: app.getPath('userData'),
   auditLogger: agentAuditLogger,
+  requestToolApproval: ({ confirmId, reqId, tool, target, detail, caller, timeoutMs, signal }) =>
+    new Promise((resolve) => {
+      if (!mainWindow || mainWindow.isDestroyed()) {
+        resolve({ approved: false, code: 'CONFIRM_DENIED', reason: 'Host window unavailable' });
+        return;
+      }
+      let settled = false;
+      const finish = (decision) => {
+        if (settled) return;
+        settled = true;
+        pendingAgentConfirmApprovals.delete(confirmId);
+        if (signal && onAbort) {
+          try {
+            signal.removeEventListener('abort', onAbort);
+          } catch {}
+        }
+        resolve(decision);
+      };
+      const onAbort = () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('airdesk:agent-confirm-dismiss', { confirmId });
+        }
+        finish({ approved: false, code: 'CONFIRM_CANCELLED', reason: 'Approval cancelled or timed out' });
+      };
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+      pendingAgentConfirmApprovals.set(confirmId, { resolve: finish });
+      try {
+        if (!mainWindow.isVisible()) mainWindow.show();
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        if (typeof mainWindow.flashFrame === 'function') mainWindow.flashFrame(true);
+      } catch {}
+      mainWindow.webContents.send('airdesk:agent-confirm-request', {
+        confirmId,
+        reqId,
+        tool,
+        target,
+        detail,
+        caller,
+        timeoutMs,
+      });
+    }),
   captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75 } = {}) => {
     try {
       const targetHeight = Math.round((maxWidth * 9) / 16);
@@ -1324,6 +1372,22 @@ ipcMain.handle('airdesk:agent-audit-recent', (event, limit) => {
   const cap = Math.max(1, Math.min(50, Number(limit) || 20));
   const mem = agentAuditLogger.getRecentInMemory(cap);
   return mem.length > 0 ? mem : agentAuditLogger.readRecent(cap);
+});
+
+ipcMain.handle('airdesk:agent-confirm-decision', (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const confirmId = typeof p.confirmId === 'string' ? p.confirmId : '';
+  const pending = pendingAgentConfirmApprovals.get(confirmId);
+  if (!pending) {
+    return { ok: false, ignored: true };
+  }
+  pending.resolve({
+    approved: p.approved === true,
+    code: p.approved === true ? 'APPROVED' : 'CONFIRM_DENIED',
+    reason: typeof p.reason === 'string' ? p.reason : '',
+  });
+  return { ok: true };
 });
 
 ipcMain.handle('airdesk:managed-relay-status', (event) => {

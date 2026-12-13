@@ -1455,7 +1455,111 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_14_CHECKS_PASSED');
+    // 15. v0.17.0 Phase B: agentBridge='confirm' passes through on manual approval & trusted reconnect, locked to 'off' on ephemeral
+    {
+      const cRelay = createRelayServer({});
+      await new Promise((resolve) => cRelay.server.listen(0, '127.0.0.1', resolve));
+      const cWsUrl = `ws://127.0.0.1:${cRelay.server.address().port}/ws/signaling`;
+      try {
+        const cHostId = 'confirmhost01';
+        const cHostSecret = crypto.randomBytes(24).toString('hex');
+        const cHost = await openWs(cWsUrl);
+        const cCreatedP = nextMsg(cHost, (m) => m.type === 'host:created');
+        cHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            protoVersion: 2,
+            hostLabel: 'Confirm-Host',
+            hostId: cHostId,
+            hostSecret: cHostSecret,
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'confirm', agentWssFallback: true },
+          })
+        );
+        const cCreated = await cCreatedP;
+
+        // 15a. Manual approval with confirm mode
+        const cClient1 = await openWs(cWsUrl);
+        const req1P = nextMsg(cHost, (m) => m.type === 'host:approval_request');
+        cClient1.send(JSON.stringify({ type: 'client:join', protoVersion: 2, code: cCreated.code, deviceLabel: 'Confirm-Viewer-1' }));
+        const req1 = await req1P;
+        const app1P = nextMsg(cClient1, (m) => m.type === 'client:approved');
+        cHost.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            requestId: req1.requestId,
+            approved: true,
+            mode: 'full_control',
+            ephemeral: false,
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'confirm', agentWssFallback: true },
+          })
+        );
+        const app1 = await app1P;
+        assert.equal(app1.capabilities.agentBridge, 'confirm');
+        assert.equal(app1.capabilities.agentWssFallback, true);
+        const disc1P = nextMsg(cHost, (m) => m.type === 'host:client_disconnected');
+        cClient1.send(JSON.stringify({ type: 'session:close', reason: 'test_done' }));
+        await disc1P;
+        cClient1.close();
+
+        // 15b. Trusted reconnect inherits confirm mode & agentWssFallback
+        const cClient2 = await openWs(cWsUrl);
+        const verifyP = nextMsg(cHost, (m) => m.type === 'host:verify_token');
+        cClient2.send(
+          JSON.stringify({
+            type: 'client:join',
+            protoVersion: 2,
+            hostId: cHostId,
+            sessionToken: 'confirm-tok-017-12345678',
+            deviceLabel: 'Confirm-Viewer-2',
+          })
+        );
+        const verifyMsg = await verifyP;
+        const app2P = nextMsg(cClient2, (m) => m.type === 'client:approved');
+        cHost.send(
+          JSON.stringify({
+            type: 'host:token_verified',
+            verifyId: verifyMsg.verifyId,
+            approved: true,
+            mode: 'full_control',
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'confirm', agentWssFallback: true },
+          })
+        );
+        const app2 = await app2P;
+        assert.equal(app2.capabilities.agentBridge, 'confirm');
+        assert.equal(app2.capabilities.agentWssFallback, true);
+        const disc2P = nextMsg(cHost, (m) => m.type === 'host:client_disconnected');
+        cClient2.send(JSON.stringify({ type: 'session:close', reason: 'test_done' }));
+        await disc2P;
+        cClient2.close();
+
+        // 15c. Ephemeral approval MUST force confirm -> off & agentWssFallback -> false
+        const cClient3 = await openWs(cWsUrl);
+        const req3P = nextMsg(cHost, (m) => m.type === 'host:approval_request');
+        cClient3.send(JSON.stringify({ type: 'client:join', protoVersion: 2, code: cCreated.code, deviceLabel: 'Ephemeral-Guest' }));
+        const req3 = await req3P;
+        const app3P = nextMsg(cClient3, (m) => m.type === 'client:approved');
+        cHost.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            requestId: req3.requestId,
+            approved: true,
+            mode: 'full_control',
+            ephemeral: true,
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'confirm', agentWssFallback: true },
+          })
+        );
+        const app3 = await app3P;
+        assert.equal(app3.ephemeral, true);
+        assert.equal(app3.capabilities.agentBridge, 'off', 'Ephemeral session must lock confirm to off');
+        assert.equal(app3.capabilities.agentWssFallback, false);
+        cClient3.close();
+        cHost.close();
+      } finally {
+        await cRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_15_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

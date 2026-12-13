@@ -128,6 +128,13 @@ const netInfoEl = document.getElementById('netInfo');
 const overrideNoticeEl = document.getElementById('overrideNotice');
 const approvalCard = document.getElementById('approvalCard');
 const approvalDesc = document.getElementById('approvalDesc');
+const agentConfirmCard = document.getElementById('agentConfirmCard');
+const agentConfirmCountdown = document.getElementById('agentConfirmCountdown');
+const agentConfirmMeta = document.getElementById('agentConfirmMeta');
+const agentConfirmTarget = document.getElementById('agentConfirmTarget');
+const btnAgentConfirmAllow = document.getElementById('btnAgentConfirmAllow');
+const btnAgentConfirmDeny = document.getElementById('btnAgentConfirmDeny');
+const btnAgentConfirmKill = document.getElementById('btnAgentConfirmKill');
 const trustedDevicesListEl = document.getElementById('trustedDevicesList');
 const btnRefreshTrusted = document.getElementById('btnRefreshTrusted');
 const btnRevokeAllTokens = document.getElementById('btnRevokeAllTokens');
@@ -226,7 +233,9 @@ function renderAgentStatusBadge(st) {
       ? `执行中 (${running} 后台 / ${active} 命令)`
       : mode === 'full'
         ? '完整执行已开'
-        : mode === 'readonly'
+        : mode === 'confirm'
+          ? '交互审批已开'
+          : mode === 'readonly'
           ? '只读模式已开'
           : '已关闭';
   agentStatusBadge.className =
@@ -3886,6 +3895,69 @@ async function init() {
       showNotice(`已立即切断 AI 代理通道并终止全部进行中任务（终止数：${killed}）`);
     };
   }
+  let activeConfirmId = '';
+  let activeConfirmTimer = null;
+  function hideAgentConfirmCard(matchId = '') {
+    if (matchId && activeConfirmId && matchId !== activeConfirmId) return;
+    activeConfirmId = '';
+    if (activeConfirmTimer) {
+      clearInterval(activeConfirmTimer);
+      activeConfirmTimer = null;
+    }
+    if (agentConfirmCard) agentConfirmCard.style.display = 'none';
+  }
+  function submitAgentConfirmDecision(approved, reason = '') {
+    const id = activeConfirmId;
+    hideAgentConfirmCard();
+    if (!id || !window.airdeskAPI || typeof window.airdeskAPI.agentConfirmDecision !== 'function') {
+      return;
+    }
+    window.airdeskAPI.agentConfirmDecision({ confirmId: id, approved, reason }).catch(() => {});
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onAgentConfirmRequest === 'function') {
+    window.airdeskAPI.onAgentConfirmRequest((req) => {
+      if (!req || !req.confirmId || !agentConfirmCard) return;
+      hideAgentConfirmCard();
+      activeConfirmId = req.confirmId;
+      const deadlineMs = Date.now() + Math.max(1000, Number(req.timeoutMs) || 25000);
+      if (agentConfirmMeta) {
+        const detailText = req.detail ? ` ｜ ${req.detail}` : '';
+        agentConfirmMeta.textContent = `工具：${req.tool || 'unknown'} ｜ 来源：${req.caller || 'remote'}${detailText}`;
+      }
+      if (agentConfirmTarget) {
+        agentConfirmTarget.textContent = String(req.target || '(无目标摘要)');
+      }
+      const updateCountdown = () => {
+        const leftSec = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+        if (agentConfirmCountdown) agentConfirmCountdown.textContent = `${leftSec}s`;
+        if (leftSec <= 0) {
+          hideAgentConfirmCard(req.confirmId);
+        }
+      };
+      updateCountdown();
+      activeConfirmTimer = setInterval(updateCountdown, 500);
+      agentConfirmCard.style.display = 'block';
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onAgentConfirmDismiss === 'function') {
+    window.airdeskAPI.onAgentConfirmDismiss((info) => {
+      hideAgentConfirmCard(info && info.confirmId ? info.confirmId : '');
+    });
+  }
+  if (btnAgentConfirmAllow) {
+    btnAgentConfirmAllow.onclick = () => submitAgentConfirmDecision(true);
+  }
+  if (btnAgentConfirmDeny) {
+    btnAgentConfirmDeny.onclick = () => submitAgentConfirmDecision(false, 'Host user clicked deny');
+  }
+  if (btnAgentConfirmKill) {
+    btnAgentConfirmKill.onclick = async () => {
+      submitAgentConfirmDecision(false, 'Host user cut AI channel');
+      if (btnKillAgentBridge && typeof btnKillAgentBridge.onclick === 'function') {
+        await btnKillAgentBridge.onclick();
+      }
+    };
+  }
   let latestManagedRelayStatus = null;
   let latestTailscaleFunnelStatus = null;
   function getSelectedManagedRelayPort() {
@@ -3906,8 +3978,12 @@ async function init() {
     if (btnApplyManagedRelayUrl) btnApplyManagedRelayUrl.style.display = running ? '' : 'none';
     if (managedRelayPortInput) managedRelayPortInput.disabled = running;
     const hasCfTurn = Boolean(st && st.hasCloudflareTurn);
+    const hasSavedCfTurn = Boolean(
+      st && (st.hasSavedCloudflareTurn !== undefined ? st.hasSavedCloudflareTurn : st.hasCloudflareTurn)
+    );
+    const turnPendingRestart = Boolean(st && st.turnPendingRestart);
     if (managedRelayCfApiTokenInput) {
-      managedRelayCfApiTokenInput.placeholder = hasCfTurn
+      managedRelayCfApiTokenInput.placeholder = hasSavedCfTurn
         ? 'Cloudflare TURN API Token（已加密保存，留空保留原 Token）'
         : 'Cloudflare TURN API Token（已加密存储）';
     }
@@ -3918,10 +3994,11 @@ async function init() {
     } else {
       parts.push('本机中继尚未启动。');
     }
+    const restartHint = turnPendingRestart ? ' · 配置已变更，重启中继后生效' : '';
     if (hasCfTurn) {
-      parts.push(`TURN: Cloudflare 已启用 (${(st && st.cloudflareTurnKeyPreview) || '已配置'})`);
+      parts.push(`TURN: Cloudflare 已启用 (${(st && st.cloudflareTurnKeyPreview) || '已配置'})${restartHint}`);
     } else {
-      parts.push('TURN: 未配置（对称 NAT 建议配置）');
+      parts.push(`TURN: 未配置（对称 NAT 建议配置）${restartHint}`);
     }
     if (ts) {
       if (!ts.ok) {

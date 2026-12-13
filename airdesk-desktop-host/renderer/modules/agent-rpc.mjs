@@ -18,7 +18,7 @@ export const REASSEMBLY_TTL_MS = 30000;
 export const BUFFERED_HIGH_WATER_BYTES = 1048576;
 export const BUFFERED_LOW_WATER_BYTES = 262144;
 
-const VALID_AGENT_BRIDGE_MODES = new Set(['off', 'readonly', 'full']);
+const VALID_AGENT_BRIDGE_MODES = new Set(['off', 'readonly', 'confirm', 'full']);
 
 export function normalizeAgentBridgeMode(raw, isEphemeral = false) {
   if (isEphemeral) return 'off';

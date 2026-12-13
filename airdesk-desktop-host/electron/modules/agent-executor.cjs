@@ -18,8 +18,10 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFileSync } = require('child_process');
+const { redactSensitiveText } = require('./agent-audit.cjs');
 
 const READONLY_TOOLS = new Set(['sys_info', 'list_dir', 'read_file', 'remote_screenshot']);
+const CONFIRM_REQUIRED_TOOLS = new Set(['edit_file', 'write_file', 'exec', 'start_job']);
 const FULL_ONLY_TOOLS = new Set([
   'edit_file',
   'write_file',
@@ -28,6 +30,9 @@ const FULL_ONLY_TOOLS = new Set([
   'get_job_output',
   'stop_job',
 ]);
+
+const DEFAULT_CONFIRM_TIMEOUT_MS = 25 * 1000;
+const MAX_CONFIRM_QUEUE_SIZE = 4;
 
 const DEFAULT_READ_BYTES = 32 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
@@ -279,18 +284,203 @@ function createAgentExecutor({
   auditLogger = null,
   captureScreenshot = null,
   onStatusChanged = null,
+  requestToolApproval = null,
+  confirmTimeoutMs = DEFAULT_CONFIRM_TIMEOUT_MS,
+  maxConfirmQueue = MAX_CONFIRM_QUEUE_SIZE,
   maxReadSourceBytes = MAX_READ_SOURCE_BYTES,
   maxWriteBytes = MAX_WRITE_BYTES,
   platform = process.platform,
 } = {}) {
   const activeExecChildren = new Set(); // Set<{ child, pid }>
   const jobs = new Map(); // jobId -> { id, command, cwd, pid, child, status, exitCode, startedAt, finishedAt, chunks, totalBytes, baseOffset, timer }
+  const effectiveConfirmTimeoutMs = Math.max(100, Math.min(120 * 1000, Number(confirmTimeoutMs) || DEFAULT_CONFIRM_TIMEOUT_MS));
+  const effectiveMaxConfirmQueue = Math.max(1, Math.min(16, Number(maxConfirmQueue) || MAX_CONFIRM_QUEUE_SIZE));
+  const approvalQueue = [];
+  let activeApproval = null;
 
   function readPolicy() {
     const raw = typeof getPolicy === 'function' ? getPolicy() : {};
-    const mode = raw && (raw.mode === 'readonly' || raw.mode === 'full') ? raw.mode : 'off';
+    const mode =
+      raw && (raw.mode === 'readonly' || raw.mode === 'confirm' || raw.mode === 'full')
+        ? raw.mode
+        : 'off';
     const allowedRoots = Array.isArray(raw && raw.allowedRoots) ? raw.allowedRoots : [];
     return { mode, allowedRoots };
+  }
+
+  function cancelPendingApprovals(reason = 'cancelled') {
+    let cancelledCount = 0;
+    const queued = approvalQueue.splice(0, approvalQueue.length);
+    for (const item of queued) {
+      cancelledCount += 1;
+      item.settleReject(makeErr('CONFIRM_CANCELLED', `Approval cancelled (${reason})`));
+    }
+    if (activeApproval) {
+      cancelledCount += 1;
+      const cur = activeApproval;
+      activeApproval = null;
+      try {
+        cur.itemAbort.abort();
+      } catch {}
+      cur.settleReject(makeErr('CONFIRM_CANCELLED', `Approval cancelled (${reason})`));
+      if (typeof cur.finish === 'function') cur.finish();
+    }
+    return cancelledCount;
+  }
+
+  function pumpApprovalQueue() {
+    if (activeApproval || approvalQueue.length === 0) return;
+    const item = approvalQueue.shift();
+    if (!item || item.settled) {
+      pumpApprovalQueue();
+      return;
+    }
+    activeApproval = item;
+    let timedOut = false;
+    let finished = false;
+    let timer = null;
+
+    const finishItem = () => {
+      if (finished) return;
+      finished = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (activeApproval === item) {
+        activeApproval = null;
+      }
+      pumpApprovalQueue();
+    };
+    item.finish = finishItem;
+
+    timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        item.itemAbort.abort();
+      } catch {}
+      item.settleReject(makeErr('CONFIRM_TIMEOUT', 'Host approval timed out'));
+      finishItem();
+    }, effectiveConfirmTimeoutMs);
+
+    Promise.resolve()
+      .then(() =>
+        requestToolApproval({
+          confirmId: item.confirmId,
+          reqId: item.reqId,
+          tool: item.tool,
+          target: item.target,
+          detail: item.detail,
+          caller: item.caller,
+          timeoutMs: effectiveConfirmTimeoutMs,
+          signal: item.itemAbort.signal,
+        })
+      )
+      .then((res) => {
+        if (item.settled) return;
+        if (res && res.approved === true) {
+          item.settleResolve();
+          return;
+        }
+        const code = res && typeof res.code === 'string' ? res.code : '';
+        if (timedOut || code === 'CONFIRM_TIMEOUT') {
+          item.settleReject(makeErr('CONFIRM_TIMEOUT', (res && res.reason) || 'Host approval timed out'));
+          return;
+        }
+        if (code === 'CONFIRM_CANCELLED') {
+          item.settleReject(makeErr('CONFIRM_CANCELLED', (res && res.reason) || 'Host approval cancelled'));
+          return;
+        }
+        item.settleReject(
+          makeErr('CONFIRM_DENIED', (res && res.reason) || 'Host user denied tool execution')
+        );
+      })
+      .catch((err) => {
+        if (item.settled) return;
+        if (timedOut) {
+          item.settleReject(makeErr('CONFIRM_TIMEOUT', 'Host approval timed out'));
+        } else if (err && err.code) {
+          item.settleReject(err);
+        } else {
+          item.settleReject(makeErr('CONFIRM_DENIED', (err && err.message) || 'Approval failed'));
+        }
+      })
+      .finally(finishItem);
+  }
+
+  function enqueueToolApproval({ reqId, tool, target, detail, caller, signal }) {
+    if (typeof requestToolApproval !== 'function') {
+      return Promise.reject(
+        makeErr('CONFIRM_UNAVAILABLE', 'Host interactive approval handler is unavailable')
+      );
+    }
+    if (signal && signal.aborted) {
+      return Promise.reject(makeErr('CONFIRM_CANCELLED', 'Approval request was cancelled'));
+    }
+    const pendingCount = (activeApproval ? 1 : 0) + approvalQueue.length;
+    if (pendingCount >= effectiveMaxConfirmQueue) {
+      return Promise.reject(
+        makeErr(
+          'CONFIRM_QUEUE_FULL',
+          `Approval queue full (max ${effectiveMaxConfirmQueue} pending requests)`
+        )
+      );
+    }
+
+    return new Promise((resolve, reject) => {
+      const confirmId = 'cfm_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
+      const itemAbort = new AbortController();
+      const item = {
+        confirmId,
+        reqId: String(reqId || ''),
+        tool: String(tool || ''),
+        target: redactSensitiveText(target || '', 320),
+        detail: redactSensitiveText(detail || '', 320),
+        caller: redactSensitiveText(caller || 'remote', 96),
+        itemAbort,
+        settled: false,
+        settleResolve: () => {},
+        settleReject: () => {},
+      };
+
+      const onCallerAbort = () => {
+        const idx = approvalQueue.indexOf(item);
+        if (idx >= 0) approvalQueue.splice(idx, 1);
+        try {
+          itemAbort.abort();
+        } catch {}
+        item.settleReject(makeErr('CONFIRM_CANCELLED', 'Approval cancelled by caller'));
+        if (typeof item.finish === 'function') item.finish();
+      };
+
+      const cleanupSignal = () => {
+        if (signal && typeof signal.removeEventListener === 'function') {
+          try {
+            signal.removeEventListener('abort', onCallerAbort);
+          } catch {}
+        }
+      };
+
+      item.settleResolve = () => {
+        if (item.settled) return;
+        item.settled = true;
+        cleanupSignal();
+        resolve();
+      };
+      item.settleReject = (err) => {
+        if (item.settled) return;
+        item.settled = true;
+        cleanupSignal();
+        reject(err);
+      };
+
+      if (signal && typeof signal.addEventListener === 'function') {
+        signal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+
+      approvalQueue.push(item);
+      pumpApprovalQueue();
+    });
   }
 
   function getStatus() {
@@ -304,6 +494,7 @@ function createAgentExecutor({
       activeExecs: activeExecChildren.size,
       runningJobs,
       totalJobs: jobs.size,
+      pendingApprovals: (activeApproval ? 1 : 0) + approvalQueue.length,
     };
   }
 
@@ -316,6 +507,7 @@ function createAgentExecutor({
   }
 
   function killAll(reason = 'emergency_stop') {
+    cancelPendingApprovals(reason);
     let killed = 0;
     for (const entry of Array.from(activeExecChildren)) {
       activeExecChildren.delete(entry);
@@ -845,11 +1037,58 @@ function createAgentExecutor({
       if (!READONLY_TOOLS.has(tool) && !FULL_ONLY_TOOLS.has(tool)) {
         throw makeErr('UNKNOWN_TOOL', `Unknown agent tool: ${tool}`);
       }
-      if (FULL_ONLY_TOOLS.has(tool) && policy.mode !== 'full') {
+      if (FULL_ONLY_TOOLS.has(tool) && policy.mode !== 'full' && policy.mode !== 'confirm') {
         throw makeErr(
           'PERMISSION_DENIED',
-          `Tool "${tool}" requires full mode (current mode: ${policy.mode})`
+          `Tool "${tool}" requires full or confirm mode (current mode: ${policy.mode})`
         );
+      }
+
+      if (policy.mode === 'confirm' && CONFIRM_REQUIRED_TOOLS.has(tool)) {
+        // Red Line 1: ALWAYS validate path / sensitive-directory denylist BEFORE prompting user!
+        let approvalTarget = targetHint;
+        let approvalDetail = '';
+        if (tool === 'write_file' || tool === 'edit_file') {
+          const validatedPath = resolveAndValidatePath(safeArgs.path, {
+            allowedRoots: policy.allowedRoots,
+            homeDir,
+            userDataDir,
+            platform,
+          });
+          approvalTarget = validatedPath;
+          approvalDetail =
+            tool === 'write_file'
+              ? `写入文件 (${Buffer.byteLength(String(safeArgs.content || ''), 'utf8')} bytes)`
+              : `局部修改文件`;
+        } else if (tool === 'exec' || tool === 'start_job') {
+          const cmd = typeof safeArgs.command === 'string' ? safeArgs.command.trim() : '';
+          if (!cmd) {
+            throw makeErr('INVALID_ARGS', `${tool} requires a non-empty command`);
+          }
+          const validatedCwd = resolveAndValidatePath(safeArgs.cwd || homeDir, {
+            allowedRoots: policy.allowedRoots,
+            homeDir,
+            userDataDir,
+            platform,
+          });
+          approvalTarget = cmd;
+          approvalDetail = `工作目录：${validatedCwd}`;
+        }
+
+        await enqueueToolApproval({
+          reqId,
+          tool,
+          target: approvalTarget,
+          detail: approvalDetail,
+          caller,
+          signal,
+        });
+
+        // Re-check effective policy after user approval in case channel was cut during prompt
+        const postPolicy = readPolicy();
+        if (postPolicy.mode !== 'confirm' && postPolicy.mode !== 'full') {
+          throw makeErr('CONFIRM_CANCELLED', 'AI Agent Bridge mode changed during approval');
+        }
       }
 
       let result;
@@ -875,13 +1114,17 @@ function createAgentExecutor({
   return {
     execute,
     killAll,
+    cancelPendingApprovals,
     getStatus,
   };
 }
 
 module.exports = {
   READONLY_TOOLS,
+  CONFIRM_REQUIRED_TOOLS,
   FULL_ONLY_TOOLS,
+  DEFAULT_CONFIRM_TIMEOUT_MS,
+  MAX_CONFIRM_QUEUE_SIZE,
   resolvePathWithAncestorRealpath,
   resolveAndValidatePath,
   buildSensitiveDenyPaths,

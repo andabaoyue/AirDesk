@@ -243,8 +243,12 @@ function renderMcpStatus(info) {
       vMcpInfoLine.textContent =
         '启动后本机 Cursor / Claude / Codex 等 AI 客户端可通过 MCP 直连当前已连接的远程台式机（默认开启 Bearer Token 与 DNS Rebinding 防护）。';
     } else {
+      const modeLabel =
+        bridge && bridge.mode === 'confirm'
+          ? 'confirm（写/执行需远端弹窗确认）'
+          : (bridge && bridge.mode) || 'off';
       const bridgeState = bridge
-        ? `当前已桥接「${bridge.hostLabel || '远端主机'}」· 模式 ${bridge.mode || 'off'} · 通道 ${bridge.mediaMode === 'data_only' ? '纯数据' : '音视频+数据'}`
+        ? `当前已桥接「${bridge.hostLabel || '远端主机'}」· 模式 ${modeLabel} · 通道 ${bridge.mediaMode === 'data_only' ? '纯数据' : '音视频+数据'}`
         : '尚未连接远程主机（连接已信任电脑且对方开启 AI 代理通道后自动桥接）';
       vMcpInfoLine.textContent = `监听 ${info.url} · 活跃会话 ${info.activeSessions || 0} · ${bridgeState}`;
     }
@@ -3350,10 +3354,11 @@ async function initViewer() {
         return;
       }
       try {
+        const mcpTimeoutMs = activeAgentBridgeMode === 'confirm' ? 165000 : 140000;
         const result = await viewerAgentRpc.sendRequest(
           req.tool,
           req.args && typeof req.args === 'object' ? req.args : {},
-          { timeoutMs: 140000 }
+          { timeoutMs: mcpTimeoutMs }
         );
         await window.airdeskAPI.viewerMcpRpcReply({ callId, ok: true, result });
       } catch (err) {

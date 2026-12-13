@@ -33,7 +33,8 @@ const CLOUDFLARE_TURN_DEFAULT_TIMEOUT_MS = 3000;
 function normalizeSessionCapabilities(rawCaps, isEphemeral = false) {
   const rawAgentBridge = rawCaps && rawCaps.agentBridge;
   const agentBridge =
-    !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
+    !isEphemeral &&
+    (rawAgentBridge === 'readonly' || rawAgentBridge === 'confirm' || rawAgentBridge === 'full')
       ? rawAgentBridge
       : 'off';
   return {

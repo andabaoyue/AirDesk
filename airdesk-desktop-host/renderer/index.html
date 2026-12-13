@@ -715,6 +715,21 @@
       </div>
     </div>
 
+    <!-- Incoming AI Tool Interactive Confirmation Card (confirm mode) -->
+    <div id="agentConfirmCard" class="card" style="display:none; border-color: #F59E0B; background: #1C1917;">
+      <div class="card-head" style="margin-bottom:6px;">
+        <div class="card-title" style="color:#FCD34D;">AI 远程写入 / 执行审批请求</div>
+        <span id="agentConfirmCountdown" class="pill" style="color:#FDE68A; border-color:#F59E0B;">25s</span>
+      </div>
+      <div id="agentConfirmMeta" class="mono" style="font-size:12px; color:#E2E8F0; margin:4px 0 6px;"></div>
+      <div id="agentConfirmTarget" class="mono" style="font-size:12px; color:#FDE68A; background:rgba(0,0,0,0.32); padding:6px 8px; border-radius:6px; word-break:break-all; margin-bottom:10px;"></div>
+      <div class="row" style="margin-top:0; flex-wrap:wrap;">
+        <button id="btnAgentConfirmAllow" type="button" class="emerald">允许本次</button>
+        <button id="btnAgentConfirmDeny" type="button" class="secondary">拒绝</button>
+        <button id="btnAgentConfirmKill" type="button" class="danger">立即切断 AI 通道</button>
+      </div>
+    </div>
+
     <!-- 4-Tab Switcher -->
     <nav class="tabs" aria-label="功能分区">
       <button type="button" class="tab-btn active" data-tab="overview">连接与监控</button>
@@ -992,6 +1007,7 @@
             <select id="agentBridgeModeSelect" style="width:auto; padding:5px 9px; font-size:12px;" title="控制远端已信任设备是否可通过结构化 AI 通道操作本机">
               <option value="off" selected>关闭（默认）</option>
               <option value="readonly">只读（信息/列目录/分页读文件/单帧截屏）</option>
+              <option value="confirm">交互审批（读自动 · 写/执行逐条弹窗确认）</option>
               <option value="full">完整执行（含改写文件与 Shell 命令）</option>
             </select>
             <button id="btnKillAgentJobs" type="button" class="danger sm">急停 AI 任务</button>

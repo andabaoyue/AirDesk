@@ -156,7 +156,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
   }
 
   function normalizeAgentBridgeSetting(rawMode) {
-    return rawMode === 'readonly' || rawMode === 'full' ? rawMode : 'off';
+    return rawMode === 'readonly' || rawMode === 'confirm' || rawMode === 'full' ? rawMode : 'off';
   }
 
   function normalizeAgentAllowedRoots(rawRoots) {

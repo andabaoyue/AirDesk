@@ -412,7 +412,10 @@ function createLanServerManager({
         const requestedMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
         const hostSettings = trustStore.getHostSettings();
         const hostAgentBridge =
-          hostSettings && (hostSettings.agentBridgeMode === 'readonly' || hostSettings.agentBridgeMode === 'full')
+          hostSettings &&
+          (hostSettings.agentBridgeMode === 'readonly' ||
+            hostSettings.agentBridgeMode === 'confirm' ||
+            hostSettings.agentBridgeMode === 'full')
             ? hostSettings.agentBridgeMode
             : 'off';
         if (!canReattach) {
@@ -1273,7 +1276,9 @@ function createLanServerManager({
             if (msg.capabilities && typeof msg.capabilities === 'object' && room.activeSessionCapabilities) {
               const nextBridge =
                 !room.activeSessionEphemeral &&
-                (msg.capabilities.agentBridge === 'readonly' || msg.capabilities.agentBridge === 'full')
+                (msg.capabilities.agentBridge === 'readonly' ||
+                  msg.capabilities.agentBridge === 'confirm' ||
+                  msg.capabilities.agentBridge === 'full')
                   ? msg.capabilities.agentBridge
                   : 'off';
               room.activeSessionCapabilities = {
@@ -1307,7 +1312,8 @@ function createLanServerManager({
             const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
             const rawAgentBridge = msg.capabilities && msg.capabilities.agentBridge;
             const agentBridge =
-              !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
+              !isEphemeral &&
+              (rawAgentBridge === 'readonly' || rawAgentBridge === 'confirm' || rawAgentBridge === 'full')
                 ? rawAgentBridge
                 : 'off';
             const capabilities = {

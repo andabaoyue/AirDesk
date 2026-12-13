@@ -154,6 +154,11 @@ function createManagedRelay({
     const saved = loadPersistedStore();
     const hasSavedCfTurn = Boolean(saved.cloudflareTurnKeyId && saved.cloudflareTurnApiToken);
     const hasCloudflareTurn = running ? activeHasCfTurn : hasSavedCfTurn;
+    const turnPendingRestart = Boolean(
+      running &&
+        (activeHasCfTurn !== hasSavedCfTurn ||
+          (hasSavedCfTurn && activeCfKeyId !== saved.cloudflareTurnKeyId))
+    );
     const previewKeyId = running ? activeCfKeyId : saved.cloudflareTurnKeyId;
     const cloudflareTurnKeyPreview =
       hasCloudflareTurn && previewKeyId ? `${previewKeyId.slice(0, 6)}***` : '';
@@ -166,6 +171,8 @@ function createManagedRelay({
       hasAccessKey: Boolean(running && activeAccessKey),
       accessKey: running ? activeAccessKey : '',
       hasCloudflareTurn,
+      hasSavedCloudflareTurn: hasSavedCfTurn,
+      turnPendingRestart,
       cloudflareTurnKeyPreview,
       cloudflareTurnTtlSec: saved.cloudflareTurnTtlSec,
       turnProvider: hasCloudflareTurn ? 'cloudflare' : 'none',

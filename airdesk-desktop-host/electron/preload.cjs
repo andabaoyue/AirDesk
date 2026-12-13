@@ -143,6 +143,21 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:agent-audit-entry', listener);
     return () => ipcRenderer.removeListener('airdesk:agent-audit-entry', listener);
   },
+  onAgentConfirmRequest: (cb) => {
+    const listener = (_e, req) => cb(req);
+    ipcRenderer.on('airdesk:agent-confirm-request', listener);
+    return () => ipcRenderer.removeListener('airdesk:agent-confirm-request', listener);
+  },
+  onAgentConfirmDismiss: (cb) => {
+    const listener = (_e, info) => cb(info);
+    ipcRenderer.on('airdesk:agent-confirm-dismiss', listener);
+    return () => ipcRenderer.removeListener('airdesk:agent-confirm-dismiss', listener);
+  },
+  agentConfirmDecision: (payload) =>
+    ipcRenderer.invoke(
+      'airdesk:agent-confirm-decision',
+      payload && typeof payload === 'object' ? payload : {}
+    ),
   managedRelayGetStatus: () => ipcRenderer.invoke('airdesk:managed-relay-status'),
   managedRelayStart: (opts) =>
     ipcRenderer.invoke(

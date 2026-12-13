@@ -4,7 +4,7 @@
  * viewerPopoutWindow to invoke only Viewer-scoped IPCs.
  */
 
-const VALID_AGENT_BRIDGE_MODES = new Set(['off', 'readonly', 'full']);
+const VALID_AGENT_BRIDGE_MODES = new Set(['off', 'readonly', 'confirm', 'full']);
 
 function normalizeAgentBridgeMode(raw, isEphemeral = false) {
   if (isEphemeral) return 'off';

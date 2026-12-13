@@ -6743,6 +6743,212 @@ async function runV017PhaseACloudflareTurnManagedRelayTests() {
 
 await runV017PhaseACloudflareTurnManagedRelayTests();
 
+async function runV017PhaseBConfirmModeTests() {
+  const { createAgentExecutor } = require('../electron/modules/agent-executor.cjs');
+  const { createAgentAuditLogger } = require('../electron/modules/agent-audit.cjs');
+  const sessionGuard = require('../electron/modules/session-guard.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const agentRpc = await import('../renderer/modules/agent-rpc.mjs');
+
+  // 1. Whitelist normalization across session-guard, trust-store, agent-rpc (and ephemeral lockout)
+  assert.equal(agentRpc.normalizeAgentBridgeMode('confirm', false), 'confirm');
+  assert.equal(agentRpc.normalizeAgentBridgeMode('confirm', true), 'off');
+  const capState = sessionGuard.createSessionCapabilityState();
+  capState.update({ ephemeral: false, capabilities: { agentBridge: 'confirm' } });
+  assert.equal(capState.getAgentBridgeMode(), 'confirm');
+  capState.update({ ephemeral: true, capabilities: { agentBridge: 'confirm' } });
+  assert.equal(capState.getAgentBridgeMode(), 'off', 'ephemeral session must lock confirm to off');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v017-confirm-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeUserData = path.join(tmpRoot, 'userdata');
+  fs.mkdirSync(path.join(fakeHome, '.ssh'), { recursive: true });
+  fs.mkdirSync(fakeUserData, { recursive: true });
+  fs.writeFileSync(path.join(fakeHome, 'readme.txt'), 'hello confirm\n', 'utf8');
+  fs.writeFileSync(path.join(fakeHome, '.ssh', 'id_ed25519'), 'PRIVATE KEY', 'utf8');
+
+  try {
+    const trustStore = createTrustStore({ userDataDir: fakeUserData });
+    const updatedSettings = trustStore.updateHostSettings({ agentBridgeMode: 'confirm' });
+    assert.equal(updatedSettings.agentBridgeMode, 'confirm', 'trust-store must persist confirm mode');
+
+    // 2. Behavioral approval engine tests
+    const audit = createAgentAuditLogger({ userDataDir: '' });
+    let approvalCalls = [];
+    let approvalHandler = async () => ({ approved: true });
+    let currentMode = 'confirm';
+
+    const executor = createAgentExecutor({
+      getPolicy: () => ({ mode: currentMode, allowedRoots: [fakeHome] }),
+      homeDir: fakeHome,
+      userDataDir: fakeUserData,
+      auditLogger: audit,
+      confirmTimeoutMs: 120,
+      maxConfirmQueue: 4,
+      requestToolApproval: (req) => {
+        approvalCalls.push(req);
+        return approvalHandler(req);
+      },
+    });
+
+    // 2a. Readonly tool runs automatically without triggering approval modal
+    const readRes = await executor.execute({
+      reqId: 'c-read-1',
+      tool: 'read_file',
+      args: { path: path.join(fakeHome, 'readme.txt') },
+    });
+    assert.ok(readRes.content.includes('hello confirm'));
+    assert.equal(approvalCalls.length, 0, 'read_file must run automatically in confirm mode');
+
+    // 2b. Sensitive path (.ssh/id_ed25519) MUST throw PATH_SENSITIVE_DENIED and NEVER trigger approval modal!
+    await assert.rejects(
+      () =>
+        executor.execute({
+          reqId: 'c-ssh-1',
+          tool: 'write_file',
+          args: { path: path.join(fakeHome, '.ssh', 'id_ed25519'), content: 'pwn' },
+        }),
+      (err) => err && err.code === 'PATH_SENSITIVE_DENIED'
+    );
+    assert.equal(approvalCalls.length, 0, 'Sensitive path must be rejected BEFORE prompting approval');
+
+    // 2c. Approved write_file succeeds
+    approvalHandler = async () => ({ approved: true });
+    const writePath = path.join(fakeHome, 'approved.txt');
+    const writeRes = await executor.execute({
+      reqId: 'c-write-ok',
+      tool: 'write_file',
+      args: { path: writePath, content: 'approved-content' },
+    });
+    assert.equal(writeRes.bytes, 16);
+    assert.equal(fs.readFileSync(writePath, 'utf8'), 'approved-content');
+    assert.equal(approvalCalls.length, 1);
+
+    // 2d. Denied exec -> CONFIRM_DENIED + written to audit log
+    approvalHandler = async () => ({ approved: false, reason: 'User denied' });
+    await assert.rejects(
+      () =>
+        executor.execute({
+          reqId: 'c-exec-deny',
+          tool: 'exec',
+          args: { command: 'echo secret-token=abc123456', cwd: fakeHome },
+        }),
+      (err) => err && err.code === 'CONFIRM_DENIED'
+    );
+    const denyAudit = audit.getRecentInMemory(20).find((e) => e.reqId === 'c-exec-deny');
+    assert.ok(denyAudit && denyAudit.ok === false && denyAudit.errorCode === 'CONFIRM_DENIED');
+
+    // 2e. Timeout -> CONFIRM_TIMEOUT + written to audit log
+    approvalHandler = () => new Promise(() => {}); // never resolves
+    await assert.rejects(
+      () =>
+        executor.execute({
+          reqId: 'c-exec-timeout',
+          tool: 'exec',
+          args: { command: 'echo timeout', cwd: fakeHome },
+        }),
+      (err) => err && err.code === 'CONFIRM_TIMEOUT'
+    );
+    const timeoutAudit = audit.getRecentInMemory(20).find((e) => e.reqId === 'c-exec-timeout');
+    assert.ok(timeoutAudit && timeoutAudit.ok === false && timeoutAudit.errorCode === 'CONFIRM_TIMEOUT');
+
+    // 2f. AbortSignal cancel -> CONFIRM_CANCELLED + written to audit log
+    const ac = new AbortController();
+    approvalHandler = ({ signal }) =>
+      new Promise((resolve) => {
+        signal.addEventListener('abort', () => resolve({ approved: false, code: 'CONFIRM_CANCELLED' }));
+      });
+    const cancelP = executor.execute({
+      reqId: 'c-exec-cancel',
+      tool: 'exec',
+      args: { command: 'echo cancel', cwd: fakeHome },
+      signal: ac.signal,
+    });
+    setTimeout(() => ac.abort(), 20);
+    await assert.rejects(() => cancelP, (err) => err && err.code === 'CONFIRM_CANCELLED');
+    const cancelAudit = audit.getRecentInMemory(20).find((e) => e.reqId === 'c-exec-cancel');
+    assert.ok(cancelAudit && cancelAudit.ok === false && cancelAudit.errorCode === 'CONFIRM_CANCELLED');
+
+    // 2g. Queue cap (> 4 pending) -> 5th immediately throws CONFIRM_QUEUE_FULL, and killAll() cancels all 4
+    const slowExec = createAgentExecutor({
+      getPolicy: () => ({ mode: 'confirm', allowedRoots: [fakeHome] }),
+      homeDir: fakeHome,
+      userDataDir: fakeUserData,
+      auditLogger: audit,
+      confirmTimeoutMs: 5000,
+      maxConfirmQueue: 4,
+      requestToolApproval: ({ signal }) =>
+        new Promise((resolve) => {
+          signal.addEventListener('abort', () => resolve({ approved: false, code: 'CONFIRM_CANCELLED' }));
+        }),
+    });
+    const p1 = slowExec.execute({ reqId: 'q-1', tool: 'exec', args: { command: 'echo 1', cwd: fakeHome } });
+    const p2 = slowExec.execute({ reqId: 'q-2', tool: 'exec', args: { command: 'echo 2', cwd: fakeHome } });
+    const p3 = slowExec.execute({ reqId: 'q-3', tool: 'exec', args: { command: 'echo 3', cwd: fakeHome } });
+    const p4 = slowExec.execute({ reqId: 'q-4', tool: 'exec', args: { command: 'echo 4', cwd: fakeHome } });
+    await assert.rejects(
+      () => slowExec.execute({ reqId: 'q-5', tool: 'exec', args: { command: 'echo 5', cwd: fakeHome } }),
+      (err) => err && err.code === 'CONFIRM_QUEUE_FULL'
+    );
+    slowExec.killAll('emergency_stop');
+    for (const p of [p1, p2, p3, p4]) {
+      await assert.rejects(() => p, (err) => err && err.code === 'CONFIRM_CANCELLED');
+    }
+
+    // 3. Structural wiring checks (7th spot AGENT_MODE_RANK in main.cjs, IPC, UI, Viewer, Phase A polish)
+    const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+    const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+    const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+    const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+    const managedRelaySrc = fs.readFileSync(
+      path.join(hostDir, 'electron', 'modules', 'managed-relay.cjs'),
+      'utf8'
+    );
+
+    assert.ok(
+      mainSrc.includes('Object.freeze({ off: 0, readonly: 1, confirm: 2, full: 3 })') &&
+        mainSrc.includes("minRank === 2 ? 'confirm'") &&
+        mainSrc.includes("ipcMain.handle('airdesk:agent-confirm-decision'"),
+      'main.cjs must rank confirm=2 / full=3 and register host-scoped airdesk:agent-confirm-decision'
+    );
+    assert.ok(
+      preloadSrc.includes('onAgentConfirmRequest:') &&
+        preloadSrc.includes('agentConfirmDecision:'),
+      'preload.cjs must expose agent confirmation IPCs'
+    );
+    assert.ok(
+      indexHtml.includes('<option value="confirm">') &&
+        indexHtml.includes('id="agentConfirmCard"') &&
+        indexHtml.includes('id="btnAgentConfirmAllow"') &&
+        indexHtml.includes('id="btnAgentConfirmDeny"') &&
+        indexHtml.includes('id="btnAgentConfirmKill"'),
+      'index.html must include confirm mode option and non-blocking confirmation card'
+    );
+    assert.ok(
+      hostSrc.includes('window.airdeskAPI.onAgentConfirmRequest(') &&
+        hostSrc.includes('window.airdeskAPI.agentConfirmDecision(') &&
+        hostSrc.includes('turnPendingRestart'),
+      'host.js must wire interactive confirm modal and managed relay turnPendingRestart hint'
+    );
+    assert.ok(
+      viewerSrc.includes("bridge.mode === 'confirm'") &&
+        viewerSrc.includes("activeAgentBridgeMode === 'confirm' ? 165000 : 140000"),
+      'viewer.js must display confirm mode status and relax MCP timeout >= 45s'
+    );
+    assert.ok(
+      managedRelaySrc.includes('hasSavedCloudflareTurn:') &&
+        managedRelaySrc.includes('turnPendingRestart,'),
+      'managed-relay.cjs must expose hasSavedCloudflareTurn and turnPendingRestart'
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+await runV017PhaseBConfirmModeTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode.`
 );
