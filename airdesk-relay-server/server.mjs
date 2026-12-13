@@ -5,7 +5,8 @@ import { WebSocketServer } from 'ws';
 
 const DEFAULT_STUN_URLS = [
   'stun:stun.miwifi.com:3478',
-  'stun:stun.l.google.com:19302',
+  'stun:stun.chat.bilibili.com:3478',
+  'stun:stun.hitv.com:3478',
 ];
 const PAIR_CODE_TTL_MS = 30 * 60 * 1000;
 const TRUSTED_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -20,6 +21,50 @@ const MAX_PENDING_VERIFIES_PER_ROOM = 4;
 const VERIFY_TIMEOUT_MS = 10000;
 const CHALLENGE_TIMEOUT_MS = 60000;
 const HOST_ID_RE = /^[a-zA-Z0-9_-]{6,32}$/;
+const MAX_AGENT_E2EE_CT_B64_CHARS = 96 * 1024;
+const AGENT_E2EE_BURST_CAPACITY = 150;
+const AGENT_E2EE_REFILL_PER_SEC = 120;
+
+function normalizeSessionCapabilities(rawCaps, isEphemeral = false) {
+  const rawAgentBridge = rawCaps && rawCaps.agentBridge;
+  const agentBridge =
+    !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
+      ? rawAgentBridge
+      : 'off';
+  return {
+    fileTransfer:
+      rawCaps && typeof rawCaps.fileTransfer === 'boolean' ? rawCaps.fileTransfer : !isEphemeral,
+    clipboardSync:
+      rawCaps && typeof rawCaps.clipboardSync === 'boolean' ? rawCaps.clipboardSync : !isEphemeral,
+    agentBridge,
+    agentWssFallback:
+      !isEphemeral && agentBridge !== 'off' && Boolean(rawCaps && rawCaps.agentWssFallback),
+  };
+}
+
+function consumeAgentE2eeToken(room, direction) {
+  if (!room.agentE2eeBuckets) {
+    room.agentE2eeBuckets = {};
+  }
+  const nowMs = Date.now();
+  let bucket = room.agentE2eeBuckets[direction];
+  if (!bucket) {
+    bucket = { tokens: AGENT_E2EE_BURST_CAPACITY, lastMs: nowMs };
+    room.agentE2eeBuckets[direction] = bucket;
+  } else {
+    const elapsedSec = Math.max(0, (nowMs - bucket.lastMs) / 1000);
+    bucket.tokens = Math.min(
+      AGENT_E2EE_BURST_CAPACITY,
+      bucket.tokens + elapsedSec * AGENT_E2EE_REFILL_PER_SEC
+    );
+    bucket.lastMs = nowMs;
+  }
+  if (bucket.tokens < 1) {
+    return false;
+  }
+  bucket.tokens -= 1;
+  return true;
+}
 
 function safeEqualStrings(a, b) {
   const sa = String(a || '');
@@ -243,6 +288,8 @@ export function createRelayServer(options = {}) {
     }
 
     if (urlPath === '/health') {
+      const configuredStuns = splitCsv(iceConfig.stunUrls);
+      const stunCount = configuredStuns.length > 0 ? configuredStuns.length : DEFAULT_STUN_URLS.length;
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
@@ -253,8 +300,10 @@ export function createRelayServer(options = {}) {
           ok: true,
           service: 'airdesk-relay-server',
           version: '1.0.0',
+          protocolVersion: 2,
           rooms: roomsByCode.size,
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
+          stunCount,
           hasTurn: hasTurnConfigured(),
           requiresAccessKey: Boolean(accessKey),
         })
@@ -497,6 +546,9 @@ export function createRelayServer(options = {}) {
               existing.protoVersion = Math.max(2, protoVersion);
               existing.hostLabel = String(msg.hostLabel || existing.hostLabel || 'AirDesk Desktop').slice(0, 64);
               existing.audioEnabled = Boolean(msg.audioEnabled);
+              if (msg.capabilities && typeof msg.capabilities === 'object') {
+                existing.hostCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
+              }
               existing.failedAttempts = 0;
               roomsByCode.set(resumedCode, existing);
               roomsByHostId.delete(hostId);
@@ -550,6 +602,11 @@ export function createRelayServer(options = {}) {
           protoVersion: hostId ? Math.max(2, protoVersion) : 1,
           hostLabel: String(msg.hostLabel || 'AirDesk Desktop').slice(0, 64),
           audioEnabled: Boolean(msg.audioEnabled),
+          hostCapabilities:
+            msg.capabilities && typeof msg.capabilities === 'object'
+              ? normalizeSessionCapabilities(msg.capabilities, false)
+              : null,
+          activeSessionCapabilities: null,
           pendingClientWs: null,
           pendingClientMeta: null,
           pendingVerifies: new Map(),
@@ -733,6 +790,12 @@ export function createRelayServer(options = {}) {
           }
           matchedRoom.activeClientWs = ws;
           matchedRoom.activeSessionToken = msg.sessionToken;
+          matchedRoom.activeSessionEphemeral = false;
+          const reconnectedCaps = normalizeSessionCapabilities(
+            matchedRoom.hostCapabilities || matchedRoom.activeSessionCapabilities,
+            false
+          );
+          matchedRoom.activeSessionCapabilities = reconnectedCaps;
           socketRoom.set(ws, { room: matchedRoom, role: 'client' });
           tokenRecord.expiresAt = nowTs + TRUSTED_TOKEN_TTL_MS;
           tokenRecord.lastSeenAt = nowTs;
@@ -745,6 +808,8 @@ export function createRelayServer(options = {}) {
             type: 'client:approved',
             protoVersion: 2,
             mode: tokenRecord.mode,
+            ephemeral: false,
+            capabilities: reconnectedCaps,
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
@@ -847,6 +912,12 @@ export function createRelayServer(options = {}) {
         if (typeof msg.audioEnabled === 'boolean') {
           room.audioEnabled = msg.audioEnabled;
         }
+        if (msg.capabilities && typeof msg.capabilities === 'object') {
+          room.hostCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
+          if (room.activeSessionCapabilities && !room.activeSessionEphemeral) {
+            room.activeSessionCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
+          }
+        }
         if (msg.activeMode === 'full_control' || msg.activeMode === 'view_only') {
           if (room.trustedTokens && room.activeSessionToken && room.trustedTokens.has(room.activeSessionToken)) {
             room.trustedTokens.get(room.activeSessionToken).mode = msg.activeMode;
@@ -936,10 +1007,14 @@ export function createRelayServer(options = {}) {
         socketRoom.set(pending.ws, { room, role: 'client' });
 
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
+        const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
+        room.activeSessionCapabilities = capabilities;
         const approvedPayload = {
           type: 'client:approved',
           protoVersion: 2,
           mode: approvedMode,
+          ephemeral: false,
+          capabilities,
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
@@ -997,10 +1072,14 @@ export function createRelayServer(options = {}) {
         socketRoom.set(pending.ws, { room, role: 'client' });
 
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
+        const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
+        room.activeSessionCapabilities = capabilities;
         const approvedPayload = {
           type: 'client:approved',
           protoVersion: 2,
           mode: approvedMode,
+          ephemeral: false,
+          capabilities,
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
@@ -1037,22 +1116,8 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode || 'view_only';
         const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
         const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
-        const rawAgentBridge = msg.capabilities && msg.capabilities.agentBridge;
-        const agentBridge =
-          !isEphemeral && (rawAgentBridge === 'readonly' || rawAgentBridge === 'full')
-            ? rawAgentBridge
-            : 'off';
-        const capabilities = {
-          fileTransfer:
-            msg.capabilities && typeof msg.capabilities.fileTransfer === 'boolean'
-              ? msg.capabilities.fileTransfer
-              : !isEphemeral,
-          clipboardSync:
-            msg.capabilities && typeof msg.capabilities.clipboardSync === 'boolean'
-              ? msg.capabilities.clipboardSync
-              : !isEphemeral,
-          agentBridge,
-        };
+        const capabilities = normalizeSessionCapabilities(msg.capabilities, isEphemeral);
+        room.activeSessionCapabilities = capabilities;
         if (isEphemeral) {
           room.activeSessionToken = null;
           room.activeSessionEphemeral = true;
@@ -1111,6 +1176,12 @@ export function createRelayServer(options = {}) {
       if (role === 'host' && msg.type === 'host:emergency_stop') {
         if (room.trustedTokens) room.trustedTokens.clear();
         room.activeSessionToken = null;
+        room.activeSessionCapabilities = {
+          fileTransfer: false,
+          clipboardSync: false,
+          agentBridge: 'off',
+          agentWssFallback: false,
+        };
         if (room.activeClientWs) {
           sendWs(room.activeClientWs, {
             type: 'session:permission_updated',
@@ -1124,6 +1195,80 @@ export function createRelayServer(options = {}) {
       if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
         const peer = role === 'host' ? room.activeClientWs : room.hostWs;
         if (peer) sendWs(peer, msg);
+        return;
+      }
+
+      if (msg.type === 'agent:e2ee_init' || msg.type === 'agent:e2ee_frame') {
+        const isApprovedPair =
+          Boolean(room.hostWs && room.activeClientWs) &&
+          (role === 'host' ? ws === room.hostWs : ws === room.activeClientWs);
+        if (!isApprovedPair) {
+          sendWs(ws, { type: 'error', message: 'Forbidden: agent E2EE channel requires an approved session' });
+          return;
+        }
+        if (room.activeSessionEphemeral) {
+          sendWs(ws, { type: 'error', message: 'Forbidden: agent E2EE channel is disabled for ephemeral sessions' });
+          return;
+        }
+        if (!room.activeSessionCapabilities || room.activeSessionCapabilities.agentWssFallback !== true) {
+          sendWs(ws, { type: 'error', message: 'Forbidden: agentWssFallback capability is not enabled for this session' });
+          return;
+        }
+        const peer = role === 'host' ? room.activeClientWs : room.hostWs;
+        if (msg.type === 'agent:e2ee_init') {
+          const jwk = msg.pubKeyJwk;
+          const validJwk =
+            jwk &&
+            typeof jwk === 'object' &&
+            jwk.kty === 'EC' &&
+            jwk.crv === 'P-256' &&
+            typeof jwk.x === 'string' &&
+            jwk.x.length >= 32 &&
+            jwk.x.length <= 128 &&
+            typeof jwk.y === 'string' &&
+            jwk.y.length >= 32 &&
+            jwk.y.length <= 128;
+          const validSalt = typeof msg.saltB64 === 'string' && msg.saltB64.length >= 16 && msg.saltB64.length <= 64;
+          if (!validJwk || !validSalt) {
+            sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_init payload' });
+            return;
+          }
+          if (peer) {
+            sendWs(peer, {
+              type: 'agent:e2ee_init',
+              pubKeyJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
+              saltB64: msg.saltB64,
+            });
+          }
+          return;
+        }
+        // agent:e2ee_frame
+        const seq = Number(msg.seq);
+        if (!Number.isSafeInteger(seq) || seq <= 0) {
+          sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_frame seq' });
+          return;
+        }
+        if (typeof msg.ivB64 !== 'string' || msg.ivB64.length < 12 || msg.ivB64.length > 32) {
+          sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_frame ivB64' });
+          return;
+        }
+        if (typeof msg.ctB64 !== 'string' || !msg.ctB64 || msg.ctB64.length > MAX_AGENT_E2EE_CT_B64_CHARS) {
+          sendWs(ws, { type: 'error', message: 'agent:e2ee_frame exceeds size limit' });
+          return;
+        }
+        const direction = role === 'host' ? 'host->client' : 'client->host';
+        if (!consumeAgentE2eeToken(room, direction)) {
+          sendWs(ws, { type: 'error', message: 'agent:e2ee_frame rate limit exceeded' });
+          return;
+        }
+        if (peer) {
+          sendWs(peer, {
+            type: 'agent:e2ee_frame',
+            seq,
+            ivB64: msg.ivB64,
+            ctB64: msg.ctB64,
+          });
+        }
         return;
       }
 

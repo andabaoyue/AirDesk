@@ -5,7 +5,7 @@
     "shared": {
       "host:create": {
         "direction": "host->server",
-        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "protoVersion"]
+        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion"]
       },
       "host:created": {
         "direction": "server->host",
@@ -14,7 +14,7 @@
       },
       "host:update_config": {
         "direction": "host->server",
-        "optionalFields": ["audioEnabled", "activeMode"]
+        "optionalFields": ["audioEnabled", "activeMode", "capabilities"]
       },
       "host:approval_request": {
         "direction": "server->host",
@@ -52,7 +52,7 @@
       },
       "client:join": {
         "direction": "client->server",
-        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "mediaMode", "deviceLabel", "platformHint", "attachExisting", "protoVersion"]
+        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "mediaMode", "deviceLabel", "platformHint", "attachExisting", "clientCapabilities", "protoVersion"]
       },
       "client:waiting_approval": {
         "direction": "server->client",
@@ -89,6 +89,14 @@
       "rtc:ice": {
         "direction": "bidirectional",
         "requiredFields": ["candidate"]
+      },
+      "agent:e2ee_init": {
+        "direction": "bidirectional",
+        "requiredFields": ["pubKeyJwk", "saltB64"]
+      },
+      "agent:e2ee_frame": {
+        "direction": "bidirectional",
+        "requiredFields": ["seq", "ivB64", "ctB64"]
       },
       "session:close": {
         "direction": "bidirectional",
@@ -132,7 +140,7 @@
       "host:token_verified": {
         "direction": "host->server",
         "requiredFields": ["verifyId", "approved"],
-        "optionalFields": ["reattached", "mode", "reason"]
+        "optionalFields": ["reattached", "mode", "capabilities", "reason"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
@@ -152,7 +160,7 @@
       "host:password_verified": {
         "direction": "host->server",
         "requiredFields": ["challengeId", "approved"],
-        "optionalFields": ["mode", "sessionToken", "code", "message"]
+        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"

@@ -47,7 +47,7 @@ relay.example.com {
 | `HOST` | `0.0.0.0` | 监听网卡地址 |
 | `RELAY_ACCESS_KEY` | 空（不限制） | 填写后，仅携带匹配 `accessKey` 的电脑端可创建房间；同时请求 `GET /api/ice` 需附带请求头 `X-AirDesk-Access-Key` |
 | `TRUST_PROXY` | `false` | 仅当部署在可信反向代理（如 Caddy / Nginx）后时设为 `true`，用于读取 `X-Forwarded-For` 做真实源 IP 防爆破限流 |
-| `STUN_URLS` | `stun:stun.miwifi.com:3478,stun:stun.l.google.com:19302` | 逗号分隔 STUN 服务器列表 |
+| `STUN_URLS` | `stun:stun.miwifi.com:3478,stun:stun.chat.bilibili.com:3478,stun:stun.hitv.com:3478` | 逗号分隔 STUN 服务器列表 |
 | `TURN_URLS` | 空 | 逗号分隔 TURN 中继地址（如 `turn:relay.example.com:3478`） |
 | `TURN_SECRET` | 空 | `coturn` 共享密钥（配合 `--use-auth-secret` 动态签发短期 HMAC-SHA1 凭证） |
 | `TURN_TTL_SEC` | `86400` | 动态 TURN 凭证有效期（秒） |

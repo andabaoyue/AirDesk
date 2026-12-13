@@ -421,6 +421,7 @@ function createLanServerManager({
             fileTransfer: true,
             clipboardSync: true,
             agentBridge: hostAgentBridge,
+            agentWssFallback: hostAgentBridge !== 'off',
           };
         }
         socketRoom.set(ws, { room, role: 'client' });
@@ -1269,6 +1270,21 @@ function createLanServerManager({
                 trustStore.updateTokenMode(room.activeSessionToken, msg.activeMode);
               }
             }
+            if (msg.capabilities && typeof msg.capabilities === 'object' && room.activeSessionCapabilities) {
+              const nextBridge =
+                !room.activeSessionEphemeral &&
+                (msg.capabilities.agentBridge === 'readonly' || msg.capabilities.agentBridge === 'full')
+                  ? msg.capabilities.agentBridge
+                  : 'off';
+              room.activeSessionCapabilities = {
+                ...room.activeSessionCapabilities,
+                agentBridge: nextBridge,
+                agentWssFallback:
+                  !room.activeSessionEphemeral &&
+                  nextBridge !== 'off' &&
+                  msg.capabilities.agentWssFallback !== false,
+              };
+            }
             return;
           }
           if (role === 'host' && msg.type === 'host:approval_decision') {
@@ -1304,6 +1320,10 @@ function createLanServerManager({
                   ? msg.capabilities.clipboardSync
                   : !isEphemeral,
               agentBridge,
+              agentWssFallback:
+                !isEphemeral &&
+                agentBridge !== 'off' &&
+                Boolean(msg.capabilities && msg.capabilities.agentWssFallback),
             };
             room.activeSessionCapabilities = capabilities;
             if (isEphemeral) {
@@ -1358,6 +1378,13 @@ function createLanServerManager({
             trustStore.revokeAllTokens();
             clearClientGraceTimer(room);
             room.activeSessionToken = null;
+            if (room.activeSessionCapabilities) {
+              room.activeSessionCapabilities = {
+                ...room.activeSessionCapabilities,
+                agentBridge: 'off',
+                agentWssFallback: false,
+              };
+            }
             if (room.activeClientWs) {
               sendWs(room.activeClientWs, {
                 type: 'session:permission_updated',
@@ -1370,6 +1397,93 @@ function createLanServerManager({
           if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
             const peer = role === 'host' ? room.activeClientWs : room.hostWs;
             if (peer) sendWs(peer, msg);
+            return;
+          }
+          if (msg.type === 'agent:e2ee_init' || msg.type === 'agent:e2ee_frame') {
+            const isApprovedPair =
+              Boolean(room.hostWs && room.activeClientWs) &&
+              (role === 'host' ? ws === room.hostWs : ws === room.activeClientWs);
+            if (!isApprovedPair) {
+              sendWs(ws, { type: 'error', message: 'Forbidden: agent E2EE channel requires an approved session' });
+              return;
+            }
+            if (room.activeSessionEphemeral) {
+              sendWs(ws, { type: 'error', message: 'Forbidden: agent E2EE channel is disabled for ephemeral sessions' });
+              return;
+            }
+            if (!room.activeSessionCapabilities || room.activeSessionCapabilities.agentWssFallback !== true) {
+              sendWs(ws, {
+                type: 'error',
+                message: 'Forbidden: agentWssFallback capability is not enabled for this session',
+              });
+              return;
+            }
+            const peer = role === 'host' ? room.activeClientWs : room.hostWs;
+            if (msg.type === 'agent:e2ee_init') {
+              const jwk = msg.pubKeyJwk;
+              const validJwk =
+                jwk &&
+                typeof jwk === 'object' &&
+                jwk.kty === 'EC' &&
+                jwk.crv === 'P-256' &&
+                typeof jwk.x === 'string' &&
+                jwk.x.length >= 32 &&
+                jwk.x.length <= 128 &&
+                typeof jwk.y === 'string' &&
+                jwk.y.length >= 32 &&
+                jwk.y.length <= 128;
+              const validSalt = typeof msg.saltB64 === 'string' && msg.saltB64.length >= 16 && msg.saltB64.length <= 64;
+              if (!validJwk || !validSalt) {
+                sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_init payload' });
+                return;
+              }
+              if (peer) {
+                sendWs(peer, {
+                  type: 'agent:e2ee_init',
+                  pubKeyJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
+                  saltB64: msg.saltB64,
+                });
+              }
+              return;
+            }
+            const seq = Number(msg.seq);
+            if (!Number.isSafeInteger(seq) || seq <= 0) {
+              sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_frame seq' });
+              return;
+            }
+            if (typeof msg.ivB64 !== 'string' || msg.ivB64.length < 12 || msg.ivB64.length > 32) {
+              sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_frame ivB64' });
+              return;
+            }
+            if (typeof msg.ctB64 !== 'string' || !msg.ctB64 || msg.ctB64.length > 96 * 1024) {
+              sendWs(ws, { type: 'error', message: 'agent:e2ee_frame exceeds size limit' });
+              return;
+            }
+            const direction = role === 'host' ? 'host->client' : 'client->host';
+            if (!room.agentE2eeBuckets) room.agentE2eeBuckets = {};
+            const nowMs = Date.now();
+            let bucket = room.agentE2eeBuckets[direction];
+            if (!bucket) {
+              bucket = { tokens: 150, lastMs: nowMs };
+              room.agentE2eeBuckets[direction] = bucket;
+            } else {
+              const elapsedSec = Math.max(0, (nowMs - bucket.lastMs) / 1000);
+              bucket.tokens = Math.min(150, bucket.tokens + elapsedSec * 120);
+              bucket.lastMs = nowMs;
+            }
+            if (bucket.tokens < 1) {
+              sendWs(ws, { type: 'error', message: 'agent:e2ee_frame rate limit exceeded' });
+              return;
+            }
+            bucket.tokens -= 1;
+            if (peer) {
+              sendWs(peer, {
+                type: 'agent:e2ee_frame',
+                seq,
+                ivB64: msg.ivB64,
+                ctB64: msg.ctB64,
+              });
+            }
             return;
           }
           if (msg.type === 'session:close') {

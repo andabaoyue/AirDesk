@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
-import { createRelayServer } from '../server.mjs';
+import { createRelayServer, buildIceServersFromConfig } from '../server.mjs';
 
 function openWs(url) {
   return new Promise((resolve, reject) => {
@@ -53,9 +53,23 @@ async function run() {
   const baseWs = `ws://127.0.0.1:${addr.port}/ws/signaling`;
 
   try {
+    // 0. Default China-friendly STUN pool (no google.com timeout fallback)
+    const defaultIce = buildIceServersFromConfig({});
+    assert.deepEqual(
+      defaultIce.map((s) => s.urls),
+      [
+        'stun:stun.miwifi.com:3478',
+        'stun:stun.chat.bilibili.com:3478',
+        'stun:stun.hitv.com:3478',
+      ]
+    );
+
     // 1. /health and /api/ice with dynamic HMAC TURN credential (accessKey gated)
     const healthRes = await fetch(`${baseHttp}/health`).then((r) => r.json());
     assert.equal(healthRes.ok, true);
+    assert.equal(healthRes.service, 'airdesk-relay-server');
+    assert.equal(healthRes.protocolVersion, 2);
+    assert.equal(healthRes.stunCount, 1);
     assert.equal(healthRes.hasTurn, true);
     assert.equal(healthRes.requiresAccessKey, true);
 
@@ -987,9 +1001,32 @@ async function run() {
         const [eApproved, eRotated] = await Promise.all([eApprovedP, eRotatedP]);
         assert.equal(eApproved.ephemeral, true);
         assert.equal(eApproved.sessionToken, undefined);
-        assert.deepEqual(eApproved.capabilities, { fileTransfer: false, clipboardSync: false, agentBridge: 'off' });
+        assert.deepEqual(eApproved.capabilities, {
+          fileTransfer: false,
+          clipboardSync: false,
+          agentBridge: 'off',
+          agentWssFallback: false,
+        });
         assert.equal(eRotated.reason, 'ephemeral_consumed');
         assert.notEqual(eRotated.code, eCreated.code);
+
+        // Ephemeral sessions MUST strictly reject agent:e2ee_init and agent:e2ee_frame
+        const sampleJwk = {
+          kty: 'EC',
+          crv: 'P-256',
+          x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          y: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        };
+        const eE2eeErrP = nextMsg(eClient, (m) => m.type === 'error');
+        eClient.send(
+          JSON.stringify({
+            type: 'agent:e2ee_init',
+            pubKeyJwk: sampleJwk,
+            saltB64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+          })
+        );
+        const eE2eeErr = await eE2eeErrP;
+        assert.match(eE2eeErr.message, /ephemeral/i);
 
         // Abnormal client disconnect must immediately notify host without waiting 15s grace period
         const eHostDiscP = nextMsg(eHost, (m) => m.type === 'host:client_disconnected', 1500);
@@ -1010,7 +1047,294 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_11_CHECKS_PASSED');
+    // 12. E2EE WSS fallback forwarding (approved non-ephemeral only, unapproved blocked, size cap & rate limit)
+    {
+      const aRelay = createRelayServer({});
+      await new Promise((resolve) => aRelay.server.listen(0, '127.0.0.1', resolve));
+      const aWsUrl = `ws://127.0.0.1:${aRelay.server.address().port}/ws/signaling`;
+      try {
+        const aHost = await openWs(aWsUrl);
+        const aCreatedP = nextMsg(aHost, (m) => m.type === 'host:created');
+        aHost.send(JSON.stringify({ type: 'host:create', hostLabel: 'Agent-E2EE-Host' }));
+        const aCreated = await aCreatedP;
+
+        const aClient = await openWs(aWsUrl);
+        const aApprovalReqP = nextMsg(aHost, (m) => m.type === 'host:approval_request');
+        aClient.send(JSON.stringify({ type: 'client:join', code: aCreated.code, mediaMode: 'data_only' }));
+        await aApprovalReqP;
+
+        const sampleJwk = {
+          kty: 'EC',
+          crv: 'P-256',
+          x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          y: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        };
+
+        // Unapproved (pending) client MUST be rejected
+        const unauthE2eeErrP = nextMsg(aClient, (m) => m.type === 'error');
+        aClient.send(
+          JSON.stringify({
+            type: 'agent:e2ee_init',
+            pubKeyJwk: sampleJwk,
+            saltB64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+          })
+        );
+        const unauthE2eeErr = await unauthE2eeErrP;
+        assert.match(unauthE2eeErr.message, /approved/i);
+
+        // Approve non-ephemeral session with agentWssFallback
+        const aApprovedP = nextMsg(aClient, (m) => m.type === 'client:approved');
+        aHost.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            approved: true,
+            mode: 'full_control',
+            ephemeral: false,
+            capabilities: {
+              fileTransfer: true,
+              clipboardSync: true,
+              agentBridge: 'full',
+              agentWssFallback: true,
+            },
+          })
+        );
+        const aApproved = await aApprovedP;
+        assert.equal(aApproved.capabilities.agentBridge, 'full');
+        assert.equal(aApproved.capabilities.agentWssFallback, true);
+
+        // Forward agent:e2ee_init client -> host
+        const hostGotInitP = nextMsg(aHost, (m) => m.type === 'agent:e2ee_init');
+        aClient.send(
+          JSON.stringify({
+            type: 'agent:e2ee_init',
+            pubKeyJwk: sampleJwk,
+            saltB64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+          })
+        );
+        const hostGotInit = await hostGotInitP;
+        assert.equal(hostGotInit.saltB64, 'AAAAAAAAAAAAAAAAAAAAAA==');
+
+        // Forward agent:e2ee_frame host -> client
+        const clientGotFrameP = nextMsg(aClient, (m) => m.type === 'agent:e2ee_frame');
+        aHost.send(
+          JSON.stringify({
+            type: 'agent:e2ee_frame',
+            seq: 1,
+            ivB64: 'AAAAAAAAAAAAAAAA',
+            ctB64: 'Y2lwaGVydGV4dA==',
+          })
+        );
+        const clientGotFrame = await clientGotFrameP;
+        assert.equal(clientGotFrame.seq, 1);
+        assert.equal(clientGotFrame.ctB64, 'Y2lwaGVydGV4dA==');
+
+        // Oversized frame (> 96KB ctB64) MUST be rejected
+        const oversizeErrP = nextMsg(aClient, (m) => m.type === 'error');
+        aClient.send(
+          JSON.stringify({
+            type: 'agent:e2ee_frame',
+            seq: 2,
+            ivB64: 'AAAAAAAAAAAAAAAA',
+            ctB64: 'A'.repeat(96 * 1024 + 4),
+          })
+        );
+        const oversizeErr = await oversizeErrP;
+        assert.match(oversizeErr.message, /size limit/i);
+
+        // Burst of 70 frames in one direction MUST succeed (supports 1MB screenshot/file chunk bursts)
+        const hostGotBurst70P = nextMsg(aHost, (m) => m.type === 'agent:e2ee_frame' && m.seq === 170);
+        for (let i = 1; i <= 70; i += 1) {
+          aClient.send(
+            JSON.stringify({
+              type: 'agent:e2ee_frame',
+              seq: 100 + i,
+              ivB64: 'AAAAAAAAAAAAAAAA',
+              ctB64: 'Y2lwaGVydGV4dA==',
+            })
+          );
+        }
+        const hostGotBurst70 = await hostGotBurst70P;
+        assert.equal(hostGotBurst70.seq, 170);
+
+        // Exceeding per-direction burst cap (> 150 frames) MUST trigger rate limit error
+        const rateErrP = nextMsg(aClient, (m) => m.type === 'error');
+        for (let i = 1; i <= 100; i += 1) {
+          aClient.send(
+            JSON.stringify({
+              type: 'agent:e2ee_frame',
+              seq: 300 + i,
+              ivB64: 'AAAAAAAAAAAAAAAA',
+              ctB64: 'Y2lwaGVydGV4dA==',
+            })
+          );
+        }
+        const rateErr = await rateErrP;
+        assert.match(rateErr.message, /rate limit/i);
+
+        // Emergency stop MUST immediately revoke agentWssFallback on server
+        const stopPermP = nextMsg(aClient, (m) => m.type === 'session:permission_updated');
+        aHost.send(JSON.stringify({ type: 'host:emergency_stop' }));
+        await stopPermP;
+        const postStopErrP = nextMsg(
+          aClient,
+          (m) => m.type === 'error' && /agentWssFallback/i.test(String(m.message || ''))
+        );
+        aClient.send(
+          JSON.stringify({
+            type: 'agent:e2ee_init',
+            pubKeyJwk: sampleJwk,
+            saltB64: 'AAAAAAAAAAAAAAAAAAAAAA==',
+          })
+        );
+        const postStopErr = await postStopErrP;
+        assert.match(postStopErr.message, /agentWssFallback/i);
+
+        aClient.close();
+        aHost.close();
+      } finally {
+        await aRelay.close();
+      }
+    }
+
+    // 13. v0.15.1 Regression: reconnect capabilities propagation (password + token) & agentWssFallback server gate
+    {
+      const rRelay = createRelayServer({});
+      await new Promise((resolve) => rRelay.server.listen(0, '127.0.0.1', resolve));
+      const rWsUrl = `ws://127.0.0.1:${rRelay.server.address().port}/ws/signaling`;
+      try {
+        const rHostId = 'r151host9988';
+        const rHostSecret = crypto.randomBytes(24).toString('hex');
+        const rHost = await openWs(rWsUrl);
+        const rCreatedP = nextMsg(rHost, (m) => m.type === 'host:created');
+        rHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            protoVersion: 2,
+            hostId: rHostId,
+            hostSecret: rHostSecret,
+            hostLabel: 'V0151-Host',
+            capabilities: {
+              fileTransfer: true,
+              clipboardSync: true,
+              agentBridge: 'full',
+              agentWssFallback: true,
+            },
+          })
+        );
+        const rCreated = await rCreatedP;
+
+        const sampleJwk = {
+          kty: 'EC',
+          crv: 'P-256',
+          x: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA',
+          y: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB',
+        };
+
+        // 13a. Password reconnect carries capabilities & allows agent:e2ee_init
+        const pwClient = await openWs(rWsUrl);
+        const pwChalReqP = nextMsg(rHost, (m) => m.type === 'host:password_challenge_request');
+        pwClient.send(JSON.stringify({ type: 'client:join', protoVersion: 2, authMode: 'password', hostId: rHostId }));
+        const pwChalReq = await pwChalReqP;
+        const pwChalP = nextMsg(pwClient, (m) => m.type === 'client:password_challenge');
+        rHost.send(
+          JSON.stringify({
+            type: 'host:password_challenge_reply',
+            challengeId: pwChalReq.challengeId,
+            ok: true,
+            nonce: 'a1'.repeat(12),
+            salt: 'b1'.repeat(8),
+            kdf: 'scrypt',
+            n: 16384,
+            r: 8,
+            p: 1,
+            dkLen: 32,
+          })
+        );
+        const pwChal = await pwChalP;
+        const pwVerifyP = nextMsg(rHost, (m) => m.type === 'host:password_verify');
+        pwClient.send(JSON.stringify({ type: 'client:password_response', challengeId: pwChal.challengeId, proof: 'cc'.repeat(32) }));
+        const pwVerify = await pwVerifyP;
+        const pwApprovedP = nextMsg(pwClient, (m) => m.type === 'client:approved');
+        rHost.send(
+          JSON.stringify({
+            type: 'host:password_verified',
+            challengeId: pwVerify.challengeId,
+            approved: true,
+            mode: 'full_control',
+            sessionToken: 'pw-tok-151-12345678',
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'full', agentWssFallback: true },
+          })
+        );
+        const pwApproved = await pwApprovedP;
+        assert.equal(pwApproved.ephemeral, false);
+        assert.equal(pwApproved.capabilities.agentBridge, 'full');
+        assert.equal(pwApproved.capabilities.agentWssFallback, true);
+        const pwHostInitP = nextMsg(rHost, (m) => m.type === 'agent:e2ee_init');
+        pwClient.send(JSON.stringify({ type: 'agent:e2ee_init', pubKeyJwk: sampleJwk, saltB64: 'AAAAAAAAAAAAAAAAAAAAAA==' }));
+        await pwHostInitP;
+        pwClient.close();
+
+        // 13b. Token reconnect (host:token_verified) carries capabilities & allows agent:e2ee_init
+        const tokClient = await openWs(rWsUrl);
+        const tokVerifyP = nextMsg(rHost, (m) => m.type === 'host:verify_token');
+        tokClient.send(
+          JSON.stringify({
+            type: 'client:join',
+            protoVersion: 2,
+            hostId: rHostId,
+            sessionToken: 'tok-151-verify-12345678',
+          })
+        );
+        const tokVerify = await tokVerifyP;
+        const tokApprovedP = nextMsg(tokClient, (m) => m.type === 'client:approved');
+        rHost.send(
+          JSON.stringify({
+            type: 'host:token_verified',
+            verifyId: tokVerify.verifyId,
+            approved: true,
+            mode: 'full_control',
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'readonly', agentWssFallback: true },
+          })
+        );
+        const tokApproved = await tokApprovedP;
+        assert.equal(tokApproved.ephemeral, false);
+        assert.equal(tokApproved.capabilities.agentBridge, 'readonly');
+        assert.equal(tokApproved.capabilities.agentWssFallback, true);
+        const tokHostInitP = nextMsg(rHost, (m) => m.type === 'agent:e2ee_init');
+        tokClient.send(JSON.stringify({ type: 'agent:e2ee_init', pubKeyJwk: sampleJwk, saltB64: 'BBBBBBBBBBBBBBBBBBBBBB==' }));
+        await tokHostInitP;
+        tokClient.close();
+
+        // 13c. Non-ephemeral session with agentWssFallback=false MUST block agent:e2ee_init
+        const noWssClient = await openWs(rWsUrl);
+        const noWssReqP = nextMsg(rHost, (m) => m.type === 'host:approval_request');
+        noWssClient.send(JSON.stringify({ type: 'client:join', code: rCreated.code }));
+        await noWssReqP;
+        const noWssAppP = nextMsg(noWssClient, (m) => m.type === 'client:approved');
+        rHost.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            approved: true,
+            mode: 'full_control',
+            ephemeral: false,
+            capabilities: { fileTransfer: true, clipboardSync: true, agentBridge: 'off', agentWssFallback: false },
+          })
+        );
+        const noWssApp = await noWssAppP;
+        assert.equal(noWssApp.capabilities.agentWssFallback, false);
+        const noWssErrP = nextMsg(noWssClient, (m) => m.type === 'error');
+        noWssClient.send(JSON.stringify({ type: 'agent:e2ee_init', pubKeyJwk: sampleJwk, saltB64: 'CCCCCCCCCCCCCCCCCCCCCC==' }));
+        const noWssErr = await noWssErrP;
+        assert.match(noWssErr.message, /agentWssFallback/i);
+
+        noWssClient.close();
+        rHost.close();
+      } finally {
+        await rRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_13_CHECKS_PASSED');
   } finally {
     await relay.close();
   }
