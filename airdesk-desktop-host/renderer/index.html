@@ -487,6 +487,16 @@
     body.viewer-popout-mode #tab-viewer > .card:not(#viewerStageCard) {
       display: none !important;
     }
+    body.viewer-popout-mode #vIceDiagBanner {
+      position: fixed;
+      top: 52px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 950;
+      width: min(560px, calc(100vw - 32px));
+      margin: 0 !important;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
+    }
     body.viewer-popout-mode #viewerStageCard {
       display: flex !important;
       position: fixed;
@@ -904,7 +914,15 @@
           </div>
           <div class="field">
             <label for="serverUrl">信令服务地址</label>
-            <input id="serverUrl" type="text" placeholder="https://你的-airdesk-信令服务地址" />
+            <div class="row" style="margin-top:0; gap:6px;">
+              <input id="serverUrl" type="text" style="flex:1;" placeholder="https://你的-airdesk-信令服务地址" />
+              <button id="btnTestRelayHealth" type="button" class="secondary sm" style="display:none; white-space:nowrap;">测试连通</button>
+            </div>
+            <div id="relayProbeHint" class="mono" style="display:none; margin-top:4px; font-size:11.5px;"></div>
+          </div>
+          <div id="relayAccessKeyField" class="field" style="display: none;">
+            <label for="relayAccessKey">中继访问密钥（可选 · RELAY_ACCESS_KEY）</label>
+            <input id="relayAccessKey" type="text" placeholder="若公网中继设置了 RELAY_ACCESS_KEY 请填入" />
           </div>
           <div class="quick-toggles">
             <label class="toggle-chip" title="随系统登录后自动启动 AirDesk Host">
@@ -926,9 +944,6 @@
               <div class="field">
                 <label for="customStunUrl">可选 STUN / TURN（逗号分隔）</label>
                 <input id="customStunUrl" type="text" placeholder="支持 turn:user:pass@ip:3478" />
-              </div>
-              <div class="field">
-                <input id="relayAccessKey" type="text" style="display: none;" placeholder="可选中继访问密钥 (RELAY_ACCESS_KEY)" />
               </div>
               <div class="quick-toggles" style="margin-top:8px;">
                 <label id="dualLanToggleWrap" class="toggle-chip" title="公网中继模式下同时在本地 47820 端口保持局域网/USB 直连通道，回家自动免流量直连">
@@ -1040,7 +1055,11 @@
         <div id="vRelayFields" class="grid-2col" style="display:none; margin-bottom:10px;">
           <div class="field">
             <label for="vRelayUrlInput">公网中继地址</label>
-            <input id="vRelayUrlInput" type="text" placeholder="例如 wss://relay.example.com" />
+            <div class="row" style="margin-top:0; gap:6px;">
+              <input id="vRelayUrlInput" type="text" style="flex:1;" placeholder="例如 https://relay.example.com" />
+              <button id="vBtnTestRelayHealth" type="button" class="secondary sm" style="white-space:nowrap;">测试连通</button>
+            </div>
+            <div id="vRelayProbeHint" class="mono" style="display:none; margin-top:4px; font-size:11.5px;"></div>
           </div>
           <div class="field">
             <label for="vHostIdInput">目标主机 ID（12 位）</label>
@@ -1085,7 +1104,17 @@
         </div>
 
         <div id="vStatusLine" class="mono">待连接；支持局域网 / Tailscale 直连与无人值守固定密码秒连。</div>
+
         <div id="vDiscoveredHostsList" class="hk-grid" style="display:none; margin-top:10px;"></div>
+      </div>
+
+      <div id="vIceDiagBanner" style="display:none; margin:8px 0 12px; padding:10px 12px; border-radius:9px; background:#1B1510; border:1px solid #92400E; color:#FDE68A; font-size:12px; line-height:1.55;">
+        <div id="vIceDiagTitle" style="font-weight:600; color:#FBBF24;"></div>
+        <div id="vIceDiagAdvice" style="margin-top:4px; color:#FEF3C7;"></div>
+        <div class="row" style="margin-top:8px;">
+          <button id="vBtnSwitchAgentWss" type="button" class="secondary sm" style="display:none;">切换纯数据 AI 通道 (WSS)</button>
+          <button id="vBtnCloseIceDiag" type="button" class="secondary sm">关闭</button>
+        </div>
       </div>
 
       <div class="card">

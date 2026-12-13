@@ -26,6 +26,12 @@ import {
   createAgentRpcTransport,
   normalizeAgentBridgeMode,
 } from './modules/agent-rpc.mjs';
+import {
+  probeRelayHealth,
+  formatRelayProbeFeedback,
+} from './modules/signaling-client.mjs';
+import { analyzeIceDiagnostics } from './modules/ice-diagnostics.mjs';
+import { createAgentWssE2eeChannel } from './modules/agent-wss-e2ee.mjs';
 
 const el = (id) => document.getElementById(id);
 
@@ -36,6 +42,13 @@ const vRelayFields = el('vRelayFields');
 const vHostIpInput = el('vHostIpInput');
 const vHostPortInput = el('vHostPortInput');
 const vRelayUrlInput = el('vRelayUrlInput');
+const vBtnTestRelayHealth = el('vBtnTestRelayHealth');
+const vRelayProbeHint = el('vRelayProbeHint');
+const vIceDiagBanner = el('vIceDiagBanner');
+const vIceDiagTitle = el('vIceDiagTitle');
+const vIceDiagAdvice = el('vIceDiagAdvice');
+const vBtnSwitchAgentWss = el('vBtnSwitchAgentWss');
+const vBtnCloseIceDiag = el('vBtnCloseIceDiag');
 const vHostIdInput = el('vHostIdInput');
 const vAuthModeSelect = el('vAuthModeSelect');
 const vPinRow = el('vPinRow');
@@ -168,9 +181,16 @@ let mediaUpgradeInFlight = false;
 let pendingMediaUpgrade = false;
 let latestMcpInfo = null;
 
+function isViewerAgentTransportOpen() {
+  return Boolean(
+    (agentDc && agentDc.readyState === 'open') ||
+    (viewerAgentWssE2ee && viewerAgentWssE2ee.isOpen())
+  );
+}
+
 function syncViewerMcpBridge() {
   if (!window.airdeskAPI) return;
-  const open = Boolean(agentDc && agentDc.readyState === 'open' && activeEndpoint && !activeEndpoint.ephemeral);
+  const open = Boolean(isViewerAgentTransportOpen() && activeEndpoint && !activeEndpoint.ephemeral);
   if (open && typeof window.airdeskAPI.viewerMcpRegisterBridge === 'function') {
     window.airdeskAPI
       .viewerMcpRegisterBridge({
@@ -759,6 +779,94 @@ function renderSavedHosts() {
   }
 }
 
+const MAX_ICE_CANDIDATE_SAMPLES = 64;
+let localIceCandidates = [];
+let remoteIceCandidates = [];
+let currentIceServers = [];
+let iceDiagTimer = null;
+let rtcStartedAtMs = 0;
+let viewerAgentWssE2ee = null;
+let agentWssFallbackTimer = null;
+let activeAgentWssSupported = false;
+
+function clearIceDiagUi() {
+  if (iceDiagTimer) {
+    clearTimeout(iceDiagTimer);
+    iceDiagTimer = null;
+  }
+  if (vIceDiagBanner) vIceDiagBanner.style.display = 'none';
+  if (vIceDiagTitle) vIceDiagTitle.textContent = '';
+  if (vIceDiagAdvice) vIceDiagAdvice.textContent = '';
+  if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
+}
+
+function renderIceDiagUi(stateLabel) {
+  const diag = analyzeIceDiagnostics({
+    localCandidates: localIceCandidates,
+    remoteCandidates: remoteIceCandidates,
+    iceServers: currentIceServers,
+    iceConnectionState: stateLabel || (pc ? pc.iceConnectionState : ''),
+    elapsedMs: rtcStartedAtMs ? Date.now() - rtcStartedAtMs : 0,
+  });
+  if (vIceDiagBanner && vIceDiagTitle && vIceDiagAdvice) {
+    vIceDiagTitle.textContent = diag.title;
+    vIceDiagAdvice.textContent = diag.advice;
+    vIceDiagBanner.style.display = 'block';
+    const canOfferWss =
+      activeAgentWssSupported &&
+      activeAgentBridgeMode !== 'off' &&
+      Boolean(activeEndpoint && !activeEndpoint.ephemeral) &&
+      (!viewerAgentWssE2ee || !viewerAgentWssE2ee.isOpen());
+    if (vBtnSwitchAgentWss) {
+      vBtnSwitchAgentWss.style.display = canOfferWss ? 'inline-flex' : 'none';
+    }
+  }
+  if (!viewerAgentWssE2ee || !viewerAgentWssE2ee.isOpen()) {
+    setViewerStatus(diag.title, diag.severity === 'error');
+  }
+  return diag;
+}
+
+function destroyViewerAgentWssE2ee(reason = 'closed') {
+  if (agentWssFallbackTimer) {
+    clearTimeout(agentWssFallbackTimer);
+    agentWssFallbackTimer = null;
+  }
+  if (viewerAgentWssE2ee) {
+    try {
+      viewerAgentWssE2ee.close(reason);
+    } catch {}
+    viewerAgentWssE2ee = null;
+  }
+}
+
+async function activateAgentWssFallback(triggerReason = 'auto') {
+  if (!activeAgentWssSupported) return false;
+  if (manualDisconnect || !activeEndpoint || activeEndpoint.ephemeral) return false;
+  if (activeAgentBridgeMode === 'off') return false;
+  if (agentDc && agentDc.readyState === 'open') return false;
+  if (viewerAgentWssE2ee) return true;
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+
+  const e2ee = createAgentWssE2eeChannel({
+    role: 'viewer',
+    hostId: activeEndpoint.hostId || '',
+    sendSignaling: (payload) => sendWs(payload),
+    onError: (err) => console.warn('[AirDesk Agent E2EE Viewer]:', err && err.message ? err.message : err),
+  });
+  viewerAgentWssE2ee = e2ee;
+  try {
+    await e2ee.sendInit();
+    return true;
+  } catch (err) {
+    console.warn('[AirDesk Agent E2EE Viewer init failed]:', triggerReason, err && err.message ? err.message : err);
+    if (viewerAgentWssE2ee === e2ee) {
+      destroyViewerAgentWssE2ee('init_failed');
+    }
+    return false;
+  }
+}
+
 async function cleanupRtc() {
   releaseAllRemoteKeys('cleanup');
   if (pingTimer) {
@@ -841,6 +949,13 @@ async function cleanupRtc() {
   remoteAudioTrack = null;
   pendingRemoteIce = [];
   controlEnabled = false;
+  clearIceDiagUi();
+  destroyViewerAgentWssE2ee('viewer_cleanup');
+  localIceCandidates = [];
+  remoteIceCandidates = [];
+  currentIceServers = [];
+  rtcStartedAtMs = 0;
+  activeAgentWssSupported = false;
   remotePrivacyState = { supported: false, allowRemote: false, active: false, reason: '' };
   latestRttMs = null;
   latestFps = null;
@@ -970,7 +1085,7 @@ async function upgradeDataOnlyToAv() {
 
 async function startRtc(
   iceServers = [],
-  { initialControlEnabled = false, mediaMode = 'av', agentBridge = 'off' } = {}
+  { initialControlEnabled = false, mediaMode = 'av', agentBridge = 'off', agentWssFallback = false } = {}
 ) {
   const myRtcGen = ++rtcGen;
   await cleanupRtc();
@@ -981,6 +1096,12 @@ async function startRtc(
     agentBridge,
     Boolean(activeEndpoint && activeEndpoint.ephemeral)
   );
+  activeAgentWssSupported =
+    Boolean(agentWssFallback) &&
+    activeAgentBridgeMode !== 'off' &&
+    Boolean(activeEndpoint && !activeEndpoint.ephemeral);
+  currentIceServers = Array.isArray(iceServers) ? iceServers.slice() : [];
+  rtcStartedAtMs = Date.now();
 
   const peer = new RTCPeerConnection({
     iceServers: Array.isArray(iceServers) ? iceServers : [],
@@ -989,19 +1110,49 @@ async function startRtc(
   pc = peer;
   const isStale = () => manualDisconnect || rtcGen !== myRtcGen || pc !== peer;
 
+  iceDiagTimer = setTimeout(() => {
+    iceDiagTimer = null;
+    if (isStale()) return;
+    const noVideo = activeMediaMode !== 'data_only' && (!viewerVideo || viewerVideo.videoWidth === 0);
+    if (peer.iceConnectionState === 'checking' && (noVideo || activeMediaMode === 'data_only')) {
+      renderIceDiagUi('checking');
+    }
+  }, 8000);
+
+  if (activeAgentWssSupported && activeAgentBridgeMode !== 'off' && activeEndpoint && !activeEndpoint.ephemeral) {
+    agentWssFallbackTimer = setTimeout(() => {
+      agentWssFallbackTimer = null;
+      if (isStale()) return;
+      if (!agentDc || agentDc.readyState !== 'open') {
+        activateAgentWssFallback('dc_timeout').catch(() => {});
+      }
+    }, 4000);
+  }
+
   peer.oniceconnectionstatechange = () => {
     if (isStale()) return;
     const st = peer.iceConnectionState;
     if (st === 'connected' || st === 'completed') {
       iceRestartAttempts = 0;
       iceRestartInFlight = false;
+      clearIceDiagUi();
+      if (agentWssFallbackTimer) {
+        clearTimeout(agentWssFallbackTimer);
+        agentWssFallbackTimer = null;
+      }
       setViewerStatus(
         activeMediaMode === 'data_only'
           ? '已建立无画面纯数据加密通道（AI 省流模式 · 可随时点击「开启画面」）'
           : '已建立超低延迟画面通道'
       );
       updateHudUi();
-    } else if (st === 'disconnected' || st === 'failed') {
+    } else if (st === 'failed') {
+      renderIceDiagUi('failed');
+      if (activeAgentWssSupported && activeAgentBridgeMode !== 'off' && activeEndpoint && !activeEndpoint.ephemeral) {
+        activateAgentWssFallback('ice_failed').catch(() => {});
+      }
+      tryIceRestart(peer, myRtcGen).catch(() => {});
+    } else if (st === 'disconnected') {
       tryIceRestart(peer, myRtcGen).catch(() => {});
     }
   };
@@ -1033,6 +1184,9 @@ async function startRtc(
 
   peer.onicecandidate = (evt) => {
     if (isStale() || !evt.candidate) return;
+    if (evt.candidate.candidate && localIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES) {
+      localIceCandidates.push(evt.candidate.candidate);
+    }
     sendWs({
       type: 'rtc:ice',
       candidate: evt.candidate.toJSON ? evt.candidate.toJSON() : evt.candidate,
@@ -1064,6 +1218,19 @@ async function startRtc(
   });
   if (activeMediaMode === 'data_only' || activeAgentBridgeMode !== 'off') {
     agentDc = peer.createDataChannel(VIEWER_DC_LABELS.agent, { ordered: true });
+    const createdAgentDc = agentDc;
+    if (typeof createdAgentDc.addEventListener === 'function') {
+      createdAgentDc.addEventListener('open', () => {
+        if (isStale() || agentDc !== createdAgentDc) return;
+        if (viewerAgentWssE2ee && viewerAgentWssE2ee.isOpen()) {
+          return;
+        }
+        if (agentWssFallbackTimer) {
+          clearTimeout(agentWssFallbackTimer);
+          agentWssFallbackTimer = null;
+        }
+      });
+    }
     viewerAgentRpc.attachChannel(agentDc);
   }
   unreliableDc.onmessage = (evt) => {
@@ -1461,12 +1628,15 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       ep.ephemeral = isEphemeral;
       if (msg.hostId) ep.hostId = msg.hostId;
       if (msg.hostLabel) ep.hostLabel = msg.hostLabel;
+      if (IS_POPOUT_WINDOW && msg.hostLabel) {
+        document.title = `AirDesk 远程桌面 · ${msg.hostLabel}`;
+      }
       if (!isEphemeral) {
         if (msg.sessionToken) {
           ep.sessionToken = msg.sessionToken;
           await window.airdeskAPI.viewerSaveToken({
             hostId: ep.hostId,
-            ip: ep.ip,
+            ip: ep.mode === 'relay' ? '' : ep.ip,
             port: ep.port,
             signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
             sessionToken: msg.sessionToken,
@@ -1512,10 +1682,15 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         msg.capabilities && msg.capabilities.agentBridge,
         isEphemeral
       );
+      const resolvedAgentWssFallback =
+        !isEphemeral &&
+        resolvedAgentBridge !== 'off' &&
+        Boolean(msg.capabilities && msg.capabilities.agentWssFallback);
       await startRtc(iceServers, {
         initialControlEnabled: msg.mode === 'full_control',
         mediaMode: resolvedMediaMode,
         agentBridge: resolvedAgentBridge,
+        agentWssFallback: resolvedAgentWssFallback,
       });
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
@@ -1530,13 +1705,54 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
       pendingRemoteIce = [];
     } else if (msg.type === 'rtc:ice' && msg.candidate) {
+      if (
+        msg.candidate &&
+        typeof msg.candidate.candidate === 'string' &&
+        remoteIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES
+      ) {
+        remoteIceCandidates.push(msg.candidate.candidate);
+      }
       if (pc && pc.remoteDescription) {
         await pc.addIceCandidate(msg.candidate).catch(() => {});
       } else {
         pendingRemoteIce.push(msg.candidate);
       }
+    } else if (msg.type === 'agent:e2ee_init') {
+      if (activeAgentWssSupported && !ep.ephemeral && activeAgentBridgeMode !== 'off' && viewerAgentWssE2ee) {
+        try {
+          await viewerAgentWssE2ee.handleInit(msg);
+          if (!agentDc || agentDc.readyState !== 'open') {
+            viewerAgentRpc.attachChannel(viewerAgentWssE2ee.channel);
+            viewerAgentRpc
+              .sendHello({
+                role: 'viewer',
+                mode: activeAgentBridgeMode,
+                transport: 'wss-e2ee',
+              })
+              .catch(() => {});
+            setViewerStatus('AI 通道已通过 E2EE WSS 降级联通（画面待 TURN/直连）');
+            if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
+            syncViewerMcpBridge();
+          }
+        } catch (err) {
+          console.warn('[AirDesk Agent E2EE Viewer handshake failed]:', err && err.message ? err.message : err);
+        }
+      }
+    } else if (msg.type === 'agent:e2ee_frame') {
+      if (!ep.ephemeral && viewerAgentWssE2ee) {
+        try {
+          await viewerAgentWssE2ee.handleFrame(msg);
+        } catch (err) {
+          console.warn('[AirDesk Agent E2EE Viewer frame rejected]:', err && err.message ? err.message : err);
+        }
+      }
     } else if (msg.type === 'session:permission_updated') {
       controlEnabled = msg.controlEnabled === true;
+      if (!controlEnabled && /急停|emergency/i.test(String(msg.reason || ''))) {
+        destroyViewerAgentWssE2ee('emergency_stop');
+        viewerAgentRpc.detachChannel('emergency_stop');
+        syncViewerMcpBridge();
+      }
       setViewerStatus(controlEnabled ? '远端已开启操控权' : '已切换为只读观看');
       updateHudUi();
     } else if (msg.type === 'session:closed' || msg.type === 'client:rejected') {
@@ -1654,6 +1870,47 @@ async function persistLastEndpointNow() {
   } catch {}
 }
 
+function extractHostname(rawUrl) {
+  const s = String(rawUrl || '').trim();
+  if (!s) return '';
+  try {
+    const normalized = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(s) ? s : `https://${s}`;
+    return new URL(normalized).hostname || '';
+  } catch {
+    return '';
+  }
+}
+
+async function autoSwitchToPinIfNoToken({ mode, ip, port, relayUrl, hostId, focusPin = false } = {}) {
+  if (!vAuthModeSelect || vAuthModeSelect.value !== 'auto') return false;
+  if (!window.airdeskAPI || typeof window.airdeskAPI.viewerGetToken !== 'function') return false;
+  const effectiveIp = mode === 'relay' ? '' : ip;
+  let token = '';
+  try {
+    token =
+      (await window.airdeskAPI.viewerGetToken({
+        hostId,
+        ip: effectiveIp,
+        port,
+        signalingUrl: mode === 'relay' ? relayUrl : '',
+      })) || '';
+  } catch {
+    token = '';
+  }
+  if (token) return false;
+  const existingPin = vPinInput ? vPinInput.value.trim() : '';
+  const existingPwd = vPasswordInput ? vPasswordInput.value : '';
+  if (existingPin || existingPwd) return false;
+  vAuthModeSelect.value = 'pin';
+  updateAuthUi();
+  if (focusPin && vPinInput) {
+    try {
+      vPinInput.focus();
+    } catch {}
+  }
+  return true;
+}
+
 function wireConnectFormPersistence() {
   const fields = [vHostIpInput, vHostPortInput, vRelayUrlInput, vHostIdInput];
   for (const f of fields) {
@@ -1661,6 +1918,22 @@ function wireConnectFormPersistence() {
     f.addEventListener('input', scheduleSaveLastEndpoint);
     f.addEventListener('change', scheduleSaveLastEndpoint);
     f.addEventListener('blur', () => persistLastEndpointNow());
+  }
+  for (const targetField of [vRelayUrlInput, vHostIdInput]) {
+    if (!targetField) continue;
+    targetField.addEventListener('change', () => {
+      const snap = readConnectForm();
+      if (snap.authMode === 'auto' && (snap.relayUrl || snap.hostId)) {
+        autoSwitchToPinIfNoToken({
+          mode: connectMode,
+          ip: snap.ip,
+          port: snap.port,
+          relayUrl: snap.relayUrl,
+          hostId: snap.hostId,
+          focusPin: false,
+        }).catch(() => {});
+      }
+    });
   }
   if (vAuthModeSelect) {
     vAuthModeSelect.addEventListener('change', () => persistLastEndpointNow());
@@ -1718,7 +1991,9 @@ async function startViewerConnect(options = {}) {
     persistLastEndpointNow();
   }
 
-  if (mode === 'direct' && !ip) {
+  const effectiveIp = mode === 'relay' ? '' : ip;
+
+  if (mode === 'direct' && !effectiveIp) {
     setViewerStatus('请填写目标电脑的局域网或 Tailscale IP', true);
     return;
   }
@@ -1726,8 +2001,12 @@ async function startViewerConnect(options = {}) {
     setViewerStatus('公网中继模式需要填写中继地址', true);
     return;
   }
-  if (mode === 'relay' && !isEphemeralChoice && authChoice !== 'pin' && !hostId) {
-    setViewerStatus('公网中继免密/固定密码模式需要填写目标主机 ID', true);
+  if (mode === 'relay' && !normalizeSignalingWsUrl({ mode: 'relay', relayUrl })) {
+    setViewerStatus('公网中继地址格式无效，请输入有效的 http(s):// 或 ws(s):// 地址', true);
+    return;
+  }
+  if (mode === 'relay' && !isEphemeralChoice && authChoice === 'password' && !hostId) {
+    setViewerStatus('公网中继固定密码模式需要填写目标主机 ID', true);
     return;
   }
 
@@ -1744,12 +2023,25 @@ async function startViewerConnect(options = {}) {
     sessionToken =
       (await window.airdeskAPI.viewerGetToken({
         hostId,
-        ip,
+        ip: effectiveIp,
         port,
         signalingUrl: mode === 'relay' ? relayUrl : '',
       })) || '';
     if (!sessionToken && !pinCode && !password) {
-      setViewerStatus('尚未保存该电脑的免密凭证，请选择「固定密码」或「6 位配对码」完成首次验证', true);
+      if (vAuthModeSelect) {
+        vAuthModeSelect.value = 'pin';
+        updateAuthUi();
+      }
+      if (vPinInput) {
+        try {
+          vPinInput.focus();
+        } catch {}
+      }
+      setViewerStatus('首次连接该电脑，请填入对方屏幕上的 6 位配对码（配对后自动 7 天免密）', true);
+      return;
+    }
+    if (mode === 'relay' && !hostId && !pinCode) {
+      setViewerStatus('公网中继免密模式需要填写目标主机 ID', true);
       return;
     }
   } else if ((authChoice === 'pin' || isEphemeralChoice) && pinCode.replace(/\D/g, '').length !== 6) {
@@ -1774,6 +2066,24 @@ async function startViewerConnect(options = {}) {
     } catch {}
   }
 
+  const matchedHost =
+    mode === 'relay'
+      ? savedHosts.find(
+          (h) => (hostId && h.hostId === hostId) || (relayUrl && h.lastSignalingUrl === relayUrl)
+        )
+      : savedHosts.find(
+          (h) =>
+            (hostId && h.hostId === hostId) ||
+            (effectiveIp && (h.lastLanIp === effectiveIp || h.lastTailscaleIp === effectiveIp))
+        );
+  const displayLabel =
+    mode === 'relay'
+      ? (matchedHost && (matchedHost.hostLabel || matchedHost.hostname)) ||
+        hostId ||
+        extractHostname(relayUrl) ||
+        '公网中继'
+      : (matchedHost && (matchedHost.hostLabel || matchedHost.hostname)) || effectiveIp || hostId;
+
   const requestedMediaMode = Boolean(vDataOnlyCheck && vDataOnlyCheck.checked) ? 'data_only' : 'av';
   const wantPopout =
     !IS_POPOUT_WINDOW &&
@@ -1784,28 +2094,25 @@ async function startViewerConnect(options = {}) {
     typeof window.airdeskAPI.viewerOpenWindow === 'function';
 
   if (wantPopout) {
-    const matchedHost = savedHosts.find(
-      (h) => (hostId && h.hostId === hostId) || (ip && (h.lastLanIp === ip || h.lastTailscaleIp === ip))
-    );
     await window.airdeskAPI.viewerOpenWindow({
       mode,
-      ip,
+      ip: effectiveIp,
       port,
       relayUrl,
       hostId,
       authChoice,
       pinCode,
       password,
-      label: (matchedHost && matchedHost.hostname) || ip || hostId,
+      label: displayLabel,
     });
-    setViewerStatus(`已在独立远程窗口中连接 ${(matchedHost && matchedHost.hostname) || ip || hostId}`);
+    setViewerStatus(`已在独立远程窗口中连接 ${displayLabel}`);
     return;
   }
 
   manualDisconnect = false;
   activeEndpoint = {
     mode,
-    ip,
+    ip: effectiveIp,
     port,
     relayUrl,
     hostId,
@@ -1817,7 +2124,7 @@ async function startViewerConnect(options = {}) {
     sessionToken,
   };
   if (IS_POPOUT_WINDOW) {
-    document.title = `AirDesk 远程桌面 · ${ip || hostId || '连接中'}`;
+    document.title = `AirDesk 远程桌面 · ${displayLabel || '连接中'}`;
   }
   await openSignalingSocket({ attachExisting: false });
 }
@@ -2362,6 +2669,45 @@ async function initViewer() {
   if (vBtnDisconnect) {
     vBtnDisconnect.onclick = () => disconnectViewer('已主动断开远程连接');
   }
+  if (vBtnTestRelayHealth) {
+    vBtnTestRelayHealth.onclick = async () => {
+      const targetUrl = vRelayUrlInput ? vRelayUrlInput.value.trim() : '';
+      if (!targetUrl) {
+        if (vRelayProbeHint) {
+          vRelayProbeHint.style.display = 'block';
+          vRelayProbeHint.style.color = '#F87171';
+          vRelayProbeHint.textContent = '请先填写公网中继地址';
+        }
+        return;
+      }
+      vBtnTestRelayHealth.disabled = true;
+      if (vRelayProbeHint) {
+        vRelayProbeHint.style.display = 'block';
+        vRelayProbeHint.style.color = '#94A3B8';
+        vRelayProbeHint.textContent = '正在探测 /health ...';
+      }
+      try {
+        const res = await probeRelayHealth(targetUrl, { timeoutMs: 5000 });
+        const fb = formatRelayProbeFeedback(res);
+        if (vRelayProbeHint) {
+          vRelayProbeHint.style.color = fb.ok ? '#34D399' : '#F87171';
+          vRelayProbeHint.textContent = fb.text;
+        }
+      } finally {
+        vBtnTestRelayHealth.disabled = false;
+      }
+    };
+  }
+  if (vBtnSwitchAgentWss) {
+    vBtnSwitchAgentWss.onclick = () => {
+      activateAgentWssFallback('manual_button').catch(() => {});
+    };
+  }
+  if (vBtnCloseIceDiag) {
+    vBtnCloseIceDiag.onclick = () => {
+      if (vIceDiagBanner) vIceDiagBanner.style.display = 'none';
+    };
+  }
   if (vBtnScanLan && window.airdeskAPI.viewerDiscoverLan) {
     vBtnScanLan.onclick = async () => {
       vBtnScanLan.disabled = true;
@@ -2744,7 +3090,7 @@ async function initViewer() {
     window.airdeskAPI.onViewerMcpRpcCall(async (req) => {
       const callId = req && typeof req.callId === 'string' ? req.callId : '';
       if (!callId) return;
-      if (!agentDc || agentDc.readyState !== 'open') {
+      if (!isViewerAgentTransportOpen()) {
         await window.airdeskAPI.viewerMcpRpcReply({
           callId,
           ok: false,

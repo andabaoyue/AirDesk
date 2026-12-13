@@ -76,12 +76,32 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
 
 export function normalizeSignalingWsUrl({ mode = 'direct', ip = '', port = 47820, relayUrl = '' } = {}) {
   if (mode === 'relay') {
-    const clean = String(relayUrl || '').trim().replace(/\/+$/, '');
-    if (!clean) return '';
-    if (clean.startsWith('wss://') || clean.startsWith('ws://')) return clean;
-    if (clean.startsWith('https://')) return 'wss://' + clean.slice('https://'.length);
-    if (clean.startsWith('http://')) return 'ws://' + clean.slice('http://'.length);
-    return 'wss://' + clean;
+    const raw = String(relayUrl || '').trim();
+    if (!raw) return '';
+    let candidate = raw;
+    if (/^https:\/\//i.test(candidate)) {
+      candidate = 'wss://' + candidate.slice('https://'.length);
+    } else if (/^http:\/\//i.test(candidate)) {
+      candidate = 'ws://' + candidate.slice('http://'.length);
+    } else if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+      candidate = 'wss://' + candidate;
+    }
+    try {
+      const parsed = new URL(candidate);
+      if ((parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') || !parsed.hostname) {
+        return '';
+      }
+      if (!parsed.pathname || parsed.pathname === '/') {
+        parsed.pathname = '/ws/signaling';
+      } else {
+        const trimmedPath = parsed.pathname.replace(/\/+$/, '');
+        parsed.pathname = trimmedPath || '/ws/signaling';
+      }
+      parsed.hash = '';
+      return parsed.toString();
+    } catch {
+      return '';
+    }
   }
   const cleanIp = String(ip || '').trim().replace(/^\[|\]$/g, '');
   if (!cleanIp) return '';

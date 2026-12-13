@@ -18,7 +18,13 @@ import {
 import { createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
-import { createSignalingClient } from './modules/signaling-client.mjs';
+import {
+  createSignalingClient,
+  probeRelayHealth,
+  formatRelayProbeFeedback,
+  isNonTransientSignalingError,
+} from './modules/signaling-client.mjs';
+import { createAgentWssE2eeChannel } from './modules/agent-wss-e2ee.mjs';
 import {
   AGENT_RPC_DC_LABEL,
   canRenegotiateInPlace,
@@ -44,7 +50,10 @@ const virtualAudioToggleLabel = document.getElementById('virtualAudioToggleLabel
 const enableIdleFpsSaverCheckbox = document.getElementById('enableIdleFpsSaver');
 const enableAutoClipboardCheckbox = document.getElementById('enableAutoClipboard');
 const customStunInput = document.getElementById('customStunUrl');
+const relayAccessKeyField = document.getElementById('relayAccessKeyField');
 const relayAccessKeyInput = document.getElementById('relayAccessKey');
+const btnTestRelayHealth = document.getElementById('btnTestRelayHealth');
+const relayProbeHint = document.getElementById('relayProbeHint');
 const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
 const trustTtlSelect = document.getElementById('trustTtlSelect');
@@ -174,8 +183,10 @@ let activeSessionEphemeral = false;
 let activeSessionMediaMode = 'av'; // 'av' | 'data_only'
 let currentHostAgentBridgeMode = 'off';
 let activeRemoteDeviceLabel = 'remote';
-let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
+let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off', agentWssFallback: false };
 let agentDc = null;
+let hostAgentWssE2ee = null;
+let relayFatalErrorMsg = '';
 
 function renderAgentStatusBadge(st) {
   if (!agentStatusBadge) return;
@@ -667,8 +678,18 @@ function updateControlButtonUi() {
 function syncSignalingInputState() {
   const isLocal = signalingModeSelect.value === 'local';
   localStorage.setItem(STORAGE_MODE_KEY, signalingModeSelect.value);
+  if (relayAccessKeyField) {
+    relayAccessKeyField.style.display = isLocal ? 'none' : 'block';
+  }
   if (relayAccessKeyInput) {
     relayAccessKeyInput.style.display = isLocal ? 'none' : 'block';
+  }
+  if (btnTestRelayHealth) {
+    btnTestRelayHealth.style.display = isLocal ? 'none' : 'inline-flex';
+  }
+  if (relayProbeHint && isLocal) {
+    relayProbeHint.style.display = 'none';
+    relayProbeHint.textContent = '';
   }
   if (dualLanToggleWrap) {
     dualLanToggleWrap.style.display = isLocal ? 'none' : 'inline-flex';
@@ -1293,12 +1314,18 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionMediaMode = 'av';
-    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off' };
+    activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off', agentWssFallback: false };
     syncSessionCapabilitiesToMain();
   }
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
   hostAgentRpc.detachChannel('peer_cleanup');
+  if (hostAgentWssE2ee) {
+    try {
+      hostAgentWssE2ee.close('peer_cleanup');
+    } catch {}
+    hostAgentWssE2ee = null;
+  }
   if (agentDc) {
     try {
       agentDc.close();
@@ -1428,6 +1455,7 @@ const relaySignalingClient = createSignalingClient({
       protoVersion: 2,
       hostLabel: cachedHostname || 'AirDesk Desktop',
       audioEnabled: Boolean(enableAudioCheckbox && enableAudioCheckbox.checked),
+      capabilities: buildHostSessionCapabilities(false),
     };
     if (activeSignalingChannel === 'relay' && hasLivePc) {
       createPayload.resumeIfActive = true;
@@ -1510,6 +1538,10 @@ const relaySignalingClient = createSignalingClient({
       pairCodeEl.textContent = '------';
       renderPairQr('').catch(() => {});
     }
+    if (relayFatalErrorMsg) {
+      statusEl.textContent = relayFatalErrorMsg;
+      return;
+    }
     relaySignalingClient.scheduleReconnect(activeSignalingUrl, { enableHeartbeat: true });
   },
   onMessage: async (msg, sock) => {
@@ -1534,6 +1566,7 @@ const localSignalingClient = createSignalingClient({
       protoVersion: 2,
       hostLabel: cachedHostname || 'AirDesk Desktop',
       audioEnabled: Boolean(enableAudioCheckbox && enableAudioCheckbox.checked),
+      capabilities: buildHostSessionCapabilities(false),
     };
     if (hostIdentity && hostIdentity.hostId && hostIdentity.hostSecret) {
       createPayload.hostId = hostIdentity.hostId;
@@ -1672,8 +1705,19 @@ async function startHost() {
   }
 }
 
+function buildHostSessionCapabilities(isEphemeral = false) {
+  const agentBridge = normalizeAgentBridgeMode(currentHostAgentBridgeMode, isEphemeral);
+  return {
+    fileTransfer: !isEphemeral,
+    clipboardSync: !isEphemeral,
+    agentBridge,
+    agentWssFallback: !isEphemeral && agentBridge !== 'off',
+  };
+}
+
 async function startHostInner() {
   isManualStop = false;
+  relayFatalErrorMsg = '';
   relaySignalingClient.resetReconnectAttempts();
   relaySignalingClient.clearReconnectTimer();
   localSignalingClient.resetReconnectAttempts();
@@ -1769,10 +1813,71 @@ async function handleSignalingMessage(channel, msg, sock) {
       console.warn('[AirDesk DualMode LAN error]:', msg.message);
       return;
     }
-    showNotice(msg.message || '信令服务器返回错误');
-    statusEl.textContent = msg.message || '信令服务错误';
+    const errText = msg.message || '信令服务器返回错误';
+    showNotice(errText);
+    statusEl.textContent = errText;
+    if (channel === 'relay' && isNonTransientSignalingError(msg)) {
+      relayFatalErrorMsg = errText;
+      relaySignalingClient.stop();
+      setLivePill('idle', '鉴权失败');
+    }
+    return;
+  } else if (msg.type === 'agent:e2ee_init') {
+    const bridgeMode = normalizeAgentBridgeMode(
+      activeSessionCapabilities.agentBridge,
+      activeSessionEphemeral
+    );
+    if (activeSessionEphemeral || bridgeMode === 'off') {
+      return;
+    }
+    if (hostAgentWssE2ee && hostAgentWssE2ee.isOpen()) {
+      console.warn('[AirDesk Agent E2EE Host]: ignoring duplicate agent:e2ee_init on open channel');
+      return;
+    }
+    try {
+      if (hostAgentWssE2ee) {
+        hostAgentWssE2ee.close('reinit');
+        hostAgentWssE2ee = null;
+      }
+      const e2ee = createAgentWssE2eeChannel({
+        role: 'host',
+        hostId: (hostIdentity && hostIdentity.hostId) || '',
+        sendSignaling: (payload) => sendOnChannel(channel, payload),
+        onError: (err) => console.warn('[AirDesk Agent E2EE Host]:', err && err.message ? err.message : err),
+      });
+      hostAgentWssE2ee = e2ee;
+      await e2ee.sendInit();
+      await e2ee.handleInit(msg);
+      if (hostAgentWssE2ee !== e2ee) return;
+      if (!agentDc || agentDc.readyState !== 'open') {
+        hostAgentRpc.attachChannel(e2ee.channel);
+        hostAgentRpc
+          .sendHello({
+            role: 'host',
+            mode: bridgeMode,
+            hostId: (hostIdentity && hostIdentity.hostId) || '',
+            transport: 'wss-e2ee',
+          })
+          .catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[AirDesk Agent E2EE Host init failed]:', err && err.message ? err.message : err);
+    }
+    return;
+  } else if (msg.type === 'agent:e2ee_frame') {
+    if (activeSessionEphemeral || !hostAgentWssE2ee) {
+      return;
+    }
+    try {
+      await hostAgentWssE2ee.handleFrame(msg);
+    } catch (err) {
+      console.warn('[AirDesk Agent E2EE Host frame rejected]:', err && err.message ? err.message : err);
+    }
     return;
   } else if (msg.type === 'host:created' || msg.type === 'host:code_rotated') {
+    if (channel === 'relay') {
+      relayFatalErrorMsg = '';
+    }
     if (channel === 'lan') {
       localPairCode = msg.code || '';
       if (signalingModeSelect.value === 'remote') {
@@ -1859,6 +1964,7 @@ async function handleSignalingMessage(channel, msg, sock) {
           approved: Boolean(verifyRes && verifyRes.ok),
           sessionToken: (verifyRes && verifyRes.sessionToken) || '',
           mode: (verifyRes && verifyRes.mode) || 'full_control',
+          capabilities: buildHostSessionCapabilities(false),
           code: (verifyRes && verifyRes.code) || '',
           message: (verifyRes && verifyRes.message) || '',
         })
@@ -1898,6 +2004,7 @@ async function handleSignalingMessage(channel, msg, sock) {
           approved,
           reattached: canReattach,
           mode: (verifyRes && verifyRes.mode) || 'view_only',
+          capabilities: buildHostSessionCapabilities(false),
           reason: (verifyRes && verifyRes.reason) || '',
         })
       );
@@ -1985,11 +2092,7 @@ async function handleSignalingMessage(channel, msg, sock) {
     evictExistingSessionIfNeeded(channel, '已信任设备通过另一通道接管会话');
     activeSessionEphemeral = false;
     activeRemoteDeviceLabel = String(msg.deviceLabel || 'trusted_device').slice(0, 64);
-    activeSessionCapabilities = {
-      fileTransfer: true,
-      clipboardSync: true,
-      agentBridge: normalizeAgentBridgeMode(currentHostAgentBridgeMode, false),
-    };
+    activeSessionCapabilities = buildHostSessionCapabilities(false);
     await syncSessionCapabilitiesToMain();
     activeSignalingChannel = channel;
     activeSignalingWs = sock;
@@ -2394,6 +2497,11 @@ async function handleOffer(remoteSdp) {
     const dc = ev.channel;
     if (dc.label === AGENT_RPC_DC_LABEL) {
       agentDc = dc;
+      if (hostAgentWssE2ee && hostAgentWssE2ee.isOpen()) {
+        // Keep the active E2EE WSS channel for this session so Host and Viewer
+        // never diverge across two transports mid-flight.
+        return;
+      }
       hostAgentRpc.attachChannel(dc);
       const sendAgentHello = () => {
         const bridgeMode = normalizeAgentBridgeMode(
@@ -2701,10 +2809,12 @@ async function approveRequest(mode) {
   );
   const reqMediaMode = clientMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
   activeRemoteDeviceLabel = String(clientMeta.deviceLabel || 'remote').slice(0, 64);
+  const approvedAgentBridge = normalizeAgentBridgeMode(currentHostAgentBridgeMode, isEphemeral);
   const capabilities = {
     fileTransfer: approvalAllowFileCheck ? Boolean(approvalAllowFileCheck.checked) : !isEphemeral,
     clipboardSync: approvalAllowClipCheck ? Boolean(approvalAllowClipCheck.checked) : !isEphemeral,
-    agentBridge: normalizeAgentBridgeMode(currentHostAgentBridgeMode, isEphemeral),
+    agentBridge: approvedAgentBridge,
+    agentWssFallback: !isEphemeral && approvedAgentBridge !== 'off',
   };
   activeSessionEphemeral = isEphemeral;
   activeSessionMediaMode = reqMediaMode;
@@ -3042,6 +3152,22 @@ async function init() {
 
   window.airdeskAPI.onEmergencyStop(() => {
     currentControlEnabled = false;
+    activeSessionCapabilities.agentBridge = 'off';
+    activeSessionCapabilities.agentWssFallback = false;
+    syncSessionCapabilitiesToMain().catch(() => {});
+    hostAgentRpc.detachChannel('emergency_stop');
+    if (hostAgentWssE2ee) {
+      try {
+        hostAgentWssE2ee.close('emergency_stop');
+      } catch {}
+      hostAgentWssE2ee = null;
+    }
+    if (agentDc) {
+      try {
+        agentDc.close();
+      } catch {}
+      agentDc = null;
+    }
     updateControlButtonUi();
     statusEl.textContent = '已触发物理急停 (Ctrl+Alt+Esc)，远程操控权限已切断并释放所有按键';
     showNotice('已触发物理急停：所有远程按键已安全释放');
@@ -3239,6 +3365,44 @@ async function init() {
     relayAccessKeyInput.value = localStorage.getItem(STORAGE_RELAY_KEY) || '';
     relayAccessKeyInput.onchange = () => {
       localStorage.setItem(STORAGE_RELAY_KEY, relayAccessKeyInput.value.trim());
+      relayAccessKeyInput.style.borderColor = '';
+    };
+  }
+  if (btnTestRelayHealth) {
+    btnTestRelayHealth.onclick = async () => {
+      const targetUrl = serverInput ? serverInput.value.trim() : '';
+      if (!targetUrl) {
+        if (relayProbeHint) {
+          relayProbeHint.style.display = 'block';
+          relayProbeHint.style.color = '#F87171';
+          relayProbeHint.textContent = '请先填写公网中继地址';
+        }
+        return;
+      }
+      btnTestRelayHealth.disabled = true;
+      if (relayProbeHint) {
+        relayProbeHint.style.display = 'block';
+        relayProbeHint.style.color = '#94A3B8';
+        relayProbeHint.textContent = '正在探测 /health ...';
+      }
+      try {
+        const res = await probeRelayHealth(targetUrl, { timeoutMs: 5000 });
+        const fb = formatRelayProbeFeedback(res);
+        if (relayProbeHint) {
+          relayProbeHint.style.color = fb.ok ? '#34D399' : '#F87171';
+          let text = fb.text;
+          if (res.isAirDeskRelay && res.requiresAccessKey && relayAccessKeyInput && !relayAccessKeyInput.value.trim()) {
+            text += ' · 请在下方填写中继访问密钥 (RELAY_ACCESS_KEY)';
+            relayAccessKeyInput.style.borderColor = '#F59E0B';
+            try {
+              relayAccessKeyInput.focus();
+            } catch {}
+          }
+          relayProbeHint.textContent = text;
+        }
+      } finally {
+        btnTestRelayHealth.disabled = false;
+      }
     };
   }
   if (btnRefreshTrusted) {
@@ -3385,6 +3549,21 @@ async function init() {
         currentHostAgentBridgeMode,
         activeSessionEphemeral
       );
+      activeSessionCapabilities.agentWssFallback =
+        !activeSessionEphemeral && activeSessionCapabilities.agentBridge !== 'off';
+      if (activeSessionCapabilities.agentBridge === 'off') {
+        hostAgentRpc.detachChannel('agent_disabled');
+        if (hostAgentWssE2ee) {
+          try {
+            hostAgentWssE2ee.close('agent_disabled');
+          } catch {}
+          hostAgentWssE2ee = null;
+        }
+      }
+      sendOnAllOpenSignaling({
+        type: 'host:update_config',
+        capabilities: buildHostSessionCapabilities(false),
+      });
       await syncSessionCapabilitiesToMain();
       if (hostAgentRpc.isOpen()) {
         hostAgentRpc

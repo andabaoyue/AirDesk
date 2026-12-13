@@ -2258,7 +2258,7 @@ async function runViewerPhase1Tests() {
   );
   assert.equal(
     viewerProto.normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://relay.example.com/' }),
-    'wss://relay.example.com'
+    'wss://relay.example.com/ws/signaling'
   );
 
   const pwJoin = viewerProto.buildViewerJoinPayload({
@@ -3038,7 +3038,12 @@ async function runDualModeEphemeralTests() {
     const [approved, rotated] = await Promise.all([approvedP, rotatedP]);
     assert.equal(approved.ephemeral, true);
     assert.equal(approved.sessionToken, undefined, 'ephemeral approval must NOT issue a sessionToken');
-    assert.deepEqual(approved.capabilities, { fileTransfer: false, clipboardSync: false, agentBridge: 'off' });
+    assert.deepEqual(approved.capabilities, {
+      fileTransfer: false,
+      clipboardSync: false,
+      agentBridge: 'off',
+      agentWssFallback: false,
+    });
     assert.equal(trustStore.listTrustedDevices().length, 0, 'ephemeral approval must NOT persist any trusted device');
     assert.equal(rotated.reason, 'ephemeral_consumed');
     assert.notEqual(rotated.code, created.code, 'one-time code must be burned immediately on ephemeral approval');
@@ -5489,6 +5494,469 @@ async function runV014PhaseDPrivacyCurtainTests() {
 
 await runV014PhaseDPrivacyCurtainTests();
 
+async function runV0141WanCompatPhase1Tests() {
+  const { normalizeSignalingWsUrl } = await import('../renderer/modules/viewer-protocol.mjs');
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://a.ts.net:8443' }),
+    'wss://a.ts.net:8443/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://a.ts.net:8443/' }),
+    'wss://a.ts.net:8443/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'wss://a.ts.net:8443/ws/signaling' }),
+    'wss://a.ts.net:8443/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'http://127.0.0.1:47821' }),
+    'ws://127.0.0.1:47821/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'relay.example.com' }),
+    'wss://relay.example.com/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://a.ts.net/custom/ws/signaling' }),
+    'wss://a.ts.net/custom/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://a.ts.net/custom/ws/signaling/' }),
+    'wss://a.ts.net/custom/ws/signaling'
+  );
+  assert.equal(
+    normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'https://a.ts.net:8443?foo=bar' }),
+    'wss://a.ts.net:8443/ws/signaling?foo=bar'
+  );
+  assert.equal(normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'ftp://bad.example.com' }), '');
+  assert.equal(normalizeSignalingWsUrl({ mode: 'relay', relayUrl: 'http://bad host name' }), '');
+
+  const testDir = path.dirname(fileURLToPath(import.meta.url));
+  const viewerSrc = fs.readFileSync(path.resolve(testDir, '../renderer/viewer.js'), 'utf8');
+  assert.ok(viewerSrc.includes("const effectiveIp = mode === 'relay' ? '' : ip;"));
+  assert.ok(viewerSrc.includes("ip: ep.mode === 'relay' ? '' : ep.ip"));
+  assert.ok(viewerSrc.includes('if (IS_POPOUT_WINDOW && msg.hostLabel)'));
+  assert.ok(viewerSrc.includes('首次连接该电脑，请填入对方屏幕上的 6 位配对码'));
+
+  const indexHtml = fs.readFileSync(path.resolve(testDir, '../renderer/index.html'), 'utf8');
+  const relayKeyIdx = indexHtml.indexOf('id="relayAccessKeyField"');
+  const natDrawerIdx = indexHtml.indexOf('高级 NAT 穿透与双模网络');
+  assert.ok(relayKeyIdx > 0 && natDrawerIdx > 0 && relayKeyIdx < natDrawerIdx, 'relayAccessKeyField must appear above NAT adv-drawer');
+
+  const hostSrc = fs.readFileSync(path.resolve(testDir, '../renderer/host.js'), 'utf8');
+  assert.ok(hostSrc.includes("document.getElementById('relayAccessKeyField')"));
+}
+
+await runV0141WanCompatPhase1Tests();
+
+async function runV015WanDiagAndAgentE2eeTests() {
+  // 1. Task 2.1: probeRelayHealth, formatRelayProbeFeedback, isNonTransientSignalingError
+  const {
+    buildRelayHealthUrl,
+    probeRelayHealth,
+    formatRelayProbeFeedback,
+    isNonTransientSignalingError,
+  } = await import('../renderer/modules/signaling-client.mjs');
+
+  assert.equal(buildRelayHealthUrl('wss://a.ts.net:8443/ws/signaling'), 'https://a.ts.net:8443/health');
+  assert.equal(buildRelayHealthUrl('http://127.0.0.1:47821'), 'http://127.0.0.1:47821/health');
+  assert.equal(buildRelayHealthUrl('relay.example.com'), 'https://relay.example.com/health');
+  assert.equal(buildRelayHealthUrl('ftp://invalid'), '');
+
+  const okRelayRes = await probeRelayHealth('https://relay.example.com:8443', {
+    fetchFn: async (url) => {
+      assert.equal(url, 'https://relay.example.com:8443/health');
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            service: 'airdesk-relay-server',
+            protocolVersion: 2,
+            stunCount: 3,
+            hasTurn: false,
+            requiresAccessKey: true,
+          }),
+      };
+    },
+  });
+  assert.equal(okRelayRes.isAirDeskRelay, true);
+  assert.equal(okRelayRes.requiresAccessKey, true);
+  assert.equal(okRelayRes.hasTurn, false);
+  assert.equal(okRelayRes.stunCount, 3);
+  const okFb = formatRelayProbeFeedback(okRelayRes);
+  assert.equal(okFb.ok, true);
+  assert.match(okFb.text, /需要密钥: 是/);
+  assert.match(okFb.text, /TURN 中继: 未配置/);
+
+  const wrongServiceRes = await probeRelayHealth('https://other.example.com', {
+    fetchFn: async () => ({
+      status: 200,
+      text: async () => JSON.stringify({ ok: true, service: 'WindowsPCAgent' }),
+    }),
+  });
+  assert.equal(wrongServiceRes.isAirDeskRelay, false);
+  assert.match(formatRelayProbeFeedback(wrongServiceRes).text, /返回了其他服务/);
+
+  const badGatewayRes = await probeRelayHealth('https://down.example.com', {
+    fetchFn: async () => ({ status: 502, text: async () => 'Bad Gateway' }),
+  });
+  assert.match(formatRelayProbeFeedback(badGatewayRes).text, /502/);
+
+  assert.equal(isNonTransientSignalingError({ message: 'Invalid RELAY_ACCESS_KEY' }), true);
+  assert.equal(
+    isNonTransientSignalingError({ message: 'Forbidden: host registration is restricted to local desktop host' }),
+    true
+  );
+  assert.equal(isNonTransientSignalingError({ message: 'Temporary network timeout' }), false);
+
+  // 2. Task 2.2: ice-diagnostics.mjs (4 NAT scenarios)
+  const { analyzeIceDiagnostics } = await import('../renderer/modules/ice-diagnostics.mjs');
+
+  // 2a. China Mobile Symmetric NAT sample (same raddr:rport -> 2 different srflx public ports, no TURN)
+  const symDiag = analyzeIceDiagnostics({
+    localCandidates: [
+      'candidate:1 1 udp 2122260223 192.168.1.25 51234 typ host generation 0',
+      'candidate:2 1 udp 1686052607 117.136.40.88 41001 typ srflx raddr 192.168.1.25 rport 51234 generation 0',
+      'candidate:3 1 udp 1686052606 117.136.40.88 41999 typ srflx raddr 192.168.1.25 rport 51234 generation 0',
+    ],
+    remoteCandidates: [
+      'candidate:4 1 udp 1686052607 223.104.90.12 52010 typ srflx raddr 192.168.0.10 rport 52010 generation 0',
+    ],
+    iceServers: [{ urls: 'stun:stun.miwifi.com:3478' }],
+    iceConnectionState: 'failed',
+    elapsedMs: 9200,
+  });
+  assert.equal(symDiag.code, 'SYMMETRIC_NAT_NO_TURN');
+  assert.equal(symDiag.flags.detectedSymmetricNat, true);
+  assert.equal(symDiag.flags.hasTurnConfigured, false);
+  assert.match(symDiag.title, /对称型 NAT/);
+
+  // 2b. Clash / Mihomo 198.18.0.1 Fake-IP TUN sample (no relay)
+  const tunDiag = analyzeIceDiagnostics({
+    localCandidates: [
+      'candidate:1 1 udp 2122260223 198.18.0.1 54321 typ host generation 0',
+      'candidate:2 1 udp 1686052607 183.14.22.10 54321 typ srflx raddr 198.18.0.1 rport 54321 generation 0',
+    ],
+    remoteCandidates: [
+      'candidate:3 1 udp 1686052607 120.230.11.9 50000 typ srflx raddr 192.168.1.8 rport 50000 generation 0',
+    ],
+    iceServers: [{ urls: 'stun:stun.miwifi.com:3478' }],
+    iceConnectionState: 'failed',
+    elapsedMs: 8500,
+  });
+  assert.equal(tunDiag.code, 'PROXY_TUN_NO_RELAY');
+  assert.equal(tunDiag.flags.detectedProxyTun, true);
+  assert.match(tunDiag.title, /TUN \/ 198\.18/);
+
+  // 2c. Single-ended public IPv6 without TURN
+  const v6Diag = analyzeIceDiagnostics({
+    localCandidates: [
+      'candidate:1 1 udp 2122260223 2409:8a55:1234:5678::10 51000 typ host generation 0',
+      'candidate:2 1 udp 1686052607 111.20.30.40 51000 typ srflx raddr 192.168.1.5 rport 51000 generation 0',
+    ],
+    remoteCandidates: [
+      'candidate:3 1 udp 2122260223 fe80::1 52000 typ host generation 0',
+      'candidate:4 1 udp 1686052607 112.20.30.41 52000 typ srflx raddr 192.168.0.5 rport 52000 generation 0',
+    ],
+    iceServers: [{ urls: 'stun:stun.miwifi.com:3478' }],
+    iceConnectionState: 'checking',
+    elapsedMs: 8100,
+  });
+  assert.equal(v6Diag.code, 'ONE_SIDED_IPV6_NO_TURN');
+  assert.equal(v6Diag.flags.localHasPublicIpv6, true);
+  assert.equal(v6Diag.flags.remoteHasPublicIpv6, false);
+
+  // 2d. STUN timeout (zero srflx on both sides)
+  const noStunDiag = analyzeIceDiagnostics({
+    localCandidates: ['candidate:1 1 udp 2122260223 192.168.1.5 51000 typ host generation 0'],
+    remoteCandidates: ['candidate:2 1 udp 2122260223 192.168.0.9 52000 typ host generation 0'],
+    iceServers: [{ urls: 'stun:stun.miwifi.com:3478' }],
+    iceConnectionState: 'failed',
+    elapsedMs: 9000,
+  });
+  assert.equal(noStunDiag.code, 'STUN_TIMEOUT_NO_SRFLX');
+
+  // 3. Task 2.3: agent-wss-e2ee.mjs (ECDH + AES-256-GCM + tamper + anti-replay + oversize + close)
+  const {
+    createAgentWssE2eeChannel,
+    MAX_E2EE_PLAINTEXT_BYTES,
+    MAX_E2EE_FRAME_CT_B64_CHARS,
+  } = await import('../renderer/modules/agent-wss-e2ee.mjs');
+
+  const hostE2ee = createAgentWssE2eeChannel({ role: 'host', hostId: 'host_e2ee_test' });
+  const viewerE2ee = createAgentWssE2eeChannel({ role: 'viewer', hostId: 'host_e2ee_test' });
+
+  const hostInit = await hostE2ee.createInitMessage();
+  const viewerInit = await viewerE2ee.createInitMessage();
+  await hostE2ee.handleInit(viewerInit);
+  await viewerE2ee.handleInit(hostInit);
+  assert.equal(hostE2ee.isOpen(), true);
+  assert.equal(viewerE2ee.isOpen(), true);
+
+  const f1 = await viewerE2ee.encryptFrame('hello-from-viewer');
+  assert.equal(f1.seq, 1);
+  assert.equal(await hostE2ee.decryptFrame(f1), 'hello-from-viewer');
+
+  // Tampered ciphertext MUST be rejected without advancing lastRecvSeq
+  const f2 = await viewerE2ee.encryptFrame('secret-payload-2');
+  const rawCt = Buffer.from(f2.ctB64, 'base64');
+  rawCt[0] ^= 0xff;
+  const tamperedF2 = Object.assign({}, f2, { ctB64: rawCt.toString('base64') });
+  await assert.rejects(() => hostE2ee.decryptFrame(tamperedF2), /authentication failed/i);
+
+  // Legitimate f2 (seq=2) must still succeed because tampered frame did not advance watermark
+  assert.equal(await hostE2ee.decryptFrame(f2), 'secret-payload-2');
+
+  // Replaying old seq=1 or seq=2 MUST be rejected
+  await assert.rejects(() => hostE2ee.decryptFrame(f1), /replayed/i);
+  await assert.rejects(() => hostE2ee.decryptFrame(f2), /replayed/i);
+
+  // Oversized plaintext & ciphertext cap rejection
+  await assert.rejects(
+    () => viewerE2ee.encryptFrame('X'.repeat(MAX_E2EE_PLAINTEXT_BYTES + 10)),
+    /exceeds limit/i
+  );
+  await assert.rejects(
+    () =>
+      hostE2ee.decryptFrame({
+        type: 'agent:e2ee_frame',
+        seq: 99,
+        ivB64: f2.ivB64,
+        ctB64: 'A'.repeat(MAX_E2EE_FRAME_CT_B64_CHARS + 4),
+      }),
+    /wire cap/i
+  );
+
+  // Key destruction on close
+  hostE2ee.close('test_done');
+  viewerE2ee.close('test_done');
+  assert.equal(hostE2ee.isOpen(), false);
+  await assert.rejects(() => viewerE2ee.encryptFrame('after-close'), /not open/i);
+
+  // 4. Task 2.3 E2E Integration Test: WebRTC ICE failed (no DataChannel), Viewer calls Host sys_info & read_file over E2EE WSS
+  const { createAgentRpcTransport } = await import('../renderer/modules/agent-rpc.mjs');
+  const { createAgentAuditLogger } = require('../electron/modules/agent-audit.cjs');
+  const { createAgentExecutor } = require('../electron/modules/agent-executor.cjs');
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-e2ee-e2e-'));
+  const fakeHome = path.join(tmpRoot, 'home');
+  const fakeUserData = path.join(tmpRoot, 'userdata');
+  fs.mkdirSync(fakeHome, { recursive: true });
+  fs.mkdirSync(fakeUserData, { recursive: true });
+  const targetFile = path.join(fakeHome, 'wan-e2ee-secret.txt');
+  const secretFileContent = 'AIRDESK_E2EE_WSS_FALLBACK_VERIFIED_2026';
+  fs.writeFileSync(targetFile, secretFileContent, 'utf8');
+
+  try {
+    const auditLogger = createAgentAuditLogger({ userDataDir: fakeUserData });
+    const executor = createAgentExecutor({
+      getPolicy: () => ({ mode: 'readonly', allowedRoots: [fakeHome] }),
+      userDataDir: fakeUserData,
+      homeDir: fakeHome,
+      auditLogger,
+    });
+
+    const wireObservedFrames = [];
+    let e2eHostE2ee = null;
+    let e2eViewerE2ee = null;
+
+    // Blind-forwarding simulated signaling relay (never decrypts, inspects wire for plaintext leak)
+    const relayForward = (fromRole, msg) => {
+      const serialized = JSON.stringify(msg);
+      wireObservedFrames.push(serialized);
+      assert.equal(
+        serialized.includes(secretFileContent),
+        false,
+        'Relay wire MUST NEVER contain plaintext file contents'
+      );
+      assert.equal(
+        serialized.includes('sys_info'),
+        false,
+        'Relay wire MUST NEVER contain plaintext RPC tool names'
+      );
+      queueMicrotask(() => {
+        const target = fromRole === 'host' ? e2eViewerE2ee : e2eHostE2ee;
+        if (!target) return;
+        if (msg.type === 'agent:e2ee_init') {
+          target.handleInit(msg).catch(() => {});
+        } else if (msg.type === 'agent:e2ee_frame') {
+          target.handleFrame(msg).catch(() => {});
+        }
+      });
+      return true;
+    };
+
+    e2eHostE2ee = createAgentWssE2eeChannel({
+      role: 'host',
+      hostId: 'e2e_host_01',
+      sendSignaling: (m) => relayForward('host', m),
+    });
+    e2eViewerE2ee = createAgentWssE2eeChannel({
+      role: 'viewer',
+      hostId: 'e2e_host_01',
+      sendSignaling: (m) => relayForward('viewer', m),
+    });
+
+    const hostRpc = createAgentRpcTransport({
+      role: 'host',
+      onRequest: async ({ reqId, tool, args, signal }) =>
+        executor.execute({
+          reqId,
+          tool,
+          args,
+          signal,
+          deviceLabel: 'E2EE-Viewer',
+          ephemeral: false,
+        }),
+    });
+    const viewerRpc = createAgentRpcTransport({ role: 'viewer' });
+
+    // Handshake via blind relay (simulating WebRTC ICE failure with zero DataChannels)
+    const hostOpenP = new Promise((resolve) => e2eHostE2ee.channel.addEventListener('open', resolve));
+    const viewerOpenP = new Promise((resolve) => e2eViewerE2ee.channel.addEventListener('open', resolve));
+    await Promise.all([e2eHostE2ee.sendInit(), e2eViewerE2ee.sendInit()]);
+    await Promise.all([hostOpenP, viewerOpenP]);
+
+    hostRpc.attachChannel(e2eHostE2ee.channel);
+    viewerRpc.attachChannel(e2eViewerE2ee.channel);
+    assert.equal(hostRpc.isOpen(), true);
+    assert.equal(viewerRpc.isOpen(), true);
+
+    const sysInfoRes = await viewerRpc.sendRequest('sys_info', {});
+    assert.equal(typeof sysInfoRes.hostname, 'string');
+    assert.ok(sysInfoRes.hostname.length > 0);
+
+    const readRes = await viewerRpc.sendRequest('read_file', { path: targetFile });
+    assert.equal(readRes.content, secretFileContent);
+    assert.ok(wireObservedFrames.length >= 4, 'Expected encrypted signaling frames on the wire');
+
+    hostRpc.detachChannel('e2e_done');
+    viewerRpc.detachChannel('e2e_done');
+    e2eHostE2ee.close('e2e_done');
+    e2eViewerE2ee.close('e2e_done');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+await runV015WanDiagAndAgentE2eeTests();
+
+async function runV0151AuditRegressionTests() {
+  const { buildRelayHealthUrl } = await import('../renderer/modules/signaling-client.mjs');
+  const { createAgentWssE2eeChannel } = await import('../renderer/modules/agent-wss-e2ee.mjs');
+
+  // 1. P2-2: buildRelayHealthUrl preserves reverse-proxy subpath prefixes
+  assert.equal(buildRelayHealthUrl('https://a.com/airdesk/ws/signaling'), 'https://a.com/airdesk/health');
+  assert.equal(buildRelayHealthUrl('wss://a.com/airdesk/ws/signaling'), 'https://a.com/airdesk/health');
+  assert.equal(buildRelayHealthUrl('wss://a.com/ws/signaling'), 'https://a.com/health');
+  assert.equal(buildRelayHealthUrl('http://127.0.0.1:8787/proxy/'), 'http://127.0.0.1:8787/proxy/health');
+
+  // 2. P1-2: E2EE rejects duplicate handleInit on open channel & rejects IV/seq mismatch
+  const sentByHost = [];
+  const sentByViewer = [];
+  const hostCh = createAgentWssE2eeChannel({
+    role: 'host',
+    hostId: 'v0151_sec_host',
+    sendSignaling: (m) => {
+      sentByHost.push(m);
+      return true;
+    },
+  });
+  const viewerCh = createAgentWssE2eeChannel({
+    role: 'viewer',
+    hostId: 'v0151_sec_host',
+    sendSignaling: (m) => {
+      sentByViewer.push(m);
+      return true;
+    },
+  });
+  await hostCh.sendInit();
+  await viewerCh.sendInit();
+  await hostCh.handleInit(sentByViewer[0]);
+  await viewerCh.handleInit(sentByHost[0]);
+  assert.equal(hostCh.isOpen(), true);
+  assert.equal(viewerCh.isOpen(), true);
+
+  await assert.rejects(
+    () => hostCh.handleInit(sentByViewer[0]),
+    (err) => err && err.code === 'E2EE_ALREADY_INITIALIZED'
+  );
+
+  // Send one valid frame from viewer, then tamper IV seq bytes and verify rejection
+  viewerCh.channel.send('hello-v0151');
+  for (let i = 0; i < 20 && !sentByViewer.some((m) => m.type === 'agent:e2ee_frame'); i += 1) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  const validFrame = sentByViewer.find((m) => m.type === 'agent:e2ee_frame');
+  assert.ok(validFrame, 'Expected encrypted frame from viewer');
+  const ivBytes = Buffer.from(validFrame.ivB64, 'base64');
+  ivBytes[ivBytes.length - 1] ^= 0x01; // Corrupt seq in IV
+  const tamperedFrame = {
+    ...validFrame,
+    ivB64: ivBytes.toString('base64'),
+  };
+  await assert.rejects(
+    () => hostCh.handleFrame(tamperedFrame),
+    (err) => err && err.code === 'E2EE_IV_SEQ_MISMATCH'
+  );
+  // Original untouched frame still decrypts cleanly
+  const received = [];
+  hostCh.channel.addEventListener('message', (ev) => received.push(ev.data));
+  await hostCh.handleFrame(validFrame);
+  assert.deepEqual(received, ['hello-v0151']);
+  hostCh.close('done');
+  viewerCh.close('done');
+
+  // 3. P0-2: #vIceDiagBanner is outside .card in index.html & styled for popout mode
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  assert.ok(
+    indexHtml.includes('body.viewer-popout-mode #vIceDiagBanner'),
+    'index.html must define floating popout CSS for #vIceDiagBanner'
+  );
+  assert.ok(
+    indexHtml.includes('id="vBtnCloseIceDiag"'),
+    'index.html must include #vBtnCloseIceDiag dismiss button'
+  );
+  const discIdx = indexHtml.indexOf('id="vDiscoveredHostsList"');
+  const bannerIdx = indexHtml.indexOf('id="vIceDiagBanner"');
+  assert.ok(
+    discIdx > 0 && bannerIdx > discIdx,
+    '#vIceDiagBanner must be placed after the connection card closing tag (outside .card)'
+  );
+
+  // 4. P1-1 & P2-1: host.js closes hostAgentWssE2ee on emergency stop / off switch & resets relayFatalErrorMsg
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  const startInnerIdx = hostSrc.indexOf('async function startHostInner');
+  assert.ok(
+    startInnerIdx > 0 && hostSrc.slice(startInnerIdx, startInnerIdx + 400).includes("relayFatalErrorMsg = ''"),
+    'startHostInner must reset relayFatalErrorMsg'
+  );
+  const emergIdx = hostSrc.indexOf('window.airdeskAPI.onEmergencyStop');
+  assert.ok(
+    emergIdx > 0 && hostSrc.slice(emergIdx, emergIdx + 1200).includes('hostAgentWssE2ee.close'),
+    'onEmergencyStop must close hostAgentWssE2ee'
+  );
+  const lanSrc = fs.readFileSync(path.join(hostDir, 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  const lanEmergIdx = lanSrc.indexOf("msg.type === 'host:emergency_stop'");
+  assert.ok(
+    lanEmergIdx > 0 && lanSrc.slice(lanEmergIdx, lanEmergIdx + 500).includes('agentWssFallback: false'),
+    'lan-server.cjs host:emergency_stop must clear agentWssFallback'
+  );
+
+  // 5. P1-3: viewer.js enforces activeAgentWssSupported & unified MCP transport readiness
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(
+    viewerSrc.includes('function isViewerAgentTransportOpen()') &&
+      viewerSrc.includes('if (!activeAgentWssSupported) return false;') &&
+      viewerSrc.includes("const vBtnCloseIceDiag = el('vBtnCloseIceDiag');"),
+    'viewer.js must enforce activeAgentWssSupported, unified transport readiness, and close button'
+  );
+}
+
+await runV0151AuditRegressionTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions.`
 );
