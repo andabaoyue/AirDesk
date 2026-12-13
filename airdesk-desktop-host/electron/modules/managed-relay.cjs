@@ -16,6 +16,15 @@ const DEFAULT_MANAGED_RELAY_PORT = 47821;
 const FORBIDDEN_LAN_SIGNALING_PORT = 47820;
 const MANAGED_RELAY_BIND_HOST = '127.0.0.1';
 const MANAGED_RELAY_KEY_FILE = 'managed-relay-key.json';
+const DEFAULT_CLOUDFLARE_TURN_TTL_SEC = 86400;
+const MIN_CLOUDFLARE_TURN_TTL_SEC = 300;
+const MAX_CLOUDFLARE_TURN_TTL_SEC = 86400;
+
+function clampCloudflareTurnTtlSec(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return DEFAULT_CLOUDFLARE_TURN_TTL_SEC;
+  return Math.max(MIN_CLOUDFLARE_TURN_TTL_SEC, Math.min(MAX_CLOUDFLARE_TURN_TTL_SEC, Math.round(n)));
+}
 
 function resolveRelayServerPath(customPath = '') {
   const candidates = [];
@@ -70,29 +79,68 @@ function createManagedRelay({
   let instance = null;
   let activePort = 0;
   let activeAccessKey = '';
+  let activeCfKeyId = '';
+  let activeHasCfTurn = false;
   let activeServerPath = '';
   let startedAt = 0;
   let startPromise = null;
+  let memoryTurnConfig = {
+    cloudflareTurnKeyId: '',
+    cloudflareTurnApiToken: '',
+    cloudflareTurnTtlSec: DEFAULT_CLOUDFLARE_TURN_TTL_SEC,
+  };
 
-  function loadPersistedAccessKey() {
-    if (!keyFilePath || !fs.existsSync(keyFilePath)) return '';
+  function loadPersistedStore() {
+    const empty = {
+      accessKey: '',
+      cloudflareTurnKeyId: memoryTurnConfig.cloudflareTurnKeyId,
+      cloudflareTurnApiToken: memoryTurnConfig.cloudflareTurnApiToken,
+      cloudflareTurnTtlSec: memoryTurnConfig.cloudflareTurnTtlSec,
+    };
+    if (!keyFilePath || !fs.existsSync(keyFilePath)) return empty;
     try {
       const raw = JSON.parse(fs.readFileSync(keyFilePath, 'utf8'));
-      if (!raw || typeof raw.accessKey !== 'string' || !raw.accessKey) return '';
-      const decrypted = codec.decrypt(raw.accessKey);
-      return typeof decrypted === 'string' ? decrypted.trim() : '';
+      if (!raw || typeof raw !== 'object') return empty;
+      const decAccess =
+        typeof raw.accessKey === 'string' && raw.accessKey ? codec.decrypt(raw.accessKey) : '';
+      const decKeyId =
+        typeof raw.cloudflareTurnKeyId === 'string' && raw.cloudflareTurnKeyId
+          ? codec.decrypt(raw.cloudflareTurnKeyId)
+          : '';
+      const decApiToken =
+        typeof raw.cloudflareTurnApiToken === 'string' && raw.cloudflareTurnApiToken
+          ? codec.decrypt(raw.cloudflareTurnApiToken)
+          : '';
+      return {
+        accessKey: typeof decAccess === 'string' ? decAccess.trim() : '',
+        cloudflareTurnKeyId: typeof decKeyId === 'string' ? decKeyId.trim() : '',
+        cloudflareTurnApiToken: typeof decApiToken === 'string' ? decApiToken.trim() : '',
+        cloudflareTurnTtlSec: clampCloudflareTurnTtlSec(raw.cloudflareTurnTtlSec),
+      };
     } catch {
-      return '';
+      return empty;
     }
   }
 
-  function savePersistedAccessKey(plainKey) {
-    if (!keyFilePath || !plainKey) return;
+  function savePersistedStore(nextState) {
+    memoryTurnConfig = {
+      cloudflareTurnKeyId: nextState.cloudflareTurnKeyId || '',
+      cloudflareTurnApiToken: nextState.cloudflareTurnApiToken || '',
+      cloudflareTurnTtlSec: clampCloudflareTurnTtlSec(nextState.cloudflareTurnTtlSec),
+    };
+    if (!keyFilePath) return;
     try {
       fs.mkdirSync(path.dirname(keyFilePath), { recursive: true });
       const payload = {
-        v: 1,
-        accessKey: codec.encrypt(plainKey),
+        v: 2,
+        accessKey: nextState.accessKey ? codec.encrypt(nextState.accessKey) : '',
+        cloudflareTurnKeyId: nextState.cloudflareTurnKeyId
+          ? codec.encrypt(nextState.cloudflareTurnKeyId)
+          : '',
+        cloudflareTurnApiToken: nextState.cloudflareTurnApiToken
+          ? codec.encrypt(nextState.cloudflareTurnApiToken)
+          : '',
+        cloudflareTurnTtlSec: clampCloudflareTurnTtlSec(nextState.cloudflareTurnTtlSec),
         updatedAt: Date.now(),
       };
       fs.writeFileSync(keyFilePath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
@@ -103,6 +151,12 @@ function createManagedRelay({
 
   function getStatus() {
     const running = Boolean(instance && activePort > 0);
+    const saved = loadPersistedStore();
+    const hasSavedCfTurn = Boolean(saved.cloudflareTurnKeyId && saved.cloudflareTurnApiToken);
+    const hasCloudflareTurn = running ? activeHasCfTurn : hasSavedCfTurn;
+    const previewKeyId = running ? activeCfKeyId : saved.cloudflareTurnKeyId;
+    const cloudflareTurnKeyPreview =
+      hasCloudflareTurn && previewKeyId ? `${previewKeyId.slice(0, 6)}***` : '';
     return {
       running,
       host: MANAGED_RELAY_BIND_HOST,
@@ -111,8 +165,63 @@ function createManagedRelay({
       localWsUrl: running ? `ws://${MANAGED_RELAY_BIND_HOST}:${activePort}/ws/signaling` : '',
       hasAccessKey: Boolean(running && activeAccessKey),
       accessKey: running ? activeAccessKey : '',
+      hasCloudflareTurn,
+      cloudflareTurnKeyPreview,
+      cloudflareTurnTtlSec: saved.cloudflareTurnTtlSec,
+      turnProvider: hasCloudflareTurn ? 'cloudflare' : 'none',
       startedAt: running ? startedAt : 0,
       relayServerPath: activeServerPath || resolveRelayServerPath(relayServerPath),
+    };
+  }
+
+  function saveTurnConfig(cfg = {}) {
+    const existing = loadPersistedStore();
+    const nextKeyId =
+      typeof cfg.cloudflareTurnKeyId === 'string' && cfg.cloudflareTurnKeyId.trim()
+        ? cfg.cloudflareTurnKeyId.trim()
+        : existing.cloudflareTurnKeyId;
+    const nextApiToken =
+      typeof cfg.cloudflareTurnApiToken === 'string' && cfg.cloudflareTurnApiToken.trim()
+        ? cfg.cloudflareTurnApiToken.trim()
+        : existing.cloudflareTurnApiToken;
+    const nextTtl =
+      cfg.cloudflareTurnTtlSec !== undefined
+        ? clampCloudflareTurnTtlSec(cfg.cloudflareTurnTtlSec)
+        : existing.cloudflareTurnTtlSec;
+
+    if (!nextKeyId || !nextApiToken) {
+      return {
+        ok: false,
+        error: '请同时填写 Cloudflare TURN Key ID 与 API Token',
+        ...getStatus(),
+      };
+    }
+
+    savePersistedStore({
+      accessKey: existing.accessKey,
+      cloudflareTurnKeyId: nextKeyId,
+      cloudflareTurnApiToken: nextApiToken,
+      cloudflareTurnTtlSec: nextTtl,
+    });
+    return {
+      ok: true,
+      needsRestart: Boolean(instance && activePort > 0),
+      ...getStatus(),
+    };
+  }
+
+  function clearTurnConfig() {
+    const existing = loadPersistedStore();
+    savePersistedStore({
+      accessKey: existing.accessKey,
+      cloudflareTurnKeyId: '',
+      cloudflareTurnApiToken: '',
+      cloudflareTurnTtlSec: DEFAULT_CLOUDFLARE_TURN_TTL_SEC,
+    });
+    return {
+      ok: true,
+      needsRestart: Boolean(instance && activePort > 0),
+      ...getStatus(),
     };
   }
 
@@ -141,28 +250,41 @@ function createManagedRelay({
         throw new Error('Loaded relay module does not export createRelayServer()');
       }
 
+      const persisted = loadPersistedStore();
       const providedKey = typeof options.accessKey === 'string' ? options.accessKey.trim() : '';
-      let effectiveKey = providedKey;
-      if (!effectiveKey) {
-        effectiveKey = loadPersistedAccessKey();
-      }
+      let effectiveKey = providedKey || persisted.accessKey;
       if (!effectiveKey) {
         effectiveKey = crypto.randomBytes(18).toString('base64url');
-        savePersistedAccessKey(effectiveKey);
+        savePersistedStore({
+          ...persisted,
+          accessKey: effectiveKey,
+        });
       }
+
+      const effectiveCfKeyId =
+        typeof options.cloudflareTurnKeyId === 'string' && options.cloudflareTurnKeyId.trim()
+          ? options.cloudflareTurnKeyId.trim()
+          : persisted.cloudflareTurnKeyId;
+      const effectiveCfApiToken =
+        typeof options.cloudflareTurnApiToken === 'string' && options.cloudflareTurnApiToken.trim()
+          ? options.cloudflareTurnApiToken.trim()
+          : persisted.cloudflareTurnApiToken;
+      const effectiveCfTtl =
+        options.cloudflareTurnTtlSec !== undefined
+          ? clampCloudflareTurnTtlSec(options.cloudflareTurnTtlSec)
+          : persisted.cloudflareTurnTtlSec;
 
       const relayOpts = {
         accessKey: effectiveKey,
         trustProxy: true,
       };
-      if (typeof options.cloudflareTurnKeyId === 'string' && options.cloudflareTurnKeyId.trim()) {
-        relayOpts.cloudflareTurnKeyId = options.cloudflareTurnKeyId.trim();
+      if (effectiveCfKeyId && effectiveCfApiToken) {
+        relayOpts.cloudflareTurnKeyId = effectiveCfKeyId;
+        relayOpts.cloudflareTurnApiToken = effectiveCfApiToken;
+        relayOpts.cloudflareTurnTtlSec = effectiveCfTtl;
       }
-      if (typeof options.cloudflareTurnApiToken === 'string' && options.cloudflareTurnApiToken.trim()) {
-        relayOpts.cloudflareTurnApiToken = options.cloudflareTurnApiToken.trim();
-      }
-      if (options.cloudflareTurnTtlSec !== undefined) {
-        relayOpts.cloudflareTurnTtlSec = options.cloudflareTurnTtlSec;
+      if (typeof options.cloudflareTurnEndpoint === 'string' && options.cloudflareTurnEndpoint.trim()) {
+        relayOpts.cloudflareTurnEndpoint = options.cloudflareTurnEndpoint.trim();
       }
 
       const relay = mod.createRelayServer(relayOpts);
@@ -190,6 +312,8 @@ function createManagedRelay({
       const addr = relay.server.address();
       activePort = addr && typeof addr === 'object' ? addr.port : targetPort;
       activeAccessKey = effectiveKey;
+      activeCfKeyId = effectiveCfKeyId && effectiveCfApiToken ? effectiveCfKeyId : '';
+      activeHasCfTurn = Boolean(effectiveCfKeyId && effectiveCfApiToken);
       activeServerPath = resolvedPath;
       startedAt = Date.now();
       instance = relay;
@@ -211,6 +335,8 @@ function createManagedRelay({
     instance = null;
     activePort = 0;
     activeAccessKey = '';
+    activeCfKeyId = '';
+    activeHasCfTurn = false;
     startedAt = 0;
     try {
       await closing.close();
@@ -224,6 +350,8 @@ function createManagedRelay({
     start,
     stop,
     getStatus,
+    saveTurnConfig,
+    clearTurnConfig,
   };
 }
 

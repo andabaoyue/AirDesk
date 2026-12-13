@@ -85,6 +85,10 @@ const tailscaleFunnelPortSelect = document.getElementById('tailscaleFunnelPortSe
 const btnCheckTailscaleFunnel = document.getElementById('btnCheckTailscaleFunnel');
 const btnEnableTailscaleFunnel = document.getElementById('btnEnableTailscaleFunnel');
 const btnDisableTailscaleFunnel = document.getElementById('btnDisableTailscaleFunnel');
+const managedRelayCfKeyIdInput = document.getElementById('managedRelayCfKeyIdInput');
+const managedRelayCfApiTokenInput = document.getElementById('managedRelayCfApiTokenInput');
+const btnSaveManagedRelayTurn = document.getElementById('btnSaveManagedRelayTurn');
+const btnClearManagedRelayTurn = document.getElementById('btnClearManagedRelayTurn');
 const managedRelayStatusText = document.getElementById('managedRelayStatusText');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
@@ -3901,12 +3905,23 @@ async function init() {
     if (btnStopManagedRelay) btnStopManagedRelay.style.display = running ? '' : 'none';
     if (btnApplyManagedRelayUrl) btnApplyManagedRelayUrl.style.display = running ? '' : 'none';
     if (managedRelayPortInput) managedRelayPortInput.disabled = running;
+    const hasCfTurn = Boolean(st && st.hasCloudflareTurn);
+    if (managedRelayCfApiTokenInput) {
+      managedRelayCfApiTokenInput.placeholder = hasCfTurn
+        ? 'Cloudflare TURN API Token（已加密保存，留空保留原 Token）'
+        : 'Cloudflare TURN API Token（已加密存储）';
+    }
     if (!managedRelayStatusText) return;
     const parts = [];
     if (running) {
       parts.push(`本机中继已运行：${st.localWsUrl}（已自动启用访问密钥保护）`);
     } else {
       parts.push('本机中继尚未启动。');
+    }
+    if (hasCfTurn) {
+      parts.push(`TURN: Cloudflare 已启用 (${(st && st.cloudflareTurnKeyPreview) || '已配置'})`);
+    } else {
+      parts.push('TURN: 未配置（对称 NAT 建议配置）');
     }
     if (ts) {
       if (!ts.ok) {
@@ -3921,6 +3936,52 @@ async function init() {
       }
     }
     managedRelayStatusText.textContent = parts.join(' ｜ ');
+  }
+  if (btnSaveManagedRelayTurn) {
+    btnSaveManagedRelayTurn.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelaySaveTurn !== 'function') return;
+      const keyId = managedRelayCfKeyIdInput ? managedRelayCfKeyIdInput.value.trim() : '';
+      const apiToken = managedRelayCfApiTokenInput ? managedRelayCfApiTokenInput.value.trim() : '';
+      try {
+        const res = await window.airdeskAPI.managedRelaySaveTurn({
+          cloudflareTurnKeyId: keyId || undefined,
+          cloudflareTurnApiToken: apiToken || undefined,
+        });
+        if (!res || res.ok === false) {
+          showNotice(`保存 TURN 配置失败：${(res && res.error) || '请填写完整 Key ID 与 API Token'}`);
+          return;
+        }
+        if (managedRelayCfApiTokenInput) managedRelayCfApiTokenInput.value = '';
+        latestManagedRelayStatus = res;
+        renderManagedRelayUi();
+        showNotice(
+          res.needsRestart
+            ? '已加密保存 Cloudflare TURN 配置，请停止并重启本机中继使其立即生效'
+            : '已加密保存 Cloudflare TURN 配置，启动本机中继时将自动生效'
+        );
+      } catch (err) {
+        showNotice(`保存 TURN 配置失败：${(err && err.message) || err}`);
+      }
+    };
+  }
+  if (btnClearManagedRelayTurn) {
+    btnClearManagedRelayTurn.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelayClearTurn !== 'function') return;
+      try {
+        const res = await window.airdeskAPI.managedRelayClearTurn();
+        if (managedRelayCfKeyIdInput) managedRelayCfKeyIdInput.value = '';
+        if (managedRelayCfApiTokenInput) managedRelayCfApiTokenInput.value = '';
+        latestManagedRelayStatus = res;
+        renderManagedRelayUi();
+        showNotice(
+          res && res.needsRestart
+            ? '已清除 Cloudflare TURN 凭据，重启本机中继后生效'
+            : '已清除 Cloudflare TURN 凭据'
+        );
+      } catch (err) {
+        showNotice(`清除 TURN 配置失败：${(err && err.message) || err}`);
+      }
+    };
   }
   async function refreshManagedRelayStatus() {
     if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelayGetStatus !== 'function') return;

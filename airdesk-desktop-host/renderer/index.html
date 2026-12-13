@@ -1056,6 +1056,12 @@
             <button id="btnEnableTailscaleFunnel" type="button" class="secondary sm">开启独立端口 Funnel</button>
             <button id="btnDisableTailscaleFunnel" type="button" class="danger sm">安全关闭 Funnel</button>
           </div>
+          <div class="row" style="margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input id="managedRelayCfKeyIdInput" type="text" placeholder="Cloudflare TURN Key ID（可选 · 免费 1TB/月）" style="flex:1; min-width:180px;" autocomplete="off" />
+            <input id="managedRelayCfApiTokenInput" type="password" placeholder="Cloudflare TURN API Token（已加密存储）" style="flex:1; min-width:180px;" autocomplete="off" />
+            <button id="btnSaveManagedRelayTurn" type="button" class="secondary sm">保存 TURN 配置</button>
+            <button id="btnClearManagedRelayTurn" type="button" class="danger sm">清除 TURN</button>
+          </div>
           <div id="managedRelayStatusText" class="mono" style="margin-top:8px; font-size:11px; color:#94A3B8; line-height:1.55;">
             本机中继尚未启动。
           </div>

@@ -6577,6 +6577,172 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
 
 await runV016PhaseDManagedRelayAndFunnelTests();
 
+async function runV017PhaseACloudflareTurnManagedRelayTests() {
+  const http = require('http');
+  const managedRelayMod = require('../electron/modules/managed-relay.cjs');
+  const { createSecretCodec } = require('../electron/modules/secret-codec.cjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v017-turn-'));
+  const mockCodec = createSecretCodec({
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from('encmock:' + s, 'utf8'),
+      decryptString: (b) => {
+        const str = Buffer.from(b).toString('utf8');
+        if (!str.startsWith('encmock:')) throw new Error('bad');
+        return str.slice(8);
+      },
+    },
+  });
+
+  // Mock Cloudflare Realtime TURN endpoint
+  const cfMockServer = http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        iceServers: {
+          urls: ['turn:turn.cloudflare.com:3478?transport=udp'],
+          username: 'cf-mock-user',
+          credential: 'cf-mock-pass',
+        },
+      })
+    );
+  });
+  await new Promise((resolve) => cfMockServer.listen(0, '127.0.0.1', resolve));
+  const cfPort = cfMockServer.address().port;
+  const cfEndpoint = `http://127.0.0.1:${cfPort}/v1/turn/keys`;
+
+  try {
+    // 1. Legacy v:1 file containing only accessKey must remain readable & preserved
+    const keyFilePath = path.join(tmpDir, 'managed-relay-key.json');
+    const legacyKey = 'legacy-access-key-987654321';
+    fs.writeFileSync(
+      keyFilePath,
+      JSON.stringify({ v: 1, accessKey: mockCodec.encrypt(legacyKey), updatedAt: Date.now() }),
+      'utf8'
+    );
+
+    const relay1 = managedRelayMod.createManagedRelay({
+      allowEphemeralPort: true,
+      userDataDir: tmpDir,
+      secretCodec: mockCodec,
+    });
+    const rawToken = 'cf_super_secret_api_token_abcdef123456';
+    const saveRes1 = relay1.saveTurnConfig({
+      cloudflareTurnKeyId: 'cfkey1234567890',
+      cloudflareTurnApiToken: rawToken,
+      cloudflareTurnTtlSec: 3600,
+    });
+    assert.equal(saveRes1.ok, true);
+    assert.equal(saveRes1.hasCloudflareTurn, true);
+    assert.equal(saveRes1.cloudflareTurnKeyPreview, 'cfkey1***');
+    assert.equal(saveRes1.turnProvider, 'cloudflare');
+    assert.equal(
+      JSON.stringify(saveRes1).includes(rawToken),
+      false,
+      'getStatus() / saveTurnConfig() MUST NEVER leak plaintext apiToken'
+    );
+
+    // Verify encrypted on disk (no plaintext apiToken)
+    const diskText = fs.readFileSync(keyFilePath, 'utf8');
+    assert.equal(diskText.includes(rawToken), false, 'Disk file MUST NEVER store plaintext apiToken');
+    const diskJson = JSON.parse(diskText);
+    assert.equal(diskJson.v, 2);
+    assert.ok(diskJson.cloudflareTurnApiToken.startsWith('enc:v1:'));
+    assert.ok(diskJson.cloudflareTurnKeyId.startsWith('enc:v1:'));
+
+    // Leave-blank preserves existing apiToken when updating only keyId
+    const saveRes2 = relay1.saveTurnConfig({
+      cloudflareTurnKeyId: 'newkey99887766',
+      cloudflareTurnApiToken: undefined,
+    });
+    assert.equal(saveRes2.ok, true);
+    assert.equal(saveRes2.cloudflareTurnKeyPreview, 'newkey***');
+
+    // 2. Fresh createManagedRelay instance loads encrypted TURN config & starts with Cloudflare TURN active
+    const relay2 = managedRelayMod.createManagedRelay({
+      allowEphemeralPort: true,
+      userDataDir: tmpDir,
+      secretCodec: mockCodec,
+    });
+    const preStatus = relay2.getStatus();
+    assert.equal(preStatus.hasCloudflareTurn, true);
+    assert.equal(preStatus.cloudflareTurnKeyPreview, 'newkey***');
+    assert.equal(JSON.stringify(preStatus).includes(rawToken), false);
+
+    const started = await relay2.start({ port: 0, cloudflareTurnEndpoint: cfEndpoint });
+    try {
+      assert.equal(started.accessKey, legacyKey, 'Legacy v1 accessKey must be preserved after TURN save');
+      assert.equal(started.hasCloudflareTurn, true);
+      assert.equal(started.turnProvider, 'cloudflare');
+      assert.equal(JSON.stringify(started).includes(rawToken), false);
+
+      const healthRes = await fetch(`${started.localHttpUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = await healthRes.json();
+      assert.equal(healthJson.hasTurn, true);
+      assert.equal(healthJson.turnProvider, 'cloudflare');
+    } finally {
+      await relay2.stop();
+    }
+
+    // 3. clearTurnConfig() wipes TURN credentials while keeping persisted accessKey intact
+    const cleared = relay2.clearTurnConfig();
+    assert.equal(cleared.ok, true);
+    assert.equal(cleared.hasCloudflareTurn, false);
+    assert.equal(cleared.turnProvider, 'none');
+    assert.equal(cleared.cloudflareTurnKeyPreview, '');
+
+    const relay3 = managedRelayMod.createManagedRelay({
+      allowEphemeralPort: true,
+      userDataDir: tmpDir,
+      secretCodec: mockCodec,
+    });
+    const startedAfterClear = await relay3.start({ port: 0 });
+    try {
+      assert.equal(startedAfterClear.accessKey, legacyKey, 'clearTurnConfig must NOT delete persisted accessKey');
+      assert.equal(startedAfterClear.hasCloudflareTurn, false);
+      assert.equal(startedAfterClear.turnProvider, 'none');
+    } finally {
+      await relay3.stop();
+    }
+
+    // 4. IPC & UI wiring checks
+    const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+    const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+    const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+    assert.ok(
+      mainSrc.includes("ipcMain.handle('airdesk:managed-relay-save-turn'") &&
+        mainSrc.includes("ipcMain.handle('airdesk:managed-relay-clear-turn'"),
+      'main.cjs must register host-scoped TURN save/clear IPC handlers'
+    );
+    assert.ok(
+      preloadSrc.includes('managedRelaySaveTurn:') && preloadSrc.includes('managedRelayClearTurn:'),
+      'preload.cjs must expose managedRelaySaveTurn and managedRelayClearTurn'
+    );
+    assert.ok(
+      indexHtml.includes('id="managedRelayCfKeyIdInput"') &&
+        indexHtml.includes('id="managedRelayCfApiTokenInput"') &&
+        indexHtml.includes('id="btnSaveManagedRelayTurn"') &&
+        indexHtml.includes('id="btnClearManagedRelayTurn"'),
+      'index.html must include Cloudflare TURN inputs and save/clear buttons inside managed relay drawer'
+    );
+    assert.ok(
+      hostSrc.includes('window.airdeskAPI.managedRelaySaveTurn(') &&
+        hostSrc.includes('window.airdeskAPI.managedRelayClearTurn(') &&
+        hostSrc.includes('TURN: Cloudflare 已启用'),
+      'host.js must wire Cloudflare TURN save/clear buttons and status display'
+    );
+  } finally {
+    await new Promise((resolve) => cfMockServer.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runV017PhaseACloudflareTurnManagedRelayTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens, v0.16.0 Phase C AI audit UI & polish, v0.16.0 Phase D managed relay & Tailscale Funnel.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN.`
 );

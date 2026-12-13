@@ -1346,6 +1346,24 @@ ipcMain.handle('airdesk:managed-relay-stop', async (event) => {
   return managedRelay.stop();
 });
 
+ipcMain.handle('airdesk:managed-relay-save-turn', (event, cfg) => {
+  validateIpcSender(event, 'host');
+  try {
+    return managedRelay.saveTurnConfig(cfg && typeof cfg === 'object' ? cfg : {});
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err), ...managedRelay.getStatus() };
+  }
+});
+
+ipcMain.handle('airdesk:managed-relay-clear-turn', (event) => {
+  validateIpcSender(event, 'host');
+  try {
+    return managedRelay.clearTurnConfig();
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err), ...managedRelay.getStatus() };
+  }
+});
+
 ipcMain.handle('airdesk:tailscale-funnel-status', async (event, opts) => {
   validateIpcSender(event, 'host');
   return tailscaleFunnel.inspectStatus(opts && typeof opts === 'object' ? opts : {});

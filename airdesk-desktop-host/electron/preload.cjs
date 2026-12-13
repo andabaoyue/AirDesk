@@ -150,6 +150,12 @@ const airdeskAPI = Object.freeze({
       opts && typeof opts === 'object' ? opts : {}
     ),
   managedRelayStop: () => ipcRenderer.invoke('airdesk:managed-relay-stop'),
+  managedRelaySaveTurn: (cfg) =>
+    ipcRenderer.invoke(
+      'airdesk:managed-relay-save-turn',
+      cfg && typeof cfg === 'object' ? cfg : {}
+    ),
+  managedRelayClearTurn: () => ipcRenderer.invoke('airdesk:managed-relay-clear-turn'),
   tailscaleFunnelGetStatus: (opts) =>
     ipcRenderer.invoke(
       'airdesk:tailscale-funnel-status',
