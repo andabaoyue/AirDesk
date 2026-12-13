@@ -2,6 +2,13 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.17.0] - 2026-12-14
+
+### 托管中继 TURN 图形化配置、AI 交互审批档与脱敏诊断套件
+- **托管中继 Cloudflare TURN 图形化配置与加密持久化（Phase A）**：本机托管中继设置面板新增 Cloudflare Realtime Calls TURN `Key ID` 与 `API Token` 输入与清空按钮，凭据经 `secret-codec.cjs`（Electron `safeStorage`）加密落盘，绝不在状态接口与日志回显明文；运行中变更凭据支持 `turnPendingRestart` 提示重启生效。
+- **AI 代理通道 `confirm` 交互审批档（Phase B）**：全链路 7 处权限白名单与主进程等级映射（`off < readonly < confirm < full`）同步支持 `confirm` 模式（`ephemeral` 临时会话仍强制锁死 `off`）；只读工具自动放行，`write_file` / `edit_file` / `exec` / `start_job` 强制先做敏感路径与白名单前置校验再弹出非阻塞内嵌审批卡（25s 超时默认拒绝、串行排队上限 4 条、急停/断线联动取消、审批后 `postPolicy` 二次复核与全量脱敏审计）；Viewer 与本地 MCP 同步展示 `confirm` 状态并放宽单次 RPC 超时至 `165s / 175s`。
+- **一键导出脱敏诊断包与运维加固（Phase C）**：新增纯模块 `diag-bundle.cjs` 与「设备与快捷键」页「导出脱敏诊断包」按钮，自动剥离托管中继 `accessKey`、各类 Token / 密钥 / `enc:v1:` / `airdesk-relay://` 及公网 IPv6 后缀，保留配置白名单、网卡类型摘要、Tailscale Funnel 端口状态、最近 20 条 AI 审计与最近 100 行主进程日志；同步根治 `CHILD_READY` 单测管道偶发抖动，补齐 `ROADMAP.md` 与 `docs/troubleshooting.md` 实战排障条目。
+
 ## [v0.16.0] - 2026-12-14
 
 ### 公网穿透与零门槛协作套件（v0.14.1–v0.16.0）
