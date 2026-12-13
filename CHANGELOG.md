@@ -2,6 +2,15 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.16.0] - 2026-12-14
+
+### 公网穿透与零门槛协作套件（v0.14.1–v0.16.0）
+- **Cloudflare Realtime TURN 原生集成与可达性实测（Phase A）**：`airdesk-relay-server` 新增 `CLOUDFLARE_TURN_KEY_ID` / `CLOUDFLARE_TURN_API_TOKEN` 动态短期 TURN 凭证签发（启动预热、提前 5 分钟缓存刷新、单飞并发去重、3 秒超时回退，国内 STUN 优先）；桌面端新增 `/api/ice` 与 `RTCPeerConnection` `typ relay` 实测可达性探针。
+- **NAT/ICE 诊断与 E2EE WSS AI 降级通道（v0.15.0–v0.15.1）**：新增跨运营商对称 NAT / ICE 诊断浮层与 E2EE WSS（X25519 + HKDF-SHA256 + AES-256-GCM）加密代理降级通道，在 WebRTC UDP 不可达时仍可安全执行 MCP 远程工具调用；同步修复免密/密码重连 `capabilities` 下发、独立弹窗诊断条可见性与急停硬切断。
+- **E2EE WSS 单帧截屏救场 + 双端 `airdesk-relay://` 分享口令（Phase B）**：在无视频流时复用 `remote_screenshot` 并以符合 Electron CSP 的 `data:` URI 展示单帧预览（支持 2 秒串行慢刷、后台标签页自动暂停、视频恢复自动让位）；支持控制端（无密钥）与被控端（含密钥）两档口令导出与双端剪贴板一键导入。
+- **被控端实时 AI 操作流水与一键熔断（Phase C）**：`agent-audit.cjs` 新增最近 20 条脱敏内存环形缓冲与实时订阅推送，在「AI 远程代理通道」折叠面板实时展示操作流水并提供「立即切断 AI 通道」熔断按钮。
+- **主进程直载本机中继托管 + Tailscale Funnel 端口隔离（Phase D）**：`managed-relay.cjs` 在 Electron 主进程内直载随包打入的 `relay/server.mjs` 与 `relay/node_modules/ws`（零外部 Node 依赖，默认 `127.0.0.1:47821`，硬禁 `47820`，密钥经 `secret-codec` 加密持久化复用）；`tailscale-funnel.cjs` 仅用 `execFile` 数组传参，硬禁 `reset` 与 `443` 端口，关闭前强制二次校验目标端口归属。
+
 ## [v0.12.1] - 2026-12-12
 
 ### 硬编优化与桌面端稳定性
