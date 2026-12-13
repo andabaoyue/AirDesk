@@ -49,6 +49,10 @@
       {
         "from": "../airdesk-relay-server/server.mjs",
         "to": "relay/server.mjs"
+      },
+      {
+        "from": "node_modules/ws",
+        "to": "relay/node_modules/ws"
       }
     ],
     "win": {

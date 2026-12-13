@@ -10,10 +10,12 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
+const { createSecretCodec } = require('./secret-codec.cjs');
 
 const DEFAULT_MANAGED_RELAY_PORT = 47821;
 const FORBIDDEN_LAN_SIGNALING_PORT = 47820;
 const MANAGED_RELAY_BIND_HOST = '127.0.0.1';
+const MANAGED_RELAY_KEY_FILE = 'managed-relay-key.json';
 
 function resolveRelayServerPath(customPath = '') {
   const candidates = [];
@@ -57,13 +59,47 @@ function validateManagedRelayPort(rawPort, { allowEphemeralPort = false } = {}) 
   return port;
 }
 
-function createManagedRelay({ relayServerPath = '', allowEphemeralPort = false } = {}) {
+function createManagedRelay({
+  relayServerPath = '',
+  allowEphemeralPort = false,
+  userDataDir = '',
+  secretCodec = null,
+} = {}) {
+  const codec = secretCodec || createSecretCodec();
+  const keyFilePath = userDataDir ? path.join(userDataDir, MANAGED_RELAY_KEY_FILE) : '';
   let instance = null;
   let activePort = 0;
   let activeAccessKey = '';
   let activeServerPath = '';
   let startedAt = 0;
   let startPromise = null;
+
+  function loadPersistedAccessKey() {
+    if (!keyFilePath || !fs.existsSync(keyFilePath)) return '';
+    try {
+      const raw = JSON.parse(fs.readFileSync(keyFilePath, 'utf8'));
+      if (!raw || typeof raw.accessKey !== 'string' || !raw.accessKey) return '';
+      const decrypted = codec.decrypt(raw.accessKey);
+      return typeof decrypted === 'string' ? decrypted.trim() : '';
+    } catch {
+      return '';
+    }
+  }
+
+  function savePersistedAccessKey(plainKey) {
+    if (!keyFilePath || !plainKey) return;
+    try {
+      fs.mkdirSync(path.dirname(keyFilePath), { recursive: true });
+      const payload = {
+        v: 1,
+        accessKey: codec.encrypt(plainKey),
+        updatedAt: Date.now(),
+      };
+      fs.writeFileSync(keyFilePath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // Best-effort persistence; never block relay startup
+    }
+  }
 
   function getStatus() {
     const running = Boolean(instance && activePort > 0);
@@ -106,10 +142,18 @@ function createManagedRelay({ relayServerPath = '', allowEphemeralPort = false }
       }
 
       const providedKey = typeof options.accessKey === 'string' ? options.accessKey.trim() : '';
-      const effectiveKey = providedKey || crypto.randomBytes(18).toString('base64url');
+      let effectiveKey = providedKey;
+      if (!effectiveKey) {
+        effectiveKey = loadPersistedAccessKey();
+      }
+      if (!effectiveKey) {
+        effectiveKey = crypto.randomBytes(18).toString('base64url');
+        savePersistedAccessKey(effectiveKey);
+      }
 
       const relayOpts = {
         accessKey: effectiveKey,
+        trustProxy: true,
       };
       if (typeof options.cloudflareTurnKeyId === 'string' && options.cloudflareTurnKeyId.trim()) {
         relayOpts.cloudflareTurnKeyId = options.cloudflareTurnKeyId.trim();

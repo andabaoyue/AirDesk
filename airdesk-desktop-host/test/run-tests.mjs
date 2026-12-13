@@ -6304,7 +6304,9 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
   const managedRelayMod = require('../electron/modules/managed-relay.cjs');
   const funnelMod = require('../electron/modules/tailscale-funnel.cjs');
 
-  // 1. managed-relay.cjs port guardrails + in-process startup/health/shutdown (zero external node.exe)
+  // 1. managed-relay.cjs port guardrails + isolated packaged-layout startup + secret-codec key persistence + trustProxy
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const { createSecretCodec } = require('../electron/modules/secret-codec.cjs');
   assert.throws(
     () => managedRelayMod.validateManagedRelayPort(47820),
     /47820/,
@@ -6316,31 +6318,111 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
     'Dev fallback must resolve ../../airdesk-relay-server/server.mjs'
   );
 
-  const relay = managedRelayMod.createManagedRelay({ allowEphemeralPort: true });
-  await assert.rejects(() => relay.start({ port: 47820 }), /47820/);
-  const started = await relay.start({ port: 0 });
+  // Isolated temp directory mimicking packaged resources/relay/{server.mjs,node_modules/ws}
+  const isolatedRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-isolated-relay-'));
+  const isolatedRelayDir = path.join(isolatedRoot, 'relay');
+  const isolatedDataDir = path.join(isolatedRoot, 'userdata');
+  const mockCodec = createSecretCodec({
+    safeStorage: {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from('mock:' + s, 'utf8'),
+      decryptString: (b) => {
+        const str = Buffer.from(b).toString('utf8');
+        if (!str.startsWith('mock:')) throw new Error('bad');
+        return str.slice(5);
+      },
+    },
+  });
   try {
-    assert.equal(started.running, true);
-    assert.equal(started.host, '127.0.0.1');
-    assert.ok(started.port > 0 && started.port !== 47820);
-    assert.equal(started.hasAccessKey, true, 'Managed relay must auto-generate an accessKey when omitted');
-    assert.ok(started.accessKey.length >= 16);
-    const healthRes = await fetch(`${started.localHttpUrl}/health`);
-    assert.equal(healthRes.status, 200);
-    const healthJson = await healthRes.json();
-    assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.requiresAccessKey, true);
+    fs.mkdirSync(path.join(isolatedRelayDir, 'node_modules'), { recursive: true });
+    const srcServer = managedRelayMod.resolveRelayServerPath();
+    const isolatedServerPath = path.join(isolatedRelayDir, 'server.mjs');
+    fs.copyFileSync(srcServer, isolatedServerPath);
+    fs.cpSync(path.join(hostDir, 'node_modules', 'ws'), path.join(isolatedRelayDir, 'node_modules', 'ws'), {
+      recursive: true,
+    });
+
+    const relay1 = managedRelayMod.createManagedRelay({
+      relayServerPath: isolatedServerPath,
+      allowEphemeralPort: true,
+      userDataDir: isolatedDataDir,
+      secretCodec: mockCodec,
+    });
+    await assert.rejects(() => relay1.start({ port: 47820 }), /47820/);
+    const started1 = await relay1.start({ port: 0 });
+    let firstKey = '';
+    try {
+      assert.equal(started1.running, true);
+      assert.equal(started1.host, '127.0.0.1');
+      assert.ok(started1.port > 0 && started1.port !== 47820);
+      assert.equal(started1.hasAccessKey, true, 'Managed relay must auto-generate an accessKey when omitted');
+      assert.ok(started1.accessKey.length >= 16);
+      firstKey = started1.accessKey;
+      const healthRes = await fetch(`${started1.localHttpUrl}/health`);
+      assert.equal(healthRes.status, 200);
+      const healthJson = await healthRes.json();
+      assert.equal(healthJson.ok, true);
+      assert.equal(healthJson.requiresAccessKey, true);
+    } finally {
+      const stopped1 = await relay1.stop();
+      assert.equal(stopped1.running, false);
+    }
+
+    // Verify encrypted persistence on disk & reuse across restarts
+    const persistedRaw = JSON.parse(fs.readFileSync(path.join(isolatedDataDir, 'managed-relay-key.json'), 'utf8'));
+    assert.ok(
+      typeof persistedRaw.accessKey === 'string' && persistedRaw.accessKey.startsWith('enc:v1:'),
+      'Persisted managed relay accessKey must be encrypted via secret-codec'
+    );
+    const relay2 = managedRelayMod.createManagedRelay({
+      relayServerPath: isolatedServerPath,
+      allowEphemeralPort: true,
+      userDataDir: isolatedDataDir,
+      secretCodec: mockCodec,
+    });
+    const started2 = await relay2.start({ port: 0 });
+    try {
+      assert.equal(started2.accessKey, firstKey, 'Restarted managed relay must reuse persisted accessKey');
+    } finally {
+      await relay2.stop();
+    }
   } finally {
-    const stopped = await relay.stop();
-    assert.equal(stopped.running, false);
+    fs.rmSync(isolatedRoot, { recursive: true, force: true });
   }
 
-  // 2. tailscale-funnel.cjs hard security invariants: execFile-only, no reset, no 443, ownership check
-  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const managedRelaySrc = fs.readFileSync(
+    path.join(hostDir, 'electron', 'modules', 'managed-relay.cjs'),
+    'utf8'
+  );
+  assert.ok(
+    managedRelaySrc.includes('trustProxy: true'),
+    'managed-relay.cjs must pass trustProxy: true to createRelayServer'
+  );
+
+  // 2. tailscale-funnel.cjs hard security invariants: execFile-only, no reset, no 443, ownership check, portless domain -> 443
   const funnelSrc = fs.readFileSync(
     path.join(hostDir, 'electron', 'modules', 'tailscale-funnel.cjs'),
     'utf8'
   );
+  assert.equal(funnelMod.extractPortFromHostPortKey('desk.tail123.ts.net'), 443);
+  assert.equal(funnelMod.extractPortFromHostPortKey('desk.tail123.ts.net.'), 443);
+  assert.equal(funnelMod.extractPortFromHostPortKey('desk.tail123.ts.net:8443'), 8443);
+  assert.equal(funnelMod.extractPortFromHostPortKey(''), null);
+  assert.equal(funnelMod.extractPortFromHostPortKey('bad host/path'), null);
+  const parsedPortless443 = funnelMod.parseTailscaleServeStatus(
+    {
+      Web: {
+        'desk.tail123.ts.net': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+      },
+      AllowFunnel: {
+        'desk.tail123.ts.net': true,
+      },
+    },
+    { managedPort: 47821 }
+  );
+  assert.equal(parsedPortless443.port443Occupied, true, 'Portless domain key must default to port 443');
+  assert.equal(parsedPortless443.dnsName, 'desk.tail123.ts.net');
+  assert.equal(parsedPortless443.recommendedPort, 8443);
   assert.ok(
     funnelSrc.includes('execFile') &&
       !funnelSrc.includes('execSync') &&
@@ -6457,8 +6539,9 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
   const pkgJson = JSON.parse(fs.readFileSync(path.join(hostDir, 'package.json'), 'utf8'));
   const extraRes = (pkgJson.build && pkgJson.build.extraResources) || [];
   assert.ok(
-    extraRes.some((r) => r.from === '../airdesk-relay-server/server.mjs' && r.to === 'relay/server.mjs'),
-    'package.json build.extraResources must bundle airdesk-relay-server/server.mjs to relay/server.mjs'
+    extraRes.some((r) => r.from === '../airdesk-relay-server/server.mjs' && r.to === 'relay/server.mjs') &&
+      extraRes.some((r) => r.from === 'node_modules/ws' && r.to === 'relay/node_modules/ws'),
+    'package.json build.extraResources must bundle both server.mjs and node_modules/ws into relay/'
   );
   const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
   const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
@@ -6467,8 +6550,9 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
   assert.ok(
     mainSrc.includes("ipcMain.handle('airdesk:managed-relay-start'") &&
       mainSrc.includes("ipcMain.handle('airdesk:tailscale-funnel-disable'") &&
-      mainSrc.includes('managedRelay.stop().catch(() => {});'),
-    'main.cjs must wire managed relay & Tailscale Funnel IPCs and stop managed relay on will-quit'
+      mainSrc.includes('managedRelay.stop().catch(() => {});') &&
+      mainSrc.includes('createManagedRelay({\n  userDataDir:') || mainSrc.includes('createManagedRelay({\r\n  userDataDir:'),
+    'main.cjs must wire managed relay (with userDataDir & secretCodec) & Tailscale Funnel IPCs and stop managed relay on will-quit'
   );
   assert.ok(
     preloadSrc.includes('managedRelayStart:') &&
@@ -6484,8 +6568,10 @@ async function runV016PhaseDManagedRelayAndFunnelTests() {
   );
   assert.ok(
     hostSrc.includes('window.airdeskAPI.managedRelayStart(') &&
-      hostSrc.includes('window.airdeskAPI.tailscaleFunnelDisable('),
-    'host.js must wire managed relay & Tailscale Funnel controls'
+      hostSrc.includes('window.airdeskAPI.tailscaleFunnelDisable(') &&
+      hostSrc.includes("normalizeSignalingWsUrl({ mode: 'relay', relayUrl: rawServer })") &&
+      hostSrc.includes('(ts && ts.activePublicUrl) || (st && st.localHttpUrl)'),
+    'host.js must wire managed relay & Funnel controls, use normalizeSignalingWsUrl, and apply base URL without doubling /ws/signaling'
   );
 }
 

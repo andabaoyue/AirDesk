@@ -27,7 +27,11 @@ import {
   isNonTransientSignalingError,
 } from './modules/signaling-client.mjs';
 import { createAgentWssE2eeChannel } from './modules/agent-wss-e2ee.mjs';
-import { encodeRelayShareToken, decodeRelayShareToken } from './modules/viewer-protocol.mjs';
+import {
+  encodeRelayShareToken,
+  decodeRelayShareToken,
+  normalizeSignalingWsUrl,
+} from './modules/viewer-protocol.mjs';
 import {
   AGENT_RPC_DC_LABEL,
   canRenegotiateInPlace,
@@ -1772,7 +1776,7 @@ async function startHostInner() {
     localStorage.setItem(STORAGE_RELAY_KEY, relayAccessKeyInput.value.trim());
   }
 
-  const wsUrl = rawServer.replace(/^http/i, 'ws').replace(/\/$/, '') + '/ws/signaling';
+  const wsUrl = normalizeSignalingWsUrl({ mode: 'relay', relayUrl: rawServer });
   try {
     const parsedWs = new URL(wsUrl);
     if (parsedWs.protocol !== 'ws:' && parsedWs.protocol !== 'wss:') {
@@ -3961,7 +3965,7 @@ async function init() {
     btnApplyManagedRelayUrl.onclick = () => {
       const st = latestManagedRelayStatus;
       const ts = latestTailscaleFunnelStatus;
-      const targetUrl = (ts && ts.activePublicWssUrl) || (st && st.localWsUrl) || '';
+      const targetUrl = (ts && ts.activePublicUrl) || (st && st.localHttpUrl) || '';
       if (!targetUrl) return;
       if (signalingModeSelect) {
         signalingModeSelect.value = 'remote';

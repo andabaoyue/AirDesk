@@ -313,7 +313,10 @@ agentAuditLogger.subscribe((record) => {
     mainWindow.webContents.send('airdesk:agent-audit-entry', record);
   }
 });
-const managedRelay = createManagedRelay();
+const managedRelay = createManagedRelay({
+  userDataDir: app.getPath('userData'),
+  secretCodec,
+});
 const tailscaleFunnel = createTailscaleFunnel();
 
 const MCP_STDIO_SCRIPT_PATH = path

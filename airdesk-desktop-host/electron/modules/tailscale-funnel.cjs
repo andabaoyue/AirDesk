@@ -69,10 +69,17 @@ function isManagedLoopbackTarget(proxyTarget, managedPort) {
 }
 
 function extractPortFromHostPortKey(key) {
-  const m = /:(\d+)$/.exec(String(key || '').trim());
-  if (!m) return null;
-  const port = Number(m[1]);
-  return Number.isInteger(port) ? port : null;
+  const trimmed = String(key || '').trim();
+  if (!trimmed) return null;
+  const m = /:(\d+)$/.exec(trimmed);
+  if (m) {
+    const port = Number(m[1]);
+    return Number.isInteger(port) ? port : null;
+  }
+  if (/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\.?$/i.test(trimmed)) {
+    return 443;
+  }
+  return null;
 }
 
 function extractProxyFromWebEntry(entry) {
@@ -106,7 +113,8 @@ function parseTailscaleServeStatus(serveJson, { managedPort = DEFAULT_MANAGED_PO
     if (!port) continue;
     occupiedSet.add(port);
     if (!detectedDns) {
-      const hostPart = hostPortKey.slice(0, hostPortKey.lastIndexOf(':')).replace(/\.$/, '');
+      const colonIdx = hostPortKey.lastIndexOf(':');
+      const hostPart = (colonIdx >= 0 ? hostPortKey.slice(0, colonIdx) : hostPortKey).replace(/\.$/, '');
       if (hostPart) detectedDns = hostPart;
     }
     const proxy = extractProxyFromWebEntry(entry);
@@ -359,6 +367,7 @@ module.exports = {
   validateFunnelPort,
   validateManagedPort,
   isManagedLoopbackTarget,
+  extractPortFromHostPortKey,
   parseTailscaleServeStatus,
   createTailscaleFunnel,
 };
