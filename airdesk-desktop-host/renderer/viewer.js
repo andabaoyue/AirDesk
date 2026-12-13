@@ -9,10 +9,12 @@ import {
   VIEWER_LATENCY_MODES,
   VIEWER_PRESET_GROUPS,
   VIEWER_SCENE_PRESETS,
+  buildSafeSnapshotDataUrl,
   buildViewerJoinPayload,
   buildViewerPolicyPayload,
   clampWheelDelta,
   computeNormalizedPoint,
+  decodeRelayShareToken,
   isModifierKeyCode,
   mapMouseButton,
   normalizeCursorShape,
@@ -45,12 +47,17 @@ const vHostIpInput = el('vHostIpInput');
 const vHostPortInput = el('vHostPortInput');
 const vRelayUrlInput = el('vRelayUrlInput');
 const vBtnTestRelayHealth = el('vBtnTestRelayHealth');
+const vBtnImportShareToken = el('vBtnImportShareToken');
 const vRelayProbeHint = el('vRelayProbeHint');
 const vIceDiagBanner = el('vIceDiagBanner');
 const vIceDiagTitle = el('vIceDiagTitle');
 const vIceDiagAdvice = el('vIceDiagAdvice');
 const vBtnSwitchAgentWss = el('vBtnSwitchAgentWss');
+const vBtnGrabSnapshot = el('vBtnGrabSnapshot');
+const vAutoSnapshotWrap = el('vAutoSnapshotWrap');
+const vAutoSnapshotCheck = el('vAutoSnapshotCheck');
 const vBtnCloseIceDiag = el('vBtnCloseIceDiag');
+const vFallbackSnapshotImg = el('vFallbackSnapshotImg');
 const vHostIdInput = el('vHostIdInput');
 const vAuthModeSelect = el('vAuthModeSelect');
 const vPinRow = el('vPinRow');
@@ -790,6 +797,110 @@ let rtcStartedAtMs = 0;
 let viewerAgentWssE2ee = null;
 let agentWssFallbackTimer = null;
 let activeAgentWssSupported = false;
+let autoSnapshotTimer = null;
+let snapshotRequestInFlight = false;
+let snapshotPreviewActive = false;
+
+function canUseFallbackSnapshot() {
+  const hasVideo = Boolean(viewerVideo && viewerVideo.videoWidth > 0);
+  return Boolean(
+    !hasVideo &&
+    !manualDisconnect &&
+    activeEndpoint &&
+    !activeEndpoint.ephemeral &&
+    activeAgentBridgeMode !== 'off' &&
+    viewerAgentWssE2ee &&
+    viewerAgentWssE2ee.isOpen()
+  );
+}
+
+function updateFallbackSnapshotUi() {
+  const eligible = canUseFallbackSnapshot();
+  if (vBtnGrabSnapshot) {
+    vBtnGrabSnapshot.style.display = eligible ? 'inline-flex' : 'none';
+    if (!eligible) vBtnGrabSnapshot.disabled = false;
+  }
+  if (vAutoSnapshotWrap) {
+    vAutoSnapshotWrap.style.display = eligible ? 'inline-flex' : 'none';
+  }
+  if (!eligible && vAutoSnapshotCheck) {
+    vAutoSnapshotCheck.checked = false;
+  }
+}
+
+function stopFallbackSnapshotPreview({ clearImage = true } = {}) {
+  if (autoSnapshotTimer) {
+    clearTimeout(autoSnapshotTimer);
+    autoSnapshotTimer = null;
+  }
+  if (vAutoSnapshotCheck) {
+    vAutoSnapshotCheck.checked = false;
+  }
+  snapshotPreviewActive = false;
+  if (clearImage && vFallbackSnapshotImg) {
+    vFallbackSnapshotImg.style.display = 'none';
+    vFallbackSnapshotImg.removeAttribute('src');
+  }
+  updateFallbackSnapshotUi();
+}
+
+async function grabFallbackSnapshot({ fromAuto = false } = {}) {
+  if (!canUseFallbackSnapshot()) {
+    stopFallbackSnapshotPreview({ clearImage: Boolean(viewerVideo && viewerVideo.videoWidth > 0) });
+    return false;
+  }
+  if (snapshotRequestInFlight) return false;
+  snapshotRequestInFlight = true;
+  if (vBtnGrabSnapshot && !fromAuto) {
+    vBtnGrabSnapshot.disabled = true;
+    vBtnGrabSnapshot.textContent = '抓取中...';
+  }
+  try {
+    const res = await viewerAgentRpc.sendRequest(
+      'remote_screenshot',
+      { maxWidth: 1280, quality: 72 },
+      { timeoutMs: 20000 }
+    );
+    const dataUrl = buildSafeSnapshotDataUrl(res);
+    if (!dataUrl) {
+      if (!fromAuto) setViewerStatus('单帧截图返回格式异常（已拦截非安全图片数据）', true);
+      return false;
+    }
+    if (!canUseFallbackSnapshot()) {
+      return false;
+    }
+    if (viewerStageCard && viewerStageCard.style.display === 'none') {
+      viewerStageCard.style.display = 'flex';
+    }
+    if (vFallbackSnapshotImg) {
+      vFallbackSnapshotImg.src = dataUrl;
+      vFallbackSnapshotImg.style.display = 'block';
+    }
+    snapshotPreviewActive = true;
+    const dimLabel = res && res.width && res.height ? ` (${res.width}×${res.height})` : '';
+    const ts = new Date().toLocaleTimeString();
+    setViewerStatus(`E2EE WSS 单帧截屏预览已更新${dimLabel} · ${ts}`);
+    return true;
+  } catch (err) {
+    if (!fromAuto) {
+      setViewerStatus(`抓取远端单帧截图失败：${(err && err.message) || err}`, true);
+    }
+    return false;
+  } finally {
+    snapshotRequestInFlight = false;
+    if (vBtnGrabSnapshot) {
+      vBtnGrabSnapshot.disabled = false;
+      vBtnGrabSnapshot.textContent = '抓取远端单帧截图';
+    }
+    if (vAutoSnapshotCheck && vAutoSnapshotCheck.checked && canUseFallbackSnapshot()) {
+      if (autoSnapshotTimer) clearTimeout(autoSnapshotTimer);
+      autoSnapshotTimer = setTimeout(() => {
+        autoSnapshotTimer = null;
+        grabFallbackSnapshot({ fromAuto: true }).catch(() => {});
+      }, 2000);
+    }
+  }
+}
 
 function clearIceDiagUi() {
   if (iceDiagTimer) {
@@ -800,6 +911,7 @@ function clearIceDiagUi() {
   if (vIceDiagTitle) vIceDiagTitle.textContent = '';
   if (vIceDiagAdvice) vIceDiagAdvice.textContent = '';
   if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
+  updateFallbackSnapshotUi();
 }
 
 function renderIceDiagUi(stateLabel) {
@@ -822,6 +934,7 @@ function renderIceDiagUi(stateLabel) {
     if (vBtnSwitchAgentWss) {
       vBtnSwitchAgentWss.style.display = canOfferWss ? 'inline-flex' : 'none';
     }
+    updateFallbackSnapshotUi();
   }
   if (!viewerAgentWssE2ee || !viewerAgentWssE2ee.isOpen()) {
     setViewerStatus(diag.title, diag.severity === 'error');
@@ -840,6 +953,7 @@ function destroyViewerAgentWssE2ee(reason = 'closed') {
     } catch {}
     viewerAgentWssE2ee = null;
   }
+  stopFallbackSnapshotPreview({ clearImage: true });
 }
 
 async function activateAgentWssFallback(triggerReason = 'auto') {
@@ -1179,6 +1293,13 @@ async function startRtc(
       // Keep viewerVideo video-only and muted so audio plays exclusively through viewerAudio.
       viewerVideo.muted = true;
       viewerVideo.srcObject = new MediaStream([evt.track]);
+      const clearFallbackOnLiveVideo = () => {
+        if (viewerVideo && viewerVideo.videoWidth > 0) {
+          stopFallbackSnapshotPreview({ clearImage: true });
+        }
+      };
+      viewerVideo.addEventListener('loadeddata', clearFallbackOnLiveVideo, { once: true });
+      viewerVideo.addEventListener('playing', clearFallbackOnLiveVideo, { once: true });
       viewerVideo.play().catch(() => {});
       updateHudUi();
     }
@@ -1732,8 +1853,18 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
                 transport: 'wss-e2ee',
               })
               .catch(() => {});
-            setViewerStatus('AI 通道已通过 E2EE WSS 降级联通（画面待 TURN/直连）');
+            setViewerStatus('AI 通道已通过 E2EE WSS 降级联通（画面待 TURN/直连，可抓取单帧截图预览）');
             if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
+            if (vIceDiagBanner && (!viewerVideo || viewerVideo.videoWidth === 0)) {
+              if (vIceDiagTitle && !vIceDiagTitle.textContent) {
+                vIceDiagTitle.textContent = 'E2EE WSS 降级通道已就绪';
+              }
+              if (vIceDiagAdvice && !vIceDiagAdvice.textContent) {
+                vIceDiagAdvice.textContent = '当前 WebRTC 视频流未连通，可点击下方按钮通过加密通道抓取远端单帧截图。';
+              }
+              vIceDiagBanner.style.display = 'block';
+            }
+            updateFallbackSnapshotUi();
             syncViewerMcpBridge();
           }
         } catch (err) {
@@ -2740,6 +2871,52 @@ async function initViewer() {
   if (vBtnCloseIceDiag) {
     vBtnCloseIceDiag.onclick = () => {
       if (vIceDiagBanner) vIceDiagBanner.style.display = 'none';
+    };
+  }
+  if (vBtnGrabSnapshot) {
+    vBtnGrabSnapshot.onclick = () => {
+      grabFallbackSnapshot({ fromAuto: false }).catch(() => {});
+    };
+  }
+  if (vAutoSnapshotCheck) {
+    vAutoSnapshotCheck.onchange = () => {
+      if (vAutoSnapshotCheck.checked) {
+        grabFallbackSnapshot({ fromAuto: true }).catch(() => {});
+      } else if (autoSnapshotTimer) {
+        clearTimeout(autoSnapshotTimer);
+        autoSnapshotTimer = null;
+      }
+    };
+  }
+  if (vBtnImportShareToken) {
+    vBtnImportShareToken.onclick = async () => {
+      let clipText = '';
+      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+        try {
+          clipText = await navigator.clipboard.readText();
+        } catch {}
+      }
+      const decoded = decodeRelayShareToken(clipText);
+      if (!decoded.ok) {
+        if (vRelayProbeHint) {
+          vRelayProbeHint.style.display = 'block';
+          vRelayProbeHint.style.color = '#F87171';
+          vRelayProbeHint.textContent = `导入失败：${decoded.error}`;
+        }
+        return;
+      }
+      if (vModeRelayBtn && typeof vModeRelayBtn.onclick === 'function') {
+        vModeRelayBtn.onclick();
+      }
+      if (vRelayUrlInput) {
+        vRelayUrlInput.value = decoded.url;
+      }
+      if (vHostIdInput && decoded.hostId) {
+        vHostIdInput.value = decoded.hostId;
+      }
+      if (vBtnTestRelayHealth && typeof vBtnTestRelayHealth.onclick === 'function') {
+        vBtnTestRelayHealth.onclick();
+      }
     };
   }
   if (vBtnScanLan && window.airdeskAPI.viewerDiscoverLan) {

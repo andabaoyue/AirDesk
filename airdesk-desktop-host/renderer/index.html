@@ -917,6 +917,11 @@
             <div class="row" style="margin-top:0; gap:6px;">
               <input id="serverUrl" type="text" style="flex:1;" placeholder="https://你的-airdesk-信令服务地址" />
               <button id="btnTestRelayHealth" type="button" class="secondary sm" style="display:none; white-space:nowrap;">测试连通</button>
+              <button id="btnImportHostShareToken" type="button" class="secondary sm" style="white-space:nowrap;" title="从剪贴板粘贴 airdesk-relay:// 口令自动配置公网中继">粘贴口令</button>
+            </div>
+            <div id="hostRelayShareRow" class="row" style="display:none; margin-top:6px; gap:6px;">
+              <button id="btnCopyViewerShareToken" type="button" class="secondary sm" title="不含访问密钥，附带本机 Host ID，安全发给控制端">复制控制端分享口令</button>
+              <button id="btnCopyHostShareToken" type="button" class="secondary sm" title="包含访问密钥 (RELAY_ACCESS_KEY)，仅发给信任的被控端">复制被控端分享口令 (含密钥)</button>
             </div>
             <div id="relayProbeHint" class="mono" style="display:none; margin-top:4px; font-size:11.5px;"></div>
           </div>
@@ -1058,6 +1063,7 @@
             <div class="row" style="margin-top:0; gap:6px;">
               <input id="vRelayUrlInput" type="text" style="flex:1;" placeholder="例如 https://relay.example.com" />
               <button id="vBtnTestRelayHealth" type="button" class="secondary sm" style="white-space:nowrap;">测试连通</button>
+              <button id="vBtnImportShareToken" type="button" class="secondary sm" style="white-space:nowrap;" title="从剪贴板粘贴 airdesk-relay:// 口令自动填地址并探测">粘贴口令</button>
             </div>
             <div id="vRelayProbeHint" class="mono" style="display:none; margin-top:4px; font-size:11.5px;"></div>
           </div>
@@ -1113,6 +1119,11 @@
         <div id="vIceDiagAdvice" style="margin-top:4px; color:#FEF3C7;"></div>
         <div class="row" style="margin-top:8px;">
           <button id="vBtnSwitchAgentWss" type="button" class="secondary sm" style="display:none;">切换纯数据 AI 通道 (WSS)</button>
+          <button id="vBtnGrabSnapshot" type="button" class="secondary sm" style="display:none;">抓取远端单帧截图</button>
+          <label id="vAutoSnapshotWrap" class="toggle-chip" style="display:none; padding:4px 8px;" title="每 2 秒串行抓取一帧远端屏幕预览，视频流恢复后自动停止">
+            <input id="vAutoSnapshotCheck" type="checkbox" />
+            <span>慢速刷新 (2s)</span>
+          </label>
           <button id="vBtnCloseIceDiag" type="button" class="secondary sm">关闭</button>
         </div>
       </div>
@@ -1238,6 +1249,7 @@
           <div id="vHudScaleHint" class="viewer-scale-hint" role="button" tabindex="0" title="点击切回完整适配模式">当前为铺满模式，可能裁切远端画面边缘 · 点击一键切回「完整适配」</div>
           <div id="viewerVideoWrap" class="viewer-video-wrap" data-scale-mode="contain">
             <video id="viewerVideo" autoplay playsinline muted></video>
+            <img id="vFallbackSnapshotImg" alt="远端单帧截图预览" style="display:none; position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; pointer-events:none; z-index:4;" />
             <audio id="viewerAudio" autoplay playsinline style="display:none;"></audio>
           </div>
         </div>

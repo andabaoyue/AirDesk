@@ -376,3 +376,147 @@ export function normalizeCursorShape(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   return CURSOR_SHAPE_SET.has(s) ? s : 'default';
 }
+
+const ALLOWED_SNAPSHOT_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MAX_SNAPSHOT_B64_CHARS = 8 * 1024 * 1024;
+const BASE64_STRICT_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+export function buildSafeSnapshotDataUrl(payload) {
+  if (!payload || typeof payload !== 'object') return '';
+  const mime = typeof payload.mimeType === 'string' ? payload.mimeType.trim().toLowerCase() : '';
+  if (!ALLOWED_SNAPSHOT_MIMES.has(mime)) return '';
+  const rawB64 = typeof payload.dataBase64 === 'string' ? payload.dataBase64.replace(/\s+/g, '') : '';
+  if (!rawB64 || rawB64.length > MAX_SNAPSHOT_B64_CHARS || rawB64.length % 4 !== 0) return '';
+  if (!BASE64_STRICT_RE.test(rawB64)) return '';
+  return `data:${mime};base64,${rawB64}`;
+}
+
+export const RELAY_SHARE_PREFIX = 'airdesk-relay://v1/';
+const MAX_RELAY_SHARE_TOKEN_LEN = 2048;
+
+function isLocalOrPrivateHost(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h) return false;
+  if (h === 'localhost' || h === '127.0.0.1' || h === '::1') return true;
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(h)) return true;
+  const m172 = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  const m100 = /^100\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(h);
+  if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+  return false;
+}
+
+function validateRelayShareUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed || trimmed.length > 512) return '';
+  const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return '';
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto === 'https:' || proto === 'wss:') {
+    return parsed.hostname ? parsed.toString().replace(/\/+$/, '') : '';
+  }
+  if ((proto === 'http:' || proto === 'ws:') && isLocalOrPrivateHost(parsed.hostname)) {
+    return parsed.toString().replace(/\/+$/, '');
+  }
+  return '';
+}
+
+function utf8ToBase64Url(str) {
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(str, 'utf8').toString('base64url');
+  }
+  const bytes = new TextEncoder().encode(str);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 1) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function base64UrlToUtf8(b64url) {
+  if (!/^[A-Za-z0-9_-]+$/.test(b64url)) {
+    throw new Error('invalid base64url');
+  }
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(b64url, 'base64url').toString('utf8');
+  }
+  const padded = b64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (b64url.length % 4)) % 4);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+export function encodeRelayShareToken({ url, accessKey = '', hostId = '', label = '', role = 'viewer' } = {}) {
+  const cleanUrl = validateRelayShareUrl(url);
+  if (!cleanUrl) {
+    throw new Error('无效的公网中继地址（仅支持 https:// 或 wss://，以及局域网/本机调试地址）');
+  }
+  const targetRole = role === 'host' ? 'host' : 'viewer';
+  const payload = {
+    v: 1,
+    role: targetRole,
+    url: cleanUrl,
+  };
+  const cleanLabel = String(label || '').trim().slice(0, 64);
+  if (cleanLabel) payload.label = cleanLabel;
+  if (targetRole === 'viewer') {
+    const cleanHostId = String(hostId || '').trim().slice(0, 64);
+    if (cleanHostId) payload.hostId = cleanHostId;
+  } else {
+    const cleanKey = String(accessKey || '').trim().slice(0, 256);
+    if (cleanKey) payload.accessKey = cleanKey;
+  }
+  const encoded = `${RELAY_SHARE_PREFIX}${utf8ToBase64Url(JSON.stringify(payload))}`;
+  if (encoded.length > MAX_RELAY_SHARE_TOKEN_LEN) {
+    throw new Error('分享口令长度超出限制');
+  }
+  return encoded;
+}
+
+export function decodeRelayShareToken(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return { ok: false, code: 'EMPTY', error: '分享口令为空' };
+  }
+  if (trimmed.length > MAX_RELAY_SHARE_TOKEN_LEN) {
+    return { ok: false, code: 'TOO_LONG', error: '分享口令长度超出安全上限' };
+  }
+  if (!trimmed.startsWith(RELAY_SHARE_PREFIX)) {
+    return { ok: false, code: 'INVALID_PREFIX', error: '无效的分享口令格式（必须以 airdesk-relay://v1/ 开头）' };
+  }
+  const b64Part = trimmed.slice(RELAY_SHARE_PREFIX.length);
+  let parsed;
+  try {
+    parsed = JSON.parse(base64UrlToUtf8(b64Part));
+  } catch {
+    return { ok: false, code: 'MALFORMED_PAYLOAD', error: '分享口令内容已损坏，无法解析' };
+  }
+  if (!parsed || typeof parsed !== 'object' || parsed.v !== 1) {
+    return { ok: false, code: 'UNSUPPORTED_VERSION', error: '不支持的分享口令版本' };
+  }
+  const role = parsed.role === 'host' ? 'host' : parsed.role === 'viewer' ? 'viewer' : '';
+  if (!role) {
+    return { ok: false, code: 'INVALID_ROLE', error: '分享口令缺少有效的角色标识 (host/viewer)' };
+  }
+  const cleanUrl = validateRelayShareUrl(parsed.url);
+  if (!cleanUrl) {
+    return { ok: false, code: 'INVALID_URL', error: '分享口令中的中继地址不合法或存在安全风险' };
+  }
+  return {
+    ok: true,
+    role,
+    url: cleanUrl,
+    accessKey: role === 'host' && typeof parsed.accessKey === 'string' ? parsed.accessKey.trim().slice(0, 256) : '',
+    hostId: typeof parsed.hostId === 'string' ? parsed.hostId.trim().slice(0, 64) : '',
+    label: typeof parsed.label === 'string' ? parsed.label.trim().slice(0, 64) : '',
+  };
+}

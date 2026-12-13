@@ -6088,6 +6088,108 @@ async function runV016PhaseATurnProbeTests() {
 
 await runV016PhaseATurnProbeTests();
 
+async function runV016PhaseBSnapshotAndShareTokenTests() {
+  const {
+    buildSafeSnapshotDataUrl,
+    encodeRelayShareToken,
+    decodeRelayShareToken,
+    RELAY_SHARE_PREFIX,
+  } = await import('../renderer/modules/viewer-protocol.mjs');
+
+  // 1. B1: buildSafeSnapshotDataUrl strict CSP data: validation
+  const jpegUrl = buildSafeSnapshotDataUrl({ mimeType: 'image/jpeg', dataBase64: '/9j/4AAQ' });
+  assert.equal(jpegUrl, 'data:image/jpeg;base64,/9j/4AAQ');
+  const pngUrl = buildSafeSnapshotDataUrl({ mimeType: 'IMAGE/PNG', dataBase64: 'iVBORw0K\n' });
+  assert.equal(pngUrl, 'data:image/png;base64,iVBORw0K');
+  assert.equal(buildSafeSnapshotDataUrl({ mimeType: 'image/svg+xml', dataBase64: 'PHN2Zz4=' }), '');
+  assert.equal(buildSafeSnapshotDataUrl({ mimeType: 'image/jpeg', dataBase64: 'not*valid*b64!' }), '');
+  assert.equal(buildSafeSnapshotDataUrl({ mimeType: 'image/jpeg', dataBase64: 'abc' }), '');
+  assert.equal(buildSafeSnapshotDataUrl(null), '');
+
+  // 2. B2: encodeRelayShareToken / decodeRelayShareToken dual-role & security checks
+  const viewerTok = encodeRelayShareToken({
+    url: 'https://relay.example.com:8443/airdesk/',
+    accessKey: 'should-never-leak-to-viewer',
+    hostId: 'k7m2p9x4q1w8',
+    label: '工作室台式机',
+    role: 'viewer',
+  });
+  assert.ok(viewerTok.startsWith(RELAY_SHARE_PREFIX));
+  assert.equal(viewerTok.includes('should-never-leak'), false);
+  const decodedViewer = decodeRelayShareToken(viewerTok);
+  assert.equal(decodedViewer.ok, true);
+  assert.equal(decodedViewer.role, 'viewer');
+  assert.equal(decodedViewer.url, 'https://relay.example.com:8443/airdesk');
+  assert.equal(decodedViewer.hostId, 'k7m2p9x4q1w8');
+  assert.equal(decodedViewer.label, '工作室台式机');
+  assert.equal(decodedViewer.accessKey, '', 'Viewer share token must NEVER carry accessKey');
+
+  const hostTok = encodeRelayShareToken({
+    url: 'wss://relay.example.com:8443/ws/signaling',
+    accessKey: 'secret-relay-key-999',
+    label: '朋友电脑',
+    role: 'host',
+  });
+  const decodedHost = decodeRelayShareToken(hostTok);
+  assert.equal(decodedHost.ok, true);
+  assert.equal(decodedHost.role, 'host');
+  assert.equal(decodedHost.url, 'wss://relay.example.com:8443/ws/signaling');
+  assert.equal(decodedHost.accessKey, 'secret-relay-key-999');
+  assert.equal(decodedHost.label, '朋友电脑');
+
+  // Allow localhost / Tailscale private http/ws debug URLs, reject public http & dangerous schemes
+  const localTok = encodeRelayShareToken({ url: 'http://127.0.0.1:47821', role: 'host' });
+  assert.equal(decodeRelayShareToken(localTok).ok, true);
+  const tsTok = encodeRelayShareToken({ url: 'ws://100.88.1.5:47821', role: 'viewer' });
+  assert.equal(decodeRelayShareToken(tsTok).ok, true);
+  assert.throws(() => encodeRelayShareToken({ url: 'javascript:alert(1)', role: 'viewer' }));
+  assert.throws(() => encodeRelayShareToken({ url: 'file:///C:/Windows/win.ini', role: 'viewer' }));
+  assert.throws(() => encodeRelayShareToken({ url: 'http://public-insecure.example.com', role: 'viewer' }));
+
+  // Malformed / oversized / forged viewer token with accessKey
+  assert.equal(decodeRelayShareToken('').code, 'EMPTY');
+  assert.equal(decodeRelayShareToken('https://not-a-token').code, 'INVALID_PREFIX');
+  assert.equal(decodeRelayShareToken(`${RELAY_SHARE_PREFIX}${'A'.repeat(2100)}`).code, 'TOO_LONG');
+  assert.equal(decodeRelayShareToken(`${RELAY_SHARE_PREFIX}!!!bad!!!`).code, 'MALFORMED_PAYLOAD');
+  const forgedViewerPayload = Buffer.from(
+    JSON.stringify({ v: 1, role: 'viewer', url: 'https://relay.example.com', accessKey: 'forged-key' }),
+    'utf8'
+  ).toString('base64url');
+  const decodedForged = decodeRelayShareToken(`${RELAY_SHARE_PREFIX}${forgedViewerPayload}`);
+  assert.equal(decodedForged.ok, true);
+  assert.equal(decodedForged.accessKey, '', 'Decoder must strip accessKey from viewer-role tokens');
+
+  // 3. Structural wiring checks for CSP-safe snapshot & dual-end share controls
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    indexHtml.includes('id="vFallbackSnapshotImg"') &&
+      indexHtml.includes('id="vBtnGrabSnapshot"') &&
+      indexHtml.includes('id="vAutoSnapshotCheck"') &&
+      indexHtml.includes('id="btnCopyViewerShareToken"') &&
+      indexHtml.includes('id="btnCopyHostShareToken"') &&
+      indexHtml.includes('id="btnImportHostShareToken"') &&
+      indexHtml.includes('id="vBtnImportShareToken"'),
+    'index.html must include Phase B snapshot preview and dual-end share token controls'
+  );
+  assert.ok(
+    viewerSrc.includes('buildSafeSnapshotDataUrl(res)') &&
+      viewerSrc.includes('clearFallbackOnLiveVideo') &&
+      viewerSrc.includes('stopFallbackSnapshotPreview({ clearImage: true })'),
+    'viewer.js must render CSP-safe data: snapshots, auto-yield on live video, and clean up'
+  );
+  assert.ok(
+    hostSrc.includes("role: 'viewer'") &&
+      hostSrc.includes("role: 'host'") &&
+      hostSrc.includes('decodeRelayShareToken('),
+    'host.js must support dual-tier share export and clipboard token import'
+  );
+}
+
+await runV016PhaseBSnapshotAndShareTokenTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens.`
 );

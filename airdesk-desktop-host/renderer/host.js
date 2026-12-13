@@ -27,6 +27,7 @@ import {
   isNonTransientSignalingError,
 } from './modules/signaling-client.mjs';
 import { createAgentWssE2eeChannel } from './modules/agent-wss-e2ee.mjs';
+import { encodeRelayShareToken, decodeRelayShareToken } from './modules/viewer-protocol.mjs';
 import {
   AGENT_RPC_DC_LABEL,
   canRenegotiateInPlace,
@@ -55,6 +56,10 @@ const customStunInput = document.getElementById('customStunUrl');
 const relayAccessKeyField = document.getElementById('relayAccessKeyField');
 const relayAccessKeyInput = document.getElementById('relayAccessKey');
 const btnTestRelayHealth = document.getElementById('btnTestRelayHealth');
+const hostRelayShareRow = document.getElementById('hostRelayShareRow');
+const btnCopyViewerShareToken = document.getElementById('btnCopyViewerShareToken');
+const btnCopyHostShareToken = document.getElementById('btnCopyHostShareToken');
+const btnImportHostShareToken = document.getElementById('btnImportHostShareToken');
 const relayProbeHint = document.getElementById('relayProbeHint');
 const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
@@ -688,6 +693,9 @@ function syncSignalingInputState() {
   }
   if (btnTestRelayHealth) {
     btnTestRelayHealth.style.display = isLocal ? 'none' : 'inline-flex';
+  }
+  if (hostRelayShareRow) {
+    hostRelayShareRow.style.display = isLocal ? 'none' : 'flex';
   }
   if (relayProbeHint && isLocal) {
     relayProbeHint.style.display = 'none';
@@ -3432,6 +3440,107 @@ async function init() {
         }
       } finally {
         btnTestRelayHealth.disabled = false;
+      }
+    };
+  }
+  async function writeTextToClipboardSafe(text) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      try {
+        await navigator.clipboard.writeText(text);
+        return true;
+      } catch {}
+    }
+    if (window.airdeskAPI && typeof window.airdeskAPI.writeClipboard === 'function') {
+      await window.airdeskAPI.writeClipboard(text);
+      return true;
+    }
+    return false;
+  }
+  async function readTextFromClipboardSafe() {
+    if (window.airdeskAPI && typeof window.airdeskAPI.readClipboard === 'function') {
+      try {
+        const res = await window.airdeskAPI.readClipboard();
+        if (typeof res === 'string') return res;
+        if (res && typeof res.text === 'string') return res.text;
+      } catch {}
+    }
+    if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      try {
+        return await navigator.clipboard.readText();
+      } catch {}
+    }
+    return '';
+  }
+  if (btnCopyViewerShareToken) {
+    btnCopyViewerShareToken.onclick = async () => {
+      const targetUrl = serverInput ? serverInput.value.trim() : '';
+      try {
+        const token = encodeRelayShareToken({
+          url: targetUrl,
+          hostId: hostIdentity && hostIdentity.hostId ? hostIdentity.hostId : '',
+          label: cachedHostname || 'AirDesk Desktop',
+          role: 'viewer',
+        });
+        await writeTextToClipboardSafe(token);
+        showNotice('已复制控制端分享口令（不含访问密钥，附带本机 Host ID，可安全发给控制端）');
+      } catch (err) {
+        showNotice(err && err.message ? err.message : '生成分享口令失败，请先填写有效的公网中继地址');
+      }
+    };
+  }
+  if (btnCopyHostShareToken) {
+    btnCopyHostShareToken.onclick = async () => {
+      const targetUrl = serverInput ? serverInput.value.trim() : '';
+      const currentKey = relayAccessKeyInput ? relayAccessKeyInput.value.trim() : '';
+      try {
+        const token = encodeRelayShareToken({
+          url: targetUrl,
+          accessKey: currentKey,
+          label: cachedHostname || 'AirDesk Desktop',
+          role: 'host',
+        });
+        await writeTextToClipboardSafe(token);
+        showNotice('已复制被控端分享口令（注意：包含中继访问密钥，仅限发给信任的被控端电脑）');
+      } catch (err) {
+        showNotice(err && err.message ? err.message : '生成分享口令失败，请先填写有效的公网中继地址');
+      }
+    };
+  }
+  if (btnImportHostShareToken) {
+    btnImportHostShareToken.onclick = async () => {
+      const clipText = await readTextFromClipboardSafe();
+      const decoded = decodeRelayShareToken(clipText);
+      if (!decoded.ok) {
+        if (relayProbeHint) {
+          relayProbeHint.style.display = 'block';
+          relayProbeHint.style.color = '#F87171';
+          relayProbeHint.textContent = `导入失败：${decoded.error}`;
+        }
+        showNotice(`剪贴板口令无效：${decoded.error}`);
+        return;
+      }
+      if (signalingModeSelect) {
+        signalingModeSelect.value = 'remote';
+        if (typeof signalingModeSelect.onchange === 'function') signalingModeSelect.onchange();
+        else updateSignalingModeUi();
+      }
+      if (serverInput) {
+        serverInput.value = decoded.url;
+        if (typeof serverInput.onchange === 'function') serverInput.onchange();
+        else localStorage.setItem(STORAGE_SERVER_KEY, decoded.url);
+      }
+      if (relayAccessKeyInput && decoded.role === 'host' && decoded.accessKey) {
+        relayAccessKeyInput.value = decoded.accessKey;
+        if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
+        else localStorage.setItem(STORAGE_RELAY_KEY, decoded.accessKey);
+      }
+      showNotice(
+        decoded.role === 'host' && decoded.accessKey
+          ? '已导入公网中继地址与访问密钥，正在自动探测连通性...'
+          : '已导入公网中继地址，正在自动探测连通性...'
+      );
+      if (btnTestRelayHealth && typeof btnTestRelayHealth.onclick === 'function') {
+        btnTestRelayHealth.onclick();
       }
     };
   }
