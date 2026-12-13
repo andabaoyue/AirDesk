@@ -237,7 +237,7 @@ function createMcpServer({
     bridges.set(id, {
       ownerId: id,
       hostLabel: String(hostLabel || '').slice(0, 64),
-      mode: mode === 'full' || mode === 'readonly' ? mode : 'off',
+      mode: mode === 'full' || mode === 'confirm' || mode === 'readonly' ? mode : 'off',
       mediaMode: mediaMode === 'data_only' ? 'data_only' : 'av',
       invoke,
       updatedAt: Date.now(),

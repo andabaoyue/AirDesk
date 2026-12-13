@@ -1120,7 +1120,7 @@ ipcMain.handle('airdesk:update-host-settings', (event, patch) => {
   validateIpcSender(event);
   const safePatch = patch && typeof patch === 'object' ? patch : {};
   const next = trustStore.updateHostSettings(safePatch);
-  if (next.agentBridgeMode !== 'full') {
+  if (next.agentBridgeMode !== 'full' && next.agentBridgeMode !== 'confirm') {
     agentExecutor.killAll('policy_downgraded');
   }
   if (Object.prototype.hasOwnProperty.call(safePatch, 'allowRemotePrivacyCurtain')) {
@@ -1304,7 +1304,7 @@ ipcMain.handle('airdesk:set-session-capabilities', (event, opts) => {
   if (!next.capabilities.fileTransfer) {
     abortAllActiveFileReceives();
   }
-  if (next.capabilities.agentBridge !== 'full') {
+  if (next.capabilities.agentBridge !== 'full' && next.capabilities.agentBridge !== 'confirm') {
     agentExecutor.killAll('session_capability_downgraded');
   }
   return next;
@@ -1860,10 +1860,13 @@ ipcMain.handle('airdesk:viewer-mcp-register-bridge', (event, meta) => {
     });
   }
 
+  const bridgeMode = typeof m.mode === 'string' ? m.mode : 'off';
+  const bridgeRpcTimeoutMs = bridgeMode === 'confirm' ? 175000 : 150000;
+
   mcpServer.registerViewerBridge({
     ownerId,
     hostLabel: typeof m.hostLabel === 'string' ? m.hostLabel : '',
-    mode: typeof m.mode === 'string' ? m.mode : 'off',
+    mode: bridgeMode,
     mediaMode: m.mediaMode === 'data_only' ? 'data_only' : 'av',
     invoke: ({ tool, args, sessionId }) =>
       new Promise((resolve, reject) => {
@@ -1879,7 +1882,7 @@ ipcMain.handle('airdesk:viewer-mcp-register-bridge', (event, meta) => {
           const err = new Error(`Remote agent tool "${tool}" timed out`);
           err.code = 'TIMEOUT';
           reject(err);
-        }, 150000);
+        }, bridgeRpcTimeoutMs);
         if (typeof timer.unref === 'function') timer.unref();
         pendingViewerMcpCalls.set(callId, { resolve, reject, timer, ownerId });
         sender.send('airdesk:viewer-mcp-rpc-call', { callId, tool, args, sessionId });

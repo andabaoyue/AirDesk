@@ -6895,6 +6895,44 @@ async function runV017PhaseBConfirmModeTests() {
       await assert.rejects(() => p, (err) => err && err.code === 'CONFIRM_CANCELLED');
     }
 
+    // 2h. P2: narrowing allowedRoots during pending approval must be enforced by postPolicy
+    const subOnlyDir = path.join(fakeHome, 'sub-only');
+    fs.mkdirSync(subOnlyDir, { recursive: true });
+    let dynamicRoots = [fakeHome];
+    const narrowingExec = createAgentExecutor({
+      getPolicy: () => ({ mode: 'confirm', allowedRoots: dynamicRoots }),
+      homeDir: fakeHome,
+      userDataDir: fakeUserData,
+      auditLogger: audit,
+      confirmTimeoutMs: 5000,
+      requestToolApproval: async () => {
+        dynamicRoots = [subOnlyDir];
+        return { approved: true };
+      },
+    });
+    await assert.rejects(
+      () =>
+        narrowingExec.execute({
+          reqId: 'c-narrow-1',
+          tool: 'write_file',
+          args: { path: path.join(fakeHome, 'should-not-write.txt'), content: 'blocked' },
+        }),
+      (err) => err && err.code === 'PATH_OUT_OF_BOUNDS'
+    );
+    assert.equal(fs.existsSync(path.join(fakeHome, 'should-not-write.txt')), false);
+
+    // 2i. P1-1: mcpServer.registerViewerBridge preserves mode='confirm'
+    const { createMcpServer } = require('../electron/modules/mcp-server.cjs');
+    const confirmMcp = createMcpServer({ userDataDir: fakeUserData });
+    confirmMcp.registerViewerBridge({
+      ownerId: 'viewer-confirm-1',
+      hostLabel: 'Confirm-Host',
+      mode: 'confirm',
+      mediaMode: 'av',
+      invoke: async () => ({ ok: true }),
+    });
+    assert.equal(confirmMcp.getInfo().activeBridge.mode, 'confirm');
+
     // 3. Structural wiring checks (7th spot AGENT_MODE_RANK in main.cjs, IPC, UI, Viewer, Phase A polish)
     const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
@@ -6910,8 +6948,11 @@ async function runV017PhaseBConfirmModeTests() {
     assert.ok(
       mainSrc.includes('Object.freeze({ off: 0, readonly: 1, confirm: 2, full: 3 })') &&
         mainSrc.includes("minRank === 2 ? 'confirm'") &&
-        mainSrc.includes("ipcMain.handle('airdesk:agent-confirm-decision'"),
-      'main.cjs must rank confirm=2 / full=3 and register host-scoped airdesk:agent-confirm-decision'
+        mainSrc.includes("ipcMain.handle('airdesk:agent-confirm-decision'") &&
+        mainSrc.includes("next.agentBridgeMode !== 'full' && next.agentBridgeMode !== 'confirm'") &&
+        mainSrc.includes("next.capabilities.agentBridge !== 'full' && next.capabilities.agentBridge !== 'confirm'") &&
+        mainSrc.includes("bridgeMode === 'confirm' ? 175000 : 150000"),
+      'main.cjs must rank confirm=2 / full=3, preserve confirm across settings/capabilities updates, align MCP timeout to 175s, and register host-scoped airdesk:agent-confirm-decision'
     );
     assert.ok(
       preloadSrc.includes('onAgentConfirmRequest:') &&

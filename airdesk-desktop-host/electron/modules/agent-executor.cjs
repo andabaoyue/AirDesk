@@ -1010,6 +1010,7 @@ function createAgentExecutor({
   async function execute({ reqId = '', tool = '', args = {}, caller = 'remote', signal = null } = {}) {
     const startedAt = Date.now();
     const policy = readPolicy();
+    let effectivePolicy = policy;
     const safeArgs = args && typeof args === 'object' ? args : {};
     const targetHint = safeArgs.command || safeArgs.path || safeArgs.jobId || '';
 
@@ -1084,22 +1085,23 @@ function createAgentExecutor({
           signal,
         });
 
-        // Re-check effective policy after user approval in case channel was cut during prompt
+        // Re-check effective policy after user approval in case channel was cut or allowedRoots narrowed during prompt
         const postPolicy = readPolicy();
         if (postPolicy.mode !== 'confirm' && postPolicy.mode !== 'full') {
           throw makeErr('CONFIRM_CANCELLED', 'AI Agent Bridge mode changed during approval');
         }
+        effectivePolicy = postPolicy;
       }
 
       let result;
-      if (tool === 'sys_info') result = await handleSysInfo(policy);
-      else if (tool === 'list_dir') result = await handleListDir(safeArgs, policy);
-      else if (tool === 'read_file') result = await handleReadFile(safeArgs, policy);
+      if (tool === 'sys_info') result = await handleSysInfo(effectivePolicy);
+      else if (tool === 'list_dir') result = await handleListDir(safeArgs, effectivePolicy);
+      else if (tool === 'read_file') result = await handleReadFile(safeArgs, effectivePolicy);
       else if (tool === 'remote_screenshot') result = await handleRemoteScreenshot(safeArgs);
-      else if (tool === 'edit_file') result = await handleEditFile(safeArgs, policy);
-      else if (tool === 'write_file') result = await handleWriteFile(safeArgs, policy);
-      else if (tool === 'exec') result = await handleExec(safeArgs, policy, signal);
-      else if (tool === 'start_job') result = await handleStartJob(safeArgs, policy);
+      else if (tool === 'edit_file') result = await handleEditFile(safeArgs, effectivePolicy);
+      else if (tool === 'write_file') result = await handleWriteFile(safeArgs, effectivePolicy);
+      else if (tool === 'exec') result = await handleExec(safeArgs, effectivePolicy, signal);
+      else if (tool === 'start_job') result = await handleStartJob(safeArgs, effectivePolicy);
       else if (tool === 'get_job_output') result = await handleGetJobOutput(safeArgs);
       else if (tool === 'stop_job') result = await handleStopJob(safeArgs);
 
