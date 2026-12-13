@@ -21,6 +21,8 @@ import { createFileTransferManager, formatFileBytes } from './modules/file-trans
 import {
   createSignalingClient,
   probeRelayHealth,
+  fetchRelayIceServers,
+  probeTurnRelayReachability,
   formatRelayProbeFeedback,
   isNonTransientSignalingError,
 } from './modules/signaling-client.mjs';
@@ -3388,17 +3390,45 @@ async function init() {
       try {
         const res = await probeRelayHealth(targetUrl, { timeoutMs: 5000 });
         const fb = formatRelayProbeFeedback(res);
-        if (relayProbeHint) {
-          relayProbeHint.style.color = fb.ok ? '#34D399' : '#F87171';
-          let text = fb.text;
-          if (res.isAirDeskRelay && res.requiresAccessKey && relayAccessKeyInput && !relayAccessKeyInput.value.trim()) {
-            text += ' · 请在下方填写中继访问密钥 (RELAY_ACCESS_KEY)';
+        const currentKey = relayAccessKeyInput ? relayAccessKeyInput.value.trim() : '';
+        let text = fb.text;
+        let hintColor = fb.ok ? '#34D399' : '#F87171';
+        if (res.isAirDeskRelay && res.requiresAccessKey && !currentKey) {
+          text += ' · 请在下方填写中继访问密钥 (RELAY_ACCESS_KEY)';
+          if (relayAccessKeyInput) {
             relayAccessKeyInput.style.borderColor = '#F59E0B';
             try {
               relayAccessKeyInput.focus();
             } catch {}
           }
-          relayProbeHint.textContent = text;
+          if (relayProbeHint) {
+            relayProbeHint.style.color = '#FBBF24';
+            relayProbeHint.textContent = text;
+          }
+          return;
+        }
+        if (relayProbeHint) {
+          relayProbeHint.style.color = hintColor;
+          relayProbeHint.textContent = res.isAirDeskRelay && res.hasTurn ? `${text} · 正在实测 TURN 中继可达性...` : text;
+        }
+        if (res.isAirDeskRelay && res.hasTurn) {
+          const iceRes = await fetchRelayIceServers(targetUrl, { accessKey: currentKey, timeoutMs: 5000 });
+          if (!iceRes.ok) {
+            text += ` · TURN 实测跳过：${iceRes.error}`;
+            hintColor = '#FBBF24';
+          } else {
+            const turnRes = await probeTurnRelayReachability({ iceServers: iceRes.iceServers, timeoutMs: 3000 });
+            if (turnRes.relayFound) {
+              text += ` · TURN 实测可达 (${turnRes.elapsedMs}ms)`;
+            } else {
+              text += ` · TURN 实测未通（${turnRes.error || '未获得 relay 候选'}）`;
+              hintColor = '#FBBF24';
+            }
+          }
+          if (relayProbeHint) {
+            relayProbeHint.style.color = hintColor;
+            relayProbeHint.textContent = text;
+          }
         }
       } finally {
         btnTestRelayHealth.disabled = false;

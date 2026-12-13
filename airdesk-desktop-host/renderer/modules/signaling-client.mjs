@@ -294,6 +294,12 @@ export async function probeRelayHealth(rawUrl, { timeoutMs = 5000, fetchFn } = {
     }
     const service = body && typeof body.service === 'string' ? body.service : '';
     const isAirDeskRelay = status === 200 && Boolean(body && body.ok === true && service === 'airdesk-relay-server');
+    const turnProvider =
+      body && typeof body.turnProvider === 'string'
+        ? body.turnProvider
+        : body && body.hasTurn
+          ? 'configured'
+          : 'none';
     return {
       ok: isAirDeskRelay,
       status,
@@ -301,6 +307,7 @@ export async function probeRelayHealth(rawUrl, { timeoutMs = 5000, fetchFn } = {
       isAirDeskRelay,
       requiresAccessKey: Boolean(body && body.requiresAccessKey),
       hasTurn: Boolean(body && body.hasTurn),
+      turnProvider,
       stunCount: body && Number.isFinite(Number(body.stunCount)) ? Number(body.stunCount) : 0,
       protocolVersion: body && Number.isFinite(Number(body.protocolVersion)) ? Number(body.protocolVersion) : 0,
       service,
@@ -316,6 +323,7 @@ export async function probeRelayHealth(rawUrl, { timeoutMs = 5000, fetchFn } = {
       isAirDeskRelay: false,
       requiresAccessKey: false,
       hasTurn: false,
+      turnProvider: 'none',
       stunCount: 0,
       protocolVersion: 0,
       service: '',
@@ -326,13 +334,219 @@ export async function probeRelayHealth(rawUrl, { timeoutMs = 5000, fetchFn } = {
   }
 }
 
+export function buildRelayIceUrl(rawUrl) {
+  const healthUrl = buildRelayHealthUrl(rawUrl);
+  if (!healthUrl || !healthUrl.endsWith('/health')) return '';
+  return `${healthUrl.slice(0, -'/health'.length)}/api/ice`;
+}
+
+export async function fetchRelayIceServers(rawUrl, { accessKey = '', timeoutMs = 5000, fetchFn } = {}) {
+  const iceUrl = buildRelayIceUrl(rawUrl);
+  if (!iceUrl) {
+    return { ok: false, status: 0, iceServers: [], hasTurn: false, turnProvider: 'none', error: '无效的信令地址格式' };
+  }
+  const doFetch = typeof fetchFn === 'function' ? fetchFn : globalThis.fetch;
+  if (typeof doFetch !== 'function') {
+    return { ok: false, status: 0, iceServers: [], hasTurn: false, turnProvider: 'none', error: '当前运行环境不支持 fetch' };
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer =
+    controller && Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          try {
+            controller.abort();
+          } catch {}
+        }, timeoutMs)
+      : null;
+  const headers = {};
+  const trimmedKey = String(accessKey || '').trim();
+  if (trimmedKey) {
+    headers['X-AirDesk-Access-Key'] = trimmedKey;
+  }
+  try {
+    const resp = await doFetch(iceUrl, {
+      method: 'GET',
+      cache: 'no-store',
+      headers,
+      signal: controller ? controller.signal : undefined,
+    });
+    const status = Number(resp && resp.status) || 0;
+    let body = null;
+    try {
+      const text = await resp.text();
+      body = text ? JSON.parse(text) : null;
+    } catch {
+      body = null;
+    }
+    if (status === 401 || status === 403) {
+      return {
+        ok: false,
+        status,
+        iceServers: [],
+        hasTurn: false,
+        turnProvider: 'none',
+        error: '访问密钥无效或未填写（HTTP 401）',
+      };
+    }
+    if (status !== 200 || !body || body.ok !== true || !Array.isArray(body.iceServers)) {
+      return {
+        ok: false,
+        status,
+        iceServers: [],
+        hasTurn: false,
+        turnProvider: 'none',
+        error: `获取 ICE 列表失败（HTTP ${status || 'ERR'}）`,
+      };
+    }
+    return {
+      ok: true,
+      status,
+      iceServers: body.iceServers,
+      hasTurn: Boolean(body.hasTurn),
+      turnProvider: typeof body.turnProvider === 'string' ? body.turnProvider : body.hasTurn ? 'configured' : 'none',
+      error: '',
+    };
+  } catch (err) {
+    const isAbort = Boolean(err && (err.name === 'AbortError' || /abort/i.test(String(err.message || ''))));
+    return {
+      ok: false,
+      status: 0,
+      iceServers: [],
+      hasTurn: false,
+      turnProvider: 'none',
+      error: isAbort ? `请求超时（>${timeoutMs}ms）` : String((err && err.message) || err || '网络不可达'),
+    };
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function hasTurnUrlInIceServers(iceServers) {
+  if (!Array.isArray(iceServers)) return false;
+  for (const s of iceServers) {
+    if (!s) continue;
+    const urls = Array.isArray(s.urls) ? s.urls : typeof s.urls === 'string' ? [s.urls] : [];
+    for (const u of urls) {
+      if (typeof u === 'string' && /^turns?:/i.test(u.trim())) return true;
+    }
+  }
+  return false;
+}
+
+export async function probeTurnRelayReachability({ iceServers = [], timeoutMs = 3000, RTCPeerConnectionCtor } = {}) {
+  const t0 = Date.now();
+  if (!hasTurnUrlInIceServers(iceServers)) {
+    return {
+      ok: false,
+      relayFound: false,
+      candidateCount: 0,
+      elapsedMs: 0,
+      error: 'ICE 列表中不包含 TURN 中继服务器',
+    };
+  }
+  const PcCtor = typeof RTCPeerConnectionCtor === 'function' ? RTCPeerConnectionCtor : globalThis.RTCPeerConnection;
+  if (typeof PcCtor !== 'function') {
+    return {
+      ok: false,
+      relayFound: false,
+      candidateCount: 0,
+      elapsedMs: 0,
+      error: '当前运行环境不支持 WebRTC 实测',
+    };
+  }
+
+  let probePc = null;
+  let timer = null;
+  let settled = false;
+  let candidateCount = 0;
+
+  return new Promise((resolve) => {
+    const finish = (relayFound, error = '') => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (probePc) {
+        try {
+          probePc.onicecandidate = null;
+          probePc.onicegatheringstatechange = null;
+          probePc.close();
+        } catch {}
+        probePc = null;
+      }
+      resolve({
+        ok: relayFound,
+        relayFound,
+        candidateCount,
+        elapsedMs: Math.max(0, Date.now() - t0),
+        error,
+      });
+    };
+
+    try {
+      probePc = new PcCtor({ iceServers, iceTransportPolicy: 'relay' });
+    } catch {
+      try {
+        probePc = new PcCtor({ iceServers });
+      } catch (err) {
+        finish(false, String((err && err.message) || err || '无法创建 RTCPeerConnection'));
+        return;
+      }
+    }
+
+    timer = setTimeout(() => {
+      finish(false, `在 ${timeoutMs}ms 内未采集到 TURN 中继候选 (typ relay)`);
+    }, Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 3000);
+
+    probePc.onicecandidate = (evt) => {
+      if (settled) return;
+      if (!evt || !evt.candidate) {
+        finish(false, 'ICE 收集完成但未获得 TURN 中继候选 (typ relay)');
+        return;
+      }
+      candidateCount += 1;
+      const candStr = typeof evt.candidate === 'string' ? evt.candidate : String(evt.candidate.candidate || '');
+      if (/\btyp\s+relay\b/i.test(candStr)) {
+        finish(true, '');
+      }
+    };
+
+    probePc.onicegatheringstatechange = () => {
+      if (settled || !probePc) return;
+      if (probePc.iceGatheringState === 'complete') {
+        finish(false, 'ICE 收集完成但未获得 TURN 中继候选 (typ relay)');
+      }
+    };
+
+    try {
+      if (typeof probePc.createDataChannel === 'function') {
+        probePc.createDataChannel('turn-probe');
+      }
+      Promise.resolve(probePc.createOffer())
+        .then((offer) => (probePc ? probePc.setLocalDescription(offer) : null))
+        .catch((err) => {
+          finish(false, String((err && err.message) || err || 'TURN 探测初始化失败'));
+        });
+    } catch (err) {
+      finish(false, String((err && err.message) || err || 'TURN 探测初始化失败'));
+    }
+  });
+}
+
 export function formatRelayProbeFeedback(res) {
   if (!res || typeof res !== 'object') {
     return { ok: false, text: '连通性检测失败' };
   }
   if (res.isAirDeskRelay) {
     const keyTxt = res.requiresAccessKey ? '是' : '否';
-    const turnTxt = res.hasTurn ? '已配置' : '未配置';
+    const providerMap = { cloudflare: 'Cloudflare', coturn: 'Coturn', static: '静态' };
+    const providerSuffix =
+      res.hasTurn && res.turnProvider && providerMap[res.turnProvider]
+        ? ` (${providerMap[res.turnProvider]})`
+        : '';
+    const turnTxt = res.hasTurn ? `已配置${providerSuffix}` : '未配置';
     return {
       ok: true,
       text: `连通成功（RTT ${res.rttMs}ms · 需要密钥: ${keyTxt} · TURN 中继: ${turnTxt}）`,

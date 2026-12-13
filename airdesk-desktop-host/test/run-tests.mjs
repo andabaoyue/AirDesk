@@ -5957,6 +5957,137 @@ async function runV0151AuditRegressionTests() {
 
 await runV0151AuditRegressionTests();
 
+async function runV016PhaseATurnProbeTests() {
+  const {
+    buildRelayIceUrl,
+    fetchRelayIceServers,
+    probeTurnRelayReachability,
+    formatRelayProbeFeedback,
+  } = await import('../renderer/modules/signaling-client.mjs');
+
+  // 1. buildRelayIceUrl preserves reverse-proxy subpaths
+  assert.equal(buildRelayIceUrl('https://a.com/airdesk/ws/signaling'), 'https://a.com/airdesk/api/ice');
+  assert.equal(buildRelayIceUrl('wss://a.com/ws/signaling'), 'https://a.com/api/ice');
+  assert.equal(buildRelayIceUrl('https://relay.example.com:8443'), 'https://relay.example.com:8443/api/ice');
+
+  // 2. formatRelayProbeFeedback surfaces turnProvider label
+  const cfFb = formatRelayProbeFeedback({
+    isAirDeskRelay: true,
+    rttMs: 22,
+    requiresAccessKey: true,
+    hasTurn: true,
+    turnProvider: 'cloudflare',
+  });
+  assert.equal(cfFb.ok, true);
+  assert.match(cfFb.text, /Cloudflare/);
+
+  // 3. fetchRelayIceServers sends X-AirDesk-Access-Key and handles 200 / 401
+  let seenHeaders = null;
+  const okIce = await fetchRelayIceServers('https://relay.example.com/sub/ws/signaling', {
+    accessKey: 'my-key-123',
+    fetchFn: async (url, init) => {
+      assert.equal(url, 'https://relay.example.com/sub/api/ice');
+      seenHeaders = init.headers;
+      return {
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            ok: true,
+            hasTurn: true,
+            turnProvider: 'cloudflare',
+            iceServers: [{ urls: 'turns:turn.cloudflare.com:443?transport=tcp', username: 'u', credential: 'p' }],
+          }),
+      };
+    },
+  });
+  assert.equal(okIce.ok, true);
+  assert.equal(seenHeaders['X-AirDesk-Access-Key'], 'my-key-123');
+  assert.equal(okIce.turnProvider, 'cloudflare');
+  assert.equal(okIce.iceServers.length, 1);
+
+  const unauthIce = await fetchRelayIceServers('https://relay.example.com', {
+    fetchFn: async () => ({ status: 401, text: async () => JSON.stringify({ ok: false }) }),
+  });
+  assert.equal(unauthIce.ok, false);
+  assert.equal(unauthIce.status, 401);
+
+  // 4. probeTurnRelayReachability: rejects missing TURN, detects typ relay, and handles missing relay
+  const noTurnRes = await probeTurnRelayReachability({
+    iceServers: [{ urls: 'stun:stun.miwifi.com:3478' }],
+  });
+  assert.equal(noTurnRes.ok, false);
+  assert.equal(noTurnRes.relayFound, false);
+
+  let closedRelayPc = false;
+  class MockRelaySuccessPc {
+    constructor() {
+      this.onicecandidate = null;
+      this.onicegatheringstatechange = null;
+      this.iceGatheringState = 'gathering';
+    }
+    createDataChannel() {}
+    async createOffer() {
+      return { sdp: 'v=0' };
+    }
+    async setLocalDescription() {
+      queueMicrotask(() => {
+        if (this.onicecandidate) {
+          this.onicecandidate({
+            candidate: { candidate: 'candidate:1 1 udp 16777215 1.2.3.4 443 typ relay raddr 0.0.0.0 rport 0' },
+          });
+        }
+      });
+    }
+    close() {
+      closedRelayPc = true;
+    }
+  }
+  const relayOk = await probeTurnRelayReachability({
+    iceServers: [{ urls: 'turns:turn.cloudflare.com:443?transport=tcp', username: 'u', credential: 'p' }],
+    timeoutMs: 1000,
+    RTCPeerConnectionCtor: MockRelaySuccessPc,
+  });
+  assert.equal(relayOk.ok, true);
+  assert.equal(relayOk.relayFound, true);
+  assert.equal(closedRelayPc, true);
+
+  let closedFailPc = false;
+  class MockRelayFailPc {
+    constructor() {
+      this.onicecandidate = null;
+      this.onicegatheringstatechange = null;
+      this.iceGatheringState = 'gathering';
+    }
+    createDataChannel() {}
+    async createOffer() {
+      return { sdp: 'v=0' };
+    }
+    async setLocalDescription() {
+      queueMicrotask(() => {
+        if (this.onicecandidate) {
+          this.onicecandidate({
+            candidate: { candidate: 'candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host' },
+          });
+          this.onicecandidate({ candidate: null });
+        }
+      });
+    }
+    close() {
+      closedFailPc = true;
+    }
+  }
+  const relayFail = await probeTurnRelayReachability({
+    iceServers: [{ urls: 'turns:turn.cloudflare.com:443?transport=tcp', username: 'u', credential: 'p' }],
+    timeoutMs: 1000,
+    RTCPeerConnectionCtor: MockRelayFailPc,
+  });
+  assert.equal(relayFail.ok, false);
+  assert.equal(relayFail.relayFound, false);
+  assert.equal(closedFailPc, true);
+}
+
+await runV016PhaseATurnProbeTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe.`
 );

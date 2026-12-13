@@ -28,6 +28,8 @@ import {
 } from './modules/agent-rpc.mjs';
 import {
   probeRelayHealth,
+  fetchRelayIceServers,
+  probeTurnRelayReachability,
   formatRelayProbeFeedback,
 } from './modules/signaling-client.mjs';
 import { analyzeIceDiagnostics } from './modules/ice-diagnostics.mjs';
@@ -2689,9 +2691,41 @@ async function initViewer() {
       try {
         const res = await probeRelayHealth(targetUrl, { timeoutMs: 5000 });
         const fb = formatRelayProbeFeedback(res);
-        if (vRelayProbeHint) {
-          vRelayProbeHint.style.color = fb.ok ? '#34D399' : '#F87171';
-          vRelayProbeHint.textContent = fb.text;
+        let text = fb.text;
+        let hintColor = fb.ok ? '#34D399' : '#F87171';
+        if (res.isAirDeskRelay && res.hasTurn) {
+          if (res.requiresAccessKey) {
+            text += ' · 中继已开启访问密钥，TURN 将在接入会话后由服务端自动下发';
+            if (vRelayProbeHint) {
+              vRelayProbeHint.style.color = hintColor;
+              vRelayProbeHint.textContent = text;
+            }
+          } else {
+            if (vRelayProbeHint) {
+              vRelayProbeHint.style.color = hintColor;
+              vRelayProbeHint.textContent = `${text} · 正在实测 TURN 中继可达性...`;
+            }
+            const iceRes = await fetchRelayIceServers(targetUrl, { timeoutMs: 5000 });
+            if (!iceRes.ok) {
+              text += ` · TURN 实测跳过：${iceRes.error}`;
+              hintColor = '#FBBF24';
+            } else {
+              const turnRes = await probeTurnRelayReachability({ iceServers: iceRes.iceServers, timeoutMs: 3000 });
+              if (turnRes.relayFound) {
+                text += ` · TURN 实测可达 (${turnRes.elapsedMs}ms)`;
+              } else {
+                text += ` · TURN 实测未通（${turnRes.error || '未获得 relay 候选'}）`;
+                hintColor = '#FBBF24';
+              }
+            }
+            if (vRelayProbeHint) {
+              vRelayProbeHint.style.color = hintColor;
+              vRelayProbeHint.textContent = text;
+            }
+          }
+        } else if (vRelayProbeHint) {
+          vRelayProbeHint.style.color = hintColor;
+          vRelayProbeHint.textContent = text;
         }
       } finally {
         vBtnTestRelayHealth.disabled = false;

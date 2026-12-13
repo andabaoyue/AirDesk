@@ -52,6 +52,9 @@ relay.example.com {
 | `TURN_SECRET` | 空 | `coturn` 共享密钥（配合 `--use-auth-secret` 动态签发短期 HMAC-SHA1 凭证） |
 | `TURN_TTL_SEC` | `86400` | 动态 TURN 凭证有效期（秒） |
 | `TURN_USERNAME` / `TURN_CREDENTIAL` | 空 | 静态 TURN 用户名与密码（未设 `TURN_SECRET` 时生效） |
+| `CLOUDFLARE_TURN_KEY_ID` | 空 | **推荐零门槛 TURN**：Cloudflare Realtime TURN Key ID（每月 1TB 免费额度，支持 TCP 443 / TLS，与 `CLOUDFLARE_TURN_API_TOKEN` 同时配置生效） |
+| `CLOUDFLARE_TURN_API_TOKEN` | 空 | Cloudflare Realtime TURN API Token（仅服务端使用，绝不向客户端暴露） |
+| `CLOUDFLARE_TURN_TTL_SEC` | `86400` | Cloudflare TURN 短期凭证有效期（秒，范围 `300`–`86400`，服务端带内存缓存与并发防击穿） |
 
 ---
 

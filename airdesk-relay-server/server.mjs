@@ -24,6 +24,11 @@ const HOST_ID_RE = /^[a-zA-Z0-9_-]{6,32}$/;
 const MAX_AGENT_E2EE_CT_B64_CHARS = 96 * 1024;
 const AGENT_E2EE_BURST_CAPACITY = 150;
 const AGENT_E2EE_REFILL_PER_SEC = 120;
+const CLOUDFLARE_TURN_API_BASE = 'https://rtc.live.cloudflare.com/v1/turn/keys';
+const CLOUDFLARE_TURN_MIN_TTL_SEC = 300;
+const CLOUDFLARE_TURN_MAX_TTL_SEC = 86400;
+const CLOUDFLARE_TURN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
+const CLOUDFLARE_TURN_DEFAULT_TIMEOUT_MS = 3000;
 
 function normalizeSessionCapabilities(rawCaps, isEphemeral = false) {
   const rawAgentBridge = rawCaps && rawCaps.agentBridge;
@@ -124,6 +129,56 @@ export function buildIceServersFromConfig(cfg = {}) {
   return servers;
 }
 
+function clampIntSafe(val, min, max, fallback) {
+  const n = Number.parseInt(String(val === undefined || val === null ? '' : val), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function normalizeCloudflareIceServers(payload) {
+  if (!payload || typeof payload !== 'object') return [];
+  const rawList = Array.isArray(payload.iceServers)
+    ? payload.iceServers
+    : payload.iceServers && typeof payload.iceServers === 'object'
+      ? [payload.iceServers]
+      : [];
+  const normalized = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    const rawUrls = Array.isArray(item.urls)
+      ? item.urls.filter((u) => typeof u === 'string' && u.trim())
+      : typeof item.urls === 'string' && item.urls.trim()
+        ? [item.urls.trim()]
+        : [];
+    if (rawUrls.length === 0) continue;
+    const entry = {
+      urls: rawUrls.length === 1 ? rawUrls[0] : rawUrls,
+    };
+    if (typeof item.username === 'string' && item.username) {
+      entry.username = item.username;
+    }
+    if (typeof item.credential === 'string' && item.credential) {
+      entry.credential = item.credential;
+    }
+    normalized.push(entry);
+  }
+  return normalized;
+}
+
+function getTurnProviderFromConfig(cfg = {}) {
+  if (cfg.cloudflareTurnKeyId && cfg.cloudflareTurnApiToken) {
+    return 'cloudflare';
+  }
+  const turnUrls = splitCsv(cfg.turnUrls);
+  if (turnUrls.length > 0 && cfg.turnSecret) {
+    return 'coturn';
+  }
+  if (turnUrls.length > 0 && cfg.turnUsername && cfg.turnCredential) {
+    return 'static';
+  }
+  return 'none';
+}
+
 function sendWs(ws, obj) {
   if (!ws || ws.readyState !== 1) return;
   try {
@@ -155,6 +210,35 @@ export function createRelayServer(options = {}) {
     turnUsername: options.turnUsername !== undefined ? options.turnUsername : (process.env.TURN_USERNAME || ''),
     turnCredential: options.turnCredential !== undefined ? options.turnCredential : (process.env.TURN_CREDENTIAL || ''),
     turnTtlSec: options.turnTtlSec !== undefined ? options.turnTtlSec : (process.env.TURN_TTL_SEC || 86400),
+    cloudflareTurnKeyId: String(
+      options.cloudflareTurnKeyId !== undefined
+        ? options.cloudflareTurnKeyId
+        : (process.env.CLOUDFLARE_TURN_KEY_ID || '')
+    ).trim(),
+    cloudflareTurnApiToken: String(
+      options.cloudflareTurnApiToken !== undefined
+        ? options.cloudflareTurnApiToken
+        : (process.env.CLOUDFLARE_TURN_API_TOKEN || '')
+    ).trim(),
+    cloudflareTurnTtlSec: clampIntSafe(
+      options.cloudflareTurnTtlSec !== undefined
+        ? options.cloudflareTurnTtlSec
+        : (process.env.CLOUDFLARE_TURN_TTL_SEC || CLOUDFLARE_TURN_MAX_TTL_SEC),
+      CLOUDFLARE_TURN_MIN_TTL_SEC,
+      CLOUDFLARE_TURN_MAX_TTL_SEC,
+      CLOUDFLARE_TURN_MAX_TTL_SEC
+    ),
+    cloudflareTurnEndpoint: String(
+      options.cloudflareTurnEndpoint !== undefined
+        ? options.cloudflareTurnEndpoint
+        : (process.env.CLOUDFLARE_TURN_ENDPOINT || '')
+    ).trim(),
+    cloudflareTurnTimeoutMs: parseIntSafe(
+      options.cloudflareTurnTimeoutMs !== undefined
+        ? options.cloudflareTurnTimeoutMs
+        : (process.env.CLOUDFLARE_TURN_TIMEOUT_MS || CLOUDFLARE_TURN_DEFAULT_TIMEOUT_MS),
+      CLOUDFLARE_TURN_DEFAULT_TIMEOUT_MS
+    ),
   };
 
   const startedAt = Date.now();
@@ -164,9 +248,98 @@ export function createRelayServer(options = {}) {
   const wsPendingChallenge = new WeakMap();
   const ipAttemptBuckets = new Map();
   const probeIpBuckets = new Map();
+  let cfTurnCache = null; // { iceServers: Array, expiresAtMs: number }
+  let cfTurnInFlight = null;
+
+  function isCloudflareTurnEnabled() {
+    return Boolean(iceConfig.cloudflareTurnKeyId && iceConfig.cloudflareTurnApiToken);
+  }
+
+  function getTurnProvider() {
+    return getTurnProviderFromConfig(iceConfig);
+  }
+
+  async function fetchCloudflareIceServers() {
+    if (!isCloudflareTurnEnabled()) return [];
+    const nowMs = Date.now();
+    const refreshMarginMs = Math.min(
+      CLOUDFLARE_TURN_REFRESH_MARGIN_MS,
+      Math.floor((iceConfig.cloudflareTurnTtlSec * 1000) / 4)
+    );
+    if (cfTurnCache && nowMs < cfTurnCache.expiresAtMs - refreshMarginMs) {
+      return cfTurnCache.iceServers;
+    }
+    if (cfTurnInFlight) {
+      return cfTurnInFlight;
+    }
+    cfTurnInFlight = (async () => {
+      const endpoint =
+        iceConfig.cloudflareTurnEndpoint ||
+        `${CLOUDFLARE_TURN_API_BASE}/${encodeURIComponent(iceConfig.cloudflareTurnKeyId)}/credentials/generate-ice-servers`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), iceConfig.cloudflareTurnTimeoutMs);
+      try {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${iceConfig.cloudflareTurnApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: iceConfig.cloudflareTurnTtlSec }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        const parsed = normalizeCloudflareIceServers(data);
+        if (parsed.length === 0) {
+          throw new Error('empty iceServers');
+        }
+        cfTurnCache = {
+          iceServers: parsed,
+          expiresAtMs: Date.now() + iceConfig.cloudflareTurnTtlSec * 1000,
+        };
+        return parsed;
+      } catch (err) {
+        console.warn(
+          '[airdesk-relay-server] Cloudflare TURN credential fetch failed, falling back:',
+          err && err.name === 'AbortError' ? 'timeout' : err && err.message ? err.message : 'unknown'
+        );
+        if (cfTurnCache && Date.now() < cfTurnCache.expiresAtMs) {
+          return cfTurnCache.iceServers;
+        }
+        return [];
+      } finally {
+        clearTimeout(timer);
+        cfTurnInFlight = null;
+      }
+    })();
+    return cfTurnInFlight;
+  }
 
   function getIceServers() {
-    return buildIceServersFromConfig(iceConfig);
+    const base = buildIceServersFromConfig(iceConfig);
+    if (isCloudflareTurnEnabled() && cfTurnCache && Date.now() < cfTurnCache.expiresAtMs) {
+      return [...base, ...cfTurnCache.iceServers];
+    }
+    return base;
+  }
+
+  async function getIceServersAsync() {
+    const base = buildIceServersFromConfig(iceConfig);
+    if (!isCloudflareTurnEnabled()) {
+      return base;
+    }
+    const cfServers = await fetchCloudflareIceServers();
+    if (!cfServers || cfServers.length === 0) {
+      return base;
+    }
+    return [...base, ...cfServers];
+  }
+
+  if (isCloudflareTurnEnabled() && options.warmupCloudflareTurn !== false) {
+    fetchCloudflareIceServers().catch(() => {});
   }
 
   function clearHostGraceTimer(room) {
@@ -216,8 +389,7 @@ export function createRelayServer(options = {}) {
   }
 
   function hasTurnConfigured() {
-    const turnUrls = splitCsv(iceConfig.turnUrls);
-    return turnUrls.length > 0 && (Boolean(iceConfig.turnSecret) || (Boolean(iceConfig.turnUsername) && Boolean(iceConfig.turnCredential)));
+    return getTurnProvider() !== 'none';
   }
 
   function genCode() {
@@ -279,10 +451,14 @@ export function createRelayServer(options = {}) {
     return bucket.count > probeRateLimitMax;
   }
 
-  const server = http.createServer((req, res) => {
+  const server = http.createServer(async (req, res) => {
     const urlPath = (req.url || '/').split('?')[0];
     if (req.method === 'OPTIONS') {
-      res.writeHead(204);
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, OPTIONS',
+        'Access-Control-Allow-Headers': 'X-AirDesk-Access-Key, Content-Type',
+      });
       res.end();
       return;
     }
@@ -305,6 +481,7 @@ export function createRelayServer(options = {}) {
           uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
           stunCount,
           hasTurn: hasTurnConfigured(),
+          turnProvider: getTurnProvider(),
           requiresAccessKey: Boolean(accessKey),
         })
       );
@@ -312,16 +489,29 @@ export function createRelayServer(options = {}) {
     }
 
     if (urlPath === '/api/ice') {
+      const corsHeaders = {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Access-Control-Allow-Origin': '*',
+      };
       if (accessKey) {
         const reqKey = String(req.headers['x-airdesk-access-key'] || '').trim();
         if (!safeEqualStrings(reqKey, accessKey)) {
-          res.writeHead(401, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.writeHead(401, corsHeaders);
           res.end(JSON.stringify({ ok: false, error: 'Unauthorized: valid X-AirDesk-Access-Key header required' }));
           return;
         }
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-      res.end(JSON.stringify({ ok: true, iceServers: getIceServers(), hasTurn: hasTurnConfigured() }));
+      const iceServers = await getIceServersAsync();
+      res.writeHead(200, corsHeaders);
+      res.end(
+        JSON.stringify({
+          ok: true,
+          iceServers,
+          hasTurn: hasTurnConfigured(),
+          turnProvider: getTurnProvider(),
+        })
+      );
       return;
     }
 
@@ -401,7 +591,7 @@ export function createRelayServer(options = {}) {
       ws.lastActivityAt = Date.now();
     });
 
-    ws.on('message', (raw) => {
+    ws.on('message', async (raw) => {
       ws.isAlive = true;
       ws.lastActivityAt = Date.now();
       let msg;
@@ -555,11 +745,13 @@ export function createRelayServer(options = {}) {
               roomsByHostId.set(hostId, existing);
               socketRoom.set(ws, { room: existing, role: 'host' });
               sendWs(existing.activeClientWs, { type: 'session:signaling_resumed', role: 'host' });
+              const iceServers = await getIceServersAsync();
+              if (ws.readyState !== 1) return;
               sendWs(ws, {
                 type: 'host:created',
                 code: resumedCode,
                 expiresAt: existing.expiresAt,
-                iceServers: getIceServers(),
+                iceServers,
                 hostId,
                 protoVersion: existing.protoVersion,
                 resumedActiveClient: true,
@@ -624,11 +816,13 @@ export function createRelayServer(options = {}) {
           roomsByHostId.set(hostId, room);
         }
         socketRoom.set(ws, { room, role: 'host' });
+        const iceServers = await getIceServersAsync();
+        if (ws.readyState !== 1) return;
         const createdReply = {
           type: 'host:created',
           code,
           expiresAt: room.expiresAt,
-          iceServers: getIceServers(),
+          iceServers,
         };
         if (hostId) {
           createdReply.hostId = hostId;
@@ -803,7 +997,8 @@ export function createRelayServer(options = {}) {
           if (msg.deviceLabel) tokenRecord.deviceLabel = String(msg.deviceLabel).slice(0, 64);
           if (msg.platformHint) tokenRecord.platformHint = String(msg.platformHint).slice(0, 32);
 
-          const iceServers = getIceServers();
+          const iceServers = await getIceServersAsync();
+          if (ws.readyState !== 1) return;
           sendWs(ws, {
             type: 'client:approved',
             protoVersion: 2,
@@ -1019,8 +1214,9 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
-          iceServers: getIceServers(),
+          iceServers: await getIceServersAsync(),
         };
+        if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         sendWs(pending.ws, approvedPayload);
         sendWs(room.hostWs, {
@@ -1084,10 +1280,11 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
-          iceServers: getIceServers(),
+          iceServers: await getIceServersAsync(),
           reconnected: true,
           reattached: isReattach,
         };
+        if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         sendWs(pending.ws, approvedPayload);
         sendWs(room.hostWs, {
@@ -1131,8 +1328,9 @@ export function createRelayServer(options = {}) {
             mediaMode: approvedMediaMode,
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
-            iceServers: getIceServers(),
+            iceServers: await getIceServersAsync(),
           };
+          if (!pending || pending.readyState !== 1) return;
           if (room.hostId) approvedPayload.hostId = room.hostId;
           sendWs(pending, approvedPayload);
           return;
@@ -1166,8 +1364,9 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
-          iceServers: getIceServers(),
+          iceServers: await getIceServersAsync(),
         };
+        if (!pending || pending.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         sendWs(pending, approvedPayload);
         return;
@@ -1424,7 +1623,7 @@ export function createRelayServer(options = {}) {
     await new Promise((resolve) => server.close(resolve));
   }
 
-  return { server, wss, roomsByCode, roomsByHostId, close, getIceServers };
+  return { server, wss, roomsByCode, roomsByHostId, close, getIceServers, getIceServersAsync };
 }
 
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

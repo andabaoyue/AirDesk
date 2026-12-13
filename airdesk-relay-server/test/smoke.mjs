@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import http from 'node:http';
 import WebSocket from 'ws';
 import { createRelayServer, buildIceServersFromConfig } from '../server.mjs';
 
@@ -1334,7 +1335,127 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_13_CHECKS_PASSED');
+    // 14. v0.16.0 Phase A: Cloudflare Realtime TURN dynamic issuance, caching, single-flight dedup & fallback
+    {
+      let cfRequestCount = 0;
+      let cfFailMode = false;
+      let lastAuthHeader = '';
+      let lastBodyJson = null;
+      const mockCfServer = http.createServer((req, res) => {
+        cfRequestCount += 1;
+        lastAuthHeader = String(req.headers.authorization || '');
+        const chunks = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          try {
+            lastBodyJson = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          } catch {
+            lastBodyJson = null;
+          }
+          if (cfFailMode) {
+            res.writeHead(500, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'simulated cf outage' }));
+            return;
+          }
+          setTimeout(() => {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                iceServers: [
+                  {
+                    urls: [
+                      'turn:turn.cloudflare.com:3478?transport=udp',
+                      'turns:turn.cloudflare.com:443?transport=tcp',
+                    ],
+                    username: 'cf-user-123',
+                    credential: 'cf-pass-xyz',
+                  },
+                ],
+              })
+            );
+          }, 40);
+        });
+      });
+      await new Promise((resolve) => mockCfServer.listen(0, '127.0.0.1', resolve));
+      const mockCfUrl = `http://127.0.0.1:${mockCfServer.address().port}/generate-ice-servers`;
+
+      const cfRelay = createRelayServer({
+        accessKey: 'cf-relay-key',
+        cloudflareTurnKeyId: 'cf-key-id-01',
+        cloudflareTurnApiToken: 'super-secret-cf-token',
+        cloudflareTurnTtlSec: 3600,
+        cloudflareTurnEndpoint: mockCfUrl,
+        warmupCloudflareTurn: false,
+      });
+      await new Promise((resolve) => cfRelay.server.listen(0, '127.0.0.1', resolve));
+      const cfHttpBase = `http://127.0.0.1:${cfRelay.server.address().port}`;
+      const cfWsUrl = `ws://127.0.0.1:${cfRelay.server.address().port}/ws/signaling`;
+      try {
+        // 14a. /health reports turnProvider='cloudflare' and NEVER leaks token or credentials
+        const healthResp = await fetch(`${cfHttpBase}/health`);
+        const healthText = await healthResp.text();
+        assert.equal(healthResp.status, 200);
+        assert.equal(healthText.includes('super-secret-cf-token'), false, '/health must never leak CF API token');
+        assert.equal(healthText.includes('cf-pass-xyz'), false, '/health must never leak TURN credential');
+        const healthJson = JSON.parse(healthText);
+        assert.equal(healthJson.hasTurn, true);
+        assert.equal(healthJson.turnProvider, 'cloudflare');
+        assert.equal(healthJson.requiresAccessKey, true);
+
+        // 14b. Concurrent /api/ice calls hit CF endpoint ONLY ONCE (single-flight + cache) & keep domestic STUN first
+        const [r1, r2, r3, r4] = await Promise.all([
+          fetch(`${cfHttpBase}/api/ice`, { headers: { 'X-AirDesk-Access-Key': 'cf-relay-key' } }),
+          fetch(`${cfHttpBase}/api/ice`, { headers: { 'X-AirDesk-Access-Key': 'cf-relay-key' } }),
+          fetch(`${cfHttpBase}/api/ice`, { headers: { 'X-AirDesk-Access-Key': 'cf-relay-key' } }),
+          fetch(`${cfHttpBase}/api/ice`, { headers: { 'X-AirDesk-Access-Key': 'cf-relay-key' } }),
+        ]);
+        assert.equal(r1.status, 200);
+        assert.equal(cfRequestCount, 1, 'Concurrent /api/ice requests must deduplicate CF TURN fetches');
+        assert.equal(lastAuthHeader, 'Bearer super-secret-cf-token');
+        assert.equal(lastBodyJson && lastBodyJson.ttl, 3600);
+        const iceBody = await r1.json();
+        await Promise.all([r2.json(), r3.json(), r4.json()]);
+        assert.equal(iceBody.turnProvider, 'cloudflare');
+        assert.ok(Array.isArray(iceBody.iceServers) && iceBody.iceServers.length >= 4);
+        assert.match(String(iceBody.iceServers[0].urls), /^stun:/, 'Domestic STUN must appear before Cloudflare TURN');
+        const cfEntry = iceBody.iceServers.find((s) => s.username === 'cf-user-123');
+        assert.ok(cfEntry && cfEntry.credential === 'cf-pass-xyz', 'Cloudflare TURN entry must be merged');
+
+        // 14c. host:create receives cached Cloudflare TURN + domestic STUN without re-hitting CF API
+        const cfHost = await openWs(cfWsUrl);
+        const cfCreatedP = nextMsg(cfHost, (m) => m.type === 'host:created');
+        cfHost.send(JSON.stringify({ type: 'host:create', accessKey: 'cf-relay-key', hostLabel: 'CF-Host' }));
+        const cfCreated = await cfCreatedP;
+        assert.ok(cfCreated.iceServers.some((s) => s.username === 'cf-user-123'));
+        assert.equal(cfRequestCount, 1, 'Warm cache must be reused by host:create');
+        cfHost.close();
+      } finally {
+        await cfRelay.close();
+      }
+
+      // 14d. Cloudflare API 500 outage gracefully falls back to domestic STUN without failing /api/ice
+      cfFailMode = true;
+      const cfFallbackRelay = createRelayServer({
+        cloudflareTurnKeyId: 'cf-key-id-02',
+        cloudflareTurnApiToken: 'super-secret-cf-token-2',
+        cloudflareTurnEndpoint: mockCfUrl,
+        warmupCloudflareTurn: false,
+      });
+      await new Promise((resolve) => cfFallbackRelay.server.listen(0, '127.0.0.1', resolve));
+      const cfFbHttp = `http://127.0.0.1:${cfFallbackRelay.server.address().port}`;
+      try {
+        const fbIceResp = await fetch(`${cfFbHttp}/api/ice`);
+        assert.equal(fbIceResp.status, 200);
+        const fbIce = await fbIceResp.json();
+        assert.ok(fbIce.ok === true && Array.isArray(fbIce.iceServers) && fbIce.iceServers.length >= 3);
+        assert.match(String(fbIce.iceServers[0].urls), /^stun:/);
+      } finally {
+        await cfFallbackRelay.close();
+        await new Promise((resolve) => mockCfServer.close(resolve));
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_14_CHECKS_PASSED');
   } finally {
     await relay.close();
   }
