@@ -4415,11 +4415,23 @@ async function runV013Phase2AgentExecutorTests() {
     }
     assert.ok(childPid > 0, 'child process must start and write its PID');
 
-    const jobOut = await executor.execute({
-      tool: 'get_job_output',
-      args: { jobId: started.jobId, offset: 0 },
-    });
-    assert.ok(jobOut.output.includes('CHILD_READY'));
+    let combinedJobOut = '';
+    let nextJobOffset = 0;
+    for (let i = 0; i < 20; i += 1) {
+      const jobOut = await executor.execute({
+        tool: 'get_job_output',
+        args: { jobId: started.jobId, offset: nextJobOffset },
+      });
+      if (jobOut && typeof jobOut.output === 'string' && jobOut.output.length > 0) {
+        combinedJobOut += jobOut.output;
+      }
+      if (jobOut && Number.isFinite(jobOut.nextOffset)) {
+        nextJobOffset = jobOut.nextOffset;
+      }
+      if (combinedJobOut.includes('CHILD_READY')) break;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    assert.ok(combinedJobOut.includes('CHILD_READY'), `Expected CHILD_READY in job output, got: ${JSON.stringify(combinedJobOut)}`);
 
     await executor.execute({ tool: 'stop_job', args: { jobId: started.jobId } });
     // Verify grandchild node process is truly dead (no orphan)
@@ -6990,6 +7002,158 @@ async function runV017PhaseBConfirmModeTests() {
 
 await runV017PhaseBConfirmModeTests();
 
+async function runV017PhaseCDiagBundleTests() {
+  const {
+    buildDiagnosticBundle,
+    formatDiagBundleFilename,
+  } = require('../electron/modules/diag-bundle.cjs');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v017-diag-'));
+  try {
+    const secrets = [
+      'my-secret-jwt-token-99999',
+      'sk-testSecretApiKey1234567890abcd',
+      'U2FsdGVkX19secretCiphertextBlob',
+      'adk_live_secret_token_987654321',
+      'eyJ1cmwiOiJodHRwczovL2V4YW1wbGUuY29tIiwiYWNjZXNzS2V5Ijoic2VjcmV0In0',
+      'super-secret-relay-key-777',
+      'live-managed-relay-access-key-888',
+      'cf-api-token-secret-666',
+      'sess-secret-token-555',
+      'host-secret-444',
+      'cookie-secret-333',
+      'password-hash-secret-222',
+      '5678:abcd:ef01:2345:6789',
+    ];
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'host-settings.json'),
+      JSON.stringify({
+        trustTtl: '30d',
+        agentBridgeMode: 'confirm',
+        agentAllowedRoots: ['D:\\Workspace'],
+        agentAllowWssFallback: true,
+        passwordHash: 'password-hash-secret-222',
+        hostSecret: 'host-secret-444',
+        encryptedToken: 'enc:v1:U2FsdGVkX19secretCiphertextBlob',
+      }),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'main-process-errors.log'),
+      [
+        '2026-12-14T00:00:01Z ERROR Authorization: Bearer my-secret-jwt-token-99999',
+        '2026-12-14T00:00:02Z WARN leaked key sk-testSecretApiKey1234567890abcd',
+        '2026-12-14T00:00:03Z INFO cipher enc:v1:U2FsdGVkX19secretCiphertextBlob',
+        '2026-12-14T00:00:04Z INFO mcp token adk_live_secret_token_987654321',
+        '2026-12-14T00:00:05Z INFO share airdesk-relay://v1/eyJ1cmwiOiJodHRwczovL2V4YW1wbGUuY29tIiwiYWNjZXNzS2V5Ijoic2VjcmV0In0',
+        '2026-12-14T00:00:06Z INFO env RELAY_ACCESS_KEY=super-secret-relay-key-777 Cookie: cookie-secret-333',
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(tmpDir, 'main-freeze-diag.log'),
+      '2026-12-14T00:01:00Z FREEZE apiToken=cf-api-token-secret-666 sessionToken=sess-secret-token-555\n',
+      'utf8'
+    );
+
+    const bundle = buildDiagnosticBundle({
+      appVersion: '0.16.0',
+      userDataDir: tmpDir,
+      managedRelayStatus: {
+        running: true,
+        host: '127.0.0.1',
+        port: 47821,
+        accessKey: 'live-managed-relay-access-key-888',
+        hasAccessKey: true,
+        hasCloudflareTurn: true,
+        hasSavedCloudflareTurn: true,
+        turnPendingRestart: true,
+        cloudflareTurnKeyPreview: 'cf_key_...99',
+        turnProvider: 'cloudflare',
+        startedAt: 1700000000000,
+        cloudflareTurnApiToken: 'cf-api-token-secret-666',
+      },
+      tailscaleStatus: {
+        installed: true,
+        running: true,
+        funnelEnabled: true,
+        activeFunnelPorts: [443, 8443],
+        managedPortExposed: true,
+        dnsName: 'desk.tailnet.ts.net',
+      },
+      agentAuditEntries: [
+        {
+          reqId: 'a1',
+          tool: 'exec',
+          target: 'curl -H "Authorization: Bearer my-secret-jwt-token-99999" https://example.com',
+          ok: false,
+          errorCode: 'CONFIRM_DENIED',
+          sessionToken: 'sess-secret-token-555',
+        },
+      ],
+      networkInterfaces: {
+        'Ethernet': [
+          { address: '192.168.1.50', family: 'IPv4', internal: false },
+          { address: '2409:8a1e:1234:5678:abcd:ef01:2345:6789', family: 'IPv6', internal: false },
+        ],
+        'Tailscale': [{ address: '100.127.63.64', family: 'IPv4', internal: false }],
+        'Mihomo-TUN': [{ address: '198.18.0.1', family: 'IPv4', internal: false }],
+      },
+    });
+
+    const jsonText = JSON.stringify(bundle, null, 2);
+    const parsed = JSON.parse(jsonText);
+    assert.equal(parsed.schemaVersion, 1);
+    assert.equal(parsed.hostSettings.agentBridgeMode, 'confirm');
+    assert.equal(parsed.hostSettings.passwordHash, undefined);
+    assert.equal(parsed.hostSettings.hostSecret, undefined);
+    assert.equal(parsed.managedRelay.running, true);
+    assert.equal(parsed.managedRelay.hasAccessKey, true);
+    assert.equal(parsed.managedRelay.accessKey, undefined, 'managedRelay.accessKey must be stripped');
+    assert.equal(parsed.managedRelay.turnPendingRestart, true);
+    assert.equal(parsed.logs.mainProcessErrors.length, 6);
+    assert.equal(parsed.logs.mainFreezeDiag.length, 1);
+
+    const kinds = parsed.networkInterfaces.map((n) => n.kind);
+    assert.ok(kinds.includes('lan'));
+    assert.ok(kinds.includes('tailscale'));
+    assert.ok(kinds.includes('proxy_tun'));
+    assert.ok(kinds.includes('public_ipv6'));
+
+    for (const secret of secrets) {
+      assert.equal(
+        jsonText.includes(secret),
+        false,
+        `Diagnostic bundle MUST NOT leak sensitive secret: ${secret}`
+      );
+    }
+
+    assert.match(formatDiagBundleFilename(new Date('2026-12-14T08:30:45Z')), /^airdesk-diag-\d{8}-\d{6}\.json$/);
+
+    // Structural wiring checks
+    const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+    const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+    const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+    const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+    assert.ok(
+      mainSrc.includes("ipcMain.handle('airdesk:export-diag-bundle'") &&
+        mainSrc.includes('dialog.showSaveDialog('),
+      'main.cjs must register host-scoped airdesk:export-diag-bundle with showSaveDialog'
+    );
+    assert.ok(preloadSrc.includes('exportDiagBundle:'), 'preload.cjs must expose exportDiagBundle');
+    assert.ok(indexHtml.includes('id="btnExportDiagBundle"'), 'index.html must include export diag bundle button');
+    assert.ok(hostSrc.includes('window.airdeskAPI.exportDiagBundle('), 'host.js must wire exportDiagBundle');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runV017PhaseCDiagBundleTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle.`
 );

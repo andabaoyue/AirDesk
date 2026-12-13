@@ -61,4 +61,36 @@ AirDesk **不采用虚拟显示器驱动（VDD）**，依赖系统当前活跃�
 2. **是不是被代理劫持** —— 若上一步通，但 AirDesk 里连不上，看代理客户端是否在接管该网段（见第 1 节原因 4）。典型特征是：其它程序能连、AirDesk 不能。
 3. **鉴权过没过** —— 网络和代理都没问题，界面仍停在「正在连接」，通常是密码或配对码这一环。此时切换「6 位配对码」方式排除密码问题。
 
-**关于日志**：台式机在 `%APPDATA%\airdesk-desktop-host\main-freeze-diag.log` 会记录主线程卡顿；`/api/health` 是只读端点，可直接用浏览器打开查看版本、活跃会话与编码器状态，不会影响正在连接的会话。
+**关于日志**：台式机在 `%APPDATA%\airdesk-desktop-host\main-freeze-diag.log` 会记录主线程卡顿；`/api/health` 是只读端点，可直接用浏览器打开查看版本、活跃会话与编码器状态，不会影响正在连接的会话。你也可以在桌面端「设备与快捷键」页点击 **「导出脱敏诊断包」**，一键生成已清除密钥、Token 与公网 IPv6 后缀的 JSON 诊断包用于反馈问题。
+
+---
+
+## 6. Clash Verge 写入系统代理绕过列表报 `0x80070057`（CIDR 格式不兼容）
+
+- **现象**：在 Clash Verge / Mihomo 中把 `100.64.0.0/10` 加入「系统代理绕过列表（System Proxy Bypass）」时，Windows 底层 `InternetSetOption` 报错 `0x80070057`（参数错误），导致系统代理设置失败或回滚。
+- **原因**：Windows WinINet 的 `ProxyOverride` 注册表项**不支持 CIDR 斜杠写法（`/10`）**，仅支持通配符（如 `100.*`）；而 TUN 模式的 `route-exclude-address` 则要求 CIDR 写法（`100.64.0.0/10`）。
+- **解决**：
+  1. 在 **系统代理绕过列表（Bypass）** 中填 `100.*`（不要写 `/10`）；
+  2. 在 **TUN 配置的 `route-exclude-address`** 中保留 `100.64.0.0/10`；
+  3. 保存并开关一次 TUN 后，执行 `reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings" /v ProxyOverride` 确认包含 `100.*`。
+
+---
+
+## 7. 本机托管中继 + Tailscale Funnel 端口隔离（不误伤 443）
+
+- **现象**：本机 443 端口已通过 Tailscale Funnel/Serve 托管了其他 Web 服务，担心开启 AirDesk 本机托管中继会覆盖或清空原有 443 路由。
+- **机制与建议**：
+  1. AirDesk 本机托管中继固定监听 `127.0.0.1:47821`（独立于局域网信令 `47820`），Tailscale Funnel 仅推荐使用 **`8443` 或 `10000`** 端口映射；
+  2. 点击「检测 Tailscale 端口」时，AirDesk 会自动识别已被占用的端口（含 `443`）并推荐空闲端口；
+  3. 停用 Funnel 时，代码会先二次核验目标端口仍指向 `127.0.0.1:<managedPort>` 才关闭该单端口，绝不执行 `tailscale funnel reset`，不会影响现有 `443` 服务。
+
+---
+
+## 8. 跨运营商 / 对称 NAT（Symmetric NAT）黑屏或 ICE 长期 Checking
+
+- **现象**：公网中继信令已连上、配对已通过，但双方处于 4G/5G 蜂窝网络、校园网或严格企业防火墙（对称 NAT）下，WebRTC P2P 打洞失败导致画面一直「正在建立媒体通道」或黑屏。
+- **原因**：仅靠 STUN 无法穿透双端对称 NAT，必须依赖 **TURN 中继转发**。
+- **解决**：
+  1. 在托管中继（或自建 `airdesk-relay-server`）配置 **Cloudflare Realtime Calls TURN**（填入 `TURN Key ID` 与 `API Token`，桌面端会通过系统密钥库加密保存）；
+  2. 点击中继地址旁的「测试连通」，确认返回中包含 `hasTurn: true` 且 `/api/ice` 能正常下发 `turn:`/`turns:` 候选；
+  3. 如临时无 TURN 可用，且仅需远程 AI 工具操作，可先使用已开启的 E2EE WSS 回退通道或切换为 Tailscale 组网直连。

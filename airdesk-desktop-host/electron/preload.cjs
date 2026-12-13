@@ -186,6 +186,7 @@ const airdeskAPI = Object.freeze({
       'airdesk:tailscale-funnel-disable',
       opts && typeof opts === 'object' ? opts : {}
     ),
+  exportDiagBundle: () => ipcRenderer.invoke('airdesk:export-diag-bundle'),
   issueRelayTrustedToken: (opts) =>
     ipcRenderer.invoke(
       'airdesk:issue-relay-trusted-token',

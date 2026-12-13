@@ -1102,6 +1102,19 @@
           </div>
         </div>
       </details>
+
+      <div class="card" style="margin-top: 14px;">
+        <div class="card-head">
+          <div class="card-title">故障排查与脱敏诊断包</div>
+        </div>
+        <div class="mono" style="line-height: 1.6; color: var(--muted);">
+          一键汇总脱敏后的配置白名单、网卡类型摘要、托管中继与 Tailscale 状态、最近 20 条 AI 审计流水及最近 100 行主进程错误/卡顿日志（自动清除所有密钥、Token、密码哈希与公网 IPv6 后缀），便于提交 Issue 排障。
+        </div>
+        <div class="row" style="margin-top: 10px; align-items: center;">
+          <button id="btnExportDiagBundle" type="button" class="secondary sm">导出脱敏诊断包</button>
+          <span id="diagBundleStatus" class="mono" style="font-size: 12px; color: var(--muted);"></span>
+        </div>
+      </div>
     </section>
   </div>
 

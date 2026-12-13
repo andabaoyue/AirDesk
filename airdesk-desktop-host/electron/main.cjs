@@ -12,6 +12,7 @@ const {
   screen,
   shell,
   safeStorage,
+  dialog,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -44,6 +45,10 @@ const {
 const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
 const { createManagedRelay } = require('./modules/managed-relay.cjs');
 const { createTailscaleFunnel } = require('./modules/tailscale-funnel.cjs');
+const {
+  buildDiagnosticBundle,
+  formatDiagBundleFilename,
+} = require('./modules/diag-bundle.cjs');
 const {
   createIpcSenderValidator,
   createSessionCapabilityState,
@@ -1449,6 +1454,54 @@ ipcMain.handle('airdesk:tailscale-funnel-disable', async (event, opts) => {
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err) };
   }
+});
+
+ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
+  validateIpcSender(event, 'host');
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
+  const defaultName = formatDiagBundleFilename(new Date());
+  const defaultDir = (() => {
+    try {
+      return app.getPath('desktop');
+    } catch {
+      return os.homedir();
+    }
+  })();
+  const saveRes = await dialog.showSaveDialog(win || undefined, {
+    title: '导出脱敏诊断包',
+    defaultPath: path.join(defaultDir, defaultName),
+    filters: [{ name: 'JSON 诊断包', extensions: ['json'] }],
+  });
+  if (!saveRes || saveRes.canceled || !saveRes.filePath) {
+    return { ok: false, canceled: true };
+  }
+  const relayStatus = managedRelay.getStatus();
+  let tsStatus = null;
+  try {
+    tsStatus = await tailscaleFunnel.inspectStatus({
+      managedPort: relayStatus && relayStatus.port ? relayStatus.port : 47821,
+    });
+  } catch {
+    tsStatus = null;
+  }
+  const memAudit = agentAuditLogger.getRecentInMemory(20);
+  const auditEntries = memAudit.length > 0 ? memAudit : agentAuditLogger.readRecent(20);
+  const bundle = buildDiagnosticBundle({
+    appVersion: APP_VERSION,
+    userDataDir: app.getPath('userData'),
+    hostSettings: trustStore.getHostSettings(),
+    managedRelayStatus: relayStatus,
+    tailscaleStatus: tsStatus,
+    agentAuditEntries: auditEntries,
+  });
+  const serialized = JSON.stringify(bundle, null, 2) + '\n';
+  fs.writeFileSync(saveRes.filePath, serialized, { encoding: 'utf8', mode: 0o600 });
+  return {
+    ok: true,
+    canceled: false,
+    filePath: saveRes.filePath,
+    bytes: Buffer.byteLength(serialized, 'utf8'),
+  };
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {

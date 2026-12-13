@@ -4359,5 +4359,36 @@ if (!IS_VIEWER_POPOUT) {
     });
   }
 
+  const btnExportDiagBundle = document.getElementById('btnExportDiagBundle');
+  const diagBundleStatus = document.getElementById('diagBundleStatus');
+  if (btnExportDiagBundle) {
+    btnExportDiagBundle.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.exportDiagBundle !== 'function') return;
+      btnExportDiagBundle.disabled = true;
+      if (diagBundleStatus) diagBundleStatus.textContent = '正在采集并脱敏诊断信息...';
+      try {
+        const res = await window.airdeskAPI.exportDiagBundle();
+        if (res && res.canceled) {
+          if (diagBundleStatus) diagBundleStatus.textContent = '已取消导出';
+        } else if (res && res.ok) {
+          const kb = Math.max(1, Math.round((Number(res.bytes) || 0) / 1024));
+          const msg = `已导出脱敏诊断包 (${kb} KB)：${res.filePath || ''}`;
+          if (diagBundleStatus) diagBundleStatus.textContent = msg;
+          showNotice('脱敏诊断包已保存');
+        } else {
+          const errMsg = `导出失败：${(res && res.error) || '未知错误'}`;
+          if (diagBundleStatus) diagBundleStatus.textContent = errMsg;
+          showNotice(errMsg);
+        }
+      } catch (err) {
+        const errMsg = `导出失败：${(err && err.message) || err}`;
+        if (diagBundleStatus) diagBundleStatus.textContent = errMsg;
+        showNotice(errMsg);
+      } finally {
+        btnExportDiagBundle.disabled = false;
+      }
+    };
+  }
+
   init();
 }
