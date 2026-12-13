@@ -306,6 +306,11 @@ function getEffectiveAgentPolicy() {
 const agentAuditLogger = createAgentAuditLogger({
   userDataDir: app.getPath('userData'),
 });
+agentAuditLogger.subscribe((record) => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('airdesk:agent-audit-entry', record);
+  }
+});
 
 const MCP_STDIO_SCRIPT_PATH = path
   .join(__dirname, '..', 'bin', 'airdesk-mcp-stdio.mjs')
@@ -1304,6 +1309,13 @@ ipcMain.handle('airdesk:agent-kill-all', (event, reason) => {
 ipcMain.handle('airdesk:agent-get-status', (event) => {
   validateIpcSender(event, 'host');
   return agentExecutor.getStatus();
+});
+
+ipcMain.handle('airdesk:agent-audit-recent', (event, limit) => {
+  validateIpcSender(event, 'host');
+  const cap = Math.max(1, Math.min(50, Number(limit) || 20));
+  const mem = agentAuditLogger.getRecentInMemory(cap);
+  return mem.length > 0 ? mem : agentAuditLogger.readRecent(cap);
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {

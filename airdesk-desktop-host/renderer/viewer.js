@@ -845,6 +845,9 @@ function stopFallbackSnapshotPreview({ clearImage = true } = {}) {
 }
 
 async function grabFallbackSnapshot({ fromAuto = false } = {}) {
+  if (fromAuto && typeof document !== 'undefined' && document.hidden) {
+    return false;
+  }
   if (!canUseFallbackSnapshot()) {
     stopFallbackSnapshotPreview({ clearImage: Boolean(viewerVideo && viewerVideo.videoWidth > 0) });
     return false;
@@ -892,7 +895,8 @@ async function grabFallbackSnapshot({ fromAuto = false } = {}) {
       vBtnGrabSnapshot.disabled = false;
       vBtnGrabSnapshot.textContent = '抓取远端单帧截图';
     }
-    if (vAutoSnapshotCheck && vAutoSnapshotCheck.checked && canUseFallbackSnapshot()) {
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (vAutoSnapshotCheck && vAutoSnapshotCheck.checked && canUseFallbackSnapshot() && !isHidden) {
       if (autoSnapshotTimer) clearTimeout(autoSnapshotTimer);
       autoSnapshotTimer = setTimeout(() => {
         autoSnapshotTimer = null;
@@ -900,6 +904,27 @@ async function grabFallbackSnapshot({ fromAuto = false } = {}) {
       }, 2000);
     }
   }
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (autoSnapshotTimer) {
+        clearTimeout(autoSnapshotTimer);
+        autoSnapshotTimer = null;
+      }
+      return;
+    }
+    if (
+      vAutoSnapshotCheck &&
+      vAutoSnapshotCheck.checked &&
+      canUseFallbackSnapshot() &&
+      !snapshotRequestInFlight &&
+      !autoSnapshotTimer
+    ) {
+      grabFallbackSnapshot({ fromAuto: true }).catch(() => {});
+    }
+  });
 }
 
 function clearIceDiagUi() {
@@ -2891,7 +2916,13 @@ async function initViewer() {
   if (vBtnImportShareToken) {
     vBtnImportShareToken.onclick = async () => {
       let clipText = '';
-      if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerReadClipboard === 'function') {
+        try {
+          const r = await window.airdeskAPI.viewerReadClipboard();
+          clipText = typeof r === 'string' ? r : (r && typeof r.text === 'string' ? r.text : '');
+        } catch {}
+      }
+      if (!clipText && navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
         try {
           clipText = await navigator.clipboard.readText();
         } catch {}
@@ -2914,6 +2945,7 @@ async function initViewer() {
       if (vHostIdInput && decoded.hostId) {
         vHostIdInput.value = decoded.hostId;
       }
+      persistLastEndpointNow().catch(() => {});
       if (vBtnTestRelayHealth && typeof vBtnTestRelayHealth.onclick === 'function') {
         vBtnTestRelayHealth.onclick();
       }

@@ -1004,6 +1004,23 @@
         <div class="mono" style="margin-top:6px; font-size:11px; color:#94A3B8; line-height:1.55;">
           安全边界说明：目录白名单仅约束文件原语（read/write/edit/list_dir）与命令初始 cwd；<strong>完整执行模式（full）下的 exec / start_job 等价于当前系统用户的 Shell 权限</strong>，并非操作系统沙箱。临时协助（ephemeral）访客强制关闭 AI 通道；任何模式下均强制屏蔽 .ssh / .aws / .gnupg 及 AirDesk 凭证目录，所有调用写入脱敏审计日志。
         </div>
+        <details id="agentAuditDetails" class="adv-drawer" style="margin-top:8px;">
+          <summary>
+            <span style="display:inline-flex; align-items:center; gap:8px;">
+              <span>实时 AI 操作流水（最近 20 条）</span>
+              <span id="agentAuditCountBadge" class="pill" style="padding:1px 7px; font-size:11px;">0</span>
+            </span>
+          </summary>
+          <div class="adv-drawer-body" style="padding-top:8px;">
+            <div class="row" style="margin-top:0; margin-bottom:8px; justify-content:space-between; align-items:center;">
+              <span class="mono" style="font-size:11px; color:#94A3B8;">仅展示脱敏摘要，敏感参数已自动打码</span>
+              <button id="btnKillAgentBridge" type="button" class="danger sm">立即切断 AI 通道</button>
+            </div>
+            <div id="agentAuditList" class="mono" style="font-size:11px; line-height:1.55; max-height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:4px;">
+              <div style="color:#64748B;">暂无 AI 操作记录</div>
+            </div>
+          </div>
+        </details>
       </div>
 
       <div class="card">

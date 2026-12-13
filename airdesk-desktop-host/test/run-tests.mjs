@@ -6190,6 +6190,116 @@ async function runV016PhaseBSnapshotAndShareTokenTests() {
 
 await runV016PhaseBSnapshotAndShareTokenTests();
 
+async function runV016PhaseCAndPolishTests() {
+  const { createAgentAuditLogger } = require('../electron/modules/agent-audit.cjs');
+
+  // 1. Behavioral test: in-memory ring buffer (20-entry cap), subscribe/unsubscribe, redaction, error isolation
+  const audit = createAgentAuditLogger({ userDataDir: '', maxMemoryEntries: 20 });
+  const received = [];
+  const unsubGood = audit.subscribe((rec) => received.push(rec));
+  const unsubThrow = audit.subscribe(() => {
+    throw new Error('boom-subscriber');
+  });
+
+  for (let i = 1; i <= 25; i += 1) {
+    audit.log({
+      reqId: `req-${i}`,
+      caller: 'mcp-client',
+      mode: 'full',
+      tool: i % 2 === 0 ? 'exec_command' : 'read_file',
+      target: i === 25 ? 'curl -H "Authorization: Bearer super_secret_token_987654" --password=mySecret99' : `/tmp/file-${i}.txt`,
+      ok: i !== 24,
+      durationMs: i * 10,
+      errorCode: i === 24 ? 'TIMEOUT' : null,
+      error: i === 24 ? 'token=abc123456789 timed out' : null,
+    });
+  }
+
+  const recent = audit.getRecentInMemory(20);
+  assert.equal(recent.length, 20, 'In-memory audit ring buffer must cap at 20 entries');
+  assert.equal(recent[0].reqId, 'req-6', 'Ring buffer must evict oldest entries first');
+  assert.equal(recent[19].reqId, 'req-25');
+  assert.equal(received.length, 25, 'Subscriber must receive every entry even when another subscriber throws');
+  assert.ok(
+    !recent[19].target.includes('super_secret_token_987654') &&
+      !recent[19].target.includes('mySecret99') &&
+      recent[19].target.includes('[REDACTED]'),
+    'In-memory and pushed audit entries must strictly reuse redacted target'
+  );
+  assert.ok(
+    recent[18].error && !recent[18].error.includes('abc123456789') && recent[18].error.includes('[REDACTED]'),
+    'Error strings must remain redacted in memory ring buffer'
+  );
+
+  unsubGood();
+  unsubThrow();
+  audit.log({ reqId: 'req-26', tool: 'list_dir', target: '/tmp', ok: true, durationMs: 5 });
+  assert.equal(received.length, 25, 'Unsubscribed listener must stop receiving new entries');
+  assert.equal(audit.getRecentInMemory(5).length, 5, 'getRecentInMemory(limit) must respect limit');
+  assert.equal(audit.getRecentInMemory(5)[4].reqId, 'req-26');
+
+  // 2. Phase B polish + Phase C IPC / UI / kill-switch wiring checks
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+
+  // Phase B polish assertions
+  assert.ok(
+    !hostSrc.includes('updateSignalingModeUi(') && hostSrc.includes('else syncSignalingInputState();'),
+    'host.js share-token import must fall back to syncSignalingInputState()'
+  );
+  assert.ok(
+    hostSrc.includes("if (relayAccessKeyInput && decoded.role === 'host')") &&
+      hostSrc.includes("const nextKey = decoded.accessKey || '';"),
+    'host.js must clear stale relay access key when importing a keyless host share token'
+  );
+  assert.ok(
+    viewerSrc.includes('window.airdeskAPI.viewerReadClipboard()') &&
+      viewerSrc.includes('persistLastEndpointNow().catch(() => {});'),
+    'viewer.js share-token import must support viewerReadClipboard fallback and persist lastEndpoint'
+  );
+  assert.ok(
+    viewerSrc.includes('if (fromAuto && typeof document !== \'undefined\' && document.hidden)') &&
+      viewerSrc.includes("document.addEventListener('visibilitychange'"),
+    'viewer.js 2s fallback snapshot loop must pause when document.hidden and resume on visibilitychange'
+  );
+
+  // Phase C IPC & UI assertions
+  assert.ok(
+    mainSrc.includes("mainWindow.webContents.send('airdesk:agent-audit-entry', record)") &&
+      mainSrc.includes("ipcMain.handle('airdesk:agent-audit-recent'") &&
+      mainSrc.includes("validateIpcSender(event, 'host')"),
+    'main.cjs must push airDesk agent audit entries and expose host-scoped recent query IPC'
+  );
+  assert.ok(
+    preloadSrc.includes('agentAuditGetRecent:') &&
+      preloadSrc.includes("'airdesk:agent-audit-recent'") &&
+      preloadSrc.includes('onAgentAuditEntry:') &&
+      preloadSrc.includes("ipcRenderer.on('airdesk:agent-audit-entry'"),
+    'preload.cjs must expose agentAuditGetRecent and onAgentAuditEntry'
+  );
+  assert.ok(
+    indexHtml.includes('<details id="agentAuditDetails"') &&
+      !indexHtml.includes('<details id="agentAuditDetails" open') &&
+      indexHtml.includes('id="agentAuditCountBadge"') &&
+      indexHtml.includes('id="agentAuditList"') &&
+      indexHtml.includes('id="btnKillAgentBridge"'),
+    'index.html must include default-collapsed AI audit stream panel and kill-switch button'
+  );
+  assert.ok(
+    hostSrc.includes('.agentAuditGetRecent(AGENT_AUDIT_MAX_ITEMS)') &&
+      hostSrc.includes('window.airdeskAPI.onAgentAuditEntry(') &&
+      hostSrc.includes("agentBridgeModeSelect.value = 'off'") &&
+      hostSrc.includes("agentKillAll('manual_kill_switch')"),
+    'host.js must subscribe to real-time AI audit stream and wire one-click AI kill switch'
+  );
+}
+
+await runV016PhaseCAndPolishTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens, v0.16.0 Phase C AI audit UI & polish.`
 );

@@ -133,6 +133,16 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:agent-status', listener);
     return () => ipcRenderer.removeListener('airdesk:agent-status', listener);
   },
+  agentAuditGetRecent: (limit = 20) =>
+    ipcRenderer.invoke(
+      'airdesk:agent-audit-recent',
+      Math.max(1, Math.min(50, Number(limit) || 20))
+    ),
+  onAgentAuditEntry: (cb) => {
+    const listener = (_e, entry) => cb(entry);
+    ipcRenderer.on('airdesk:agent-audit-entry', listener);
+    return () => ipcRenderer.removeListener('airdesk:agent-audit-entry', listener);
+  },
   issueRelayTrustedToken: (opts) =>
     ipcRenderer.invoke(
       'airdesk:issue-relay-trusted-token',

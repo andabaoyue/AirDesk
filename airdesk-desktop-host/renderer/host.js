@@ -69,6 +69,9 @@ const agentAllowedRootsInput = document.getElementById('agentAllowedRootsInput')
 const btnSaveAgentRoots = document.getElementById('btnSaveAgentRoots');
 const btnKillAgentJobs = document.getElementById('btnKillAgentJobs');
 const agentStatusBadge = document.getElementById('agentStatusBadge');
+const agentAuditCountBadge = document.getElementById('agentAuditCountBadge');
+const agentAuditList = document.getElementById('agentAuditList');
+const btnKillAgentBridge = document.getElementById('btnKillAgentBridge');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
 const btnToggleCtrl = document.getElementById('btnToggleCtrl');
@@ -3522,17 +3525,18 @@ async function init() {
       if (signalingModeSelect) {
         signalingModeSelect.value = 'remote';
         if (typeof signalingModeSelect.onchange === 'function') signalingModeSelect.onchange();
-        else updateSignalingModeUi();
+        else syncSignalingInputState();
       }
       if (serverInput) {
         serverInput.value = decoded.url;
         if (typeof serverInput.onchange === 'function') serverInput.onchange();
         else localStorage.setItem(STORAGE_SERVER_KEY, decoded.url);
       }
-      if (relayAccessKeyInput && decoded.role === 'host' && decoded.accessKey) {
-        relayAccessKeyInput.value = decoded.accessKey;
+      if (relayAccessKeyInput && decoded.role === 'host') {
+        const nextKey = decoded.accessKey || '';
+        relayAccessKeyInput.value = nextKey;
         if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
-        else localStorage.setItem(STORAGE_RELAY_KEY, decoded.accessKey);
+        else localStorage.setItem(STORAGE_RELAY_KEY, nextKey);
       }
       showNotice(
         decoded.role === 'host' && decoded.accessKey
@@ -3748,6 +3752,121 @@ async function init() {
   }
   if (window.airdeskAPI && typeof window.airdeskAPI.onAgentStatus === 'function') {
     window.airdeskAPI.onAgentStatus((st) => renderAgentStatusBadge(st));
+  }
+  const AGENT_AUDIT_MAX_ITEMS = 20;
+  let agentAuditEntries = [];
+  function formatAuditTime(ts) {
+    try {
+      const d = new Date(ts);
+      if (Number.isNaN(d.getTime())) return '--:--:--';
+      return d.toLocaleTimeString([], { hour12: false });
+    } catch {
+      return '--:--:--';
+    }
+  }
+  function renderAgentAuditList() {
+    if (agentAuditCountBadge) {
+      agentAuditCountBadge.textContent = String(agentAuditEntries.length);
+    }
+    if (!agentAuditList) return;
+    agentAuditList.textContent = '';
+    if (agentAuditEntries.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.color = '#64748B';
+      empty.textContent = '暂无 AI 操作记录';
+      agentAuditList.appendChild(empty);
+      return;
+    }
+    const ordered = [...agentAuditEntries].reverse();
+    for (const item of ordered) {
+      const row = document.createElement('div');
+      row.style.display = 'flex';
+      row.style.flexWrap = 'wrap';
+      row.style.gap = '6px';
+      row.style.padding = '4px 6px';
+      row.style.borderRadius = '6px';
+      row.style.background = 'rgba(15, 23, 42, 0.55)';
+      row.style.border = '1px solid rgba(148, 163, 184, 0.14)';
+
+      const timeSpan = document.createElement('span');
+      timeSpan.style.color = '#94A3B8';
+      timeSpan.textContent = formatAuditTime(item && item.ts);
+      row.appendChild(timeSpan);
+
+      const statusSpan = document.createElement('span');
+      statusSpan.style.color = item && item.ok ? '#4ADE80' : '#F87171';
+      statusSpan.style.fontWeight = '600';
+      statusSpan.textContent = item && item.ok ? 'OK' : (item && item.errorCode ? `ERR:${item.errorCode}` : 'ERR');
+      row.appendChild(statusSpan);
+
+      const toolSpan = document.createElement('span');
+      toolSpan.style.color = '#E2E8F0';
+      toolSpan.style.fontWeight = '600';
+      toolSpan.textContent = String((item && item.tool) || 'unknown');
+      row.appendChild(toolSpan);
+
+      const durSpan = document.createElement('span');
+      durSpan.style.color = '#94A3B8';
+      durSpan.textContent = `${Number((item && item.durationMs) || 0)}ms`;
+      row.appendChild(durSpan);
+
+      const rawTarget = String((item && item.target) || '');
+      if (rawTarget) {
+        const targetSpan = document.createElement('span');
+        targetSpan.style.color = '#CBD5E1';
+        targetSpan.style.wordBreak = 'break-all';
+        targetSpan.textContent = rawTarget.length > 140 ? rawTarget.slice(0, 140) + '...' : rawTarget;
+        row.appendChild(targetSpan);
+      }
+      if (item && !item.ok && item.error) {
+        const errSpan = document.createElement('span');
+        errSpan.style.color = '#FCA5A5';
+        errSpan.style.wordBreak = 'break-all';
+        const errText = String(item.error);
+        errSpan.textContent = errText.length > 120 ? errText.slice(0, 120) + '...' : errText;
+        row.appendChild(errSpan);
+      }
+      agentAuditList.appendChild(row);
+    }
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.agentAuditGetRecent === 'function') {
+    window.airdeskAPI
+      .agentAuditGetRecent(AGENT_AUDIT_MAX_ITEMS)
+      .then((list) => {
+        if (Array.isArray(list)) {
+          agentAuditEntries = list.slice(-AGENT_AUDIT_MAX_ITEMS);
+          renderAgentAuditList();
+        }
+      })
+      .catch(() => {});
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onAgentAuditEntry === 'function') {
+    window.airdeskAPI.onAgentAuditEntry((entry) => {
+      if (!entry || typeof entry !== 'object') return;
+      agentAuditEntries.push(entry);
+      if (agentAuditEntries.length > AGENT_AUDIT_MAX_ITEMS) {
+        agentAuditEntries = agentAuditEntries.slice(-AGENT_AUDIT_MAX_ITEMS);
+      }
+      renderAgentAuditList();
+    });
+  }
+  if (btnKillAgentBridge) {
+    btnKillAgentBridge.onclick = async () => {
+      if (agentBridgeModeSelect) {
+        agentBridgeModeSelect.value = 'off';
+        if (typeof agentBridgeModeSelect.onchange === 'function') {
+          await agentBridgeModeSelect.onchange();
+        }
+      }
+      let killed = 0;
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentKillAll === 'function') {
+        try {
+          const res = await window.airdeskAPI.agentKillAll('manual_kill_switch');
+          killed = (res && res.killed) || 0;
+        } catch {}
+      }
+      showNotice(`已立即切断 AI 代理通道并终止全部进行中任务（终止数：${killed}）`);
+    };
   }
   if (enableAutoStartCheckbox) {
     enableAutoStartCheckbox.checked = Boolean(hostSettings.autoStartOnBoot);

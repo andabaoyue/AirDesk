@@ -10,6 +10,7 @@ const path = require('path');
 
 const DEFAULT_MAX_FILE_BYTES = 5 * 1024 * 1024;
 const DEFAULT_MAX_ROTATIONS = 3;
+const DEFAULT_MAX_MEMORY_ENTRIES = 20;
 
 const REDACTION_PATTERNS = [
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
@@ -35,8 +36,19 @@ function createAgentAuditLogger({
   fileName = 'agent-audit.jsonl',
   maxFileBytes = DEFAULT_MAX_FILE_BYTES,
   maxRotations = DEFAULT_MAX_ROTATIONS,
+  maxMemoryEntries = DEFAULT_MAX_MEMORY_ENTRIES,
 } = {}) {
   const logPath = userDataDir ? path.join(userDataDir, fileName) : '';
+  const memoryCap = Math.max(1, Math.min(200, Number(maxMemoryEntries) || DEFAULT_MAX_MEMORY_ENTRIES));
+  const memoryRing = [];
+  const subscribers = new Set();
+
+  function pushMemory(record) {
+    memoryRing.push(record);
+    if (memoryRing.length > memoryCap) {
+      memoryRing.splice(0, memoryRing.length - memoryCap);
+    }
+  }
 
   function rotateIfNeeded() {
     if (!logPath) return;
@@ -74,15 +86,37 @@ function createAgentAuditLogger({
       errorCode: entry.errorCode ? String(entry.errorCode).slice(0, 64) : null,
       error: entry.error ? redactSensitiveText(entry.error, 256) : null,
     };
-    if (!logPath) return record;
-    try {
-      fs.mkdirSync(path.dirname(logPath), { recursive: true });
-      rotateIfNeeded();
-      fs.appendFileSync(logPath, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
-    } catch {
-      // Never crash host execution because of audit write failure
+    pushMemory(record);
+    if (logPath) {
+      try {
+        fs.mkdirSync(path.dirname(logPath), { recursive: true });
+        rotateIfNeeded();
+        fs.appendFileSync(logPath, JSON.stringify(record) + '\n', { encoding: 'utf8', mode: 0o600 });
+      } catch {
+        // Never crash host execution because of audit write failure
+      }
+    }
+    for (const cb of subscribers) {
+      try {
+        cb(record);
+      } catch {
+        // Never break audit logging due to subscriber failure
+      }
     }
     return record;
+  }
+
+  function getRecentInMemory(limit = memoryCap) {
+    const cap = Math.max(1, Math.min(memoryCap, Number(limit) || memoryCap));
+    return memoryRing.slice(-cap);
+  }
+
+  function subscribe(listener) {
+    if (typeof listener !== 'function') return () => {};
+    subscribers.add(listener);
+    return () => {
+      subscribers.delete(listener);
+    };
   }
 
   function readRecent(limit = 50) {
@@ -109,6 +143,8 @@ function createAgentAuditLogger({
     logPath,
     log,
     readRecent,
+    getRecentInMemory,
+    subscribe,
   };
 }
 
