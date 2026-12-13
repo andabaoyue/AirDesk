@@ -42,6 +42,8 @@ const {
   writeClipboardImagePng,
 } = require('./modules/clipboard-image.cjs');
 const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
+const { createManagedRelay } = require('./modules/managed-relay.cjs');
+const { createTailscaleFunnel } = require('./modules/tailscale-funnel.cjs');
 const {
   createIpcSenderValidator,
   createSessionCapabilityState,
@@ -311,6 +313,8 @@ agentAuditLogger.subscribe((record) => {
     mainWindow.webContents.send('airdesk:agent-audit-entry', record);
   }
 });
+const managedRelay = createManagedRelay();
+const tailscaleFunnel = createTailscaleFunnel();
 
 const MCP_STDIO_SCRIPT_PATH = path
   .join(__dirname, '..', 'bin', 'airdesk-mcp-stdio.mjs')
@@ -911,6 +915,7 @@ app.on('will-quit', () => {
   abortAllActiveFileReceives();
   helperManager.releaseAllInputs('app_quit');
   lanServerManager.stopLocalSignalingServer();
+  managedRelay.stop().catch(() => {});
   globalShortcut.unregisterAll();
   stopPowerSaveBlockerIfActive();
   syncStreamingProcessPriority(false);
@@ -1316,6 +1321,49 @@ ipcMain.handle('airdesk:agent-audit-recent', (event, limit) => {
   const cap = Math.max(1, Math.min(50, Number(limit) || 20));
   const mem = agentAuditLogger.getRecentInMemory(cap);
   return mem.length > 0 ? mem : agentAuditLogger.readRecent(cap);
+});
+
+ipcMain.handle('airdesk:managed-relay-status', (event) => {
+  validateIpcSender(event, 'host');
+  return managedRelay.getStatus();
+});
+
+ipcMain.handle('airdesk:managed-relay-start', async (event, opts) => {
+  validateIpcSender(event, 'host');
+  try {
+    const status = await managedRelay.start(opts && typeof opts === 'object' ? opts : {});
+    return { ok: true, ...status };
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err), ...managedRelay.getStatus() };
+  }
+});
+
+ipcMain.handle('airdesk:managed-relay-stop', async (event) => {
+  validateIpcSender(event, 'host');
+  return managedRelay.stop();
+});
+
+ipcMain.handle('airdesk:tailscale-funnel-status', async (event, opts) => {
+  validateIpcSender(event, 'host');
+  return tailscaleFunnel.inspectStatus(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:tailscale-funnel-enable', async (event, opts) => {
+  validateIpcSender(event, 'host');
+  try {
+    return await tailscaleFunnel.enableFunnel(opts && typeof opts === 'object' ? opts : {});
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:tailscale-funnel-disable', async (event, opts) => {
+  validateIpcSender(event, 'host');
+  try {
+    return await tailscaleFunnel.disableFunnel(opts && typeof opts === 'object' ? opts : {});
+  } catch (err) {
+    return { ok: false, error: (err && err.message) || String(err) };
+  }
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {

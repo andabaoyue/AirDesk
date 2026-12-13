@@ -45,6 +45,12 @@
       "bin/**/*",
       "native/**/*"
     ],
+    "extraResources": [
+      {
+        "from": "../airdesk-relay-server/server.mjs",
+        "to": "relay/server.mjs"
+      }
+    ],
     "win": {
       "icon": "build/icon.ico",
       "target": [

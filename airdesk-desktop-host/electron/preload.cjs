@@ -143,6 +143,28 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:agent-audit-entry', listener);
     return () => ipcRenderer.removeListener('airdesk:agent-audit-entry', listener);
   },
+  managedRelayGetStatus: () => ipcRenderer.invoke('airdesk:managed-relay-status'),
+  managedRelayStart: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:managed-relay-start',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  managedRelayStop: () => ipcRenderer.invoke('airdesk:managed-relay-stop'),
+  tailscaleFunnelGetStatus: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:tailscale-funnel-status',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  tailscaleFunnelEnable: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:tailscale-funnel-enable',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  tailscaleFunnelDisable: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:tailscale-funnel-disable',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
   issueRelayTrustedToken: (opts) =>
     ipcRenderer.invoke(
       'airdesk:issue-relay-trusted-token',

@@ -72,6 +72,16 @@ const agentStatusBadge = document.getElementById('agentStatusBadge');
 const agentAuditCountBadge = document.getElementById('agentAuditCountBadge');
 const agentAuditList = document.getElementById('agentAuditList');
 const btnKillAgentBridge = document.getElementById('btnKillAgentBridge');
+const managedRelayBadge = document.getElementById('managedRelayBadge');
+const managedRelayPortInput = document.getElementById('managedRelayPortInput');
+const btnStartManagedRelay = document.getElementById('btnStartManagedRelay');
+const btnStopManagedRelay = document.getElementById('btnStopManagedRelay');
+const btnApplyManagedRelayUrl = document.getElementById('btnApplyManagedRelayUrl');
+const tailscaleFunnelPortSelect = document.getElementById('tailscaleFunnelPortSelect');
+const btnCheckTailscaleFunnel = document.getElementById('btnCheckTailscaleFunnel');
+const btnEnableTailscaleFunnel = document.getElementById('btnEnableTailscaleFunnel');
+const btnDisableTailscaleFunnel = document.getElementById('btnDisableTailscaleFunnel');
+const managedRelayStatusText = document.getElementById('managedRelayStatusText');
 const btnStart = document.getElementById('btnStart');
 const btnStop = document.getElementById('btnStop');
 const btnToggleCtrl = document.getElementById('btnToggleCtrl');
@@ -3866,6 +3876,173 @@ async function init() {
         } catch {}
       }
       showNotice(`已立即切断 AI 代理通道并终止全部进行中任务（终止数：${killed}）`);
+    };
+  }
+  let latestManagedRelayStatus = null;
+  let latestTailscaleFunnelStatus = null;
+  function getSelectedManagedRelayPort() {
+    const raw = managedRelayPortInput ? Number(managedRelayPortInput.value) : 47821;
+    return Number.isInteger(raw) && raw > 0 ? raw : 47821;
+  }
+  function renderManagedRelayUi() {
+    const st = latestManagedRelayStatus;
+    const ts = latestTailscaleFunnelStatus;
+    const running = Boolean(st && st.running);
+    if (managedRelayBadge) {
+      const span = managedRelayBadge.querySelector('span:last-child');
+      if (span) span.textContent = running ? `运行中 :${st.port}` : '未启动';
+      managedRelayBadge.className = running ? 'pill live' : 'pill';
+    }
+    if (btnStartManagedRelay) btnStartManagedRelay.style.display = running ? 'none' : '';
+    if (btnStopManagedRelay) btnStopManagedRelay.style.display = running ? '' : 'none';
+    if (btnApplyManagedRelayUrl) btnApplyManagedRelayUrl.style.display = running ? '' : 'none';
+    if (managedRelayPortInput) managedRelayPortInput.disabled = running;
+    if (!managedRelayStatusText) return;
+    const parts = [];
+    if (running) {
+      parts.push(`本机中继已运行：${st.localWsUrl}（已自动启用访问密钥保护）`);
+    } else {
+      parts.push('本机中继尚未启动。');
+    }
+    if (ts) {
+      if (!ts.ok) {
+        parts.push(`Tailscale 检测：${ts.error || ts.code || '不可用'}`);
+      } else {
+        const occ = ts.occupiedPorts && ts.occupiedPorts.length ? ts.occupiedPorts.join(', ') : '无';
+        const p443 = ts.port443Occupied ? '（443 已占用，已硬性避开）' : '';
+        parts.push(`Tailscale 已占端口：${occ}${p443}；推荐隔离端口：${ts.recommendedPort || '无可用端口'}`);
+        if (ts.activePublicWssUrl) {
+          parts.push(`Funnel 公网地址：${ts.activePublicWssUrl}`);
+        }
+      }
+    }
+    managedRelayStatusText.textContent = parts.join(' ｜ ');
+  }
+  async function refreshManagedRelayStatus() {
+    if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelayGetStatus !== 'function') return;
+    try {
+      latestManagedRelayStatus = await window.airdeskAPI.managedRelayGetStatus();
+      renderManagedRelayUi();
+    } catch {}
+  }
+  refreshManagedRelayStatus();
+  if (btnStartManagedRelay) {
+    btnStartManagedRelay.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelayStart !== 'function') return;
+      const port = getSelectedManagedRelayPort();
+      const existingKey = relayAccessKeyInput ? relayAccessKeyInput.value.trim() : '';
+      try {
+        const res = await window.airdeskAPI.managedRelayStart({ port, accessKey: existingKey });
+        if (!res || res.ok === false) {
+          showNotice(`启动本机中继失败：${(res && res.error) || '未知错误'}`);
+          return;
+        }
+        latestManagedRelayStatus = res;
+        renderManagedRelayUi();
+        showNotice(`本机中继已在 127.0.0.1:${res.port} 启动`);
+      } catch (err) {
+        showNotice(`启动本机中继失败：${(err && err.message) || err}`);
+      }
+    };
+  }
+  if (btnStopManagedRelay) {
+    btnStopManagedRelay.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.managedRelayStop !== 'function') return;
+      try {
+        latestManagedRelayStatus = await window.airdeskAPI.managedRelayStop();
+        renderManagedRelayUi();
+        showNotice('已停止本机托管中继');
+      } catch (err) {
+        showNotice(`停止本机中继失败：${(err && err.message) || err}`);
+      }
+    };
+  }
+  if (btnApplyManagedRelayUrl) {
+    btnApplyManagedRelayUrl.onclick = () => {
+      const st = latestManagedRelayStatus;
+      const ts = latestTailscaleFunnelStatus;
+      const targetUrl = (ts && ts.activePublicWssUrl) || (st && st.localWsUrl) || '';
+      if (!targetUrl) return;
+      if (signalingModeSelect) {
+        signalingModeSelect.value = 'remote';
+        if (typeof signalingModeSelect.onchange === 'function') signalingModeSelect.onchange();
+        else syncSignalingInputState();
+      }
+      if (serverInput) {
+        serverInput.value = targetUrl;
+        if (typeof serverInput.onchange === 'function') serverInput.onchange();
+        else localStorage.setItem(STORAGE_SERVER_KEY, targetUrl);
+      }
+      if (relayAccessKeyInput && st && st.accessKey) {
+        relayAccessKeyInput.value = st.accessKey;
+        if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
+        else localStorage.setItem(STORAGE_RELAY_KEY, st.accessKey);
+      }
+      showNotice(`已填入中继地址：${targetUrl}`);
+    };
+  }
+  if (btnCheckTailscaleFunnel) {
+    btnCheckTailscaleFunnel.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.tailscaleFunnelGetStatus !== 'function') return;
+      const managedPort = (latestManagedRelayStatus && latestManagedRelayStatus.running)
+        ? latestManagedRelayStatus.port
+        : getSelectedManagedRelayPort();
+      try {
+        const res = await window.airdeskAPI.tailscaleFunnelGetStatus({ managedPort });
+        latestTailscaleFunnelStatus = res;
+        if (res && res.recommendedPort && tailscaleFunnelPortSelect) {
+          tailscaleFunnelPortSelect.value = String(res.recommendedPort);
+        }
+        renderManagedRelayUi();
+      } catch (err) {
+        showNotice(`检测 Tailscale 端口失败：${(err && err.message) || err}`);
+      }
+    };
+  }
+  if (btnEnableTailscaleFunnel) {
+    btnEnableTailscaleFunnel.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.tailscaleFunnelEnable !== 'function') return;
+      const managedPort = (latestManagedRelayStatus && latestManagedRelayStatus.running)
+        ? latestManagedRelayStatus.port
+        : getSelectedManagedRelayPort();
+      const funnelPort = tailscaleFunnelPortSelect ? Number(tailscaleFunnelPortSelect.value) : 8443;
+      try {
+        const res = await window.airdeskAPI.tailscaleFunnelEnable({ funnelPort, managedPort });
+        if (!res || !res.ok) {
+          if (res && res.status) latestTailscaleFunnelStatus = res.status;
+          renderManagedRelayUi();
+          showNotice(`开启 Funnel 失败：${(res && res.error) || '未知错误'}`);
+          return;
+        }
+        latestTailscaleFunnelStatus = res.status || latestTailscaleFunnelStatus;
+        renderManagedRelayUi();
+        showNotice(`已开启 Tailscale Funnel 独立端口 ${res.funnelPort}${res.wssUrl ? '：' + res.wssUrl : ''}`);
+      } catch (err) {
+        showNotice(`开启 Funnel 失败：${(err && err.message) || err}`);
+      }
+    };
+  }
+  if (btnDisableTailscaleFunnel) {
+    btnDisableTailscaleFunnel.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.tailscaleFunnelDisable !== 'function') return;
+      const managedPort = (latestManagedRelayStatus && latestManagedRelayStatus.running)
+        ? latestManagedRelayStatus.port
+        : getSelectedManagedRelayPort();
+      const funnelPort = tailscaleFunnelPortSelect ? Number(tailscaleFunnelPortSelect.value) : 8443;
+      try {
+        const res = await window.airdeskAPI.tailscaleFunnelDisable({ funnelPort, managedPort });
+        if (!res || !res.ok) {
+          if (res && res.status) latestTailscaleFunnelStatus = res.status;
+          renderManagedRelayUi();
+          showNotice(`安全关闭 Funnel 被拒或失败：${(res && res.error) || '未知错误'}`);
+          return;
+        }
+        latestTailscaleFunnelStatus = res.status || latestTailscaleFunnelStatus;
+        renderManagedRelayUi();
+        showNotice(`已通过所有权二次校验并安全关闭 Funnel 端口 ${res.funnelPort}`);
+      } catch (err) {
+        showNotice(`关闭 Funnel 失败：${(err && err.message) || err}`);
+      }
     };
   }
   if (enableAutoStartCheckbox) {

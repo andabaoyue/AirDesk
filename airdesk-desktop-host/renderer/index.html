@@ -1030,6 +1030,38 @@
         <div id="hotkeyList" class="hk-grid"></div>
       </div>
 
+      <details id="managedRelayDetails" class="adv-drawer" style="margin-top:0;">
+        <summary>
+          <span style="display:inline-flex; align-items:center; gap:8px;">
+            <span>本机中继托管与 Tailscale Funnel 端口隔离（可选 · 47821 独立端口）</span>
+            <span id="managedRelayBadge" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
+          </span>
+        </summary>
+        <div class="adv-drawer-body">
+          <div class="mono" style="font-size:11px; color:#94A3B8; line-height:1.6;">
+            在主进程内直接托管内置中继服务（默认 <code>127.0.0.1:47821</code>，零外部 Node 依赖，严禁占用局域网信令端口 47820），可搭配 Tailscale Funnel 独立端口（<code>8443</code> / <code>10000</code>）对外暴露，硬性避开 <code>443</code> 且永不执行 <code>reset</code>。
+          </div>
+          <div class="row" style="margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <input id="managedRelayPortInput" type="number" min="1024" max="65535" value="47821" style="width:104px;" title="本机托管中继端口（默认 47821，禁止 47820）" />
+            <button id="btnStartManagedRelay" type="button" class="secondary sm">启动本机中继</button>
+            <button id="btnStopManagedRelay" type="button" class="danger sm" style="display:none;">停止本机中继</button>
+            <button id="btnApplyManagedRelayUrl" type="button" class="secondary sm" style="display:none;">填入当前公网/本机中继地址</button>
+          </div>
+          <div class="row" style="margin-top:8px; flex-wrap:wrap; align-items:center;">
+            <select id="tailscaleFunnelPortSelect" style="width:auto; padding:5px 9px; font-size:12px;" title="Tailscale Funnel 独立端口（严禁触碰 443）">
+              <option value="8443" selected>Funnel 端口 8443（推荐）</option>
+              <option value="10000">Funnel 端口 10000（备选）</option>
+            </select>
+            <button id="btnCheckTailscaleFunnel" type="button" class="secondary sm">检测 Tailscale 端口</button>
+            <button id="btnEnableTailscaleFunnel" type="button" class="secondary sm">开启独立端口 Funnel</button>
+            <button id="btnDisableTailscaleFunnel" type="button" class="danger sm">安全关闭 Funnel</button>
+          </div>
+          <div id="managedRelayStatusText" class="mono" style="margin-top:8px; font-size:11px; color:#94A3B8; line-height:1.55;">
+            本机中继尚未启动。
+          </div>
+        </div>
+      </details>
+
       <details class="adv-drawer" style="margin-top:0;">
         <summary>
           <span style="display:inline-flex; align-items:center; gap:8px;">

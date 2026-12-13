@@ -6300,6 +6300,197 @@ async function runV016PhaseCAndPolishTests() {
 
 await runV016PhaseCAndPolishTests();
 
+async function runV016PhaseDManagedRelayAndFunnelTests() {
+  const managedRelayMod = require('../electron/modules/managed-relay.cjs');
+  const funnelMod = require('../electron/modules/tailscale-funnel.cjs');
+
+  // 1. managed-relay.cjs port guardrails + in-process startup/health/shutdown (zero external node.exe)
+  assert.throws(
+    () => managedRelayMod.validateManagedRelayPort(47820),
+    /47820/,
+    'Managed relay MUST strictly forbid binding reserved LAN signaling port 47820'
+  );
+  assert.equal(managedRelayMod.validateManagedRelayPort(47821), 47821);
+  assert.ok(
+    managedRelayMod.resolveRelayServerPath().endsWith(path.join('airdesk-relay-server', 'server.mjs')),
+    'Dev fallback must resolve ../../airdesk-relay-server/server.mjs'
+  );
+
+  const relay = managedRelayMod.createManagedRelay({ allowEphemeralPort: true });
+  await assert.rejects(() => relay.start({ port: 47820 }), /47820/);
+  const started = await relay.start({ port: 0 });
+  try {
+    assert.equal(started.running, true);
+    assert.equal(started.host, '127.0.0.1');
+    assert.ok(started.port > 0 && started.port !== 47820);
+    assert.equal(started.hasAccessKey, true, 'Managed relay must auto-generate an accessKey when omitted');
+    assert.ok(started.accessKey.length >= 16);
+    const healthRes = await fetch(`${started.localHttpUrl}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.requiresAccessKey, true);
+  } finally {
+    const stopped = await relay.stop();
+    assert.equal(stopped.running, false);
+  }
+
+  // 2. tailscale-funnel.cjs hard security invariants: execFile-only, no reset, no 443, ownership check
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const funnelSrc = fs.readFileSync(
+    path.join(hostDir, 'electron', 'modules', 'tailscale-funnel.cjs'),
+    'utf8'
+  );
+  assert.ok(
+    funnelSrc.includes('execFile') &&
+      !funnelSrc.includes('execSync') &&
+      !funnelSrc.includes('shell: true'),
+    'tailscale-funnel.cjs must use execFile array args only (zero shell execution)'
+  );
+  assert.throws(
+    () => funnelMod.assertSafeTailscaleArgs(['serve', 'reset']),
+    /FORBIDDEN_TAILSCALE_COMMAND/
+  );
+  assert.throws(
+    () => funnelMod.assertSafeTailscaleArgs(['funnel', 'RESET']),
+    /FORBIDDEN_TAILSCALE_COMMAND/
+  );
+  assert.throws(() => funnelMod.validateFunnelPort(443), /443/);
+  assert.throws(() => funnelMod.validateFunnelPort(80), /Unsupported/);
+  assert.equal(funnelMod.validateFunnelPort(8443), 8443);
+  assert.equal(funnelMod.validateFunnelPort(10000), 10000);
+
+  // Port isolation parsing: 443 + 8443 occupied by other apps -> recommend 10000 (never 443)
+  const parsedWith443And8443 = funnelMod.parseTailscaleServeStatus(
+    {
+      Web: {
+        'desk.tail123.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+        'desk.tail123.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:9999' } } },
+      },
+      AllowFunnel: {
+        'desk.tail123.ts.net:443': true,
+        'desk.tail123.ts.net:8443': true,
+      },
+    },
+    { managedPort: 47821 }
+  );
+  assert.equal(parsedWith443And8443.port443Occupied, true);
+  assert.equal(parsedWith443And8443.recommendedPort, 10000);
+  assert.equal(parsedWith443And8443.ownedFunnelPort, null);
+
+  // Behavioral mock: ownership mismatch MUST refuse disableFunnel without calling `off`
+  const calls = [];
+  let mockServeJson = {
+    Web: {
+      'desk.tail123.ts.net:443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:8080' } } },
+      'desk.tail123.ts.net:8443': { Handlers: { '/': { Proxy: 'http://127.0.0.1:9999' } } },
+    },
+    AllowFunnel: {
+      'desk.tail123.ts.net:8443': true,
+    },
+  };
+  const mockExecFile = async (_bin, args) => {
+    calls.push(args);
+    if (args[0] === 'serve' && args[1] === 'status') {
+      return { stdout: JSON.stringify(mockServeJson), stderr: '' };
+    }
+    if (args[0] === 'status') {
+      return { stdout: JSON.stringify({ Self: { DNSName: 'desk.tail123.ts.net.' } }), stderr: '' };
+    }
+    if (args[0] === 'funnel' && args[1] === '--bg') {
+      const portMatch = /--https=(\d+)/.exec(args[2]);
+      const p = portMatch ? portMatch[1] : '8443';
+      mockServeJson.Web[`desk.tail123.ts.net:${p}`] = { Handlers: { '/': { Proxy: args[3] } } };
+      mockServeJson.AllowFunnel[`desk.tail123.ts.net:${p}`] = true;
+      return { stdout: '', stderr: '' };
+    }
+    if (args[0] === 'funnel' && args[2] === 'off') {
+      const portMatch = /--https=(\d+)/.exec(args[1]);
+      const p = portMatch ? portMatch[1] : '8443';
+      delete mockServeJson.Web[`desk.tail123.ts.net:${p}`];
+      delete mockServeJson.AllowFunnel[`desk.tail123.ts.net:${p}`];
+      return { stdout: '', stderr: '' };
+    }
+    return { stdout: '', stderr: '' };
+  };
+
+  const tsFunnel = funnelMod.createTailscaleFunnel({ execFileImpl: mockExecFile });
+  await assert.rejects(() => tsFunnel.runTailscale(['serve', 'reset']), /FORBIDDEN_TAILSCALE_COMMAND/);
+
+  // Refuse overwriting 8443 occupied by 127.0.0.1:9999
+  const overwriteRes = await tsFunnel.enableFunnel({ funnelPort: 8443, managedPort: 47821 });
+  assert.equal(overwriteRes.ok, false);
+  assert.equal(overwriteRes.code, 'PORT_OCCUPIED_BY_OTHER_SERVICE');
+
+  // Refuse disabling 8443 owned by 127.0.0.1:9999 (second ownership check!)
+  const mismatchDisable = await tsFunnel.disableFunnel({ funnelPort: 8443, managedPort: 47821 });
+  assert.equal(mismatchDisable.ok, false);
+  assert.equal(mismatchDisable.code, 'OWNERSHIP_MISMATCH');
+  assert.equal(
+    calls.some((a) => a.includes('off')),
+    false,
+    'Ownership mismatch must never invoke tailscale funnel off'
+  );
+
+  // Enable isolated port 10000 -> succeeds and returns wssUrl
+  const enableRes = await tsFunnel.enableFunnel({ funnelPort: 10000, managedPort: 47821 });
+  assert.equal(enableRes.ok, true);
+  assert.equal(enableRes.funnelPort, 10000);
+  assert.equal(enableRes.wssUrl, 'wss://desk.tail123.ts.net:10000/ws/signaling');
+
+  // Disable port 10000 (verified owned by 127.0.0.1:47821) -> succeeds cleanly without reset or touching 443
+  const disableRes = await tsFunnel.disableFunnel({ funnelPort: 10000, managedPort: 47821 });
+  assert.equal(disableRes.ok, true);
+  assert.equal(disableRes.stopped, true);
+  assert.ok(
+    calls.some((a) => a.join(' ') === 'funnel --https=10000 off'),
+    'Verified disableFunnel must invoke funnel --https=10000 off'
+  );
+  assert.equal(
+    calls.some((a) => a.some((x) => x.toLowerCase() === 'reset')),
+    false,
+    'tailscale-funnel.cjs must NEVER invoke reset'
+  );
+  assert.ok(mockServeJson.Web['desk.tail123.ts.net:443'], 'Port 443 must remain untouched');
+
+  // 3. Packaging + IPC + UI wiring checks
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(hostDir, 'package.json'), 'utf8'));
+  const extraRes = (pkgJson.build && pkgJson.build.extraResources) || [];
+  assert.ok(
+    extraRes.some((r) => r.from === '../airdesk-relay-server/server.mjs' && r.to === 'relay/server.mjs'),
+    'package.json build.extraResources must bundle airdesk-relay-server/server.mjs to relay/server.mjs'
+  );
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    mainSrc.includes("ipcMain.handle('airdesk:managed-relay-start'") &&
+      mainSrc.includes("ipcMain.handle('airdesk:tailscale-funnel-disable'") &&
+      mainSrc.includes('managedRelay.stop().catch(() => {});'),
+    'main.cjs must wire managed relay & Tailscale Funnel IPCs and stop managed relay on will-quit'
+  );
+  assert.ok(
+    preloadSrc.includes('managedRelayStart:') &&
+      preloadSrc.includes('tailscaleFunnelDisable:'),
+    'preload.cjs must expose managed relay and Tailscale Funnel APIs'
+  );
+  assert.ok(
+    indexHtml.includes('id="managedRelayDetails"') &&
+      indexHtml.includes('id="btnStartManagedRelay"') &&
+      indexHtml.includes('id="btnDisableTailscaleFunnel"') &&
+      !indexHtml.includes('value="443"'),
+    'index.html must include Phase D managed relay & Funnel UI without offering port 443'
+  );
+  assert.ok(
+    hostSrc.includes('window.airdeskAPI.managedRelayStart(') &&
+      hostSrc.includes('window.airdeskAPI.tailscaleFunnelDisable('),
+    'host.js must wire managed relay & Tailscale Funnel controls'
+  );
+}
+
+await runV016PhaseDManagedRelayAndFunnelTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens, v0.16.0 Phase C AI audit UI & polish.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A TURN probe, v0.16.0 Phase B snapshot & share tokens, v0.16.0 Phase C AI audit UI & polish, v0.16.0 Phase D managed relay & Tailscale Funnel.`
 );
