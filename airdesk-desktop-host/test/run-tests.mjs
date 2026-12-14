@@ -37,6 +37,10 @@ import {
   createAbrController,
 } from '../renderer/modules/abr-controller.mjs';
 import { createMediaCaptureManager } from '../renderer/modules/media-capture.mjs';
+import {
+  createJitterBufferGuard,
+  getJitterBufferProfile,
+} from '../renderer/modules/jitter-buffer-guard.mjs';
 import { createSignalingClient } from '../renderer/modules/signaling-client.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -7417,6 +7421,88 @@ async function runWeakNetPhase1AbrScalingTests() {
 
 await runWeakNetPhase1AbrScalingTests();
 
+async function runWeakNetPhase2JitterBufferGuardTests() {
+  assert.equal(getJitterBufferProfile('ultra_low').softMs, 200);
+  assert.equal(getJitterBufferProfile('balanced').baseTargetMs, 30);
+
+  const guard = createJitterBufferGuard();
+
+  // 1. Static stream (rxFps === 0) must never misfire
+  assert.equal(
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 500, jbTargetMs: 900, rxFps: 0, nowMs: 10000 }),
+    null
+  );
+
+  // 2. Single spike (> softMs) must not fire; second consecutive tick fires soft_reclamp
+  assert.equal(
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 240, jbTargetMs: 260, rxFps: 30, nowMs: 10000 }),
+    null
+  );
+  const soft = guard.evaluate({ latencyMode: 'ultra_low', jbMs: 250, jbTargetMs: 270, rxFps: 30, nowMs: 12000 });
+  assert.ok(soft && soft.action === 'soft_reclamp', '2 consecutive ticks > softMs must trigger soft_reclamp');
+  assert.equal(soft.applyTargetMs, 0);
+  assert.equal(soft.resetNullFirst, true);
+  assert.equal(guard.state.healCount, 1);
+
+  // Cooldown (8s) blocks immediate second soft_reclamp
+  assert.equal(
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 250, jbTargetMs: 270, rxFps: 30, nowMs: 14000 }),
+    null
+  );
+  assert.equal(
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 250, jbTargetMs: 270, rxFps: 30, nowMs: 16000 }),
+    null
+  );
+
+  // 3. Severe bloat (> hardMs, e.g. 951ms) for 3 consecutive ticks triggers hard_escalate + jbBloated + rebind
+  const gHard = createJitterBufferGuard();
+  assert.equal(
+    gHard.evaluate({ latencyMode: 'balanced', jbMs: 420, jbTargetMs: 951, rxFps: 24, nowMs: 10000 }),
+    null
+  );
+  const earlySoft = gHard.evaluate({ latencyMode: 'balanced', jbMs: 450, jbTargetMs: 951, rxFps: 24, nowMs: 12000 });
+  assert.equal(earlySoft && earlySoft.action, 'soft_reclamp');
+  const hard = gHard.evaluate({ latencyMode: 'balanced', jbMs: 480, jbTargetMs: 951, rxFps: 24, nowMs: 22000 });
+  assert.ok(hard && hard.action === 'hard_escalate', '3 consecutive ticks > hardMs must trigger hard_escalate');
+  assert.equal(hard.applyTargetMs, 0);
+  assert.equal(hard.jbBloated, true);
+  assert.equal(hard.requestTrackRebind, true, 'observedMs > 600ms must allow extreme-bloat track rebind');
+  assert.equal(gHard.state.jbBloated, true);
+
+  // 4. Hard cooldown (20s) prevents immediate repeat escalation
+  assert.equal(
+    gHard.evaluate({ latencyMode: 'balanced', jbMs: 520, jbTargetMs: 900, rxFps: 24, nowMs: 24000 }),
+    null
+  );
+
+  // 5. Three consecutive healthy ticks restore baseTargetMs (30ms for balanced) and clear jbBloated
+  assert.equal(
+    gHard.evaluate({ latencyMode: 'balanced', jbMs: 40, jbTargetMs: 60, rxFps: 30, nowMs: 30000 }),
+    null
+  );
+  assert.equal(
+    gHard.evaluate({ latencyMode: 'balanced', jbMs: 38, jbTargetMs: 55, rxFps: 30, nowMs: 32000 }),
+    null
+  );
+  const restored = gHard.evaluate({ latencyMode: 'balanced', jbMs: 35, jbTargetMs: 50, rxFps: 30, nowMs: 34000 });
+  assert.ok(restored && restored.action === 'restore_base', '3 healthy ticks must restore base target delay');
+  assert.equal(restored.applyTargetMs, 30);
+  assert.equal(gHard.state.jbBloated, false);
+
+  // 6. Verify viewer.js wires jbGuard and reports jbSettingMs / jbBloated / jbHealCount in diag:rx
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(
+    viewerSrc.includes('createJitterBufferGuard') &&
+      viewerSrc.includes('jbGuard.evaluate(') &&
+      viewerSrc.includes('jbSettingMs: activeVideoJbTargetMs') &&
+      viewerSrc.includes('jbBloated: Boolean(jbGuard.state.jbBloated)') &&
+      viewerSrc.includes('jbHealCount: jbGuard.state.healCount'),
+    'viewer.js must wire jitter-buffer-guard and emit jbSettingMs/jbBloated/jbHealCount in diag:rx'
+  );
+}
+
+await runWeakNetPhase2JitterBufferGuardTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1 dynamic ABR scaling.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing.`
 );

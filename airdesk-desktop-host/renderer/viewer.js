@@ -4,6 +4,7 @@ import {
   parseIceServerInput,
   sortPreferredVideoCodecs,
 } from './modules/sdp-codec.mjs';
+import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
   VIEWER_LATENCY_MODES,
@@ -159,6 +160,9 @@ const MAX_VIEWER_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 const VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES = 16384;
 let latestDecodeMs = null;
 let latestJbMs = null;
+let latestJbTargetMs = null;
+let activeVideoJbTargetMs = null;
+const jbGuard = createJitterBufferGuard();
 let clearPendingPointerFlush = () => {};
 let invalidateCachedVideoRect = () => {};
 let pingTimer = null;
@@ -356,9 +360,11 @@ function updateHudUi() {
     const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
     const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
     const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
+    const jbTargetText = latestJbTargetMs !== null ? `${latestJbTargetMs}ms` : '--';
+    const healTag = jbGuard.state.healCount > 0 ? ` · 自愈 ${jbGuard.state.healCount} 次` : '';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
     vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
-    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText} · ${kbpsText}`;
+    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText}(标:${jbTargetText})${healTag} · ${kbpsText}`;
   }
   if (vHudHealthDot || vHudPeekDot) {
     let tier = '';
@@ -590,24 +596,41 @@ function syncTuningSelectsFromPrefs() {
   applyViewerScaleMode();
 }
 
-function applyReceiverLatencyHint() {
+function applyReceiverLatencyHint(opts = {}) {
+  const cfg = opts && typeof opts === 'object' ? opts : {};
   const lat = VIEWER_LATENCY_MODES[viewerPrefs.latencyMode] || VIEWER_LATENCY_MODES.balanced;
-  const targetMs = Math.round(lat.playoutDelayHintSec * 1000);
-  for (const receiver of [videoReceiver, audioReceiver]) {
+  const hasOverride =
+    typeof cfg.targetMsOverride === 'number' && Number.isFinite(cfg.targetMsOverride) && cfg.targetMsOverride >= 0;
+  const targetMs = hasOverride ? Math.round(cfg.targetMsOverride) : Math.round(lat.playoutDelayHintSec * 1000);
+  const hintSec = targetMs / 1000;
+  const receivers = cfg.videoOnly ? [videoReceiver] : [videoReceiver, audioReceiver];
+  if (videoReceiver) {
+    activeVideoJbTargetMs = targetMs;
+  }
+  for (const receiver of receivers) {
     if (!receiver) continue;
     try {
       if ('playoutDelayHint' in receiver) {
-        receiver.playoutDelayHint = lat.playoutDelayHintSec;
+        receiver.playoutDelayHint = hintSec;
       }
       if ('jitterBufferTarget' in receiver) {
+        if (cfg.resetNullFirst) {
+          receiver.jitterBufferTarget = null;
+        }
         receiver.jitterBufferTarget = targetMs;
       }
+    } catch {}
+  }
+  if (viewerVideo && viewerVideo.playbackRate !== 1.0) {
+    try {
+      viewerVideo.playbackRate = 1.0;
     } catch {}
   }
 }
 
 function sendCurrentPolicy() {
   const payload = buildViewerPolicyPayload(viewerPrefs);
+  jbGuard.reset();
   applyReceiverLatencyHint();
   sendReliable({
     t: payload.t,
@@ -1105,6 +1128,11 @@ async function cleanupRtc() {
   latestRttMs = null;
   latestFps = null;
   latestKbps = null;
+  latestDecodeMs = null;
+  latestJbMs = null;
+  latestJbTargetMs = null;
+  activeVideoJbTargetMs = null;
+  jbGuard.reset();
   lastRxBytes = 0;
   lastRxStatsAt = 0;
   prevInSnap = null;
@@ -1648,6 +1676,32 @@ async function startRtc(
       if (fpsNow !== null) latestFps = fpsNow;
       if (decodeMs !== null) latestDecodeMs = decodeMs;
       if (jbMs !== null) latestJbMs = jbMs;
+      if (jbTargetMs !== null) latestJbTargetMs = jbTargetMs;
+
+      const jbAction = jbGuard.evaluate({
+        latencyMode: viewerPrefs.latencyMode,
+        jbMs,
+        jbTargetMs,
+        jbMinMs,
+        rxFps: fpsNow !== null ? fpsNow : 0,
+        nowMs: now,
+      });
+      if (jbAction) {
+        applyReceiverLatencyHint({
+          videoOnly: true,
+          targetMsOverride: jbAction.applyTargetMs,
+          resetNullFirst: Boolean(jbAction.resetNullFirst),
+        });
+        if (jbAction.requestTrackRebind && viewerVideo && viewerVideo.srcObject && viewerVideo.readyState >= 2) {
+          try {
+            const curStream = viewerVideo.srcObject;
+            viewerVideo.srcObject = null;
+            viewerVideo.srcObject = curStream;
+            viewerVideo.play().catch(() => {});
+          } catch {}
+        }
+      }
+
       updateHudUi();
 
       // The host only understands `diag:rx` (see renderer/host.js); sending any
@@ -1662,6 +1716,9 @@ async function startRtc(
         jbMs,
         jbTargetMs,
         jbMinMs,
+        jbSettingMs: activeVideoJbTargetMs,
+        jbBloated: Boolean(jbGuard.state.jbBloated),
+        jbHealCount: jbGuard.state.healCount,
         dropped: inStat.framesDropped || 0,
         freezes: inStat.freezeCount || 0,
         w: inStat.frameWidth || (viewerVideo ? viewerVideo.videoWidth : 0) || 0,
