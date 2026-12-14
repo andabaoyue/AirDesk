@@ -8133,6 +8133,198 @@ async function runV019ProxyTunHelperTests() {
 
 await runV019ProxyTunHelperTests();
 
+async function runV0191VpnAgnosticTurnAndUxTests() {
+  const sdpCodec = await import('../renderer/modules/sdp-codec.mjs');
+  const { createNativeHelperManager } = require('../electron/modules/native-helper.cjs');
+
+  // 1. hasTurnServerInIceList detection
+  assert.equal(sdpCodec.hasTurnServerInIceList([]), false);
+  assert.equal(sdpCodec.hasTurnServerInIceList([{ urls: 'stun:stun.miwifi.com:3478' }]), false);
+  assert.equal(sdpCodec.hasTurnServerInIceList([{ urls: 'turn:141.101.90.1:3478?transport=udp' }]), true);
+  assert.equal(
+    sdpCodec.hasTurnServerInIceList([{ urls: ['stun:a:3478', 'turns:turn.cloudflare.com:5349?transport=tcp'] }]),
+    true
+  );
+
+  // 2. shouldDropIceCandidate matrix
+  const fakeIpHost = 'candidate:1 1 udp 2122260223 198.18.0.1 54321 typ host';
+  const fakeIpRelay = 'candidate:2 1 udp 16777215 198.18.0.1 54321 typ relay raddr 0.0.0.0 rport 0';
+  const tsIpv4Host = 'candidate:3 1 udp 2122260223 100.127.63.64 51234 typ host';
+  const tsIpv6Host = 'candidate:4 1 udp 2122260223 fd7a:115c:a1e0::ab12:3456 51234 typ host';
+  const turnRelayCand = 'candidate:5 1 udp 16777215 141.101.90.1 40000 typ relay raddr 0.0.0.0 rport 0';
+  const lanHostCand = 'candidate:6 1 udp 2122260223 192.168.1.10 51234 typ host';
+
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({ candidateStr: fakeIpHost, effectiveChannel: 'relay', hasTurnServer: true }),
+    true,
+    'Fake-IP 198.18.x.x host candidate must be dropped'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({ candidateStr: fakeIpRelay, effectiveChannel: 'relay', hasTurnServer: true }),
+    false,
+    'Non-host candidate type must not be mistakenly dropped by Fake-IP host filter'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: tsIpv4Host,
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+      allowVirtualNet: true,
+      activePeerIsOverlay: true,
+    }),
+    true,
+    'relay + TURN must drop Tailscale IPv4 100.64/10 host candidates so DERP cannot hijack UDP TURN'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: tsIpv6Host,
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+      allowVirtualNet: true,
+    }),
+    true,
+    'relay + TURN must drop Tailscale IPv6 fd7a:115c:a1e0:: host candidates'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: tsIpv4Host,
+      effectiveChannel: 'lan',
+      hasTurnServer: false,
+      allowVirtualNet: true,
+    }),
+    false,
+    'LAN/direct mode must preserve Tailscale candidates when virtual net is allowed'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: tsIpv4Host,
+      effectiveChannel: 'relay',
+      hasTurnServer: false,
+      allowVirtualNet: true,
+    }),
+    false,
+    'Relay without TURN must keep Tailscale fallback candidates when allowed'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: turnRelayCand,
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+    }),
+    false,
+    'Valid TURN relay candidate must never be dropped'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: lanHostCand,
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+    }),
+    false,
+    'LAN host candidate remains intact'
+  );
+
+  // 3. classifyCandidatePairPath
+  assert.equal(
+    sdpCodec.classifyCandidatePairPath({ candidateType: 'relay', address: '141.101.90.1' }, { candidateType: 'srflx', address: '1.2.3.4' }),
+    'TURN 中继'
+  );
+  assert.equal(
+    sdpCodec.classifyCandidatePairPath({ candidateType: 'host', address: '100.127.63.64' }, { candidateType: 'host', address: '100.64.1.2' }),
+    'Tailscale/虚拟网'
+  );
+  assert.equal(
+    sdpCodec.classifyCandidatePairPath({ candidateType: 'host', address: '192.168.1.8' }, { candidateType: 'host', address: '192.168.1.9' }),
+    '直连 P2P'
+  );
+
+  // 4. native-helper.cjs skips stale prebuilt exe when .cs source is newer (win32)
+  if (process.platform === 'win32') {
+    const tmpHelperDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-native-mtime-'));
+    try {
+      const fakeNativeDir = path.join(tmpHelperDir, 'native');
+      const fakeUserData = path.join(tmpHelperDir, 'userdata');
+      fs.mkdirSync(fakeNativeDir, { recursive: true });
+      fs.mkdirSync(fakeUserData, { recursive: true });
+      const prebuiltExe = path.join(fakeNativeDir, 'airdesk-win-helper.exe');
+      const csSrc = path.join(fakeNativeDir, 'win-input-helper.cs');
+      const csContent = '// newer cs source v0.19.1';
+      fs.writeFileSync(prebuiltExe, 'old-exe');
+      fs.writeFileSync(csSrc, csContent);
+      const expectedHash = crypto.createHash('sha256').update(Buffer.from(csContent)).digest('hex').slice(0, 12);
+      const cachedCompiledExe = path.join(fakeUserData, `airdesk-win-helper-${expectedHash}.exe`);
+      fs.writeFileSync(cachedCompiledExe, 'fresh-compiled-exe');
+      const oldTime = new Date(Date.now() - 60000);
+      const newTime = new Date(Date.now());
+      fs.utimesSync(prebuiltExe, oldTime, oldTime);
+      fs.utimesSync(csSrc, newTime, newTime);
+
+      const mockApp = { isPackaged: false, getPath: () => fakeUserData };
+      const mgrStale = createNativeHelperManager({
+        app: mockApp,
+        appRootDir: tmpHelperDir,
+      });
+      assert.equal(
+        mgrStale.resolveWinHelperExePath(),
+        cachedCompiledExe,
+        'stale prebuilt win-helper.exe older than .cs source must be skipped in favor of hash-compiled binary'
+      );
+
+      const newerExeTime = new Date(Date.now() + 60000);
+      fs.utimesSync(prebuiltExe, newerExeTime, newerExeTime);
+      const mgrFresh = createNativeHelperManager({
+        app: mockApp,
+        appRootDir: tmpHelperDir,
+      });
+      assert.equal(
+        mgrFresh.resolveWinHelperExePath(),
+        prebuiltExe,
+        'fresh prebuilt win-helper.exe newer than .cs source should be reused'
+      );
+    } finally {
+      fs.rmSync(tmpHelperDir, { recursive: true, force: true });
+    }
+  }
+
+  // 5. Static UI & wiring checks for manual token fallback, ICE filtering, HUD path label, and loopback warning
+  const hostDir = path.join(__dirname, '..');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+  const nativeHelperSrc = fs.readFileSync(path.join(hostDir, 'electron', 'modules', 'native-helper.cjs'), 'utf8');
+
+  for (const id of [
+    'hostManualTokenRow',
+    'hostManualTokenInput',
+    'btnApplyHostManualToken',
+    'vManualTokenRow',
+    'vManualTokenInput',
+    'vBtnApplyManualToken',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html must include #${id}`);
+  }
+  assert.ok(
+    hostSrc.includes('shouldDropIceCandidate') &&
+      hostSrc.includes('resolvePreferredPublicRelayUrl') &&
+      hostSrc.includes('isLoopbackRelayUrl') &&
+      hostSrc.includes('hostManualTokenRow'),
+    'host.js must wire shared ICE filter, Funnel public URL resolution, loopback warning, and manual token fallback'
+  );
+  assert.ok(
+    viewerSrc.includes('shouldDropIceCandidate') &&
+      viewerSrc.includes('classifyCandidatePairPath') &&
+      viewerSrc.includes('latestIcePathLabel') &&
+      viewerSrc.includes('vManualTokenRow'),
+    'viewer.js must wire shared ICE filter, HUD active path label, and manual token fallback'
+  );
+  assert.ok(
+    nativeHelperSrc.includes('isPrebuiltExeFresh'),
+    'native-helper.cjs must guard prebuilt executables with isPrebuiltExeFresh'
+  );
+}
+
+await runV0191VpnAgnosticTurnAndUxTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX.`
 );

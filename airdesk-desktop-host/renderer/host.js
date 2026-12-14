@@ -14,6 +14,8 @@ import {
   sdpPrefersHevc,
   ensurePlayoutDelayExtInSdp,
   parseIceServerInput,
+  hasTurnServerInIceList,
+  shouldDropIceCandidate,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
@@ -64,6 +66,10 @@ const hostRelayShareRow = document.getElementById('hostRelayShareRow');
 const btnCopyViewerShareToken = document.getElementById('btnCopyViewerShareToken');
 const btnCopyHostShareToken = document.getElementById('btnCopyHostShareToken');
 const btnImportHostShareToken = document.getElementById('btnImportHostShareToken');
+const hostManualTokenRow = document.getElementById('hostManualTokenRow');
+const hostManualTokenInput = document.getElementById('hostManualTokenInput');
+const btnApplyHostManualToken = document.getElementById('btnApplyHostManualToken');
+const btnCancelHostManualToken = document.getElementById('btnCancelHostManualToken');
 const relayProbeHint = document.getElementById('relayProbeHint');
 const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
@@ -2158,6 +2164,20 @@ async function handleSignalingMessage(channel, msg, sock) {
     if (activeSignalingChannel && activeSignalingChannel !== channel) {
       return;
     }
+    const incomingCandStr =
+      msg.candidate && typeof msg.candidate.candidate === 'string' ? msg.candidate.candidate : '';
+    if (
+      incomingCandStr &&
+      shouldDropIceCandidate({
+        candidateStr: incomingCandStr,
+        effectiveChannel: getEffectiveChannel(),
+        hasTurnServer: hasTurnServerInIceList(buildIceServers()),
+        allowVirtualNet: Boolean(allowVirtualNetCheckbox && allowVirtualNetCheckbox.checked),
+        activePeerIsOverlay,
+      })
+    ) {
+      return;
+    }
     if (pc && pc.remoteDescription) {
       await pc.addIceCandidate(msg.candidate).catch(() => {});
     } else {
@@ -2497,22 +2517,21 @@ async function handleOffer(remoteSdp) {
     return;
   }
 
-  const CLASH_TUN_RE = /^198\.1[89]\./;
-  const TAILSCALE_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
-  const isVirtualCandidate = (candidateStr) => {
-    const parts = String(candidateStr || '').split(' ');
-    const address = parts[4] || '';
-    if (CLASH_TUN_RE.test(address)) return true;
-    const allowOverlay = Boolean(allowVirtualNetCheckbox && allowVirtualNetCheckbox.checked) || activePeerIsOverlay;
-    if (!allowOverlay && TAILSCALE_RE.test(address)) {
-      return true;
-    }
-    return false;
-  };
-
+  const effectiveChannel = getEffectiveChannel();
+  const hasTurnServer = hasTurnServerInIceList(resolvedIceServers);
   currentPc.onicecandidate = (e) => {
     if (pc !== currentPc || !e.candidate) return;
-    if (isVirtualCandidate(e.candidate.candidate)) return;
+    if (
+      shouldDropIceCandidate({
+        candidateStr: e.candidate.candidate,
+        effectiveChannel,
+        hasTurnServer,
+        allowVirtualNet: Boolean(allowVirtualNetCheckbox && allowVirtualNetCheckbox.checked),
+        activePeerIsOverlay,
+      })
+    ) {
+      return;
+    }
     sendOnActiveSignaling({ type: 'rtc:ice', candidate: e.candidate });
   };
 
@@ -3549,9 +3568,102 @@ async function init() {
     }
     return '';
   }
+  function isLoopbackRelayUrl(rawUrl) {
+    try {
+      const s = String(rawUrl || '').trim();
+      if (!s) return false;
+      const normalized = /^https?:|^wss?:/i.test(s) ? s : `http://${s}`;
+      const u = new URL(normalized);
+      const h = (u.hostname || '').toLowerCase();
+      return h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+    } catch {
+      return false;
+    }
+  }
+  async function resolvePreferredPublicRelayUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (trimmed && !isLoopbackRelayUrl(trimmed)) return trimmed;
+    if (
+      latestTailscaleFunnelStatus &&
+      latestTailscaleFunnelStatus.activePublicUrl &&
+      !isLoopbackRelayUrl(latestTailscaleFunnelStatus.activePublicUrl)
+    ) {
+      return latestTailscaleFunnelStatus.activePublicUrl;
+    }
+    if (window.airdeskAPI && typeof window.airdeskAPI.tailscaleFunnelGetStatus === 'function') {
+      try {
+        const managedPort =
+          latestManagedRelayStatus && latestManagedRelayStatus.running
+            ? latestManagedRelayStatus.port
+            : getSelectedManagedRelayPort();
+        const res = await window.airdeskAPI.tailscaleFunnelGetStatus({ managedPort });
+        if (res && typeof res === 'object') {
+          latestTailscaleFunnelStatus = res;
+          if (typeof renderManagedRelayUi === 'function') renderManagedRelayUi();
+          if (res.activePublicUrl && !isLoopbackRelayUrl(res.activePublicUrl)) {
+            return res.activePublicUrl;
+          }
+        }
+      } catch {}
+    }
+    return trimmed || (latestManagedRelayStatus && latestManagedRelayStatus.localHttpUrl) || '';
+  }
+  function setHostManualTokenRowVisible(visible) {
+    if (!hostManualTokenRow) return;
+    hostManualTokenRow.style.display = visible ? 'flex' : 'none';
+    if (visible && hostManualTokenInput) {
+      hostManualTokenInput.focus();
+      hostManualTokenInput.select();
+    } else if (!visible && hostManualTokenInput) {
+      hostManualTokenInput.value = '';
+    }
+  }
+  function applyHostShareTokenText(rawText) {
+    const decoded = decodeRelayShareToken(rawText);
+    if (!decoded.ok) {
+      if (relayProbeHint) {
+        relayProbeHint.style.display = 'block';
+        relayProbeHint.style.color = 'var(--danger)';
+        relayProbeHint.textContent = `导入失败：${decoded.error}`;
+      }
+      return { ok: false, error: decoded.error };
+    }
+    setHostManualTokenRowVisible(false);
+    if (signalingModeSelect) {
+      signalingModeSelect.value = 'remote';
+      if (typeof signalingModeSelect.onchange === 'function') signalingModeSelect.onchange();
+      else syncSignalingInputState();
+    }
+    if (serverInput) {
+      serverInput.value = decoded.url;
+      if (typeof serverInput.onchange === 'function') serverInput.onchange();
+      else localStorage.setItem(STORAGE_SERVER_KEY, decoded.url);
+    }
+    if (relayAccessKeyInput && decoded.role === 'host') {
+      const nextKey = decoded.accessKey || '';
+      relayAccessKeyInput.value = nextKey;
+      if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
+      else localStorage.setItem(STORAGE_RELAY_KEY, nextKey);
+    }
+    showNotice(
+      decoded.role === 'host' && decoded.accessKey
+        ? '已导入公网中继地址与访问密钥，正在自动探测连通性...'
+        : '已导入公网中继地址，正在自动探测连通性...'
+    );
+    if (btnTestRelayHealth && typeof btnTestRelayHealth.onclick === 'function') {
+      btnTestRelayHealth.onclick();
+    }
+    return { ok: true };
+  }
   if (btnCopyViewerShareToken) {
     btnCopyViewerShareToken.onclick = async () => {
-      const targetUrl = serverInput ? serverInput.value.trim() : '';
+      const rawUrl = serverInput ? serverInput.value.trim() : '';
+      const targetUrl = await resolvePreferredPublicRelayUrl(rawUrl);
+      if (targetUrl && targetUrl !== rawUrl && serverInput && !isLoopbackRelayUrl(targetUrl)) {
+        serverInput.value = targetUrl;
+        if (typeof serverInput.onchange === 'function') serverInput.onchange();
+        else localStorage.setItem(STORAGE_SERVER_KEY, targetUrl);
+      }
       try {
         const token = encodeRelayShareToken({
           url: targetUrl,
@@ -3560,7 +3672,11 @@ async function init() {
           role: 'viewer',
         });
         await writeTextToClipboardSafe(token);
-        showNotice('已复制控制端分享口令（不含访问密钥，附带本机 Host ID，可安全发给控制端）');
+        if (isLoopbackRelayUrl(targetUrl)) {
+          showNotice('已复制控制端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
+        } else {
+          showNotice('已复制控制端分享口令（不含访问密钥，附带本机 Host ID，可安全发给控制端）');
+        }
       } catch (err) {
         showNotice(err && err.message ? err.message : '生成分享口令失败，请先填写有效的公网中继地址');
       }
@@ -3568,7 +3684,13 @@ async function init() {
   }
   if (btnCopyHostShareToken) {
     btnCopyHostShareToken.onclick = async () => {
-      const targetUrl = serverInput ? serverInput.value.trim() : '';
+      const rawUrl = serverInput ? serverInput.value.trim() : '';
+      const targetUrl = await resolvePreferredPublicRelayUrl(rawUrl);
+      if (targetUrl && targetUrl !== rawUrl && serverInput && !isLoopbackRelayUrl(targetUrl)) {
+        serverInput.value = targetUrl;
+        if (typeof serverInput.onchange === 'function') serverInput.onchange();
+        else localStorage.setItem(STORAGE_SERVER_KEY, targetUrl);
+      }
       const currentKey = relayAccessKeyInput ? relayAccessKeyInput.value.trim() : '';
       try {
         const token = encodeRelayShareToken({
@@ -3578,7 +3700,11 @@ async function init() {
           role: 'host',
         });
         await writeTextToClipboardSafe(token);
-        showNotice('已复制被控端分享口令（注意：包含中继访问密钥，仅限发给信任的被控端电脑）');
+        if (isLoopbackRelayUrl(targetUrl)) {
+          showNotice('已复制被控端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
+        } else {
+          showNotice('已复制被控端分享口令（注意：包含中继访问密钥，仅限发给信任的被控端电脑）');
+        }
       } catch (err) {
         showNotice(err && err.message ? err.message : '生成分享口令失败，请先填写有效的公网中继地址');
       }
@@ -3587,41 +3713,34 @@ async function init() {
   if (btnImportHostShareToken) {
     btnImportHostShareToken.onclick = async () => {
       const clipText = await readTextFromClipboardSafe();
-      const decoded = decodeRelayShareToken(clipText);
-      if (!decoded.ok) {
-        if (relayProbeHint) {
-          relayProbeHint.style.display = 'block';
-          relayProbeHint.style.color = 'var(--danger)';
-          relayProbeHint.textContent = `导入失败：${decoded.error}`;
-        }
-        showNotice(`剪贴板口令无效：${decoded.error}`);
-        return;
-      }
-      if (signalingModeSelect) {
-        signalingModeSelect.value = 'remote';
-        if (typeof signalingModeSelect.onchange === 'function') signalingModeSelect.onchange();
-        else syncSignalingInputState();
-      }
-      if (serverInput) {
-        serverInput.value = decoded.url;
-        if (typeof serverInput.onchange === 'function') serverInput.onchange();
-        else localStorage.setItem(STORAGE_SERVER_KEY, decoded.url);
-      }
-      if (relayAccessKeyInput && decoded.role === 'host') {
-        const nextKey = decoded.accessKey || '';
-        relayAccessKeyInput.value = nextKey;
-        if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
-        else localStorage.setItem(STORAGE_RELAY_KEY, nextKey);
-      }
-      showNotice(
-        decoded.role === 'host' && decoded.accessKey
-          ? '已导入公网中继地址与访问密钥，正在自动探测连通性...'
-          : '已导入公网中继地址，正在自动探测连通性...'
-      );
-      if (btnTestRelayHealth && typeof btnTestRelayHealth.onclick === 'function') {
-        btnTestRelayHealth.onclick();
+      const res = applyHostShareTokenText(clipText);
+      if (!res.ok) {
+        setHostManualTokenRowVisible(true);
+        showNotice('未能从剪贴板读取有效口令，请在下方输入框按 Ctrl+V 手动粘贴后点击「导入」');
       }
     };
+  }
+  if (btnApplyHostManualToken) {
+    btnApplyHostManualToken.onclick = () => {
+      const raw = hostManualTokenInput ? hostManualTokenInput.value.trim() : '';
+      const res = applyHostShareTokenText(raw);
+      if (!res.ok) {
+        showNotice(`口令无效：${res.error}`);
+      }
+    };
+  }
+  if (btnCancelHostManualToken) {
+    btnCancelHostManualToken.onclick = () => {
+      setHostManualTokenRowVisible(false);
+    };
+  }
+  if (hostManualTokenInput) {
+    hostManualTokenInput.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Enter' && btnApplyHostManualToken) {
+        evt.preventDefault();
+        btnApplyHostManualToken.click();
+      }
+    });
   }
   if (btnRefreshTrusted) {
     btnRefreshTrusted.onclick = () => refreshTrustedDevicesUi();
@@ -4146,10 +4265,11 @@ async function init() {
     };
   }
   if (btnApplyManagedRelayUrl) {
-    btnApplyManagedRelayUrl.onclick = () => {
+    btnApplyManagedRelayUrl.onclick = async () => {
       const st = latestManagedRelayStatus;
+      const resolvedUrl = await resolvePreferredPublicRelayUrl('');
       const ts = latestTailscaleFunnelStatus;
-      const targetUrl = (ts && ts.activePublicUrl) || (st && st.localHttpUrl) || '';
+      const targetUrl = resolvedUrl || (ts && ts.activePublicUrl) || (st && st.localHttpUrl) || '';
       if (!targetUrl) return;
       if (signalingModeSelect) {
         signalingModeSelect.value = 'remote';
@@ -4166,7 +4286,11 @@ async function init() {
         if (typeof relayAccessKeyInput.onchange === 'function') relayAccessKeyInput.onchange();
         else localStorage.setItem(STORAGE_RELAY_KEY, st.accessKey);
       }
-      showNotice(`已填入中继地址：${targetUrl}`);
+      if (isLoopbackRelayUrl(targetUrl)) {
+        showNotice(`已填入本机地址：${targetUrl}（仅限本机测试；跨设备连接请先开启 Tailscale Funnel 公网端口）`);
+      } else {
+        showNotice(`已填入公网中继地址：${targetUrl}`);
+      }
     };
   }
   if (btnCheckTailscaleFunnel) {

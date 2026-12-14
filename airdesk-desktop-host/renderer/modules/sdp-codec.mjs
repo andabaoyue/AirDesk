@@ -1,5 +1,79 @@
 export const PLAYOUT_DELAY_EXT_URI = 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';
 
+const CLASH_FAKE_IP_RE = /^198\.1[89]\./;
+const TAILSCALE_IPV4_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
+const TAILSCALE_IPV6_RE = /^fd7a:115c:a1e0:/i;
+
+export function hasTurnServerInIceList(iceServers) {
+  if (!Array.isArray(iceServers) || iceServers.length === 0) return false;
+  for (const item of iceServers) {
+    if (!item || typeof item !== 'object') continue;
+    const urls = Array.isArray(item.urls)
+      ? item.urls
+      : typeof item.urls === 'string'
+        ? [item.urls]
+        : [];
+    for (const u of urls) {
+      if (typeof u === 'string' && /^turns?:/i.test(u.trim())) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function shouldDropIceCandidate({
+  candidateStr,
+  effectiveChannel = 'lan',
+  hasTurnServer = false,
+  allowVirtualNet = false,
+  activePeerIsOverlay = false,
+} = {}) {
+  const parts = String(candidateStr || '').trim().split(/\s+/);
+  const address = parts[4] || '';
+  if (!address) return false;
+  const typIdx = parts.indexOf('typ');
+  const candType = typIdx >= 0 && parts[typIdx + 1] ? parts[typIdx + 1].toLowerCase() : '';
+
+  if (CLASH_FAKE_IP_RE.test(address)) {
+    // Only filter Fake-IP / Clash TUN local host candidates; never block valid relay/srflx candidates
+    return !candType || candType === 'host';
+  }
+
+  const isTailscaleOverlay = TAILSCALE_IPV4_RE.test(address) || TAILSCALE_IPV6_RE.test(address);
+  if (isTailscaleOverlay) {
+    // On relay sessions backed by TURN, drop Tailscale virtual overlay host candidates so
+    // high-priority TCP DERP does not hijack native UDP TURN media.
+    if (effectiveChannel === 'relay' && hasTurnServer) {
+      return true;
+    }
+    if (!allowVirtualNet && !activePeerIsOverlay) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function classifyCandidatePairPath(localCand, remoteCand) {
+  const lc = localCand && typeof localCand === 'object' ? localCand : null;
+  const rc = remoteCand && typeof remoteCand === 'object' ? remoteCand : null;
+  if (!lc && !rc) return '';
+  if ((lc && lc.candidateType === 'relay') || (rc && rc.candidateType === 'relay')) {
+    return 'TURN 中继';
+  }
+  const addrs = [
+    lc && (lc.address || lc.ip || ''),
+    rc && (rc.address || rc.ip || ''),
+  ].filter(Boolean);
+  for (const addr of addrs) {
+    const s = String(addr);
+    if (TAILSCALE_IPV4_RE.test(s) || TAILSCALE_IPV6_RE.test(s)) {
+      return 'Tailscale/虚拟网';
+    }
+  }
+  return '直连 P2P';
+}
+
 export function resolveEffectiveChannel({ activeSignalingChannel, signalingMode } = {}) {
   if (activeSignalingChannel === 'lan' || activeSignalingChannel === 'relay') {
     return activeSignalingChannel;

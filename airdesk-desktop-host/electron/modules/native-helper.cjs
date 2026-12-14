@@ -165,13 +165,25 @@ function createNativeHelperManager({
     }, delayMs);
   }
 
+  function isPrebuiltExeFresh(prebuiltExe, csFile) {
+    if (!fs.existsSync(prebuiltExe)) return false;
+    if (!csFile || !fs.existsSync(csFile)) return true;
+    try {
+      const exeMtime = fs.statSync(prebuiltExe).mtimeMs;
+      const csMtime = fs.statSync(csFile).mtimeMs;
+      return exeMtime >= csMtime;
+    } catch {
+      return true;
+    }
+  }
+
   function resolveWinHelperExePath() {
     if (process.platform !== 'win32') return null;
     const prebuiltExe = resolveNativeAssetPath('airdesk-win-helper.exe');
-    if (fs.existsSync(prebuiltExe)) {
+    const csFile = resolveNativeAssetPath('win-input-helper.cs');
+    if (isPrebuiltExeFresh(prebuiltExe, csFile)) {
       return prebuiltExe;
     }
-    const csFile = resolveNativeAssetPath('win-input-helper.cs');
     if (!fs.existsSync(csFile)) {
       console.warn('[AirDesk] win-input-helper.cs missing at:', csFile);
       return null;
@@ -552,10 +564,10 @@ function createNativeHelperManager({
 
   function compileElevatedServiceBinary() {
     const prebuiltExe = resolveNativeAssetPath('airdesk-elevated-service.exe');
-    if (fs.existsSync(prebuiltExe)) {
+    const csFile = resolveNativeAssetPath('win-elevated-service.cs');
+    if (isPrebuiltExeFresh(prebuiltExe, csFile)) {
       return { ok: true, exePath: prebuiltExe };
     }
-    const csFile = resolveNativeAssetPath('win-elevated-service.cs');
     if (!fs.existsSync(csFile)) {
       return { ok: false, error: '缺少 win-elevated-service.cs 源码文件' };
     }

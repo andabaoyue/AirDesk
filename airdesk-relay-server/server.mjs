@@ -29,6 +29,116 @@ const CLOUDFLARE_TURN_MIN_TTL_SEC = 300;
 const CLOUDFLARE_TURN_MAX_TTL_SEC = 86400;
 const CLOUDFLARE_TURN_REFRESH_MARGIN_MS = 5 * 60 * 1000;
 const CLOUDFLARE_TURN_DEFAULT_TIMEOUT_MS = 3000;
+const DOH_TURN_RESOLVE_TIMEOUT_MS = 1500;
+const DOH_TURN_CACHE_TTL_MS = 10 * 60 * 1000;
+const DOH_ENDPOINTS = Object.freeze([
+  'https://223.5.5.5/resolve',
+  'https://1.1.1.1/dns-query',
+]);
+
+export function isPublicIpv4Literal(raw) {
+  if (typeof raw !== 'string') return false;
+  const trimmed = raw.trim();
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(trimmed)) return false;
+  const parts = trimmed.split('.').map(Number);
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return false;
+  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT / Tailscale
+  if (a === 169 && b === 254) return false; // Link-local
+  if (a === 172 && b >= 16 && b <= 31) return false; // RFC1918
+  if (a === 192 && b === 168) return false; // RFC1918
+  if (a === 198 && (b === 18 || b === 19)) return false; // Fake-IP / Clash TUN / Benchmark
+  if (a >= 224) return false; // Multicast / reserved
+  return true;
+}
+
+function parseNonTlsIceUrl(rawUrl) {
+  if (typeof rawUrl !== 'string') return null;
+  const trimmed = rawUrl.trim();
+  const m = /^(turn|stun):([^:/?\[\]\s]+)(:\d+)?(\?.*)?$/i.exec(trimmed);
+  if (!m) return null;
+  const scheme = m[1].toLowerCase();
+  const host = m[2].trim().toLowerCase();
+  const portPart = m[3] || '';
+  const queryPart = m[4] || '';
+  if (!host || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return null;
+  return { scheme, host, portPart, queryPart, raw: trimmed };
+}
+
+export function expandIceServersWithResolvedIps(iceServers, resolvedIpMap = {}) {
+  if (!Array.isArray(iceServers) || iceServers.length === 0) return [];
+  const ipMap = resolvedIpMap && typeof resolvedIpMap === 'object' ? resolvedIpMap : {};
+  return iceServers.map((entry) => {
+    if (!entry || typeof entry !== 'object') return entry;
+    const rawUrls = Array.isArray(entry.urls)
+      ? entry.urls.filter((u) => typeof u === 'string' && u.trim())
+      : typeof entry.urls === 'string' && entry.urls.trim()
+        ? [entry.urls.trim()]
+        : [];
+    if (rawUrls.length === 0) return entry;
+
+    const expanded = [];
+    const seen = new Set();
+    const pushUnique = (u) => {
+      if (!seen.has(u)) {
+        seen.add(u);
+        expanded.push(u);
+      }
+    };
+
+    for (const u of rawUrls) {
+      pushUnique(u);
+      const parsed = parseNonTlsIceUrl(u);
+      if (!parsed) continue;
+      const candidates = Array.isArray(ipMap[parsed.host]) ? ipMap[parsed.host] : [];
+      let added = 0;
+      for (const ip of candidates) {
+        if (isPublicIpv4Literal(ip)) {
+          pushUnique(`${parsed.scheme}:${ip.trim()}${parsed.portPart}${parsed.queryPart}`);
+          added += 1;
+          if (added >= 2) break;
+        }
+      }
+    }
+
+    const next = { ...entry, urls: expanded.length === 1 ? expanded[0] : expanded };
+    return next;
+  });
+}
+
+async function resolvePublicIpv4ViaDoh(hostname, { timeoutMs = DOH_TURN_RESOLVE_TIMEOUT_MS, fetchFn = fetch } = {}) {
+  const cleanHost = String(hostname || '').trim().toLowerCase();
+  if (!cleanHost || !/^[a-z0-9.-]+$/.test(cleanHost)) return [];
+  for (const base of DOH_ENDPOINTS) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetchFn(`${base}?name=${encodeURIComponent(cleanHost)}&type=A`, {
+        method: 'GET',
+        headers: { Accept: 'application/dns-json' },
+        signal: controller.signal,
+      });
+      if (!res || !res.ok) continue;
+      const data = await res.json();
+      const answers = Array.isArray(data && data.Answer) ? data.Answer : [];
+      const ips = [];
+      for (const ans of answers) {
+        if (ans && ans.type === 1 && typeof ans.data === 'string' && isPublicIpv4Literal(ans.data)) {
+          const cleanIp = ans.data.trim();
+          if (!ips.includes(cleanIp)) ips.push(cleanIp);
+          if (ips.length >= 2) break;
+        }
+      }
+      if (ips.length > 0) return ips;
+    } catch {
+      // Try next DoH endpoint
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return [];
+}
 
 function normalizeSessionCapabilities(rawCaps, isEphemeral = false) {
   const rawAgentBridge = rawCaps && rawCaps.agentBridge;
@@ -251,6 +361,64 @@ export function createRelayServer(options = {}) {
   const probeIpBuckets = new Map();
   let cfTurnCache = null; // { iceServers: Array, expiresAtMs: number }
   let cfTurnInFlight = null;
+  const dohHostCache = new Map(); // hostname -> { ips: string[], expiresAtMs: number }
+  const dohHostInFlight = new Map(); // hostname -> Promise<string[]>
+  const enableDohTurnResolution = options.enableDohTurnResolution !== false;
+  const customTurnHostResolver =
+    typeof options.resolveTurnHostIps === 'function' ? options.resolveTurnHostIps : null;
+
+  async function resolveTurnHostnames(servers) {
+    if (!enableDohTurnResolution || !Array.isArray(servers) || servers.length === 0) {
+      return servers;
+    }
+    const hostsToResolve = new Set();
+    for (const entry of servers) {
+      if (!entry || typeof entry !== 'object') continue;
+      const urls = Array.isArray(entry.urls) ? entry.urls : typeof entry.urls === 'string' ? [entry.urls] : [];
+      for (const u of urls) {
+        const parsed = parseNonTlsIceUrl(u);
+        if (parsed && parsed.scheme === 'turn') {
+          hostsToResolve.add(parsed.host);
+        }
+      }
+    }
+    if (hostsToResolve.size === 0) return servers;
+
+    const nowMs = Date.now();
+    const resolvedMap = {};
+    await Promise.all(
+      Array.from(hostsToResolve).map(async (host) => {
+        const cached = dohHostCache.get(host);
+        if (cached && nowMs < cached.expiresAtMs) {
+          resolvedMap[host] = cached.ips;
+          return;
+        }
+        let inFlight = dohHostInFlight.get(host);
+        if (!inFlight) {
+          inFlight = (async () => {
+            try {
+              const ips = customTurnHostResolver
+                ? await customTurnHostResolver(host)
+                : await resolvePublicIpv4ViaDoh(host);
+              const safeIps = Array.isArray(ips) ? ips.filter((ip) => isPublicIpv4Literal(ip)).slice(0, 2) : [];
+              dohHostCache.set(host, {
+                ips: safeIps,
+                expiresAtMs: Date.now() + (safeIps.length > 0 ? DOH_TURN_CACHE_TTL_MS : 30000),
+              });
+              return safeIps;
+            } catch {
+              return [];
+            } finally {
+              dohHostInFlight.delete(host);
+            }
+          })();
+          dohHostInFlight.set(host, inFlight);
+        }
+        resolvedMap[host] = await inFlight;
+      })
+    );
+    return expandIceServersWithResolvedIps(servers, resolvedMap);
+  }
 
   function isCloudflareTurnEnabled() {
     return Boolean(iceConfig.cloudflareTurnKeyId && iceConfig.cloudflareTurnApiToken);
@@ -321,26 +489,35 @@ export function createRelayServer(options = {}) {
 
   function getIceServers() {
     const base = buildIceServersFromConfig(iceConfig);
-    if (isCloudflareTurnEnabled() && cfTurnCache && Date.now() < cfTurnCache.expiresAtMs) {
-      return [...base, ...cfTurnCache.iceServers];
+    const merged =
+      isCloudflareTurnEnabled() && cfTurnCache && Date.now() < cfTurnCache.expiresAtMs
+        ? [...base, ...cfTurnCache.iceServers]
+        : base;
+    if (!enableDohTurnResolution || dohHostCache.size === 0) return merged;
+    const cachedMap = {};
+    const nowMs = Date.now();
+    for (const [host, entry] of dohHostCache.entries()) {
+      if (entry && nowMs < entry.expiresAtMs && entry.ips.length > 0) {
+        cachedMap[host] = entry.ips;
+      }
     }
-    return base;
+    return expandIceServersWithResolvedIps(merged, cachedMap);
   }
 
   async function getIceServersAsync() {
     const base = buildIceServersFromConfig(iceConfig);
-    if (!isCloudflareTurnEnabled()) {
-      return base;
+    let combined = base;
+    if (isCloudflareTurnEnabled()) {
+      const cfServers = await fetchCloudflareIceServers();
+      if (cfServers && cfServers.length > 0) {
+        combined = [...base, ...cfServers];
+      }
     }
-    const cfServers = await fetchCloudflareIceServers();
-    if (!cfServers || cfServers.length === 0) {
-      return base;
-    }
-    return [...base, ...cfServers];
+    return resolveTurnHostnames(combined);
   }
 
   if (isCloudflareTurnEnabled() && options.warmupCloudflareTurn !== false) {
-    fetchCloudflareIceServers().catch(() => {});
+    getIceServersAsync().catch(() => {});
   }
 
   function clearHostGraceTimer(room) {

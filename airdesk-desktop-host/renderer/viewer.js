@@ -1,7 +1,10 @@
 import {
+  classifyCandidatePairPath,
   enhanceAudioOpusSdp,
   ensurePlayoutDelayExtInSdp,
+  hasTurnServerInIceList,
   parseIceServerInput,
+  shouldDropIceCandidate,
   sortPreferredVideoCodecs,
 } from './modules/sdp-codec.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
@@ -50,6 +53,10 @@ const vHostPortInput = el('vHostPortInput');
 const vRelayUrlInput = el('vRelayUrlInput');
 const vBtnTestRelayHealth = el('vBtnTestRelayHealth');
 const vBtnImportShareToken = el('vBtnImportShareToken');
+const vManualTokenRow = el('vManualTokenRow');
+const vManualTokenInput = el('vManualTokenInput');
+const vBtnApplyManualToken = el('vBtnApplyManualToken');
+const vBtnCancelManualToken = el('vBtnCancelManualToken');
 const vRelayProbeHint = el('vRelayProbeHint');
 const vIceDiagBanner = el('vIceDiagBanner');
 const vIceDiagTitle = el('vIceDiagTitle');
@@ -186,6 +193,7 @@ let prevInSnap = null;
 let latestRttMs = null;
 let latestFps = null;
 let latestKbps = null;
+let latestIcePathLabel = '';
 let iceRestartAttempts = 0;
 let iceRestartInFlight = false;
 let agentDc = null;
@@ -363,9 +371,10 @@ function updateHudUi() {
     const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
     const jbTargetText = latestJbTargetMs !== null ? `${latestJbTargetMs}ms` : '--';
     const healTag = jbGuard.state.healCount > 0 ? ` · 自愈 ${jbGuard.state.healCount} 次` : '';
+    const pathTag = latestIcePathLabel ? ` · 链路 ${latestIcePathLabel}` : '';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
     vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
-    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText}(标:${jbTargetText})${healTag} · ${kbpsText}`;
+    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText}(标:${jbTargetText})${healTag}${pathTag} · ${kbpsText}`;
   }
   if (vHudHealthDot || vHudPeekDot) {
     let tier = '';
@@ -1129,6 +1138,7 @@ async function cleanupRtc() {
   latestRttMs = null;
   latestFps = null;
   latestKbps = null;
+  latestIcePathLabel = '';
   latestDecodeMs = null;
   latestJbMs = null;
   latestJbTargetMs = null;
@@ -1363,10 +1373,25 @@ async function startRtc(
     }
   };
 
+  const viewerEffChannel = activeEndpoint && activeEndpoint.mode === 'relay' ? 'relay' : 'lan';
+  const viewerHasTurn = hasTurnServerInIceList(currentIceServers);
   peer.onicecandidate = (evt) => {
     if (isStale() || !evt.candidate) return;
-    if (evt.candidate.candidate && localIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES) {
-      localIceCandidates.push(evt.candidate.candidate);
+    const candStr = evt.candidate.candidate || '';
+    if (
+      candStr &&
+      shouldDropIceCandidate({
+        candidateStr: candStr,
+        effectiveChannel: viewerEffChannel,
+        hasTurnServer: viewerHasTurn,
+        allowVirtualNet: true,
+        activePeerIsOverlay: viewerEffChannel !== 'relay',
+      })
+    ) {
+      return;
+    }
+    if (candStr && localIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES) {
+      localIceCandidates.push(candStr);
     }
     sendWs({
       type: 'rtc:ice',
@@ -1614,9 +1639,36 @@ async function startRtc(
     try {
       const report = await peer.getStats();
       let inStat = null;
+      let selectedPairId = '';
+      let activePair = null;
+      const localCands = new Map();
+      const remoteCands = new Map();
+      const candidatePairs = new Map();
       report.forEach((stat) => {
         if (stat.type === 'inbound-rtp' && stat.kind === 'video') inStat = stat;
+        else if (stat.type === 'transport' && stat.selectedCandidatePairId) {
+          selectedPairId = stat.selectedCandidatePairId;
+        } else if (stat.type === 'local-candidate' && stat.id) {
+          localCands.set(stat.id, stat);
+        } else if (stat.type === 'remote-candidate' && stat.id) {
+          remoteCands.set(stat.id, stat);
+        } else if (stat.type === 'candidate-pair' && stat.id) {
+          candidatePairs.set(stat.id, stat);
+          if (stat.state === 'succeeded' && (stat.nominated || stat.selected)) {
+            activePair = stat;
+          }
+        }
       });
+      const chosenPair =
+        (selectedPairId && candidatePairs.has(selectedPairId) && candidatePairs.get(selectedPairId)) ||
+        activePair;
+      if (chosenPair) {
+        const pathLabel = classifyCandidatePairPath(
+          localCands.get(chosenPair.localCandidateId),
+          remoteCands.get(chosenPair.remoteCandidateId)
+        );
+        if (pathLabel) latestIcePathLabel = pathLabel;
+      }
       if (!inStat) return;
 
       let bytesNow = Number(inStat.bytesReceived || 0);
@@ -1915,12 +1967,23 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
       pendingRemoteIce = [];
     } else if (msg.type === 'rtc:ice' && msg.candidate) {
+      const incomingCandStr =
+        msg.candidate && typeof msg.candidate.candidate === 'string' ? msg.candidate.candidate : '';
+      const viewerEffChannel = ep && ep.mode === 'relay' ? 'relay' : 'lan';
       if (
-        msg.candidate &&
-        typeof msg.candidate.candidate === 'string' &&
-        remoteIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES
+        incomingCandStr &&
+        shouldDropIceCandidate({
+          candidateStr: incomingCandStr,
+          effectiveChannel: viewerEffChannel,
+          hasTurnServer: hasTurnServerInIceList(currentIceServers),
+          allowVirtualNet: true,
+          activePeerIsOverlay: viewerEffChannel !== 'relay',
+        })
       ) {
-        remoteIceCandidates.push(msg.candidate.candidate);
+        return;
+      }
+      if (incomingCandStr && remoteIceCandidates.length < MAX_ICE_CANDIDATE_SAMPLES) {
+        remoteIceCandidates.push(incomingCandStr);
       }
       if (pc && pc.remoteDescription) {
         await pc.addIceCandidate(msg.candidate).catch(() => {});
@@ -2985,6 +3048,42 @@ async function initViewer() {
       }
     };
   }
+  function setViewerManualTokenRowVisible(visible) {
+    if (!vManualTokenRow) return;
+    vManualTokenRow.style.display = visible ? 'flex' : 'none';
+    if (visible && vManualTokenInput) {
+      vManualTokenInput.focus();
+      vManualTokenInput.select();
+    } else if (!visible && vManualTokenInput) {
+      vManualTokenInput.value = '';
+    }
+  }
+  function applyViewerShareTokenText(rawText) {
+    const decoded = decodeRelayShareToken(rawText);
+    if (!decoded.ok) {
+      if (vRelayProbeHint) {
+        vRelayProbeHint.style.display = 'block';
+        vRelayProbeHint.style.color = 'var(--danger)';
+        vRelayProbeHint.textContent = `导入失败：${decoded.error}`;
+      }
+      return { ok: false, error: decoded.error };
+    }
+    setViewerManualTokenRowVisible(false);
+    if (vModeRelayBtn && typeof vModeRelayBtn.onclick === 'function') {
+      vModeRelayBtn.onclick();
+    }
+    if (vRelayUrlInput) {
+      vRelayUrlInput.value = decoded.url;
+    }
+    if (vHostIdInput && decoded.hostId) {
+      vHostIdInput.value = decoded.hostId;
+    }
+    persistLastEndpointNow().catch(() => {});
+    if (vBtnTestRelayHealth && typeof vBtnTestRelayHealth.onclick === 'function') {
+      vBtnTestRelayHealth.onclick();
+    }
+    return { ok: true };
+  }
   if (vBtnImportShareToken) {
     vBtnImportShareToken.onclick = async () => {
       let clipText = '';
@@ -2999,29 +3098,35 @@ async function initViewer() {
           clipText = await navigator.clipboard.readText();
         } catch {}
       }
-      const decoded = decodeRelayShareToken(clipText);
-      if (!decoded.ok) {
+      const res = applyViewerShareTokenText(clipText);
+      if (!res.ok) {
+        setViewerManualTokenRowVisible(true);
         if (vRelayProbeHint) {
           vRelayProbeHint.style.display = 'block';
-          vRelayProbeHint.style.color = 'var(--danger)';
-          vRelayProbeHint.textContent = `导入失败：${decoded.error}`;
+          vRelayProbeHint.style.color = 'var(--warn)';
+          vRelayProbeHint.textContent = '未能从剪贴板读取有效口令，请在下方输入框按 Ctrl+V 手动粘贴后点击「导入」';
         }
-        return;
-      }
-      if (vModeRelayBtn && typeof vModeRelayBtn.onclick === 'function') {
-        vModeRelayBtn.onclick();
-      }
-      if (vRelayUrlInput) {
-        vRelayUrlInput.value = decoded.url;
-      }
-      if (vHostIdInput && decoded.hostId) {
-        vHostIdInput.value = decoded.hostId;
-      }
-      persistLastEndpointNow().catch(() => {});
-      if (vBtnTestRelayHealth && typeof vBtnTestRelayHealth.onclick === 'function') {
-        vBtnTestRelayHealth.onclick();
       }
     };
+  }
+  if (vBtnApplyManualToken) {
+    vBtnApplyManualToken.onclick = () => {
+      const raw = vManualTokenInput ? vManualTokenInput.value.trim() : '';
+      applyViewerShareTokenText(raw);
+    };
+  }
+  if (vBtnCancelManualToken) {
+    vBtnCancelManualToken.onclick = () => {
+      setViewerManualTokenRowVisible(false);
+    };
+  }
+  if (vManualTokenInput) {
+    vManualTokenInput.addEventListener('keydown', (evt) => {
+      if (evt.key === 'Enter' && vBtnApplyManualToken) {
+        evt.preventDefault();
+        vBtnApplyManualToken.click();
+      }
+    });
   }
   if (vBtnScanLan && window.airdeskAPI.viewerDiscoverLan) {
     vBtnScanLan.onclick = async () => {

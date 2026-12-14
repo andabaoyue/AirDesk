@@ -2,7 +2,12 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import http from 'node:http';
 import WebSocket from 'ws';
-import { createRelayServer, buildIceServersFromConfig } from '../server.mjs';
+import {
+  createRelayServer,
+  buildIceServersFromConfig,
+  isPublicIpv4Literal,
+  expandIceServersWithResolvedIps,
+} from '../server.mjs';
 
 function openWs(url) {
   return new Promise((resolve, reject) => {
@@ -46,6 +51,7 @@ async function run() {
     turnUrls: 'turn:turn.example.com:3478?transport=udp',
     turnSecret: 'hmac-test-secret',
     turnTtlSec: 3600,
+    enableDohTurnResolution: false,
   });
 
   await new Promise((resolve) => relay.server.listen(0, '127.0.0.1', resolve));
@@ -1559,7 +1565,117 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_15_CHECKS_PASSED');
+    // 16. v0.19.1: VPN-agnostic DoH TURN IP expansion & Fake-IP/CGNAT rejection
+    {
+      assert.equal(isPublicIpv4Literal('141.101.90.1'), true);
+      assert.equal(isPublicIpv4Literal('8.8.8.8'), true);
+      for (const bad of [
+        '198.18.1.10',
+        '198.19.255.1',
+        '100.64.0.1',
+        '100.127.63.64',
+        '192.168.1.1',
+        '10.0.0.1',
+        '172.16.0.1',
+        '127.0.0.1',
+        '169.254.1.1',
+        '224.0.0.1',
+        'turn.cloudflare.com',
+        '',
+      ]) {
+        assert.equal(isPublicIpv4Literal(bad), false, `expected ${bad} to be rejected`);
+      }
+
+      const expanded = expandIceServersWithResolvedIps(
+        [
+          {
+            urls: [
+              'stun:stun.cloudflare.com:3478',
+              'turn:turn.cloudflare.com:3478?transport=udp',
+              'turn:turn.cloudflare.com:3478?transport=tcp',
+              'turns:turn.cloudflare.com:5349?transport=tcp',
+            ],
+            username: 'u1',
+            credential: 'c1',
+          },
+        ],
+        {
+          'turn.cloudflare.com': ['198.18.1.10', '100.64.0.1', '141.101.90.1'],
+        }
+      );
+      assert.equal(expanded.length, 1);
+      assert.equal(expanded[0].username, 'u1');
+      assert.equal(expanded[0].credential, 'c1');
+      assert.ok(expanded[0].urls.includes('turn:turn.cloudflare.com:3478?transport=udp'));
+      assert.ok(expanded[0].urls.includes('turn:141.101.90.1:3478?transport=udp'));
+      assert.ok(expanded[0].urls.includes('turn:141.101.90.1:3478?transport=tcp'));
+      assert.ok(expanded[0].urls.includes('turns:turn.cloudflare.com:5349?transport=tcp'));
+      assert.ok(
+        !expanded[0].urls.some((u) => u.startsWith('turns:141.101.90.1')),
+        'turns: must stay hostname-only for TLS SNI/certificate validation'
+      );
+      assert.ok(
+        !expanded[0].urls.some((u) => u.includes('198.18.1.10') || u.includes('100.64.0.1')),
+        'Fake-IP and CGNAT IPs must never be injected into ICE URLs'
+      );
+
+      let dohCalls = 0;
+      const dohRelay = createRelayServer({
+        stunUrls: 'stun:stun.miwifi.com:3478',
+        turnUrls: 'turn:turn.cloudflare.com:3478?transport=udp,turns:turn.cloudflare.com:5349?transport=tcp',
+        turnUsername: 'demo-user',
+        turnCredential: 'demo-pass',
+        resolveTurnHostIps: async (host) => {
+          dohCalls += 1;
+          assert.equal(host, 'turn.cloudflare.com');
+          await new Promise((res) => setTimeout(res, 25));
+          return ['198.18.1.10', '141.101.90.1'];
+        },
+      });
+      await new Promise((resolve) => dohRelay.server.listen(0, '127.0.0.1', resolve));
+      const dohHttp = `http://127.0.0.1:${dohRelay.server.address().port}`;
+      try {
+        const [ice1, ice2, ice3] = await Promise.all([
+          fetch(`${dohHttp}/api/ice`).then((r) => r.json()),
+          fetch(`${dohHttp}/api/ice`).then((r) => r.json()),
+          fetch(`${dohHttp}/api/ice`).then((r) => r.json()),
+        ]);
+        assert.equal(ice1.ok, true);
+        assert.equal(ice2.ok, true);
+        assert.equal(ice3.ok, true);
+        assert.equal(dohCalls, 1, 'Concurrent DoH host resolutions must be single-flight deduplicated and cached');
+        const allUrls = ice1.iceServers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+        assert.ok(allUrls.includes('turn:turn.cloudflare.com:3478?transport=udp'));
+        assert.ok(allUrls.includes('turn:141.101.90.1:3478?transport=udp'));
+        assert.ok(allUrls.includes('turns:turn.cloudflare.com:5349?transport=tcp'));
+        assert.ok(!allUrls.some((u) => u.includes('198.18.1.10')));
+      } finally {
+        await dohRelay.close();
+      }
+
+      // Throwing DoH resolver must degrade gracefully without breaking /api/ice
+      const errDohRelay = createRelayServer({
+        stunUrls: 'stun:stun.miwifi.com:3478',
+        turnUrls: 'turn:turn.cloudflare.com:3478?transport=udp',
+        turnUsername: 'demo-user',
+        turnCredential: 'demo-pass',
+        resolveTurnHostIps: async () => {
+          throw new Error('simulated doh offline');
+        },
+      });
+      await new Promise((resolve) => errDohRelay.server.listen(0, '127.0.0.1', resolve));
+      const errDohHttp = `http://127.0.0.1:${errDohRelay.server.address().port}`;
+      try {
+        const iceErr = await fetch(`${errDohHttp}/api/ice`).then((r) => r.json());
+        assert.equal(iceErr.ok, true);
+        const allUrls = iceErr.iceServers.flatMap((s) => (Array.isArray(s.urls) ? s.urls : [s.urls]));
+        assert.ok(allUrls.includes('turn:turn.cloudflare.com:3478?transport=udp'));
+      } finally {
+        await errDohRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_16_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

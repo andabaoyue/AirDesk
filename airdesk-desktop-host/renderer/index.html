@@ -440,6 +440,11 @@
                 <button id="btnTestRelayHealth" type="button" class="secondary sm" style="display:none; white-space:nowrap;">测试连通</button>
                 <button id="btnImportHostShareToken" type="button" class="secondary sm" style="white-space:nowrap;" title="从剪贴板粘贴 airdesk-relay:// 口令自动配置公网中继">粘贴口令</button>
               </div>
+              <div id="hostManualTokenRow" class="row" style="display:none; margin-top:6px; gap:6px;">
+                <input id="hostManualTokenInput" type="text" style="flex:1;" placeholder="在此手动 Ctrl+V 粘贴 airdesk-relay://v1/... 口令" autocomplete="off" />
+                <button id="btnApplyHostManualToken" type="button" class="sm" style="white-space:nowrap;">确认导入</button>
+                <button id="btnCancelHostManualToken" type="button" class="secondary sm" style="white-space:nowrap;">取消</button>
+              </div>
               <div id="hostRelayShareRow" class="row" style="display:none; margin-top:6px; gap:6px;">
                 <button id="btnCopyViewerShareToken" type="button" class="secondary sm" title="不含访问密钥，附带本机 Host ID，安全发给控制端">复制控制端分享口令</button>
                 <button id="btnCopyHostShareToken" type="button" class="secondary sm" title="包含访问密钥 (RELAY_ACCESS_KEY)，仅发给信任的被控端">复制被控端分享口令 (含密钥)</button>
@@ -708,6 +713,11 @@
             <input id="vRelayUrlInput" type="text" style="flex:1;" placeholder="例如 https://relay.example.com" />
             <button id="vBtnTestRelayHealth" type="button" class="secondary sm" style="white-space:nowrap;">测试连通</button>
             <button id="vBtnImportShareToken" type="button" class="secondary sm" style="white-space:nowrap;" title="从剪贴板粘贴 airdesk-relay:// 口令自动填地址并探测">粘贴口令</button>
+          </div>
+          <div id="vManualTokenRow" class="row" style="display:none; margin-top:6px; gap:6px;">
+            <input id="vManualTokenInput" type="text" style="flex:1;" placeholder="在此手动 Ctrl+V 粘贴 airdesk-relay://v1/... 口令" autocomplete="off" />
+            <button id="vBtnApplyManualToken" type="button" class="sm" style="white-space:nowrap;">确认导入</button>
+            <button id="vBtnCancelManualToken" type="button" class="secondary sm" style="white-space:nowrap;">取消</button>
           </div>
           <div id="vRelayProbeHint" class="helper-text" style="display:none; margin-top:4px;"></div>
         </div>
