@@ -275,7 +275,7 @@ let capturedPointerId = null;
 function setViewerStatus(text, isError = false) {
   if (vStatusLine) {
     vStatusLine.textContent = text;
-    vStatusLine.style.color = isError ? '#FCA5A5' : '#94A3B8';
+    vStatusLine.classList.toggle('status-line-err', Boolean(isError));
   }
   if (IS_POPOUT_WINDOW && !pc && vHudModeBadge && text) {
     vHudModeBadge.textContent = String(text).slice(0, 42);
@@ -708,7 +708,7 @@ function renderSavedHosts() {
     info.style.flexDirection = 'column';
     info.style.gap = '2px';
     const title = document.createElement('strong');
-    title.style.color = '#E2E8F0';
+    title.className = 'saved-host-title';
     title.textContent = h.hostLabel || h.hostId || h.lastLanIp;
     const sub = document.createElement('span');
     sub.className = 'mono';

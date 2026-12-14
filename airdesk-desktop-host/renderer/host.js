@@ -241,6 +241,7 @@ function renderAgentStatusBadge(st) {
   agentStatusBadge.className =
     'pill ' + (running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
   agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+  syncCapabilityStrip({ agentState: { mode, running, active } });
 }
 
 const hostAgentRpc = createAgentRpcTransport({
@@ -469,8 +470,7 @@ async function refreshTrustedDevicesUi() {
     trustedDevicesListEl.innerHTML = '';
     for (const dev of list) {
       const row = document.createElement('div');
-      row.style.cssText =
-        'display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 10px;background:#0B0F14;border:1px solid #1E293B;border-radius:8px;margin-top:6px;';
+      row.className = 'trusted-device-row';
       const infoSpan = document.createElement('span');
       const modeText = dev.mode === 'full_control' ? '允许操控' : '仅观看';
       const sourceText = dev.source === 'relay' ? '公网中继' : '局域网';
@@ -493,8 +493,7 @@ async function refreshTrustedDevicesUi() {
         ' · 最近活跃：' +
         seenText;
       const revokeBtn = document.createElement('button');
-      revokeBtn.className = 'secondary';
-      revokeBtn.style.cssText = 'padding:4px 9px;font-size:12px;';
+      revokeBtn.className = 'secondary sm';
       revokeBtn.textContent = '移除';
       revokeBtn.onclick = async () => {
         await window.airdeskAPI.revokeTrustedDevice(dev.tokenId);
@@ -517,11 +516,14 @@ function setLivePill(mode, text) {
   if (spans.length >= 2) {
     spans[1].textContent = text;
   }
+  syncCapabilityStrip({ streamState: { mode, text } });
 }
 
 function updateFirewallUi(fw) {
   if (!firewallBadgeEl) return;
   const spans = firewallBadgeEl.querySelectorAll('span');
+  firewallBadgeEl.style.borderColor = '';
+  firewallBadgeEl.style.color = '';
   if (!fw || fw.supported === false) {
     firewallBadgeEl.className = 'pill live';
     if (spans.length >= 2) spans[1].textContent = '非 Windows 免放行';
@@ -533,9 +535,7 @@ function updateFirewallUi(fw) {
     if (spans.length >= 2) spans[1].textContent = '防火墙 47820 已放行';
     if (btnFixFirewall) btnFixFirewall.style.display = 'none';
   } else {
-    firewallBadgeEl.className = 'pill';
-    firewallBadgeEl.style.borderColor = '#F59E0B';
-    firewallBadgeEl.style.color = '#FBBF24';
+    firewallBadgeEl.className = 'pill warn';
     if (spans.length >= 2) spans[1].textContent = '防火墙未检测到放行规则';
     if (btnFixFirewall) {
       btnFixFirewall.style.display = 'inline-block';
@@ -651,9 +651,7 @@ function updateUnattendedPasswordUi(st) {
     unattendedPwBadgeEl.style.borderColor = '';
     unattendedPwBadgeEl.style.color = '';
     if (st && st.locked) {
-      unattendedPwBadgeEl.className = 'pill';
-      unattendedPwBadgeEl.style.borderColor = '#F59E0B';
-      unattendedPwBadgeEl.style.color = '#FBBF24';
+      unattendedPwBadgeEl.className = 'pill warn';
       if (spans.length >= 2) spans[1].textContent = '已锁定 (' + (st.remainingLockSec || 0) + 's)';
     } else if (st && st.enabled) {
       unattendedPwBadgeEl.className = 'pill live';
@@ -3799,7 +3797,7 @@ async function init() {
     agentAuditList.textContent = '';
     if (agentAuditEntries.length === 0) {
       const empty = document.createElement('div');
-      empty.style.color = '#64748B';
+      empty.className = 'audit-empty';
       empty.textContent = '暂无 AI 操作记录';
       agentAuditList.appendChild(empty);
       return;
@@ -3807,48 +3805,38 @@ async function init() {
     const ordered = [...agentAuditEntries].reverse();
     for (const item of ordered) {
       const row = document.createElement('div');
-      row.style.display = 'flex';
-      row.style.flexWrap = 'wrap';
-      row.style.gap = '6px';
-      row.style.padding = '4px 6px';
-      row.style.borderRadius = '6px';
-      row.style.background = 'rgba(15, 23, 42, 0.55)';
-      row.style.border = '1px solid rgba(148, 163, 184, 0.14)';
+      row.className = 'audit-log-row';
 
       const timeSpan = document.createElement('span');
-      timeSpan.style.color = '#94A3B8';
+      timeSpan.className = 'audit-time';
       timeSpan.textContent = formatAuditTime(item && item.ts);
       row.appendChild(timeSpan);
 
       const statusSpan = document.createElement('span');
-      statusSpan.style.color = item && item.ok ? '#4ADE80' : '#F87171';
-      statusSpan.style.fontWeight = '600';
+      statusSpan.className = item && item.ok ? 'audit-ok' : 'audit-err';
       statusSpan.textContent = item && item.ok ? 'OK' : (item && item.errorCode ? `ERR:${item.errorCode}` : 'ERR');
       row.appendChild(statusSpan);
 
       const toolSpan = document.createElement('span');
-      toolSpan.style.color = '#E2E8F0';
-      toolSpan.style.fontWeight = '600';
+      toolSpan.className = 'audit-tool';
       toolSpan.textContent = String((item && item.tool) || 'unknown');
       row.appendChild(toolSpan);
 
       const durSpan = document.createElement('span');
-      durSpan.style.color = '#94A3B8';
+      durSpan.className = 'audit-dur';
       durSpan.textContent = `${Number((item && item.durationMs) || 0)}ms`;
       row.appendChild(durSpan);
 
       const rawTarget = String((item && item.target) || '');
       if (rawTarget) {
         const targetSpan = document.createElement('span');
-        targetSpan.style.color = '#CBD5E1';
-        targetSpan.style.wordBreak = 'break-all';
+        targetSpan.className = 'audit-target';
         targetSpan.textContent = rawTarget.length > 140 ? rawTarget.slice(0, 140) + '...' : rawTarget;
         row.appendChild(targetSpan);
       }
       if (item && !item.ok && item.error) {
         const errSpan = document.createElement('span');
-        errSpan.style.color = '#FCA5A5';
-        errSpan.style.wordBreak = 'break-all';
+        errSpan.className = 'audit-err-msg';
         const errText = String(item.error);
         errSpan.textContent = errText.length > 120 ? errText.slice(0, 120) + '...' : errText;
         row.appendChild(errSpan);
@@ -4013,6 +4001,14 @@ async function init() {
       }
     }
     managedRelayStatusText.textContent = parts.join(' ｜ ');
+    syncCapabilityStrip({
+      relayState: {
+        running,
+        port: (st && st.port) || 47821,
+        hasCfTurn,
+        turnPendingRestart,
+      },
+    });
   }
   if (btnSaveManagedRelayTurn) {
     btnSaveManagedRelayTurn.onclick = async () => {
@@ -4390,5 +4386,145 @@ if (!IS_VIEWER_POPOUT) {
     };
   }
 
+  const btnQuickDiag = document.getElementById('btnQuickDiag');
+  if (btnQuickDiag && btnExportDiagBundle) {
+    btnQuickDiag.onclick = () => {
+      btnExportDiagBundle.click();
+    };
+  }
+
+  initThemeToggle();
+  initCapabilityStripNav();
+  syncCapabilityStrip();
   init();
+}
+
+function applyUiTheme(themeName) {
+  const next = themeName === 'light' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  const labelEl = document.getElementById('themeToggleLabel');
+  if (labelEl) {
+    labelEl.textContent = next === 'light' ? '切换深色主题' : '切换浅色主题';
+  }
+  try {
+    localStorage.setItem('airdesk_ui_theme', next);
+  } catch {
+    // Non-fatal in restricted storage environments
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.setTitlebarTheme === 'function') {
+    window.airdeskAPI.setTitlebarTheme(next).catch(() => {});
+  }
+}
+
+function initThemeToggle() {
+  let saved = 'dark';
+  try {
+    saved = localStorage.getItem('airdesk_ui_theme') === 'light' ? 'light' : 'dark';
+  } catch {
+    saved = 'dark';
+  }
+  applyUiTheme(saved);
+  const btn = document.getElementById('btnToggleTheme');
+  if (btn) {
+    btn.onclick = () => {
+      const current = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+      applyUiTheme(current === 'light' ? 'dark' : 'light');
+    };
+  }
+}
+
+function updateCapPill(el, stateClass, valueText) {
+  if (!el) return;
+  el.className = 'cap-pill' + (stateClass ? ' ' + stateClass : '');
+  const valEl = el.querySelector('.cap-pill-v');
+  if (valEl) valEl.textContent = valueText;
+}
+
+function syncCapabilityStrip(patch) {
+  const opts = patch && typeof patch === 'object' ? patch : {};
+  if (opts.streamState) {
+    const mode = opts.streamState.mode || '';
+    const text = opts.streamState.text || '未启动';
+    updateCapPill(document.getElementById('capPillStream'), mode, text);
+  }
+  if (opts.relayState) {
+    const r = opts.relayState;
+    if (r.running) {
+      const turnTag = r.turnPendingRestart
+        ? 'TURN 待重启'
+        : r.hasCfTurn
+          ? 'TURN 已启用'
+          : '无 TURN';
+      updateCapPill(
+        document.getElementById('capPillRelay'),
+        r.turnPendingRestart ? 'warn' : 'live',
+        `:${r.port} · ${turnTag}`
+      );
+    } else {
+      updateCapPill(document.getElementById('capPillRelay'), '', '未启动');
+    }
+  }
+  if (opts.agentState) {
+    const a = opts.agentState;
+    const mode = a.mode || 'off';
+    const busy = (a.running || 0) > 0 || (a.active || 0) > 0;
+    const label = busy
+      ? `执行中 (${a.running || 0}/${a.active || 0})`
+      : mode === 'full'
+        ? '完整执行'
+        : mode === 'confirm'
+          ? '交互审批'
+          : mode === 'readonly'
+            ? '只读'
+            : '关闭';
+    const cls = busy ? 'live' : mode === 'full' || mode === 'confirm' ? 'warn' : mode === 'readonly' ? 'waiting' : '';
+    updateCapPill(document.getElementById('capPillAgent'), cls, label);
+  }
+}
+
+function navigateToTarget(navTarget) {
+  const cfg = navTarget && typeof navTarget === 'object' ? navTarget : {};
+  if (cfg.targetTab) {
+    const tabBtn = document.querySelector(`.tabs .tab-btn[data-tab="${cfg.targetTab}"]`);
+    if (tabBtn) tabBtn.click();
+  }
+  if (cfg.openDetailsId) {
+    const detailsEl = document.getElementById(cfg.openDetailsId);
+    if (detailsEl && detailsEl.tagName === 'DETAILS') {
+      detailsEl.open = true;
+    }
+  }
+  if (cfg.targetId) {
+    const targetEl = document.getElementById(cfg.targetId);
+    if (targetEl) {
+      targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      targetEl.classList.remove('jump-highlight');
+      void targetEl.offsetWidth;
+      targetEl.classList.add('jump-highlight');
+    }
+  }
+}
+
+function initCapabilityStripNav() {
+  const pillStream = document.getElementById('capPillStream');
+  const pillRelay = document.getElementById('capPillRelay');
+  const pillAgent = document.getElementById('capPillAgent');
+  if (pillStream) {
+    pillStream.onclick = () => navigateToTarget({ targetTab: 'overview' });
+  }
+  if (pillRelay) {
+    pillRelay.onclick = () =>
+      navigateToTarget({
+        targetTab: 'devices',
+        openDetailsId: 'managedRelayDetails',
+        targetId: 'managedRelayDetails',
+      });
+  }
+  if (pillAgent) {
+    pillAgent.onclick = () =>
+      navigateToTarget({
+        targetTab: 'devices',
+        targetId: 'agentBridgeCard',
+      });
+  }
 }

@@ -779,12 +779,22 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
 
 function createWindow(startHidden = false) {
   mainWindow = new BrowserWindow({
-    width: 1060,
-    height: 740,
-    minWidth: 880,
-    minHeight: 620,
+    width: 1120,
+    height: 760,
+    minWidth: 920,
+    minHeight: 640,
     show: !startHidden,
-    backgroundColor: '#070B11',
+    backgroundColor: '#0B0E14',
+    ...(process.platform === 'win32'
+      ? {
+          titleBarStyle: 'hidden',
+          titleBarOverlay: {
+            color: '#0B0E14',
+            symbolColor: '#94A3B8',
+            height: 34,
+          },
+        }
+      : {}),
     autoHideMenuBar: true,
     title: 'AirDesk Desktop Host',
     webPreferences: {
@@ -1502,6 +1512,23 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
     filePath: saveRes.filePath,
     bytes: Buffer.byteLength(serialized, 'utf8'),
   };
+});
+
+ipcMain.handle('airdesk:set-titlebar-theme', (event, theme) => {
+  validateIpcSender(event, 'host');
+  const normalized = theme === 'light' ? 'light' : 'dark';
+  if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setTitleBarOverlay === 'function') {
+    try {
+      mainWindow.setTitleBarOverlay(
+        normalized === 'light'
+          ? { color: '#F4F6F9', symbolColor: '#475569', height: 34 }
+          : { color: '#0B0E14', symbolColor: '#94A3B8', height: 34 }
+      );
+    } catch {
+      // Non-fatal on platforms or window modes without titleBarOverlay support
+    }
+  }
+  return { ok: true, theme: normalized };
 });
 
 ipcMain.handle('airdesk:set-control-permission', (event, enabled) => {

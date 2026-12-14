@@ -187,6 +187,8 @@ const airdeskAPI = Object.freeze({
       opts && typeof opts === 'object' ? opts : {}
     ),
   exportDiagBundle: () => ipcRenderer.invoke('airdesk:export-diag-bundle'),
+  setTitlebarTheme: (theme) =>
+    ipcRenderer.invoke('airdesk:set-titlebar-theme', theme === 'light' ? 'light' : 'dark'),
   issueRelayTrustedToken: (opts) =>
     ipcRenderer.invoke(
       'airdesk:issue-relay-trusted-token',

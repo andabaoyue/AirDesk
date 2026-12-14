@@ -7190,6 +7190,48 @@ async function runV017PhaseCDiagBundleTests() {
 
 await runV017PhaseCDiagBundleTests();
 
+async function runV018Phase1UiShellTests() {
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const themeCssPath = path.join(hostDir, 'renderer', 'theme.css');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+
+  assert.ok(fs.existsSync(themeCssPath), 'renderer/theme.css must exist');
+  const themeCss = fs.readFileSync(themeCssPath, 'utf8');
+  assert.ok(themeCss.includes('[data-theme="dark"]'), 'theme.css must define dark theme tokens');
+  assert.ok(themeCss.includes('[data-theme="light"]'), 'theme.css must define light theme tokens');
+  assert.ok(
+    themeCss.includes('.trusted-device-row') && themeCss.includes('.audit-log-row') && themeCss.includes('.saved-host-title'),
+    'theme.css must define semantic classes for dynamic JS rows'
+  );
+  assert.ok(indexHtml.includes('href="./theme.css"'), 'index.html must link ./theme.css');
+  assert.ok(indexHtml.includes('class="tabs"'), 'index.html must preserve .tabs container');
+  for (const tab of ['overview', 'viewer', 'settings', 'devices']) {
+    assert.ok(
+      indexHtml.includes(`data-tab="${tab}"`),
+      `index.html must preserve .tab-btn[data-tab="${tab}"]`
+    );
+  }
+  for (const id of ['btnToggleTheme', 'capPillStream', 'capPillRelay', 'capPillAgent']) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html must include #${id}`);
+  }
+  assert.ok(
+    mainSrc.includes("ipcMain.handle('airdesk:set-titlebar-theme'") &&
+      mainSrc.includes("validateIpcSender(event, 'host')") &&
+      mainSrc.includes('setTitleBarOverlay'),
+    'main.cjs must register host-scoped airdesk:set-titlebar-theme with setTitleBarOverlay guard'
+  );
+  assert.ok(preloadSrc.includes('setTitlebarTheme:'), 'preload.cjs must expose setTitlebarTheme');
+  assert.ok(
+    hostSrc.includes('initThemeToggle()') && hostSrc.includes('syncCapabilityStrip('),
+    'host.js must wire initThemeToggle and syncCapabilityStrip'
+  );
+}
+
+await runV018Phase1UiShellTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1 UI Shell & dual-theme tokens.`
 );
