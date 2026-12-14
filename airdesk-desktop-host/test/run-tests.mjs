@@ -7503,6 +7503,538 @@ async function runWeakNetPhase2JitterBufferGuardTests() {
 
 await runWeakNetPhase2JitterBufferGuardTests();
 
+async function runV019ProxyTunHelperTests() {
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const requireCjs = createRequire(import.meta.url);
+  const yaml = requireCjs('js-yaml');
+  const crypto = requireCjs('crypto');
+  const helperMod = requireCjs(path.join(hostDir, 'electron', 'modules', 'proxy-tun-helper.cjs'));
+  const diagMod = requireCjs(path.join(hostDir, 'electron', 'modules', 'diag-bundle.cjs'));
+
+  // 1. Network interface scanning & route severity matrix
+  let execCalled = 0;
+  const noTunHelper = helperMod.createProxyTunHelper({
+    platform: 'win32',
+    networkInterfacesFn: () => ({
+      WLAN: [{ family: 'IPv4', address: '192.168.1.50', internal: false }],
+      Tailscale: [{ family: 'IPv4', address: '100.66.1.2', internal: false }],
+    }),
+    execFileFn: (_cmd, _args, _opts, cb) => {
+      execCalled += 1;
+      cb(null, '{}');
+    },
+    clashBaseDir: path.join(os.tmpdir(), 'nonexistent-clash-dir-' + Date.now()),
+  });
+  const noTunRes = await noTunHelper.inspect();
+  assert.equal(noTunRes.tunDetected, false, 'Tailscale alone must not be misidentified as proxy TUN');
+  assert.equal(noTunRes.hasTailscale, true);
+  assert.equal(noTunRes.severity, 'none');
+  assert.equal(execCalled, 0, 'No TUN must short-circuit without spawning PowerShell');
+  assert.ok(noTunRes.templates && noTunRes.templates.basic && noTunRes.templates.deepIpv6);
+
+  const noTplRes = await noTunHelper.inspect({ includeTemplates: false });
+  assert.equal(noTplRes.templates, undefined, 'inspect({ includeTemplates: false }) must omit templates');
+
+  // Meta TUN + WLAN (public IPv6) + Tailscale severity variants
+  const fullIfaces = {
+    Meta: [
+      { family: 'IPv4', address: '198.18.0.1', internal: false },
+      { family: 'IPv6', address: 'fdfe:dcba:9876::1', internal: false },
+    ],
+    WLAN: [
+      { family: 'IPv4', address: '192.168.0.10', internal: false },
+      { family: 'IPv6', address: '240a:42ac:1234::5', internal: false },
+    ],
+    Tailscale: [
+      { family: 'IPv4', address: '100.66.0.9', internal: false },
+      { family: 'IPv6', address: 'fd7a:115c:a1e0::1', internal: false },
+    ],
+  };
+  const fullNic = helperMod.analyzeNetworkInterfaces(fullIfaces);
+  assert.equal(fullNic.tunDetected, true);
+  assert.equal(fullNic.primaryTunInterface, 'Meta');
+  assert.equal(fullNic.hasTailscale, true);
+  assert.equal(fullNic.hasPublicIpv6, true);
+
+  const okEval = helperMod.evaluateRoutesAndSeverity(fullNic, {
+    lan: { interface: 'WLAN', nextHop: '192.168.0.1' },
+    tailscale: { interface: 'Tailscale', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+    stunIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+  });
+  assert.equal(okEval.severity, 'ok');
+
+  const warnLan = helperMod.evaluateRoutesAndSeverity(fullNic, {
+    lan: { interface: 'Meta', nextHop: '0.0.0.0' },
+    tailscale: { interface: 'Tailscale', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+    stunIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+  });
+  assert.equal(warnLan.severity, 'warn_lan');
+
+  const warnIpv6 = helperMod.evaluateRoutesAndSeverity(fullNic, {
+    lan: { interface: 'WLAN', nextHop: '192.168.0.1' },
+    tailscale: { interface: 'Tailscale', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'Meta', nextHop: '::' },
+    stunIpv6: { interface: 'Meta', nextHop: '::' },
+  });
+  assert.equal(warnIpv6.severity, 'warn_ipv6');
+
+  const warnStun = helperMod.evaluateRoutesAndSeverity(fullNic, {
+    lan: { interface: 'WLAN', nextHop: '192.168.0.1' },
+    tailscale: { interface: 'Tailscale', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+    stunIpv6: { interface: 'Meta', nextHop: '::' },
+  });
+  assert.equal(warnStun.severity, 'warn_stun');
+
+  const warnBoth = helperMod.evaluateRoutesAndSeverity(fullNic, {
+    lan: { interface: 'Meta', nextHop: '0.0.0.0' },
+    tailscale: { interface: 'Meta', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'Meta', nextHop: '::' },
+    stunIpv6: { interface: 'Meta', nextHop: '::' },
+  });
+  assert.equal(warnBoth.severity, 'warn_both');
+
+  // Machine without Tailscale & without public IPv6 must mark those routes na and not warn
+  const simpleNic = helperMod.analyzeNetworkInterfaces({
+    Meta: [{ family: 'IPv4', address: '198.18.0.1', internal: false }],
+    '以太网': [
+      { family: 'IPv4', address: '192.168.1.20', internal: false },
+      { family: 'IPv6', address: 'fe80::1234', internal: false },
+    ],
+  });
+  assert.equal(simpleNic.hasTailscale, false);
+  assert.equal(simpleNic.hasPublicIpv6, false);
+  const simpleEval = helperMod.evaluateRoutesAndSeverity(simpleNic, {
+    lan: { interface: '以太网', nextHop: '192.168.1.1' },
+    tailscale: { interface: 'Meta', nextHop: '0.0.0.0' },
+    cnIpv6: { interface: 'Meta', nextHop: '::' },
+    stunIpv6: { interface: 'Meta', nextHop: '::' },
+  });
+  assert.equal(simpleEval.severity, 'ok');
+  assert.equal(simpleEval.routes.lan.interface, '以太网');
+  assert.equal(simpleEval.routes.tailscale.status, 'na');
+  assert.equal(simpleEval.routes.cnIpv6.status, 'na');
+  assert.equal(simpleEval.routes.stunIpv6.status, 'na');
+
+  // Verify PowerShell UTF-8 encoding & flags + Chinese interface alias handling
+  let capturedPsArgs = null;
+  let capturedPsOpts = null;
+  const cnHelper = helperMod.createProxyTunHelper({
+    platform: 'win32',
+    networkInterfacesFn: () => ({
+      Meta: [{ family: 'IPv4', address: '198.18.0.1', internal: false }],
+      '本地连接* 1': [{ family: 'IPv4', address: '192.168.50.8', internal: false }],
+    }),
+    execFileFn: (_cmd, args, opts, cb) => {
+      capturedPsArgs = args;
+      capturedPsOpts = opts;
+      cb(null, JSON.stringify({ lan: { interface: '本地连接* 1', nextHop: '192.168.50.1' } }));
+    },
+    clashBaseDir: path.join(os.tmpdir(), 'nonexistent-clash-dir-cn-' + Date.now()),
+  });
+  const cnRes = await cnHelper.inspect();
+  assert.equal(cnRes.severity, 'ok');
+  assert.equal(cnRes.routes.lan.interface, '本地连接* 1');
+  assert.ok(Array.isArray(capturedPsArgs) && capturedPsArgs.includes('-NoProfile') && capturedPsArgs.includes('-NonInteractive'));
+  assert.ok(capturedPsArgs.some((a) => String(a).includes('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8')));
+  assert.equal(capturedPsOpts.timeout, 6000);
+  assert.equal(capturedPsOpts.windowsHide, true);
+
+  // macOS / Linux graceful degradation
+  const macHelper = helperMod.createProxyTunHelper({
+    platform: 'darwin',
+    networkInterfacesFn: () => ({ en0: [{ family: 'IPv4', address: '192.168.1.9', internal: false }] }),
+  });
+  const macRes = await macHelper.inspect();
+  assert.equal(macRes.supported, true);
+  assert.equal(macRes.routeProbeSupported, false);
+  assert.ok(macRes.templates && macRes.templates.basic.clashYaml && macRes.templates.basic.singboxJson);
+
+  // 2. Universal template syntax validation
+  const tpls = helperMod.generateBypassTemplates();
+  const basicClashObj = yaml.load(tpls.basic.clashYaml);
+  const deepClashObj = yaml.load(tpls.deepIpv6.clashYaml);
+  assert.equal(basicClashObj.dns.ipv6, undefined, 'basic template must not set dns.ipv6: false');
+  assert.equal(deepClashObj.dns.ipv6, false, 'deepIpv6 template must set dns.ipv6: false');
+  assert.ok(deepClashObj.tun['route-exclude-address'].includes('2000::/3'));
+  const basicSb = JSON.parse(tpls.basic.singboxJson);
+  const deepSb = JSON.parse(tpls.deepIpv6.singboxJson);
+  assert.ok(Array.isArray(basicSb.inbounds[0].route_exclude_address));
+  assert.equal(deepSb.dns.strategy, 'ipv4_only');
+
+  // 3. Clash Verge YAML idempotent merge + null subtree + invalid type rejection
+  const userYaml = [
+    '# User custom comment',
+    'tun:',
+    '  stack: gvisor',
+    '  route-exclude-address:',
+    '    - 10.20.0.0/16',
+    'prepend-rules:',
+    '  - DOMAIN-SUFFIX,corp.internal,DIRECT',
+    '  - IP-CIDR, 100.64.0.0/10, DIRECT, no-resolve',
+    'dns:',
+    '  fake-ip-filter:',
+    '    - "+.mycorp.local"',
+  ].join('\n');
+  const m1 = helperMod.mergeClashProfileYaml(userYaml, { deepIpv6: false });
+  assert.equal(m1.ok, true);
+  assert.equal(m1.changed, true);
+  const parsedM1 = yaml.load(m1.nextYaml);
+  assert.equal(parsedM1.tun.stack, 'gvisor');
+  assert.equal(parsedM1.tun.enable, undefined, 'must never write tun.enable');
+  assert.ok(parsedM1.tun['route-exclude-address'].includes('10.20.0.0/16'));
+  assert.ok(parsedM1['prepend-rules'].includes('DOMAIN-SUFFIX,corp.internal,DIRECT'));
+  assert.ok(parsedM1.dns['fake-ip-filter'].includes('+.mycorp.local'));
+  const tsCidrMatches = parsedM1['prepend-rules'].filter(
+    (r) => helperMod.normalizeRuleKey(r) === 'ip-cidr,100.64.0.0/10,direct,no-resolve'
+  );
+  assert.equal(tsCidrMatches.length, 1, 'whitespace variant must deduplicate cleanly');
+
+  const m2 = helperMod.mergeClashProfileYaml(m1.nextYaml, { deepIpv6: false });
+  assert.equal(m2.ok, true);
+  assert.equal(m2.changed, false);
+  assert.equal(m2.alreadyConfigured, true);
+
+  // Null subtrees must auto-initialize without TypeError
+  const nullSubtreeRes = helperMod.mergeClashProfileYaml('tun:\ndns:\nprepend-rules:\n', { deepIpv6: true });
+  assert.equal(nullSubtreeRes.ok, true);
+  assert.equal(nullSubtreeRes.changed, true);
+  const parsedNull = yaml.load(nullSubtreeRes.nextYaml);
+  assert.equal(parsedNull.dns.ipv6, false);
+
+  // Invalid field types must fail with YAML_FIELD_TYPE_INVALID
+  const badTun = helperMod.mergeClashProfileYaml('tun: "broken"\n', { deepIpv6: false });
+  assert.equal(badTun.ok, false);
+  assert.equal(badTun.code, 'YAML_FIELD_TYPE_INVALID');
+  const badArr = helperMod.mergeClashProfileYaml('prepend-rules: "not-array"\n', { deepIpv6: false });
+  assert.equal(badArr.ok, false);
+  assert.equal(badArr.code, 'YAML_FIELD_TYPE_INVALID');
+
+  // Malformed YAML & non-object root
+  const malformed = helperMod.mergeClashProfileYaml('tun:\n  bad: [unclosed\n', { deepIpv6: false });
+  assert.equal(malformed.ok, false);
+  assert.equal(malformed.code, 'YAML_PARSE_FAILED');
+  const rootArr = helperMod.mergeClashProfileYaml('- a\n- b\n', { deepIpv6: false });
+  assert.equal(rootArr.ok, false);
+  assert.equal(rootArr.code, 'YAML_ROOT_NOT_OBJECT');
+
+  // 4. Dual-layer Merge discovery, path traversal guard, stale digest, byte-level rollback & privacy
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v019-test-'));
+  try {
+    const clashDir = path.join(tmpRoot, 'clash-verge');
+    const profilesDir = path.join(clashDir, 'profiles');
+    const userDataDir = path.join(tmpRoot, 'userdata');
+    fs.mkdirSync(profilesDir, { recursive: true });
+    fs.mkdirSync(userDataDir, { recursive: true });
+
+    const origMergeContent = '# Global Merge comment\r\ntun:\r\n  stack: system\r\n';
+    const origSubMergeContent = '# Profile Merge comment\r\nprepend-rules:\r\n  - DOMAIN,keep.me,DIRECT\r\n';
+    const mergePath = path.join(profilesDir, 'Merge.yaml');
+    const subMergePath = path.join(profilesDir, 'mXu2OqlM8WUO.yaml');
+    fs.writeFileSync(mergePath, origMergeContent, 'utf8');
+    fs.writeFileSync(subMergePath, origSubMergeContent, 'utf8');
+    fs.writeFileSync(
+      path.join(clashDir, 'profiles.yaml'),
+      yaml.dump({
+        current: 'sub-1',
+        items: [
+          {
+            uid: 'sub-1',
+            name: 'MySecretAirport',
+            url: 'https://sub.example.com/secret?token=TOPSECRET',
+            option: { merge: 'merge-1' },
+          },
+          { uid: 'merge-1', file: 'mXu2OqlM8WUO.yaml' },
+        ],
+      }),
+      'utf8'
+    );
+
+    const origMergeSha = crypto.createHash('sha256').update(fs.readFileSync(mergePath)).digest('hex');
+    const origSubSha = crypto.createHash('sha256').update(fs.readFileSync(subMergePath)).digest('hex');
+
+    const realHelper = helperMod.createProxyTunHelper({
+      userDataDir,
+      platform: 'win32',
+      clashBaseDir: clashDir,
+      networkInterfacesFn: () => fullIfaces,
+      execFileFn: (_c, _a, _o, cb) =>
+        cb(
+          null,
+          JSON.stringify({
+            lan: { interface: 'WLAN', nextHop: '192.168.0.1' },
+            tailscale: { interface: 'Tailscale', nextHop: '0.0.0.0' },
+            cnIpv6: { interface: 'WLAN', nextHop: 'fe80::1' },
+            stunIpv6: { interface: 'Meta', nextHop: '::' },
+          })
+        ),
+    });
+
+    const inspectBefore = await realHelper.inspect();
+    assert.equal(inspectBefore.detectedClients[0].hasBackup, false);
+    const previewRes = realHelper.previewClashVergeApply({ deepIpv6: true });
+    assert.equal(previewRes.ok, true);
+    assert.equal(previewRes.files.length, 2);
+    assert.deepEqual(
+      previewRes.files.map((f) => f.fileName),
+      ['Merge.yaml', 'mXu2OqlM8WUO.yaml']
+    );
+
+    // Privacy check: neither inspect, preview, nor diag bundle may leak secrets or full paths
+    const diagBundle = diagMod.buildDiagnosticBundle({
+      appVersion: '0.19.0',
+      proxyTunStatus: inspectBefore,
+    });
+    const combinedJson = JSON.stringify({ inspectBefore, previewRes, diagBundle });
+    assert.ok(!combinedJson.includes('TOPSECRET'), 'must never leak subscription token');
+    assert.ok(!combinedJson.includes('sub.example.com'), 'must never leak subscription URL');
+    assert.ok(!combinedJson.includes('MySecretAirport'), 'must never leak subscription name');
+    assert.ok(!combinedJson.includes(profilesDir), 'must never leak full local profiles path');
+    assert.equal(diagBundle.proxyTunSummary.severity, 'warn_stun');
+    assert.deepEqual(diagBundle.proxyTunSummary.detectedClientIds, ['clash-verge-rev']);
+
+    // Stale digest check
+    const staleRes = realHelper.applyClashVerge({
+      deepIpv6: true,
+      expectedPreviewDigest: 'deadbeef',
+    });
+    assert.equal(staleRes.ok, false);
+    assert.equal(staleRes.code, 'PREVIEW_STALE');
+
+    // Apply both files
+    const applyRes = realHelper.applyClashVerge({
+      deepIpv6: true,
+      expectedPreviewDigest: previewRes.previewDigest,
+    });
+    assert.equal(applyRes.ok, true);
+    assert.deepEqual(applyRes.changedFiles, ['Merge.yaml', 'mXu2OqlM8WUO.yaml']);
+    assert.equal(applyRes.hasBackup, true);
+
+    const inspectAfterApply = await realHelper.inspect();
+    assert.equal(inspectAfterApply.detectedClients[0].hasBackup, true);
+
+    // Rollback must restore exact original bytes (including comments & CRLF) and set hasBackup=false
+    const rbRes = realHelper.rollbackLatestClashVerge();
+    assert.equal(rbRes.ok, true);
+    assert.equal(rbRes.hasBackup, false);
+    const restoredMergeSha = crypto.createHash('sha256').update(fs.readFileSync(mergePath)).digest('hex');
+    const restoredSubSha = crypto.createHash('sha256').update(fs.readFileSync(subMergePath)).digest('hex');
+    assert.equal(restoredMergeSha, origMergeSha, 'Merge.yaml must be byte-for-byte restored');
+    assert.equal(restoredSubSha, origSubSha, 'profile merge yaml must be byte-for-byte restored');
+
+    const inspectAfterRollback = await realHelper.inspect();
+    assert.equal(inspectAfterRollback.detectedClients[0].hasBackup, false);
+    const rbAgain = realHelper.rollbackLatestClashVerge();
+    assert.equal(rbAgain.ok, false);
+    assert.equal(rbAgain.code, 'NO_ACTIVE_BACKUP');
+
+    // Path traversal in profiles.yaml must be strictly ignored
+    fs.writeFileSync(
+      path.join(clashDir, 'profiles.yaml'),
+      yaml.dump({
+        current: 'sub-evil',
+        items: [
+          { uid: 'sub-evil', option: { merge: '../../evil.yaml' } },
+        ],
+      }),
+      'utf8'
+    );
+    const evilResolved = helperMod.resolveClashVergeTargets({
+      platform: 'win32',
+      clashBaseDir: clashDir,
+    });
+    assert.deepEqual(
+      evilResolved.targets.map((t) => t.fileName),
+      ['Merge.yaml'],
+      'path traversal merge target must be rejected'
+    );
+
+    // Non-merge profile type (e.g. remote subscription YAML) referenced by option.merge must be rejected
+    const remoteSubFile = path.join(profilesDir, 'R_subscription.yaml');
+    fs.writeFileSync(remoteSubFile, 'proxies: []\n', 'utf8');
+    fs.writeFileSync(
+      path.join(clashDir, 'profiles.yaml'),
+      yaml.dump({
+        current: 'sub-remote-ref',
+        items: [
+          { uid: 'sub-remote-ref', type: 'remote', file: 'R_subscription.yaml', option: { merge: 'sub-remote-ref' } },
+        ],
+      }),
+      'utf8'
+    );
+    const remoteRefResolved = helperMod.resolveClashVergeTargets({
+      platform: 'win32',
+      clashBaseDir: clashDir,
+    });
+    assert.deepEqual(
+      remoteRefResolved.targets.map((t) => t.fileName),
+      ['Merge.yaml'],
+      'option.merge pointing to non-merge profile type must be ignored'
+    );
+
+    // Non-existent Merge.yaml creation + clean unlink on rollback
+    fs.unlinkSync(mergePath);
+    const previewNew = realHelper.previewClashVergeApply({ deepIpv6: false });
+    assert.equal(previewNew.ok, true);
+    assert.equal(previewNew.files[0].existedBefore, false);
+    const applyNew = realHelper.applyClashVerge({
+      deepIpv6: false,
+      expectedPreviewDigest: previewNew.previewDigest,
+    });
+    assert.equal(applyNew.ok, true);
+    assert.equal(fs.existsSync(mergePath), true);
+    const rbNew = realHelper.rollbackLatestClashVerge();
+    assert.equal(rbNew.ok, true);
+    assert.equal(fs.existsSync(mergePath), false, 'newly created Merge.yaml must be removed on rollback');
+
+    // Empty sha256Before on existedBefore=true must fail rollback checksum validation
+    fs.writeFileSync(mergePath, origMergeContent, 'utf8');
+    const badBatchDir = path.join(userDataDir, 'proxy-backups', '99999999-999999-badsha');
+    fs.mkdirSync(badBatchDir, { recursive: true });
+    fs.writeFileSync(path.join(badBatchDir, '0.raw'), origMergeContent, 'utf8');
+    fs.writeFileSync(
+      path.join(badBatchDir, 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        batchId: '99999999-999999-badsha',
+        clientId: helperMod.CLASH_VERGE_CLIENT_ID,
+        createdAt: '2099-01-01T00:00:00.000Z',
+        restoredAt: null,
+        files: [
+          {
+            fileName: 'Merge.yaml',
+            originalPath: mergePath,
+            existedBefore: true,
+            backupFile: '0.raw',
+            sha256Before: '',
+            sha256After: 'abc',
+          },
+        ],
+      }),
+      'utf8'
+    );
+    const emptyShaRb = realHelper.rollbackLatestClashVerge();
+    assert.equal(emptyShaRb.ok, false);
+    assert.equal(emptyShaRb.code, 'BACKUP_CHECKSUM_MISMATCH');
+    fs.rmSync(badBatchDir, { recursive: true, force: true });
+
+    // Backup belonging to a different clientId must not count as active Clash Verge backup
+    const otherClientBatchDir = path.join(userDataDir, 'proxy-backups', '99999999-999998-other');
+    fs.mkdirSync(otherClientBatchDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(otherClientBatchDir, 'manifest.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        batchId: '99999999-999998-other',
+        clientId: 'mihomo-party',
+        createdAt: '2099-01-01T00:00:00.000Z',
+        restoredAt: null,
+        files: [
+          {
+            fileName: 'Merge.yaml',
+            originalPath: mergePath,
+            existedBefore: false,
+            backupFile: '',
+            sha256Before: '',
+            sha256After: 'abc',
+          },
+        ],
+      }),
+      'utf8'
+    );
+    assert.equal(realHelper.hasActiveBackup(), false, 'other clientId backups must be ignored');
+    fs.rmSync(otherClientBatchDir, { recursive: true, force: true });
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+
+  // Non-2000::/3 short-hextet IPv6 addresses (e.g. 2::1, 200::1) must NOT be classified as public IPv6
+  const shortHexNic = helperMod.analyzeNetworkInterfaces({
+    WLAN: [
+      { family: 'IPv6', address: '2::1', internal: false },
+      { family: 'IPv6', address: '200::1', internal: false },
+    ],
+  });
+  assert.equal(shortHexNic.hasPublicIpv6, false, '2::1 and 200::1 are outside 2000::/3');
+  const routeProbeScript = helperMod.buildWindowsRouteProbeScript();
+  assert.ok(
+    routeProbeScript.includes('Select-Object -Last 1'),
+    'Find-NetRoute script must select MSFT_NetRoute via Select-Object -Last 1'
+  );
+
+  // 5. Security isolation, Layer 0 switch & UI static source contracts
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(hostDir, 'package.json'), 'utf8'));
+  assert.ok(pkgJson.dependencies && pkgJson.dependencies['js-yaml'], 'package.json dependencies must include js-yaml');
+  const pkgLock = JSON.parse(fs.readFileSync(path.join(hostDir, 'package-lock.json'), 'utf8'));
+  assert.ok(
+    pkgLock.packages &&
+      pkgLock.packages[''] &&
+      pkgLock.packages[''].dependencies &&
+      pkgLock.packages[''].dependencies['js-yaml'],
+    'package-lock.json root dependencies must stay in sync with js-yaml for npm ci'
+  );
+  assert.notEqual(
+    pkgLock.packages['node_modules/js-yaml'] && pkgLock.packages['node_modules/js-yaml'].dev,
+    true,
+    'node_modules/js-yaml must not be marked dev-only in package-lock.json'
+  );
+
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload.cjs'), 'utf8');
+  const preloadViewerSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const themeCss = fs.readFileSync(path.join(hostDir, 'renderer', 'theme.css'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+
+  assert.ok(
+    mainSrc.includes("'proxy-bypass-rules'") &&
+      mainSrc.includes('fc00::/7;fe80::/10') &&
+      !mainSrc.includes('<-loopback>'),
+    'main.cjs must set corrected proxy-bypass-rules without <-loopback>'
+  );
+  for (const ch of [
+    'airdesk:proxy-tun-inspect',
+    'airdesk:proxy-tun-preview',
+    'airdesk:proxy-tun-apply',
+    'airdesk:proxy-tun-rollback',
+  ]) {
+    const idx = mainSrc.indexOf(`ipcMain.handle('${ch}'`);
+    assert.ok(idx >= 0, `main.cjs must register ${ch}`);
+    assert.ok(
+      mainSrc.slice(idx, idx + 220).includes("validateIpcSender(event, 'host')"),
+      `${ch} must enforce validateIpcSender(event, 'host')`
+    );
+  }
+  for (const api of ['proxyTunInspect:', 'proxyTunPreview:', 'proxyTunApply:', 'proxyTunRollback:']) {
+    assert.ok(preloadSrc.includes(api), `preload.cjs must expose ${api}`);
+  }
+  assert.ok(!preloadViewerSrc.includes('proxyTun'), 'preload-viewer.cjs must never expose proxyTun APIs');
+  assert.ok(
+    indexHtml.includes('<details id="proxyTunDetails" class="adv-drawer"') &&
+      !indexHtml.includes('<details id="proxyTunDetails" class="adv-drawer" open') &&
+      indexHtml.includes('id="capPillProxy"') &&
+      indexHtml.includes('id="proxyTunPreviewBox"') &&
+      indexHtml.includes('id="proxyTunDeepIpv6Check"'),
+    'index.html must include collapsed #proxyTunDetails and required controls'
+  );
+  assert.ok(
+    themeCss.includes('.proxy-route-strip') && themeCss.includes('.proxy-preview-box'),
+    'theme.css must define .proxy-route-strip and .proxy-preview-box'
+  );
+  assert.ok(
+    hostSrc.includes('proxyTunInspectSeq') &&
+      hostSrc.includes('initProxyTunHelper()') &&
+      hostSrc.includes('btnEl.dataset.origLabel') &&
+      hostSrc.includes('forceRouteProbe: true') &&
+      !hostSrc.includes('btnRollback.disabled = false;'),
+    'host.js must wire initProxyTunHelper with race guard, safe copy timer, manual forceRouteProbe, and rollback disabled sync'
+  );
+}
+
+await runV019ProxyTunHelperTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper.`
 );

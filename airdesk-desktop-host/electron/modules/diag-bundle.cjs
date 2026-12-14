@@ -271,12 +271,61 @@ function formatDiagBundleFilename(date = new Date()) {
   return `airdesk-diag-${ymd}-${hms}.json`;
 }
 
+const ALLOWED_PROXY_TUN_SEVERITIES = new Set([
+  'none',
+  'ok',
+  'warn_lan',
+  'warn_ipv6',
+  'warn_stun',
+  'warn_both',
+  'unknown',
+]);
+
+const ALLOWED_PROXY_CLIENT_IDS = new Set([
+  'clash-verge-rev',
+  'mihomo-party',
+  'flclash',
+  'sing-box',
+  'v2rayn',
+]);
+
+function sanitizeProxyTunSummary(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const routes = raw.routes && typeof raw.routes === 'object' ? raw.routes : {};
+  const boolOrNull = (entry) =>
+    entry && typeof entry === 'object' && typeof entry.bypassed === 'boolean' ? entry.bypassed : null;
+  const safeSeverity =
+    typeof raw.severity === 'string' && ALLOWED_PROXY_TUN_SEVERITIES.has(raw.severity)
+      ? raw.severity
+      : 'unknown';
+  const detectedClientIds = Array.isArray(raw.detectedClients)
+    ? raw.detectedClients
+        .map((c) => (c && typeof c.id === 'string' ? c.id.trim() : ''))
+        .filter((id) => id && ALLOWED_PROXY_CLIENT_IDS.has(id))
+    : [];
+  return {
+    supported: Boolean(raw.supported),
+    tunDetected: Boolean(raw.tunDetected),
+    hasTailscale: Boolean(raw.hasTailscale),
+    hasPublicIpv6: Boolean(raw.hasPublicIpv6),
+    severity: safeSeverity,
+    routes: {
+      lanBypassed: boolOrNull(routes.lan),
+      tailscaleBypassed: boolOrNull(routes.tailscale),
+      cnIpv6Bypassed: boolOrNull(routes.cnIpv6),
+      stunIpv6Bypassed: boolOrNull(routes.stunIpv6),
+    },
+    detectedClientIds,
+  };
+}
+
 function buildDiagnosticBundle({
   appVersion = '0.0.0',
   userDataDir = '',
   hostSettings = null,
   managedRelayStatus = null,
   tailscaleStatus = null,
+  proxyTunStatus = null,
   agentAuditEntries = null,
   networkInterfaces = null,
   now = new Date(),
@@ -320,6 +369,7 @@ function buildDiagnosticBundle({
     networkInterfaces: summarizeNetworkInterfaces(networkInterfaces || os.networkInterfaces()),
     managedRelay: sanitizeManagedRelayStatus(managedRelayStatus),
     tailscaleFunnel: sanitizeTailscaleStatus(tailscaleStatus),
+    proxyTunSummary: sanitizeProxyTunSummary(proxyTunStatus),
     agentAuditRecent: recentAudit,
     logs: {
       mainProcessErrors: userDataDir
@@ -342,6 +392,7 @@ module.exports = {
   sanitizeHostSettings,
   sanitizeManagedRelayStatus,
   sanitizeTailscaleStatus,
+  sanitizeProxyTunSummary,
   summarizeNetworkInterfaces,
   tailRedactedLogLines,
   formatDiagBundleFilename,

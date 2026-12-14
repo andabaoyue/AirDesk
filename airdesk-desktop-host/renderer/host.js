@@ -4445,6 +4445,7 @@ if (!IS_VIEWER_POPOUT) {
 
   initThemeToggle();
   initCapabilityStripNav();
+  initProxyTunHelper();
   syncCapabilityStrip();
   init();
 }
@@ -4559,6 +4560,7 @@ function initCapabilityStripNav() {
   const pillStream = document.getElementById('capPillStream');
   const pillRelay = document.getElementById('capPillRelay');
   const pillAgent = document.getElementById('capPillAgent');
+  const pillProxy = document.getElementById('capPillProxy');
   if (pillStream) {
     pillStream.onclick = () => navigateToTarget({ targetTab: 'overview' });
   }
@@ -4577,6 +4579,332 @@ function initCapabilityStripNav() {
         targetId: 'agentBridgeCard',
       });
   }
+  if (pillProxy) {
+    pillProxy.onclick = () =>
+      navigateToTarget({
+        targetTab: 'settings',
+        openDetailsId: 'proxyTunDetails',
+        targetId: 'proxyTunDetails',
+      });
+  }
+}
+
+let proxyTunInspectSeq = 0;
+let proxyTunLastState = null;
+let proxyTunPreviewDigest = '';
+
+function setProxyRouteChip(elId, label, routeItem) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const item = routeItem && typeof routeItem === 'object' ? routeItem : null;
+  if (!item || !item.applicable || item.status === 'na') {
+    el.className = 'proxy-route-chip is-na';
+    el.textContent = `${label} · 不适用`;
+    return;
+  }
+  if (item.status === 'hijacked') {
+    el.className = 'proxy-route-chip is-hijacked';
+    el.textContent = `${label} ✗ (${item.interface || 'TUN'})`;
+    return;
+  }
+  if (item.status === 'bypassed') {
+    el.className = 'proxy-route-chip is-ok';
+    el.textContent = `${label} ✓ (${item.interface || '直连'})`;
+    return;
+  }
+  el.className = 'proxy-route-chip is-na';
+  el.textContent = `${label} · 未知`;
+}
+
+function renderProxyTunState(state) {
+  proxyTunLastState = state && typeof state === 'object' ? state : null;
+  const badge = document.getElementById('proxyTunBadge');
+  const pillProxy = document.getElementById('capPillProxy');
+  const summaryEl = document.getElementById('proxyTunSummary');
+  const btnPreview = document.getElementById('btnPreviewClashApply');
+  const btnRollback = document.getElementById('btnRollbackClashApply');
+
+  const severity = (proxyTunLastState && proxyTunLastState.severity) || 'none';
+  const isWarn = typeof severity === 'string' && severity.startsWith('warn_');
+
+  if (badge) {
+    const labelEl = badge.querySelector('span:last-child');
+    if (severity === 'none') {
+      badge.className = 'pill';
+      if (labelEl) labelEl.textContent = '未检测到 TUN';
+    } else if (severity === 'ok') {
+      badge.className = 'pill live';
+      if (labelEl) labelEl.textContent = '已正常绕行';
+    } else if (isWarn) {
+      badge.className = 'pill warn';
+      if (labelEl) labelEl.textContent = '检测到路由冲突';
+    } else {
+      badge.className = 'pill';
+      if (labelEl) labelEl.textContent = '已检测到 TUN';
+    }
+  }
+
+  if (pillProxy) {
+    pillProxy.style.display = isWarn ? '' : 'none';
+  }
+
+  const routes = (proxyTunLastState && proxyTunLastState.routes) || {};
+  setProxyRouteChip('proxyRouteLan', '局域网', routes.lan);
+  setProxyRouteChip('proxyRouteTailscale', 'Tailscale', routes.tailscale);
+  setProxyRouteChip('proxyRouteCnIpv6', '国内 IPv6', routes.cnIpv6);
+  setProxyRouteChip('proxyRouteStunIpv6', 'IPv6 STUN', routes.stunIpv6);
+
+  if (summaryEl) {
+    summaryEl.textContent =
+      (proxyTunLastState && proxyTunLastState.summary) || '未获取到代理 TUN 体检结果。';
+  }
+
+  const clients = Array.isArray(proxyTunLastState && proxyTunLastState.detectedClients)
+    ? proxyTunLastState.detectedClients
+    : [];
+  const clashClient = clients.find((c) => c && c.id === 'clash-verge-rev');
+
+  if (btnPreview) {
+    btnPreview.style.display = clashClient && clashClient.writable ? '' : 'none';
+  }
+  if (btnRollback) {
+    btnRollback.style.display = clashClient && clashClient.hasBackup ? '' : 'none';
+    btnRollback.disabled = !(clashClient && clashClient.hasBackup);
+  }
+}
+
+async function runProxyTunInspect(opts) {
+  if (!window.airdeskAPI || typeof window.airdeskAPI.proxyTunInspect !== 'function') return null;
+  const seq = ++proxyTunInspectSeq;
+  const btnInspect = document.getElementById('btnProxyTunInspect');
+  if (btnInspect) btnInspect.disabled = true;
+  try {
+    const reqOpts = opts && typeof opts === 'object' ? { forceRouteProbe: Boolean(opts.forceRouteProbe) } : {};
+    const res = await window.airdeskAPI.proxyTunInspect(reqOpts);
+    if (seq !== proxyTunInspectSeq) return null;
+    renderProxyTunState(res);
+    return res;
+  } catch (err) {
+    if (seq !== proxyTunInspectSeq) return null;
+    const summaryEl = document.getElementById('proxyTunSummary');
+    if (summaryEl) {
+      summaryEl.textContent = `代理 TUN 体检失败：${(err && err.message) || err}`;
+    }
+    return null;
+  } finally {
+    if (seq === proxyTunInspectSeq && btnInspect) {
+      btnInspect.disabled = false;
+    }
+  }
+}
+
+function hideProxyTunPreview() {
+  proxyTunPreviewDigest = '';
+  const box = document.getElementById('proxyTunPreviewBox');
+  const listEl = document.getElementById('proxyTunPreviewList');
+  if (box) box.style.display = 'none';
+  if (listEl) listEl.textContent = '';
+}
+
+function formatProxyTunPreviewText(previewRes) {
+  const files = Array.isArray(previewRes && previewRes.files) ? previewRes.files : [];
+  const lines = [];
+  for (const f of files) {
+    if (!f || !f.changed) continue;
+    lines.push(`[文件] ${f.fileName}${f.existedBefore ? '' : '（将新建）'}`);
+    const added = f.added || {};
+    if (Array.isArray(added.routeExcludeAddress) && added.routeExcludeAddress.length > 0) {
+      lines.push(`  + tun.route-exclude-address: ${added.routeExcludeAddress.join(', ')}`);
+    }
+    if (Array.isArray(added.prependRules) && added.prependRules.length > 0) {
+      for (const r of added.prependRules) {
+        lines.push(`  + prepend-rules: ${r}`);
+      }
+    }
+    if (Array.isArray(added.fakeIpFilter) && added.fakeIpFilter.length > 0) {
+      lines.push(`  + dns.fake-ip-filter: ${added.fakeIpFilter.join(', ')}`);
+    }
+    if (f.dnsIpv6Change) {
+      lines.push(
+        `  ~ dns.ipv6: ${f.dnsIpv6Change.from === null ? '(未设置)' : String(f.dnsIpv6Change.from)} -> false`
+      );
+    }
+  }
+  return lines.join('\n');
+}
+
+function initProxyTunHelper() {
+  const deepCheck = document.getElementById('proxyTunDeepIpv6Check');
+  const btnInspect = document.getElementById('btnProxyTunInspect');
+  const btnCopyClash = document.getElementById('btnCopyClashBypass');
+  const btnCopySingbox = document.getElementById('btnCopySingboxBypass');
+  const btnPreview = document.getElementById('btnPreviewClashApply');
+  const btnConfirm = document.getElementById('btnConfirmClashApply');
+  const btnCancel = document.getElementById('btnCancelClashApply');
+  const btnRollback = document.getElementById('btnRollbackClashApply');
+  const hintEl = document.getElementById('proxyTunActionHint');
+
+  const getDeepIpv6 = () => Boolean(deepCheck && deepCheck.checked);
+
+  if (deepCheck) {
+    try {
+      deepCheck.checked = localStorage.getItem('airdesk_proxy_tun_deep_ipv6') === '1';
+    } catch {}
+    deepCheck.onchange = () => {
+      try {
+        localStorage.setItem('airdesk_proxy_tun_deep_ipv6', deepCheck.checked ? '1' : '0');
+      } catch {}
+      hideProxyTunPreview();
+    };
+  }
+
+  if (btnInspect) {
+    btnInspect.onclick = () => {
+      hideProxyTunPreview();
+      runProxyTunInspect({ forceRouteProbe: true });
+    };
+  }
+
+  const copyTemplate = async (formatKey, btnEl, successLabel) => {
+    let state = proxyTunLastState;
+    if (!state || !state.templates) {
+      state = await runProxyTunInspect({ forceRouteProbe: false });
+    }
+    const tierKey = getDeepIpv6() ? 'deepIpv6' : 'basic';
+    const tierTemplates = state && state.templates && state.templates[tierKey];
+    const text = tierTemplates && tierTemplates[formatKey];
+    if (!text) {
+      if (hintEl) hintEl.textContent = '未能获取绕行模板，请先点击「重新检测」。';
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(text);
+      if (!btnEl.dataset.origLabel) {
+        btnEl.dataset.origLabel = btnEl.textContent;
+      }
+      if (btnEl._copyResetTimer) {
+        clearTimeout(btnEl._copyResetTimer);
+      }
+      btnEl.textContent = successLabel;
+      btnEl._copyResetTimer = setTimeout(() => {
+        btnEl.textContent = btnEl.dataset.origLabel || btnEl.textContent;
+        btnEl._copyResetTimer = null;
+      }, 1600);
+      if (hintEl) {
+        hintEl.textContent = `已复制${getDeepIpv6() ? '深度 IPv6 P2P 穿透' : '基础绕行'}规则到剪贴板。`;
+      }
+    } catch (err) {
+      if (hintEl) hintEl.textContent = `复制失败：${(err && err.message) || err}`;
+    }
+  };
+
+  if (btnCopyClash) {
+    btnCopyClash.onclick = () => copyTemplate('clashYaml', btnCopyClash, '已复制 YAML ✓');
+  }
+  if (btnCopySingbox) {
+    btnCopySingbox.onclick = () => copyTemplate('singboxJson', btnCopySingbox, '已复制 JSON ✓');
+  }
+
+  if (btnPreview) {
+    btnPreview.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.proxyTunPreview !== 'function') return;
+      btnPreview.disabled = true;
+      hideProxyTunPreview();
+      try {
+        const res = await window.airdeskAPI.proxyTunPreview({ deepIpv6: getDeepIpv6() });
+        if (!res || !res.ok) {
+          if (hintEl) hintEl.textContent = `预览失败：${(res && res.error) || '未知错误'}`;
+          return;
+        }
+        if (res.alreadyConfigured) {
+          if (hintEl) hintEl.textContent = '当前 Clash Verge 已包含全部目标绕行规则，无需重复写入。';
+          return;
+        }
+        proxyTunPreviewDigest = res.previewDigest || '';
+        const box = document.getElementById('proxyTunPreviewBox');
+        const listEl = document.getElementById('proxyTunPreviewList');
+        if (listEl) listEl.textContent = formatProxyTunPreviewText(res);
+        if (box) box.style.display = '';
+        if (hintEl) hintEl.textContent = '';
+      } catch (err) {
+        if (hintEl) hintEl.textContent = `预览失败：${(err && err.message) || err}`;
+      } finally {
+        btnPreview.disabled = false;
+      }
+    };
+  }
+
+  if (btnCancel) {
+    btnCancel.onclick = () => hideProxyTunPreview();
+  }
+
+  if (btnConfirm) {
+    btnConfirm.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.proxyTunApply !== 'function') return;
+      const digest = proxyTunPreviewDigest;
+      if (!digest) {
+        if (hintEl) hintEl.textContent = '预览已失效，请重新点击「预览并一键写入 Clash Verge」。';
+        hideProxyTunPreview();
+        return;
+      }
+      btnConfirm.disabled = true;
+      try {
+        const res = await window.airdeskAPI.proxyTunApply({
+          deepIpv6: getDeepIpv6(),
+          expectedPreviewDigest: digest,
+        });
+        hideProxyTunPreview();
+        if (!res || !res.ok) {
+          if (hintEl) hintEl.textContent = `写入失败：${(res && res.error) || '未知错误'}`;
+          return;
+        }
+        const names = Array.isArray(res.changedFiles) ? res.changedFiles.join('、') : '';
+        if (hintEl) {
+          hintEl.textContent = names
+            ? `已安全备份并写入 ${names}。请在 Clash Verge 中重开 TUN 或重载配置，再点上方「重新检测」验证。`
+            : '当前配置无需变更。';
+        }
+        await runProxyTunInspect({ forceRouteProbe: false });
+      } catch (err) {
+        if (hintEl) hintEl.textContent = `写入失败：${(err && err.message) || err}`;
+      } finally {
+        btnConfirm.disabled = false;
+      }
+    };
+  }
+
+  if (btnRollback) {
+    btnRollback.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.proxyTunRollback !== 'function') return;
+      btnRollback.disabled = true;
+      hideProxyTunPreview();
+      try {
+        const res = await window.airdeskAPI.proxyTunRollback();
+        if (!res || !res.ok) {
+          if (hintEl) hintEl.textContent = `还原失败：${(res && res.error) || '未知错误'}`;
+          return;
+        }
+        const names = Array.isArray(res.restoredFiles) ? res.restoredFiles.join('、') : '';
+        if (hintEl) {
+          hintEl.textContent = `已字节级还原 ${names}。请在 Clash Verge 中重开 TUN 或重载配置以恢复原状。`;
+        }
+        await runProxyTunInspect({ forceRouteProbe: false });
+      } catch (err) {
+        if (hintEl) hintEl.textContent = `还原失败：${(err && err.message) || err}`;
+      } finally {
+        const clients = Array.isArray(proxyTunLastState && proxyTunLastState.detectedClients)
+          ? proxyTunLastState.detectedClients
+          : [];
+        const clashClient = clients.find((c) => c && c.id === 'clash-verge-rev');
+        const stillHasBackup = Boolean(clashClient && clashClient.hasBackup);
+        btnRollback.disabled = !stillHasBackup;
+      }
+    };
+  }
+
+  setTimeout(() => {
+    runProxyTunInspect({ forceRouteProbe: false }).catch(() => {});
+  }, 600);
 }
 
 function updateTelemetryKpis(metrics) {

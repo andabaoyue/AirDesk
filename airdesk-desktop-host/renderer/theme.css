@@ -1681,3 +1681,67 @@ body.viewer-popout-mode #vHudCollapseBtn,
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ==========================================================================
+   v0.19.0 Proxy TUN Helper (Dual-Theme Semantic Tokens)
+   ========================================================================== */
+
+.proxy-route-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.proxy-route-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+}
+
+.proxy-route-chip.is-ok {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+
+.proxy-route-chip.is-hijacked {
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.proxy-route-chip.is-na {
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.proxy-preview-box {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border-left: 3px solid var(--warn);
+  background: var(--surface-2);
+  color: var(--text-primary);
+}
+
+.proxy-preview-list {
+  margin-top: 6px;
+  max-height: 180px;
+  overflow-y: auto;
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-all;
+  background: var(--surface-inset);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  color: var(--text-primary);
+}

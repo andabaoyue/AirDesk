@@ -23,6 +23,7 @@
     "build:mac": "electron-builder --mac dmg --publish never"
   },
   "dependencies": {
+    "js-yaml": "^4.1.0",
     "qrcode": "^1.5.4",
     "ws": "^8.18.0"
   },

@@ -45,6 +45,7 @@ const {
 const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
 const { createManagedRelay } = require('./modules/managed-relay.cjs');
 const { createTailscaleFunnel } = require('./modules/tailscale-funnel.cjs');
+const { createProxyTunHelper } = require('./modules/proxy-tun-helper.cjs');
 const {
   buildDiagnosticBundle,
   formatDiagBundleFilename,
@@ -117,6 +118,11 @@ app.commandLine.appendSwitch(
   'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
     'WebRTC-Pacer-DrainQueue/Enabled/' +
     'WebRTC-Pacer-KeyframeFlushing/Enabled/'
+);
+// Bypass system HTTP/SOCKS proxy for local LAN (IPv4/IPv6), loopback, and Tailscale signaling/health endpoints
+app.commandLine.appendSwitch(
+  'proxy-bypass-rules',
+  '<local>;localhost;127.0.0.1;[::1];10.0.0.0/8;172.16.0.0/12;192.168.0.0/16;100.64.0.0/10;fc00::/7;fe80::/10;fd7a:115c:a1e0::/48;*.local'
 );
 
 // Crisp embedded 16x16 AirDesk icon for Windows Taskbar Tray & macOS Menu Bar
@@ -463,6 +469,10 @@ const agentExecutor = createAgentExecutor({
 const viewerStore = createViewerStore({
   userDataDir: app.getPath('userData'),
   secretCodec,
+});
+const proxyTunHelper = createProxyTunHelper({
+  userDataDir: app.getPath('userData'),
+  appDataDir: app.getPath('appData'),
 });
 let viewerHotkeyCaptureActive = false;
 
@@ -1466,6 +1476,52 @@ ipcMain.handle('airdesk:tailscale-funnel-disable', async (event, opts) => {
   }
 });
 
+ipcMain.handle('airdesk:proxy-tun-inspect', async (event, opts) => {
+  validateIpcSender(event, 'host');
+  const safe = opts && typeof opts === 'object' ? opts : {};
+  return mainLoopWatchdog.traceAsync('airdesk:proxy-tun-inspect', () =>
+    proxyTunHelper.inspect({
+      forceRouteProbe: Boolean(safe.forceRouteProbe),
+      includeTemplates: safe.includeTemplates !== false,
+    })
+  );
+});
+
+ipcMain.handle('airdesk:proxy-tun-preview', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const safe = opts && typeof opts === 'object' ? opts : {};
+  try {
+    return proxyTunHelper.previewClashVergeApply({
+      deepIpv6: Boolean(safe.deepIpv6),
+    });
+  } catch (err) {
+    return { ok: false, code: 'PREVIEW_FAILED', error: (err && err.message) || String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:proxy-tun-apply', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const safe = opts && typeof opts === 'object' ? opts : {};
+  try {
+    return proxyTunHelper.applyClashVerge({
+      deepIpv6: Boolean(safe.deepIpv6),
+      expectedPreviewDigest:
+        typeof safe.expectedPreviewDigest === 'string' ? safe.expectedPreviewDigest.slice(0, 128) : '',
+    });
+  } catch (err) {
+    return { ok: false, code: 'APPLY_FAILED', error: (err && err.message) || String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:proxy-tun-rollback', (event) => {
+  validateIpcSender(event, 'host');
+  try {
+    return proxyTunHelper.rollbackLatestClashVerge();
+  } catch (err) {
+    return { ok: false, code: 'ROLLBACK_FAILED', error: (err && err.message) || String(err) };
+  }
+});
+
 ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
   validateIpcSender(event, 'host');
   const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
@@ -1494,6 +1550,14 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
   } catch {
     tsStatus = null;
   }
+  let proxyTunStatus = null;
+  try {
+    proxyTunStatus = await mainLoopWatchdog.traceAsync('airdesk:diag-proxy-tun-inspect', () =>
+      proxyTunHelper.inspect({ includeTemplates: false })
+    );
+  } catch {
+    proxyTunStatus = null;
+  }
   const memAudit = agentAuditLogger.getRecentInMemory(20);
   const auditEntries = memAudit.length > 0 ? memAudit : agentAuditLogger.readRecent(20);
   const bundle = buildDiagnosticBundle({
@@ -1502,6 +1566,7 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
     hostSettings: trustStore.getHostSettings(),
     managedRelayStatus: relayStatus,
     tailscaleStatus: tsStatus,
+    proxyTunStatus,
     agentAuditEntries: auditEntries,
   });
   const serialized = JSON.stringify(bundle, null, 2) + '\n';

@@ -186,6 +186,28 @@ const airdeskAPI = Object.freeze({
       'airdesk:tailscale-funnel-disable',
       opts && typeof opts === 'object' ? opts : {}
     ),
+  proxyTunInspect: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:proxy-tun-inspect',
+      opts && typeof opts === 'object' ? { forceRouteProbe: Boolean(opts.forceRouteProbe) } : {}
+    ),
+  proxyTunPreview: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:proxy-tun-preview',
+      opts && typeof opts === 'object' ? { deepIpv6: Boolean(opts.deepIpv6) } : {}
+    ),
+  proxyTunApply: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:proxy-tun-apply',
+      opts && typeof opts === 'object'
+        ? {
+            deepIpv6: Boolean(opts.deepIpv6),
+            expectedPreviewDigest:
+              typeof opts.expectedPreviewDigest === 'string' ? opts.expectedPreviewDigest.slice(0, 128) : '',
+          }
+        : {}
+    ),
+  proxyTunRollback: () => ipcRenderer.invoke('airdesk:proxy-tun-rollback'),
   exportDiagBundle: () => ipcRenderer.invoke('airdesk:export-diag-bundle'),
   setTitlebarTheme: (theme) =>
     ipcRenderer.invoke('airdesk:set-titlebar-theme', theme === 'light' ? 'light' : 'dark'),

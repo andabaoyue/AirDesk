@@ -174,6 +174,11 @@
             <span class="cap-pill-k">AI 代理</span>
             <span class="cap-pill-v">关闭</span>
           </button>
+          <button id="capPillProxy" type="button" class="cap-pill warn" style="display:none;" title="检测到代理软件 TUN 路由冲突，点击前往一键绕行助手">
+            <span class="pill-dot"></span>
+            <span class="cap-pill-k">代理 TUN</span>
+            <span class="cap-pill-v">路由冲突</span>
+          </button>
         </div>
       </header>
 
@@ -480,6 +485,58 @@
             </details>
           </div>
         </div>
+
+        <details id="proxyTunDetails" class="adv-drawer" style="margin-top:0;">
+          <summary>
+            <span style="display:inline-flex; align-items:center; gap:8px;">
+              <span>代理软件 TUN 共存与绕行助手（Clash / Mihomo / Sing-box）</span>
+              <span id="proxyTunBadge" class="pill"><span class="pill-dot"></span><span>未检测到 TUN</span></span>
+            </span>
+          </summary>
+          <div class="adv-drawer-body">
+            <div class="row" style="margin-top:0; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+              <div id="proxyTunRouteStrip" class="proxy-route-strip">
+                <span id="proxyRouteLan" class="proxy-route-chip is-na">局域网 · 待检测</span>
+                <span id="proxyRouteTailscale" class="proxy-route-chip is-na">Tailscale · 待检测</span>
+                <span id="proxyRouteCnIpv6" class="proxy-route-chip is-na">国内 IPv6 · 待检测</span>
+                <span id="proxyRouteStunIpv6" class="proxy-route-chip is-na">IPv6 STUN · 待检测</span>
+              </div>
+              <button id="btnProxyTunInspect" type="button" class="secondary sm">重新检测</button>
+            </div>
+            <div id="proxyTunSummary" class="helper-text" style="margin-top:8px;">
+              正在静默检测本机代理 TUN 网卡与实时路由状态...
+            </div>
+            <div class="helper-text" style="margin-top:8px;">
+              基础绕行（默认包含 · 零副作用）：放行局域网私网、Tailscale 网段、国内运营商 IPv6 与 AirDesk/Tailscale 进程，不影响任何代理节点。
+            </div>
+            <div class="quick-toggles" style="margin-top:8px;">
+              <label class="toggle-chip" title="放行 2000::/3 并关闭代理 DNS IPv6，彻底解除海外 IPv6 STUN 端口篡改">
+                <input id="proxyTunDeepIpv6Check" type="checkbox" />
+                <span>深度 IPv6 P2P 穿透（放行 2000::/3 并关闭代理 DNS IPv6，彻底解决同城 IPv6 打洞失败）</span>
+              </label>
+            </div>
+            <div class="helper-text" style="margin-top:4px;">
+              提示：若你的机场节点本身仅支持 IPv6 连接，请勿勾选「深度 IPv6 P2P 穿透」。
+            </div>
+            <div class="row" style="margin-top:10px; flex-wrap:wrap; gap:8px;">
+              <button id="btnCopyClashBypass" type="button" class="secondary sm">复制 Clash/Mihomo 规则 (YAML)</button>
+              <button id="btnCopySingboxBypass" type="button" class="secondary sm">复制 Sing-box 规则 (JSON)</button>
+              <button id="btnPreviewClashApply" type="button" class="sm" style="display:none;">预览并一键写入 Clash Verge</button>
+              <button id="btnRollbackClashApply" type="button" class="danger sm" style="display:none;">还原原配置</button>
+            </div>
+            <div id="proxyTunPreviewBox" class="card-banner-warn proxy-preview-box" style="display:none;">
+              <div style="font-weight:600; margin-bottom:6px;">
+                即将备份并写入以下 Clash Verge 配置文件（支持随时一键字节级还原原注释与格式）：
+              </div>
+              <div id="proxyTunPreviewList" class="confirm-target-box proxy-preview-list"></div>
+              <div class="row" style="margin-top:8px; gap:8px;">
+                <button id="btnConfirmClashApply" type="button" class="emerald sm">确认备份并写入</button>
+                <button id="btnCancelClashApply" type="button" class="secondary sm">取消</button>
+              </div>
+            </div>
+            <div id="proxyTunActionHint" class="helper-text" style="margin-top:8px;"></div>
+          </div>
+        </details>
       </section>
 
       <!-- Tab 2: Trusted Devices, Security & Diagnostics -->
