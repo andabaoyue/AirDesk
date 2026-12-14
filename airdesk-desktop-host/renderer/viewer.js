@@ -20,6 +20,7 @@ import {
   mapMouseButton,
   normalizeCursorShape,
   normalizeRelSensitivity,
+  filterPointerLockDelta,
   normalizeResolution,
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
@@ -2398,6 +2399,7 @@ function wireStageInputHandlers() {
   let relFracY = 0;
   let pointerFlushTimer = null;
   let lastPointerSentAt = 0;
+  let pointerLockEnteredAt = 0;
 
   clearPendingPointerFlush = () => {
     if (pointerFlushTimer) {
@@ -2482,9 +2484,15 @@ function wireStageInputHandlers() {
   viewerVideo.addEventListener('pointermove', (e) => {
     if (!controlEnabled || !pc) return;
     if (document.pointerLockElement === viewerVideo) {
-      if (e.movementX !== 0 || e.movementY !== 0) {
-        pendingRelDx += e.movementX;
-        pendingRelDy += e.movementY;
+      const sinceLockMs = pointerLockEnteredAt > 0 ? performance.now() - pointerLockEnteredAt : 9999;
+      const filtered = filterPointerLockDelta({
+        movementX: e.movementX,
+        movementY: e.movementY,
+        sinceLockMs,
+      });
+      if (!filtered.dropped) {
+        pendingRelDx += filtered.dx;
+        pendingRelDy += filtered.dy;
         schedulePointerFlush();
       }
       return;
@@ -2592,7 +2600,10 @@ function wireStageInputHandlers() {
     if (pc) releaseAllRemoteKeys('window_blur');
   });
   document.addEventListener('pointerlockchange', () => {
-    if (document.pointerLockElement !== viewerVideo) {
+    if (document.pointerLockElement === viewerVideo) {
+      pointerLockEnteredAt = performance.now();
+    } else {
+      pointerLockEnteredAt = 0;
       clearPendingPointerFlush();
     }
     updateHudUi();

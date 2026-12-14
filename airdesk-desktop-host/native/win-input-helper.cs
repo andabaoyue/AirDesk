@@ -734,6 +734,41 @@ namespace AirDeskWinHelper
             InvokeSendInput(inputs);
         }
 
+        // Split large batched relative mouse deltas into <= 4px sub-steps within a single
+        // atomic SendInput batch so Windows "Enhance Pointer Precision" stays in its linear
+        // 1:1 zone instead of multiplying batched 8ms deltas by 2x-4x ("slingshot/float").
+        static void SendRelativeMouseSmooth(int totalDx, int totalDy)
+        {
+            if (totalDx == 0 && totalDy == 0) return;
+            int maxAxis = Math.Max(Math.Abs(totalDx), Math.Abs(totalDy));
+            const int maxStep = 4;
+            int steps = maxAxis <= maxStep ? 1 : Math.Min(64, (maxAxis + maxStep - 1) / maxStep);
+            if (steps <= 1)
+            {
+                SendMouse(totalDx, totalDy, MOUSEEVENTF_MOVE);
+                return;
+            }
+            INPUT[] inputs = new INPUT[steps];
+            int accX = 0;
+            int accY = 0;
+            for (int i = 1; i <= steps; i++)
+            {
+                int nextX = (int)Math.Round((double)totalDx * i / steps);
+                int nextY = (int)Math.Round((double)totalDy * i / steps);
+                int sx = nextX - accX;
+                int sy = nextY - accY;
+                accX = nextX;
+                accY = nextY;
+                inputs[i - 1].type = INPUT_MOUSE;
+                inputs[i - 1].u.mi = new MOUSEINPUT
+                {
+                    dx = sx, dy = sy, mouseData = 0,
+                    dwFlags = MOUSEEVENTF_MOVE, time = 0, dwExtraInfo = AIRDESK_MAGIC
+                };
+            }
+            InvokeSendInput(inputs);
+        }
+
         static void SendVirtualKey(ushort vk, bool isExtended, bool keyUp)
         {
             uint flags = (isExtended ? KEYEVENTF_EXTENDEDKEY : 0u) | (keyUp ? KEYEVENTF_KEYUP : 0u);
@@ -879,7 +914,7 @@ namespace AirDeskWinHelper
             {
                 double dx, dy;
                 if (!TryParseTwoDoubles(line, out dx, out dy)) return false;
-                SendMouse((int)Math.Round(dx), (int)Math.Round(dy), MOUSEEVENTF_MOVE);
+                SendRelativeMouseSmooth((int)Math.Round(dx), (int)Math.Round(dy));
                 return true;
             }
             if (cmd == 'A')
@@ -979,7 +1014,7 @@ namespace AirDeskWinHelper
                             double dx, dy;
                             TryGetDouble(obj, "dx", out dx);
                             TryGetDouble(obj, "dy", out dy);
-                            SendMouse((int)Math.Round(dx), (int)Math.Round(dy), MOUSEEVENTF_MOVE);
+                            SendRelativeMouseSmooth((int)Math.Round(dx), (int)Math.Round(dy));
                         }
                         else if (t == "m:abs")
                         {

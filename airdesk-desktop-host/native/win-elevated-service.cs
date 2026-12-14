@@ -1059,7 +1059,7 @@ namespace AirDeskElevatedService
             {
                 double dx, dy;
                 if (!TryParseTwoDoubles(line, out dx, out dy)) return false;
-                SendMouse((int)Math.Round(dx), (int)Math.Round(dy), NativeApi.MOUSEEVENTF_MOVE);
+                SendRelativeMouseSmooth((int)Math.Round(dx), (int)Math.Round(dy));
                 return true;
             }
             if (cmd == 'A')
@@ -1107,7 +1107,7 @@ namespace AirDeskElevatedService
                     double dx, dy;
                     TryGetDouble(obj, "dx", out dx);
                     TryGetDouble(obj, "dy", out dy);
-                    SendMouse((int)Math.Round(dx), (int)Math.Round(dy), NativeApi.MOUSEEVENTF_MOVE);
+                    SendRelativeMouseSmooth((int)Math.Round(dx), (int)Math.Round(dy));
                 }
                 else if (t == "m:abs")
                 {
@@ -1400,6 +1400,38 @@ namespace AirDeskElevatedService
                 dwFlags = flags, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
             };
             NativeApi.SendInput(1, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+        }
+
+        private static void SendRelativeMouseSmooth(int totalDx, int totalDy)
+        {
+            if (totalDx == 0 && totalDy == 0) return;
+            int maxAxis = Math.Max(Math.Abs(totalDx), Math.Abs(totalDy));
+            const int maxStep = 4;
+            int steps = maxAxis <= maxStep ? 1 : Math.Min(64, (maxAxis + maxStep - 1) / maxStep);
+            if (steps <= 1)
+            {
+                SendMouse(totalDx, totalDy, NativeApi.MOUSEEVENTF_MOVE);
+                return;
+            }
+            NativeApi.INPUT[] inputs = new NativeApi.INPUT[steps];
+            int accX = 0;
+            int accY = 0;
+            for (int i = 1; i <= steps; i++)
+            {
+                int nextX = (int)Math.Round((double)totalDx * i / steps);
+                int nextY = (int)Math.Round((double)totalDy * i / steps);
+                int sx = nextX - accX;
+                int sy = nextY - accY;
+                accX = nextX;
+                accY = nextY;
+                inputs[i - 1].type = NativeApi.INPUT_MOUSE;
+                inputs[i - 1].u.mi = new NativeApi.MOUSEINPUT
+                {
+                    dx = sx, dy = sy, mouseData = 0,
+                    dwFlags = NativeApi.MOUSEEVENTF_MOVE, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
+                };
+            }
+            NativeApi.SendInput((uint)steps, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
         }
 
         private static void SendVirtualKey(ushort vk, bool isExtended, bool keyUp)

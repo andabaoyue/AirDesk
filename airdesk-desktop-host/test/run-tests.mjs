@@ -7481,6 +7481,40 @@ async function runWeakNetPhase1AbrScalingTests() {
     computeAspectPreservingCaptureBounds(0, 0, 1280, 720),
     { width: 1280, height: 720 }
   );
+
+  // 7. Pointer Lock (m:rel) entry warp spike filter + Windows SendRelativeMouseSmooth sub-stepping
+  const { filterPointerLockDelta } = await import('../renderer/modules/viewer-protocol.mjs');
+  assert.deepEqual(
+    filterPointerLockDelta({ movementX: 450, movementY: -20, sinceLockMs: 30 }),
+    { dx: 0, dy: 0, dropped: true },
+    'bogus Pointer Lock entry recenter spike within first 120ms must be dropped'
+  );
+  assert.deepEqual(
+    filterPointerLockDelta({ movementX: 12, movementY: -8, sinceLockMs: 30 }),
+    { dx: 12, dy: -8, dropped: false },
+    'normal small movement during Pointer Lock entry settle window must pass'
+  );
+  assert.deepEqual(
+    filterPointerLockDelta({ movementX: 600, movementY: -500, sinceLockMs: 500 }),
+    { dx: 320, dy: -320, dropped: false },
+    'extreme single-event hardware spikes must clamp to +/-320px'
+  );
+  assert.deepEqual(
+    filterPointerLockDelta({ movementX: 0, movementY: 0, sinceLockMs: 500 }),
+    { dx: 0, dy: 0, dropped: true }
+  );
+  const winHelperSrc = fs.readFileSync(path.join(rootDir, 'native', 'win-input-helper.cs'), 'utf8');
+  const winElevSrc = fs.readFileSync(path.join(rootDir, 'native', 'win-elevated-service.cs'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(
+    winHelperSrc.includes('SendRelativeMouseSmooth(') &&
+      winElevSrc.includes('SendRelativeMouseSmooth('),
+    'both Windows native helpers must sub-step relative mouse deltas via SendRelativeMouseSmooth'
+  );
+  assert.ok(
+    viewerSrc.includes('filterPointerLockDelta(') && viewerSrc.includes('pointerLockEnteredAt'),
+    'viewer.js must filter Pointer Lock entry warp spikes via filterPointerLockDelta'
+  );
 }
 
 await runWeakNetPhase1AbrScalingTests();

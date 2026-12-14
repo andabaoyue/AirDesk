@@ -372,6 +372,31 @@ export function normalizeRelSensitivity(raw) {
   return 1;
 }
 
+export const POINTER_LOCK_ENTRY_GUARD_MS = 120;
+export const POINTER_LOCK_ENTRY_SPIKE_PX = 120;
+export const POINTER_LOCK_MAX_EVENT_DELTA_PX = 320;
+
+export function filterPointerLockDelta({ movementX, movementY, sinceLockMs = 9999 } = {}) {
+  const mx = Number(movementX);
+  const my = Number(movementY);
+  if (!Number.isFinite(mx) || !Number.isFinite(my) || (mx === 0 && my === 0)) {
+    return { dx: 0, dy: 0, dropped: true };
+  }
+  // Chromium/Electron on Windows can emit a one-frame bogus recenter jump right after
+  // entering Pointer Lock; discard huge single-event jumps during the initial settle window.
+  if (
+    Number.isFinite(sinceLockMs) &&
+    sinceLockMs >= 0 &&
+    sinceLockMs < POINTER_LOCK_ENTRY_GUARD_MS &&
+    (Math.abs(mx) > POINTER_LOCK_ENTRY_SPIKE_PX || Math.abs(my) > POINTER_LOCK_ENTRY_SPIKE_PX)
+  ) {
+    return { dx: 0, dy: 0, dropped: true };
+  }
+  const dx = Math.max(-POINTER_LOCK_MAX_EVENT_DELTA_PX, Math.min(POINTER_LOCK_MAX_EVENT_DELTA_PX, mx));
+  const dy = Math.max(-POINTER_LOCK_MAX_EVENT_DELTA_PX, Math.min(POINTER_LOCK_MAX_EVENT_DELTA_PX, my));
+  return { dx, dy, dropped: false };
+}
+
 export function normalizeCursorShape(raw) {
   const s = typeof raw === 'string' ? raw.trim() : '';
   return CURSOR_SHAPE_SET.has(s) ? s : 'default';
