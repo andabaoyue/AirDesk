@@ -2,7 +2,7 @@
 
 <p align="left">
   <img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-blue.svg" />
-  <img alt="Version: v0.17.0" src="https://img.shields.io/badge/Release-v0.17.0-emerald.svg" />
+  <img alt="Version: v0.18.0" src="https://img.shields.io/badge/Release-v0.18.0-emerald.svg" />
   <img alt="Desktop: Windows / macOS" src="https://img.shields.io/badge/Host-Windows%20%7C%20macOS-0EA5E9.svg" />
   <img alt="Client: Desktop / Android / Web PWA" src="https://img.shields.io/badge/Client-Desktop%20%7C%20Android%20%7C%20Web%20PWA-34D399.svg" />
 </p>
@@ -10,8 +10,8 @@
 **AirDesk** 是一款面向个人自用与开源社区的**超低延迟跨端屏幕串流、远程桌面控制与 AI 远程代理通道（Built-in MCP）工具**，基于 WebRTC（H.264 / H.265 硬编硬解协商、零缓冲 Playout 控制）与原生 OS 输入注入构建，支持**局域网 / 手机热点 / USB 有线 0 流量直连**、**Tailscale / ZeroTier 异地组网直连**与**自托管公网 WSS + STUN/TURN 中继穿透**。
 
 > **当前版本与实测边界说明（诚实披露）**
-> - **当前公测版本**：`v0.17.0`（Desktop Host/Viewer `v0.17.0` · Android APK `v0.12.1` · Relay Server `v1.0.0` · 协议 `protoVersion=2` 向后兼容）
-> - **已真机实测**：局域网 Wi-Fi / 手机热点 / Tailscale 桌面端互连、独立远程窗口、无画面纯数据通道（`data_only`）+ 原地升轨音视频、内置本地 MCP 服务与 `airdesk-mcp-stdio` 转发链路，以及 v0.17.0 全量协议契约与自动化回归测试均已通过。
+> - **当前公测版本**：`v0.18.0`（Desktop Host/Viewer `v0.18.0` · Android APK `v0.12.1` · Relay Server `v1.0.0` · 协议 `protoVersion=2` 向后兼容）
+> - **已真机实测**：局域网 Wi-Fi / 手机热点 / Tailscale 桌面端互连、独立远程窗口、无画面纯数据通道（`data_only`）+ 原地升轨音视频、内置本地 MCP 服务与 `airdesk-mcp-stdio` 转发链路，以及 v0.18.0 全量协议契约、自动化回归与深/浅双主题实机视觉验收均已通过。
 > - **待社区共同验证**：自托管公网中继链路（`airdesk-relay-server` + Cloudflare Realtime TURN / `coturn`）已通过协议级 14 项自动化冒烟测试，尚未经过大规模公网真实 NAT 环境长时压测；**不引入虚拟显示器驱动（VDD）与内核级手柄驱动**，坚持零内核驱动安全底线。
 
 ---
