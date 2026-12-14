@@ -15,7 +15,7 @@ import {
   ensurePlayoutDelayExtInSdp,
   parseIceServerInput,
 } from './modules/sdp-codec.mjs';
-import { createAbrController } from './modules/abr-controller.mjs';
+import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
 import {
@@ -926,17 +926,19 @@ function sendSecureDesktopToClient() {
   } catch {}
 }
 
-async function applyVideoParameters(maxBitrateKbps, maxFramerate) {
+async function applyVideoParameters(maxBitrateKbps, maxFramerate, scaleDownBy = abr.state.adaptiveScaleDownBy) {
   activeTargetBitrateKbps = Math.max(500, Number(maxBitrateKbps) || 15000);
   if (!videoSender) return;
   const effectiveFps = Math.min(maxFramerate, captureMaxFps());
+  const effectiveScale = clampScaleDownBy(scaleDownBy);
   const currentTrack = videoSender.track || null;
   if (
     lastAppliedVideoParams &&
     lastAppliedVideoParams.sender === videoSender &&
     lastAppliedVideoParams.track === currentTrack &&
     lastAppliedVideoParams.bitrateKbps === activeTargetBitrateKbps &&
-    lastAppliedVideoParams.fps === effectiveFps
+    lastAppliedVideoParams.fps === effectiveFps &&
+    lastAppliedVideoParams.scaleDownBy === effectiveScale
   ) {
     return;
   }
@@ -945,7 +947,7 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate) {
     if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
     params.encodings[0].maxBitrate = activeTargetBitrateKbps * 1000;
     params.encodings[0].maxFramerate = effectiveFps;
-    params.encodings[0].scaleResolutionDownBy = 1.0;
+    params.encodings[0].scaleResolutionDownBy = effectiveScale;
     params.encodings[0].priority = 'high';
     params.encodings[0].networkPriority = 'high';
     params.encodings[0].scalabilityMode = 'L1T1';
@@ -962,6 +964,7 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate) {
       track: currentTrack,
       bitrateKbps: activeTargetBitrateKbps,
       fps: effectiveFps,
+      scaleDownBy: effectiveScale,
     };
   } catch {
     // Ignore transient setParameters error
@@ -1146,7 +1149,10 @@ function startRtcStatsMonitor() {
             ? txKbps + 'kbps'
             : (txKbps / 1000).toFixed(1) + 'Mbps'
           : '--';
-      const abrTag = abr.state.state === 'throttled' ? ' · ABR(' + abr.state.currentTargetKbps + 'k)' : '';
+      const scaleTag =
+        abr.state.adaptiveScaleDownBy > 1.0 ? ' · ' + abr.state.adaptiveScaleDownBy + 'x降采样' : '';
+      const abrTag =
+        abr.state.state === 'throttled' ? ' · ABR(' + abr.state.currentTargetKbps + 'k' + scaleTag + ')' : '';
 
       const line1 =
         '发送端(电脑)：' +
@@ -1211,6 +1217,26 @@ function startRtcStatsMonitor() {
         });
       }
 
+      const activeTrackForAbr =
+        (videoSender && videoSender.track) || (localStream && localStream.getVideoTracks()[0]) || null;
+      const trackSettings =
+        activeTrackForAbr && typeof activeTrackForAbr.getSettings === 'function'
+          ? activeTrackForAbr.getSettings()
+          : null;
+      const appliedScale = clampScaleDownBy(abr.state.adaptiveScaleDownBy);
+      const sourceWidth =
+        trackSettings && Number.isFinite(trackSettings.width) && trackSettings.width > 0
+          ? trackSettings.width
+          : frameW
+            ? Math.round(frameW * appliedScale)
+            : null;
+      const sourceHeight =
+        trackSettings && Number.isFinite(trackSettings.height) && trackSettings.height > 0
+          ? trackSettings.height
+          : frameH
+            ? Math.round(frameH * appliedScale)
+            : null;
+
       const abrAdjustment = abr.evaluate({
         hasActivePeer,
         hasPc: Boolean(pc),
@@ -1219,6 +1245,8 @@ function startRtcStatsMonitor() {
         hostInSecureDesktop,
         isLanLike: isLanLikeConnection(),
         captureMaxFps: captureMaxFps(),
+        sourceWidth,
+        sourceHeight,
         limitReason,
         encodeMs,
         rttMs,
@@ -1227,7 +1255,11 @@ function startRtcStatsMonitor() {
         lastClientDiagAt,
       });
       if (abrAdjustment) {
-        await applyVideoParameters(abrAdjustment.targetKbps, abrAdjustment.fps);
+        await applyVideoParameters(
+          abrAdjustment.targetKbps,
+          abrAdjustment.fps,
+          abrAdjustment.scaleDownBy !== undefined ? abrAdjustment.scaleDownBy : abr.state.adaptiveScaleDownBy
+        );
       }
 
       if (reliableDc && reliableDc.readyState === 'open') {
@@ -1247,8 +1279,11 @@ function startRtcStatsMonitor() {
             txMbps,
             targetKbps: abr.state.currentTargetKbps,
             abrState: abr.state.state,
+            scaleDownBy: abr.state.adaptiveScaleDownBy,
             w: frameW,
             h: frameH,
+            sourceW: sourceWidth,
+            sourceH: sourceHeight,
             limit: limitReason,
             rttMs,
             contentHint: (activeVt && activeVt.contentHint) || '',
@@ -1279,10 +1314,13 @@ function startRtcStatsMonitor() {
             encodeMs,
             w: frameW,
             h: frameH,
+            sourceW: sourceWidth,
+            sourceH: sourceHeight,
             txKbps,
             rttMs,
             abrKbps: abr.state.currentTargetKbps,
             abrState: abr.state.state,
+            scaleDownBy: abr.state.adaptiveScaleDownBy,
             limit: limitReason,
             contentHint: (activeVtDiag && activeVtDiag.contentHint) || '',
             rx: lastClientDiag && Date.now() - lastClientDiagAt < 5000 ? lastClientDiag : null,

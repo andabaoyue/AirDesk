@@ -31,7 +31,9 @@ import {
   PLAYOUT_DELAY_EXT_URI,
 } from '../renderer/modules/sdp-codec.mjs';
 import {
+  clampScaleDownBy,
   computeAbrFloorKbps,
+  computeScaleLadder,
   createAbrController,
 } from '../renderer/modules/abr-controller.mjs';
 import { createMediaCaptureManager } from '../renderer/modules/media-capture.mjs';
@@ -7261,6 +7263,160 @@ async function runV018Phase2UiPolishTests() {
 
 await runV018Phase2UiPolishTests();
 
+async function runWeakNetPhase1AbrScalingTests() {
+  assert.deepEqual(computeScaleLadder(1280, 720), [1.0]);
+  assert.deepEqual(computeScaleLadder(1920, 1080), [1.0, 1.5]);
+  assert.deepEqual(computeScaleLadder(2560, 1600), [1.0, 1.5, 2.0]);
+  assert.deepEqual(computeScaleLadder(3840, 2160), [1.0, 1.5, 2.0, 2.5]);
+  assert.equal(clampScaleDownBy(0.5), 1.0);
+  assert.equal(clampScaleDownBy(1.5), 1.5);
+  assert.equal(clampScaleDownBy(9), 2.5);
+
+  // 1. High-res 2560x1600 WAN link stuck at 800 kbps floor with jbTargetMs=951ms MUST step down 1.0 -> 1.5 -> 2.0
+  const abr2k = createAbrController();
+  abr2k.reset({ baseMaxOverride: 8000, isLanLike: false });
+  const base2k = {
+    hasActivePeer: true,
+    hasPc: true,
+    hasVideoSender: true,
+    isIdleThrottled: false,
+    hostInSecureDesktop: false,
+    isLanLike: false,
+    captureMaxFps: 60,
+    sourceWidth: 2560,
+    sourceHeight: 1600,
+    limitReason: 'bandwidth',
+    encodeMs: 22,
+    rttMs: 195,
+    txFps: 24,
+  };
+  abr2k.evaluate({
+    ...base2k,
+    lastClientDiag: { jbMs: 400, jbTargetMs: 951, dropped: 0, freezes: 2 },
+    lastClientDiagAt: 9500,
+    nowMs: 10000,
+  });
+  const step1 = abr2k.evaluate({
+    ...base2k,
+    lastClientDiag: { jbMs: 420, jbTargetMs: 951, dropped: 0, freezes: 4 },
+    lastClientDiagAt: 11500,
+    nowMs: 12000,
+  });
+  assert.ok(step1 && step1.action === 'step_down', '2560x1600 congested WAN must step down');
+  assert.equal(step1.scaleDownBy, 1.5, 'first severe step-down on 2560x1600 should scale down to 1.5x');
+
+  // Force bitrate down to 800 kbps floor and verify floor still allows 1.5 -> 2.0 downscale
+  abr2k.state.currentTargetKbps = 800;
+  abr2k.state.adaptiveFpsCap = 30;
+  const step2 = abr2k.evaluate({
+    ...base2k,
+    lastClientDiag: { jbMs: 360, jbTargetMs: 600, jbBloated: true, dropped: 0, freezes: 5 },
+    lastClientDiagAt: 16500,
+    nowMs: 17000,
+  });
+  assert.ok(step2 && step2.action === 'step_down', '800kbps floor + jbBloated must still trigger scale step-down');
+  assert.equal(step2.targetKbps, 800);
+  assert.equal(step2.scaleDownBy, 2.0, '2560x1600 must step down to 2.0x (1280x800)');
+
+  // 2. Anti-sawtooth hysteresis recovery: at 800 kbps, healthy ticks MUST ramp bitrate FIRST before lifting 2.0x -> 1.5x
+  let now = 20000;
+  let rampRes = null;
+  for (let i = 0; i < 6; i++) {
+    now += 4000;
+    rampRes = abr2k.evaluate({
+      ...base2k,
+      limitReason: 'none',
+      encodeMs: 6,
+      rttMs: 45,
+      txFps: 30,
+      lastClientDiag: { jbMs: 25, jbTargetMs: 40, jbBloated: false, dropped: 0, freezes: 5 },
+      lastClientDiagAt: now - 500,
+      nowMs: now,
+    });
+  }
+  assert.ok(rampRes && rampRes.action === 'ramp_up', 'sustained healthy WAN ticks must ramp up');
+  assert.ok(rampRes.targetKbps > 800, 'must ramp bitrate before restoring resolution');
+  assert.equal(rampRes.scaleDownBy, 2.0, 'must NOT jump scale back to 1.5x/1.0x while bitrate is below restore threshold');
+
+  // Once bitrate crosses >= 2200 kbps, next healthy ramp lifts 2.0 -> 1.5
+  abr2k.state.currentTargetKbps = 2400;
+  abr2k.state.wanBackoffActive = false;
+  for (let i = 0; i < 6; i++) {
+    now += 2500;
+    rampRes = abr2k.evaluate({
+      ...base2k,
+      limitReason: 'none',
+      encodeMs: 6,
+      rttMs: 40,
+      txFps: 30,
+      lastClientDiag: { jbMs: 22, jbTargetMs: 35, jbBloated: false, dropped: 0, freezes: 5 },
+      lastClientDiagAt: now - 500,
+      nowMs: now,
+    });
+  }
+  assert.equal(rampRes.action, 'ramp_up');
+  assert.equal(rampRes.scaleDownBy, 1.5, 'crossing >=2200kbps restores 2.0x -> 1.5x');
+
+  // At 2400 kbps (< 4500 restore threshold for 1.5 -> 1.0 on 2K), next ramp raises bitrate instead of bouncing to 1.0x
+  for (let i = 0; i < 6; i++) {
+    now += 2500;
+    rampRes = abr2k.evaluate({
+      ...base2k,
+      limitReason: 'none',
+      encodeMs: 6,
+      rttMs: 40,
+      txFps: 30,
+      lastClientDiag: { jbMs: 22, jbTargetMs: 35, jbBloated: false, dropped: 0, freezes: 5 },
+      lastClientDiagAt: now - 500,
+      nowMs: now,
+    });
+  }
+  assert.equal(rampRes.scaleDownBy, 1.5, 'must stay at 1.5x until bitrate reaches >=4500kbps');
+
+  // Crossing >= 4500 kbps restores 1.5 -> 1.0
+  abr2k.state.currentTargetKbps = 4800;
+  for (let i = 0; i < 6; i++) {
+    now += 2500;
+    rampRes = abr2k.evaluate({
+      ...base2k,
+      limitReason: 'none',
+      encodeMs: 6,
+      rttMs: 40,
+      txFps: 30,
+      lastClientDiag: { jbMs: 22, jbTargetMs: 35, jbBloated: false, dropped: 0, freezes: 5 },
+      lastClientDiagAt: now - 500,
+      nowMs: now,
+    });
+  }
+  assert.equal(rampRes.scaleDownBy, 1.0, 'crossing >=4500kbps restores 1.5x -> 1.0x');
+
+  // 3. 720p source MUST never scale down even under extreme congestion
+  const abr720 = createAbrController();
+  abr720.reset({ baseMaxOverride: 2500, isLanLike: false });
+  const drop720 = abr720.evaluate({
+    ...base2k,
+    sourceWidth: 1280,
+    sourceHeight: 720,
+    lastClientDiag: { jbMs: 400, jbTargetMs: 900, jbBloated: true, dropped: 10, freezes: 4 },
+    lastClientDiagAt: 9500,
+    nowMs: 10000,
+  });
+  assert.ok(drop720 && drop720.scaleDownBy === 1.0, '720p source must never downscale below 1.0x');
+
+  // 4. reset() restores adaptiveScaleDownBy to 1.0 & host.js no longer hardcodes scaleResolutionDownBy = 1.0
+  abr2k.reset({ baseMaxOverride: 8000, isLanLike: false });
+  assert.equal(abr2k.state.adaptiveScaleDownBy, 1.0);
+  const hostSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    !hostSrc.includes('params.encodings[0].scaleResolutionDownBy = 1.0;') &&
+      hostSrc.includes('params.encodings[0].scaleResolutionDownBy = effectiveScale;') &&
+      hostSrc.includes('scaleDownBy: abr.state.adaptiveScaleDownBy'),
+    'host.js must wire dynamic scaleResolutionDownBy and export scaleDownBy telemetry'
+  );
+}
+
+await runWeakNetPhase1AbrScalingTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1 dynamic ABR scaling.`
 );

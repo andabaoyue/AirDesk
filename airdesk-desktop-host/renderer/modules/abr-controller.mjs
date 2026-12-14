@@ -2,12 +2,108 @@ export function computeAbrFloorKbps(isLanLike) {
   return isLanLike ? 2500 : 800;
 }
 
+export function clampScaleDownBy(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n <= 1) return 1.0;
+  return Math.round(Math.min(2.5, Math.max(1.0, n)) * 100) / 100;
+}
+
+export function computeScaleLadder(sourceWidth, sourceHeight) {
+  const h = Number(sourceHeight);
+  if (!Number.isFinite(h) || h <= 768) return [1.0];
+  if (h <= 1152) return [1.0, 1.5];
+  if (h <= 1800) return [1.0, 1.5, 2.0];
+  return [1.0, 1.5, 2.0, 2.5];
+}
+
+function getScaleRestoreThresholdKbps(currentScale, sourceHeight) {
+  const highRes = Number.isFinite(sourceHeight) && sourceHeight >= 1153;
+  if (highRes) {
+    if (currentScale >= 2.25) return 1800;
+    if (currentScale >= 1.75) return 2200;
+    return 4500;
+  }
+  return 2200;
+}
+
+function pickNextScaleDown({
+  currentScale,
+  ladder,
+  sourceHeight,
+  targetKbps,
+  minFloorKbps,
+  limitReason,
+  encodeMs,
+  clientJbTargetMs,
+  clientJbBloated,
+}) {
+  const nextScale = ladder.find((s) => s > currentScale + 0.001);
+  if (!nextScale) return currentScale;
+
+  const highRes = Number.isFinite(sourceHeight) && sourceHeight >= 1153;
+  const atFloor = targetKbps <= minFloorKbps;
+
+  if (highRes) {
+    if (nextScale <= 1.5) {
+      if (
+        targetKbps <= 3200 ||
+        atFloor ||
+        (limitReason === 'cpu' && encodeMs !== null && encodeMs > 18) ||
+        (clientJbTargetMs !== null && clientJbTargetMs > 300) ||
+        clientJbBloated
+      ) {
+        return nextScale;
+      }
+    } else if (nextScale <= 2.0) {
+      if (
+        targetKbps <= 1600 ||
+        atFloor ||
+        (encodeMs !== null && encodeMs > 20) ||
+        (clientJbTargetMs !== null && clientJbTargetMs > 350) ||
+        clientJbBloated
+      ) {
+        return nextScale;
+      }
+    } else if (
+      targetKbps <= 1200 ||
+      atFloor ||
+      (clientJbTargetMs !== null && clientJbTargetMs > 380) ||
+      clientJbBloated
+    ) {
+      return nextScale;
+    }
+    return currentScale;
+  }
+
+  if (
+    targetKbps <= 1500 ||
+    atFloor ||
+    (clientJbTargetMs !== null && clientJbTargetMs > 350) ||
+    clientJbBloated
+  ) {
+    return nextScale;
+  }
+  return currentScale;
+}
+
+function pickNextScaleUp(currentScale, ladder) {
+  let candidate = 1.0;
+  for (const s of ladder) {
+    if (s < currentScale - 0.001) {
+      candidate = s;
+    }
+  }
+  return candidate;
+}
+
 export function createAbrController() {
   const state = {
     baseMaxKbps: 15000,
     minFloorKbps: 2500,
     currentTargetKbps: 15000,
     adaptiveFpsCap: null,
+    adaptiveScaleDownBy: 1.0,
+    scaleHealthyRounds: 0,
     congestedStreak: 0,
     healthyStreak: 0,
     lastAdjustAtMs: 0,
@@ -26,6 +122,8 @@ export function createAbrController() {
     state.minFloorKbps = floor;
     state.currentTargetKbps = baseMax;
     state.adaptiveFpsCap = null;
+    state.adaptiveScaleDownBy = 1.0;
+    state.scaleHealthyRounds = 0;
     state.congestedStreak = 0;
     state.healthyStreak = 0;
     state.lastAdjustAtMs = 0;
@@ -44,6 +142,8 @@ export function createAbrController() {
     hostInSecureDesktop,
     isLanLike,
     captureMaxFps,
+    sourceWidth = null,
+    sourceHeight = null,
     limitReason,
     encodeMs,
     rttMs,
@@ -56,9 +156,15 @@ export function createAbrController() {
       return null;
     }
 
+    const hasSourceRes = Number.isFinite(sourceHeight) && sourceHeight > 0;
+    const scaleLadder = computeScaleLadder(sourceWidth, sourceHeight);
+
     const freshClient = Boolean(lastClientDiag && nowMs - lastClientDiagAt < 5000);
     const clientJbMs =
       freshClient && typeof lastClientDiag.jbMs === 'number' ? lastClientDiag.jbMs : null;
+    const clientJbTargetMs =
+      freshClient && typeof lastClientDiag.jbTargetMs === 'number' ? lastClientDiag.jbTargetMs : null;
+    const clientJbBloated = Boolean(freshClient && lastClientDiag.jbBloated === true);
 
     let deltaDropped = 0;
     let deltaFreezes = 0;
@@ -82,38 +188,62 @@ export function createAbrController() {
     const rttCongested =
       rttMs !== null &&
       rttMs > rttLimit &&
-      ((encodeMs !== null && encodeMs > 16) || (clientJbMs !== null && clientJbMs > 25));
+      ((encodeMs !== null && encodeMs > 16) ||
+        (clientJbMs !== null && clientJbMs > 25) ||
+        (clientJbTargetMs !== null && clientJbTargetMs > 180));
     const limitCongested = limitReason === 'bandwidth' || limitReason === 'cpu';
     // On desktop/emulator/game capture, static frames or host GPU contention can create
     // inter-frame gaps > 150-200ms that increment WebRTC inbound freezeCount even with zero
     // packet loss. Only treat freezes as real network congestion when accompanied by a real
-    // congestion signal (dropped frames, jitter buffer > 60ms, RTT > freezeRttThreshold, or
-    // encoder/network limit).
+    // congestion signal (dropped frames, jitter buffer > 60ms, jbTargetMs > 250ms,
+    // jbBloated, RTT > freezeRttThreshold, or encoder/network limit).
     const isStaticIdleStream =
-      typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested;
+      typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested && !clientJbBloated;
     const hasRealFreezeSignal =
       deltaDropped > 0 ||
       (clientJbMs !== null && clientJbMs > 60) ||
+      (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
+      clientJbBloated ||
       (rttMs !== null && rttMs > freezeRttThreshold) ||
       limitCongested;
     const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
     const clientCongested =
       freshClient &&
-      (deltaDropped >= 3 || effectiveFreezes > 0 || (clientJbMs !== null && clientJbMs > 75));
+      (deltaDropped >= 3 ||
+        effectiveFreezes > 0 ||
+        (clientJbMs !== null && clientJbMs > 75) ||
+        (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
+        clientJbBloated);
     // On LAN keep immediate single-tick freeze response; on WAN require either severe freeze
-    // (>=2 freezes, >=3 drops, or jbMs > 75) or 2 consecutive congested ticks to prevent
-    // single-spike false throttling.
+    // (>=2 freezes, >=3 drops, jbMs > 75, or explicit jbBloated) or 2 consecutive congested ticks
+    // to prevent single-spike false throttling.
     const freezeDetected =
       freshClient &&
-      (isLanLike
-        ? effectiveFreezes > 0
-        : effectiveFreezes >= 2 ||
-          (effectiveFreezes > 0 &&
-            (deltaDropped >= 3 || (clientJbMs !== null && clientJbMs > 75))));
+      (clientJbBloated ||
+        (isLanLike
+          ? effectiveFreezes > 0
+          : effectiveFreezes >= 2 ||
+            (effectiveFreezes > 0 &&
+              (deltaDropped >= 3 ||
+                (clientJbMs !== null && clientJbMs > 75) ||
+                (clientJbTargetMs !== null && clientJbTargetMs > 250)))));
     const isCongested = limitCongested || rttCongested || clientCongested;
+
+    function buildResult(action, prevScale) {
+      const res = {
+        action,
+        targetKbps: state.currentTargetKbps,
+        fps: state.adaptiveFpsCap || captureMaxFps,
+      };
+      if (hasSourceRes || state.adaptiveScaleDownBy !== 1.0 || prevScale !== 1.0) {
+        res.scaleDownBy = state.adaptiveScaleDownBy;
+      }
+      return res;
+    }
 
     if (isCongested) {
       state.healthyStreak = 0;
+      state.scaleHealthyRounds = 0;
       state.congestedStreak++;
       if (
         (state.congestedStreak >= 2 || freezeDetected) &&
@@ -121,6 +251,7 @@ export function createAbrController() {
       ) {
         const prevKbps = state.currentTargetKbps;
         const prevFpsCap = state.adaptiveFpsCap;
+        const prevScale = state.adaptiveScaleDownBy;
         state.currentTargetKbps = Math.max(
           state.minFloorKbps,
           Math.round(state.currentTargetKbps * 0.75)
@@ -132,8 +263,23 @@ export function createAbrController() {
         ) {
           state.adaptiveFpsCap = 30;
         }
+        if (hasSourceRes) {
+          state.adaptiveScaleDownBy = pickNextScaleDown({
+            currentScale: state.adaptiveScaleDownBy,
+            ladder: scaleLadder,
+            sourceHeight,
+            targetKbps: state.currentTargetKbps,
+            minFloorKbps: state.minFloorKbps,
+            limitReason,
+            encodeMs,
+            clientJbTargetMs,
+            clientJbBloated,
+          });
+        }
         state.state =
-          state.currentTargetKbps < state.baseMaxKbps || state.adaptiveFpsCap !== null
+          state.currentTargetKbps < state.baseMaxKbps ||
+          state.adaptiveFpsCap !== null ||
+          state.adaptiveScaleDownBy > 1.0
             ? 'throttled'
             : 'normal';
         state.wanBackoffActive =
@@ -141,12 +287,12 @@ export function createAbrController() {
         state.lastStepDownAtMs = nowMs;
         state.lastAdjustAtMs = nowMs;
         state.congestedStreak = 0;
-        if (state.currentTargetKbps !== prevKbps || state.adaptiveFpsCap !== prevFpsCap) {
-          return {
-            action: 'step_down',
-            targetKbps: state.currentTargetKbps,
-            fps: state.adaptiveFpsCap || captureMaxFps,
-          };
+        if (
+          state.currentTargetKbps !== prevKbps ||
+          state.adaptiveFpsCap !== prevFpsCap ||
+          state.adaptiveScaleDownBy !== prevScale
+        ) {
+          return buildResult('step_down', prevScale);
         }
       }
       return null;
@@ -155,7 +301,9 @@ export function createAbrController() {
     const isHealthy =
       limitReason === 'none' &&
       (rttMs === null || rttMs <= rttLimit) &&
-      (clientJbMs === null || clientJbMs <= 55);
+      (clientJbMs === null || clientJbMs <= 55) &&
+      (clientJbTargetMs === null || clientJbTargetMs <= 140) &&
+      !clientJbBloated;
     if (!isHealthy) {
       state.congestedStreak = 0;
       state.healthyStreak = 0;
@@ -169,32 +317,58 @@ export function createAbrController() {
     const rampCooldownMs = isLanLike ? 6000 : state.wanBackoffActive ? 24000 : 12000;
 
     if (
-      (state.currentTargetKbps < state.baseMaxKbps || state.adaptiveFpsCap !== null) &&
+      (state.currentTargetKbps < state.baseMaxKbps ||
+        state.adaptiveFpsCap !== null ||
+        state.adaptiveScaleDownBy > 1.0) &&
       state.healthyStreak >= requiredHealthyTicks &&
       nowMs - state.lastAdjustAtMs >= rampCooldownMs
     ) {
       const prevKbps = state.currentTargetKbps;
       const prevFpsCap = state.adaptiveFpsCap;
-      if (state.adaptiveFpsCap !== null) {
+      const prevScale = state.adaptiveScaleDownBy;
+
+      const step = isLanLike
+        ? Math.max(1200, Math.round(state.currentTargetKbps * 0.15))
+        : Math.max(300, Math.min(1200, Math.round(state.baseMaxKbps * 0.12)));
+
+      if (state.adaptiveScaleDownBy > 1.0) {
+        const rawRestoreKbps = getScaleRestoreThresholdKbps(state.adaptiveScaleDownBy, sourceHeight);
+        const effectiveRestoreKbps = Math.min(rawRestoreKbps, state.baseMaxKbps);
+        if (state.currentTargetKbps < effectiveRestoreKbps) {
+          // Ramp bitrate first so stepping resolution back up does not re-bloat keyframes
+          state.currentTargetKbps = Math.min(state.baseMaxKbps, state.currentTargetKbps + step);
+        } else if (state.baseMaxKbps < rawRestoreKbps && state.scaleHealthyRounds < 1) {
+          // On low-bitrate presets (e.g. wan_eco), require one extra healthy round at ceiling
+          state.scaleHealthyRounds += 1;
+          state.lastAdjustAtMs = nowMs;
+          state.healthyStreak = 0;
+          return null;
+        } else {
+          state.adaptiveScaleDownBy = pickNextScaleUp(state.adaptiveScaleDownBy, scaleLadder);
+          state.scaleHealthyRounds = 0;
+        }
+      } else if (state.adaptiveFpsCap !== null) {
         state.adaptiveFpsCap = null;
       } else {
-        const step = isLanLike
-          ? Math.max(1200, Math.round(state.currentTargetKbps * 0.15))
-          : Math.max(300, Math.min(1200, Math.round(state.baseMaxKbps * 0.12)));
         state.currentTargetKbps = Math.min(state.baseMaxKbps, state.currentTargetKbps + step);
       }
-      if (state.currentTargetKbps >= state.baseMaxKbps && state.adaptiveFpsCap === null) {
+
+      if (
+        state.currentTargetKbps >= state.baseMaxKbps &&
+        state.adaptiveFpsCap === null &&
+        state.adaptiveScaleDownBy <= 1.0
+      ) {
         state.state = 'normal';
         state.wanBackoffActive = false;
       }
       state.lastAdjustAtMs = nowMs;
       state.healthyStreak = 0;
-      if (state.currentTargetKbps !== prevKbps || state.adaptiveFpsCap !== prevFpsCap) {
-        return {
-          action: 'ramp_up',
-          targetKbps: state.currentTargetKbps,
-          fps: state.adaptiveFpsCap || captureMaxFps,
-        };
+      if (
+        state.currentTargetKbps !== prevKbps ||
+        state.adaptiveFpsCap !== prevFpsCap ||
+        state.adaptiveScaleDownBy !== prevScale
+      ) {
+        return buildResult('ramp_up', prevScale);
       }
     }
     return null;
