@@ -56,11 +56,10 @@ function pickNextScaleDown({
       }
     } else if (nextScale <= 2.0) {
       if (
-        targetKbps <= 1600 ||
-        atFloor ||
-        (encodeMs !== null && encodeMs > 20) ||
+        clientJbBloated ||
         (clientJbTargetMs !== null && clientJbTargetMs > 350) ||
-        clientJbBloated
+        (encodeMs !== null && encodeMs > 20) ||
+        (limitReason === 'bandwidth' && (targetKbps <= 1400 || atFloor))
       ) {
         return nextScale;
       }
@@ -183,14 +182,10 @@ export function createAbrController() {
       }
     }
 
-    const rttLimit = isLanLike ? 60 : 180;
+    // Allow stable 190-240ms relay links (e.g. Tailscale DERP/TURN) to recover clarity
+    // instead of permanently deadlocking below rttLimit at 800kbps + 2.0x downscale.
+    const rttLimit = isLanLike ? 60 : 280;
     const freezeRttThreshold = isLanLike ? 120 : rttLimit;
-    const rttCongested =
-      rttMs !== null &&
-      rttMs > rttLimit &&
-      ((encodeMs !== null && encodeMs > 16) ||
-        (clientJbMs !== null && clientJbMs > 25) ||
-        (clientJbTargetMs !== null && clientJbTargetMs > 180));
     const limitCongested = limitReason === 'bandwidth' || limitReason === 'cpu';
     // On desktop/emulator/game capture, static frames or host GPU contention can create
     // inter-frame gaps > 150-200ms that increment WebRTC inbound freezeCount even with zero
@@ -199,9 +194,18 @@ export function createAbrController() {
     // jbBloated, RTT > freezeRttThreshold, or encoder/network limit).
     const isStaticIdleStream =
       typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested && !clientJbBloated;
+    const staticZeroBacklog =
+      isStaticIdleStream && clientJbTargetMs !== null && clientJbTargetMs <= 60;
+    const rttCongested =
+      !isStaticIdleStream &&
+      rttMs !== null &&
+      rttMs > rttLimit &&
+      ((encodeMs !== null && encodeMs > 18) ||
+        (clientJbMs !== null && clientJbMs > 85) ||
+        (clientJbTargetMs !== null && clientJbTargetMs > 220));
     const hasRealFreezeSignal =
       deltaDropped > 0 ||
-      (clientJbMs !== null && clientJbMs > 60) ||
+      (!staticZeroBacklog && clientJbMs !== null && clientJbMs > 60) ||
       (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
       clientJbBloated ||
       (rttMs !== null && rttMs > freezeRttThreshold) ||
@@ -211,7 +215,7 @@ export function createAbrController() {
       freshClient &&
       (deltaDropped >= 3 ||
         effectiveFreezes > 0 ||
-        (clientJbMs !== null && clientJbMs > 75) ||
+        (!staticZeroBacklog && clientJbMs !== null && clientJbMs > 75) ||
         (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
         clientJbBloated);
     // On LAN keep immediate single-tick freeze response; on WAN require either severe freeze
@@ -301,7 +305,7 @@ export function createAbrController() {
     const isHealthy =
       limitReason === 'none' &&
       (rttMs === null || rttMs <= rttLimit) &&
-      (clientJbMs === null || clientJbMs <= 55) &&
+      (clientJbMs === null || clientJbMs <= 55 || staticZeroBacklog) &&
       (clientJbTargetMs === null || clientJbTargetMs <= 140) &&
       !clientJbBloated;
     if (!isHealthy) {

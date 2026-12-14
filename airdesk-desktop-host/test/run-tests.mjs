@@ -36,7 +36,10 @@ import {
   computeScaleLadder,
   createAbrController,
 } from '../renderer/modules/abr-controller.mjs';
-import { createMediaCaptureManager } from '../renderer/modules/media-capture.mjs';
+import {
+  computeAspectPreservingCaptureBounds,
+  createMediaCaptureManager,
+} from '../renderer/modules/media-capture.mjs';
 import {
   createJitterBufferGuard,
   getJitterBufferProfile,
@@ -7416,6 +7419,67 @@ async function runWeakNetPhase1AbrScalingTests() {
       hostSrc.includes('params.encodings[0].scaleResolutionDownBy = effectiveScale;') &&
       hostSrc.includes('scaleDownBy: abr.state.adaptiveScaleDownBy'),
     'host.js must wire dynamic scaleResolutionDownBy and export scaleDownBy telemetry'
+  );
+
+  // 5. 200ms DERP relay static desktop with jbTargetMs=0 MUST recover instead of deadlocking at 800kbps + 2.0x
+  const abrRelay = createAbrController();
+  abrRelay.reset({ baseMaxOverride: 8000, isLanLike: false });
+  abrRelay.state.currentTargetKbps = 800;
+  abrRelay.state.adaptiveScaleDownBy = 2.0;
+  abrRelay.state.state = 'throttled';
+  let relayNow = 50000;
+  let relayRamp = null;
+  for (let i = 0; i < 6; i++) {
+    relayNow += 3000;
+    relayRamp = abrRelay.evaluate({
+      ...base2k,
+      limitReason: 'none',
+      encodeMs: 6.6,
+      rttMs: 210,
+      txFps: 4,
+      lastClientDiag: { jbMs: 121, jbTargetMs: 0, jbBloated: false, dropped: 62, freezes: 57 },
+      lastClientDiagAt: relayNow - 400,
+      nowMs: relayNow,
+    });
+  }
+  assert.ok(relayRamp && relayRamp.action === 'ramp_up', '210ms stable relay with jbTargetMs=0 must recover bitrate');
+  assert.ok(relayRamp.targetKbps > 800, '210ms relay recovery must raise bitrate above 800kbps floor');
+
+  // 6. Aspect-preserving capture bounds prevent cropping non-16:9 displays (16:10, 21:9, portrait)
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(2560, 1600, 1280, 720),
+    { width: 1152, height: 720 },
+    '2560x1600 (16:10) at 720p must fit to 1152x720 instead of cropping to 1280x720'
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(2560, 1600, 1920, 1080),
+    { width: 1728, height: 1080 }
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(2560, 1600, 2560, 1440),
+    { width: 2304, height: 1440 }
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(1920, 1080, 1280, 720),
+    { width: 1280, height: 720 }
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(1920, 1080, 2560, 1440),
+    { width: 1920, height: 1080 },
+    'must not upscale 1080p display when 1440p cap is selected'
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(3440, 1440, 1920, 1080),
+    { width: 1920, height: 804 }
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(1080, 1920, 1920, 1080),
+    { width: 1080, height: 1920 },
+    'portrait display must preserve full vertical orientation'
+  );
+  assert.deepEqual(
+    computeAspectPreservingCaptureBounds(0, 0, 1280, 720),
+    { width: 1280, height: 720 }
   );
 }
 

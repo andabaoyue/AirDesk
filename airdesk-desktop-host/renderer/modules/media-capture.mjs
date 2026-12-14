@@ -1,3 +1,26 @@
+export function computeAspectPreservingCaptureBounds(physW, physH, capW, capH) {
+  const pw = Number(physW);
+  const ph = Number(physH);
+  const cw = Number(capW);
+  const ch = Number(capH);
+  if (!(Number.isFinite(cw) && cw > 0 && Number.isFinite(ch) && ch > 0)) {
+    return { width: 1920, height: 1080 };
+  }
+  if (!(Number.isFinite(pw) && pw > 0 && Number.isFinite(ph) && ph > 0)) {
+    return { width: Math.round(cw), height: Math.round(ch) };
+  }
+  // Align cap orientation with display orientation so portrait monitors are not over-shrunk
+  const effCapW = pw >= ph ? Math.max(cw, ch) : Math.min(cw, ch);
+  const effCapH = pw >= ph ? Math.min(cw, ch) : Math.max(cw, ch);
+  const scale = Math.min(1, effCapW / pw, effCapH / ph);
+  // Even dimensions for H.264/HEVC NV12 alignment, preserving exact source aspect ratio
+  const maxEvenW = Math.max(64, Math.floor(effCapW / 2) * 2);
+  const maxEvenH = Math.max(64, Math.floor(effCapH / 2) * 2);
+  const width = Math.min(maxEvenW, Math.max(64, Math.round((pw * scale) / 2) * 2));
+  const height = Math.min(maxEvenH, Math.max(64, Math.round((ph * scale) / 2) * 2));
+  return { width, height };
+}
+
 export function createMediaCaptureManager({
   getScreenSources,
   getSelectedDisplayId,
@@ -180,6 +203,14 @@ export function createMediaCaptureManager({
       maxFrameRate: getCaptureMaxFps(),
     };
     const resPref = getSelectedResolution();
+    const b = src && src.bounds;
+    const sf =
+      src && Number.isFinite(Number(src.scaleFactor)) && Number(src.scaleFactor) > 0
+        ? Number(src.scaleFactor)
+        : 1;
+    const hasPhysBounds = Boolean(b && Number(b.width) > 0 && Number(b.height) > 0);
+    const physW = hasPhysBounds ? Math.round(Number(b.width) * sf) : 0;
+    const physH = hasPhysBounds ? Math.round(Number(b.height) * sf) : 0;
     if (resPref === '720p') {
       mandatory.maxWidth = 1280;
       mandatory.maxHeight = 720;
@@ -192,12 +223,22 @@ export function createMediaCaptureManager({
       mandatory.maxHeight = 1440;
     } else if (resPref === 'native') {
       // Legacy chromeMediaSource:'desktop' silently falls back to 720p when maxWidth/maxHeight are omitted.
-      const b = src && src.bounds;
-      const sf = src && Number.isFinite(Number(src.scaleFactor)) && Number(src.scaleFactor) > 0 ? Number(src.scaleFactor) : 1;
-      const physW = b && b.width > 0 ? Math.round(b.width * sf) : 3840;
-      const physH = b && b.height > 0 ? Math.round(b.height * sf) : 2160;
-      mandatory.maxWidth = Math.max(1280, Math.min(7680, physW));
-      mandatory.maxHeight = Math.max(720, Math.min(4320, physH));
+      const nativeW = physW > 0 ? physW : 3840;
+      const nativeH = physH > 0 ? physH : 2160;
+      mandatory.maxWidth = Math.max(1280, Math.min(7680, nativeW));
+      mandatory.maxHeight = Math.max(720, Math.min(4320, nativeH));
+    }
+    if (resPref !== 'native' && hasPhysBounds && mandatory.maxWidth && mandatory.maxHeight) {
+      // Preserve non-16:9 display aspect ratios (16:10, 3:2, 21:9, portrait) so Chromium desktop
+      // capture scales cleanly instead of center-cropping top icons and the Windows taskbar.
+      const fitted = computeAspectPreservingCaptureBounds(
+        physW,
+        physH,
+        mandatory.maxWidth,
+        mandatory.maxHeight
+      );
+      mandatory.maxWidth = fitted.width;
+      mandatory.maxHeight = fitted.height;
     }
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: false,
