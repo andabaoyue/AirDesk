@@ -2,6 +2,12 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.18.1] - 2026-12-14
+
+### 弱网与中转低延迟优化（动态分辨率降采样 + JitterBuffer 防膨胀自愈）
+- **ABR 联动分辨率动态降采样与滞回恢复（`20b75af`）**：当 ABR 进入弱网限速状态且源分辨率较高（如 2.5K/4K）时，自动按分辨率与码率联动调整 `scaleResolutionDownBy` 并带滞回恢复机制，避免高分辨率大关键帧在中转队列堆积拖垮编码与传输延迟。
+- **Viewer 端 JitterBuffer 膨胀守卫与两阶段自愈（`5e6df39`）**：新增 `renderer/modules/jitter-buffer-guard.mjs`，在 `jitterBufferTargetDelay` 异常膨胀且不回落时触发两阶段自愈并向 Host ABR 回传反馈，防止弱网抖动后长期滞留高延迟缓冲。
+
 ## [v0.18.0] - 2026-12-14
 
 ### Operate Shell 精密工作台、深/浅双主题与实时能力状态带
