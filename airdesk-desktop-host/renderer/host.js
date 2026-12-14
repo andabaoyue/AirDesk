@@ -701,10 +701,12 @@ if (btnCopyCode) {
 function updateControlButtonUi() {
   btnToggleCtrl.disabled = !hasActivePeer;
   if (currentControlEnabled) {
-    btnToggleCtrl.textContent = '当前：允许操控（按 Ctrl+Alt+L 切只读）';
+    btnToggleCtrl.textContent = '允许操控';
+    btnToggleCtrl.title = '当前：允许操控（按 Ctrl+Alt+L 切回仅观看）';
     btnToggleCtrl.className = 'emerald';
   } else {
-    btnToggleCtrl.textContent = '当前：仅观看（只读）（按 Ctrl+Alt+L 切操控）';
+    btnToggleCtrl.textContent = '仅观看';
+    btnToggleCtrl.title = '当前：仅观看（只读）（按 Ctrl+Alt+L 切操控）';
     btnToggleCtrl.className = 'secondary';
   }
   renderPrivacyCurtainUi();
@@ -1092,7 +1094,8 @@ function startRtcStatsMonitor() {
       }
 
       let iceLabel = '探测中';
-      let color = '#94A3B8';
+      let color = 'var(--text-secondary)';
+      let kpiTone = '';
       if (activePair) {
         if (typeof activePair.currentRoundTripTime === 'number') {
           rttMs = Math.round(activePair.currentRoundTripTime * 1000);
@@ -1107,16 +1110,20 @@ function startRtcStatsMonitor() {
         const viaOverlay = activePeerIsOverlay || tsRe.test(lIp) || tsRe.test(rIp);
         if (lType === 'relay' || rType === 'relay') {
           iceLabel = 'TURN 中转 (relay · 注意流量)';
-          color = '#F87171';
+          color = 'var(--danger)';
+          kpiTone = 'tone-danger';
         } else if (viaOverlay) {
           iceLabel = '异地组网直连 (Tailscale/ZeroTier)';
-          color = '#60A5FA';
+          color = 'var(--accent-text)';
+          kpiTone = 'tone-accent';
         } else if (lType === 'host' && (rType === 'host' || rType === 'prflx')) {
           iceLabel = '局域网/热点 0 流量直连 (' + lType + ')';
-          color = '#34D399';
+          color = 'var(--ok)';
+          kpiTone = 'tone-ok';
         } else if (lType || rType) {
           iceLabel = 'P2P 穿透 (' + (lType || rType) + ')';
-          color = '#60A5FA';
+          color = 'var(--accent-text)';
+          kpiTone = 'tone-accent';
         }
       }
 
@@ -1195,6 +1202,13 @@ function startRtcStatsMonitor() {
       if (!document.hidden && rtcStatsEl) {
         rtcStatsEl.style.color = color;
         rtcStatsEl.textContent = line1 + '\n' + line2;
+        updateTelemetryKpis({
+          fps: fpsText,
+          encoder: [codecLabel !== '--' ? codecLabel : '', implStr].filter(Boolean).join(' ') || '--',
+          rtt: rttText,
+          bitrate: bitrateText,
+          tone: kpiTone,
+        });
       }
 
       const abrAdjustment = abr.evaluate({
@@ -1371,6 +1385,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
     agentDc = null;
   }
   rtcStatsEl.textContent = '';
+  updateTelemetryKpis();
   pendingIceCandidates = [];
   hasActivePeer = false;
   if (reliableDc) {
@@ -3014,17 +3029,14 @@ async function init() {
     };
     fileDropZone.addEventListener('dragover', (e) => {
       e.preventDefault();
-      fileDropZone.style.borderColor = '#60A5FA';
-      fileDropZone.style.color = '#E2E8F0';
+      fileDropZone.classList.add('is-dragover');
     });
     fileDropZone.addEventListener('dragleave', () => {
-      fileDropZone.style.borderColor = '#334155';
-      fileDropZone.style.color = '#94A3B8';
+      fileDropZone.classList.remove('is-dragover');
     });
     fileDropZone.addEventListener('drop', (e) => {
       e.preventDefault();
-      fileDropZone.style.borderColor = '#334155';
-      fileDropZone.style.color = '#94A3B8';
+      fileDropZone.classList.remove('is-dragover');
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
         fileTransfer.enqueueFilesForMobile(e.dataTransfer.files);
       }
@@ -3179,9 +3191,9 @@ async function init() {
     item.innerHTML =
       '<span class="hk-key">' +
       hk.label +
-      '</span><span style="color:' +
-      (hk.active ? '#CBD5E1' : '#F87171') +
-      ';">' +
+      '</span><span class="' +
+      (hk.active ? 'hk-desc' : 'hk-desc-conflict') +
+      '">' +
       hk.desc +
       (hk.active ? '' : '（被占用）') +
       '</span>';
@@ -3412,7 +3424,7 @@ async function init() {
       if (!targetUrl) {
         if (relayProbeHint) {
           relayProbeHint.style.display = 'block';
-          relayProbeHint.style.color = '#F87171';
+          relayProbeHint.style.color = 'var(--danger)';
           relayProbeHint.textContent = '请先填写公网中继地址';
         }
         return;
@@ -3420,7 +3432,7 @@ async function init() {
       btnTestRelayHealth.disabled = true;
       if (relayProbeHint) {
         relayProbeHint.style.display = 'block';
-        relayProbeHint.style.color = '#94A3B8';
+        relayProbeHint.style.color = 'var(--text-secondary)';
         relayProbeHint.textContent = '正在探测 /health ...';
       }
       try {
@@ -3428,17 +3440,17 @@ async function init() {
         const fb = formatRelayProbeFeedback(res);
         const currentKey = relayAccessKeyInput ? relayAccessKeyInput.value.trim() : '';
         let text = fb.text;
-        let hintColor = fb.ok ? '#34D399' : '#F87171';
+        let hintColor = fb.ok ? 'var(--ok)' : 'var(--danger)';
         if (res.isAirDeskRelay && res.requiresAccessKey && !currentKey) {
           text += ' · 请在下方填写中继访问密钥 (RELAY_ACCESS_KEY)';
           if (relayAccessKeyInput) {
-            relayAccessKeyInput.style.borderColor = '#F59E0B';
+            relayAccessKeyInput.style.borderColor = 'var(--warn)';
             try {
               relayAccessKeyInput.focus();
             } catch {}
           }
           if (relayProbeHint) {
-            relayProbeHint.style.color = '#FBBF24';
+            relayProbeHint.style.color = 'var(--warn)';
             relayProbeHint.textContent = text;
           }
           return;
@@ -3451,14 +3463,14 @@ async function init() {
           const iceRes = await fetchRelayIceServers(targetUrl, { accessKey: currentKey, timeoutMs: 5000 });
           if (!iceRes.ok) {
             text += ` · TURN 实测跳过：${iceRes.error}`;
-            hintColor = '#FBBF24';
+            hintColor = 'var(--warn)';
           } else {
             const turnRes = await probeTurnRelayReachability({ iceServers: iceRes.iceServers, timeoutMs: 3000 });
             if (turnRes.relayFound) {
               text += ` · TURN 实测可达 (${turnRes.elapsedMs}ms)`;
             } else {
               text += ` · TURN 实测未通（${turnRes.error || '未获得 relay 候选'}）`;
-              hintColor = '#FBBF24';
+              hintColor = 'var(--warn)';
             }
           }
           if (relayProbeHint) {
@@ -3541,7 +3553,7 @@ async function init() {
       if (!decoded.ok) {
         if (relayProbeHint) {
           relayProbeHint.style.display = 'block';
-          relayProbeHint.style.color = '#F87171';
+          relayProbeHint.style.color = 'var(--danger)';
           relayProbeHint.textContent = `导入失败：${decoded.error}`;
         }
         showNotice(`剪贴板口令无效：${decoded.error}`);
@@ -4526,5 +4538,22 @@ function initCapabilityStripNav() {
         targetTab: 'devices',
         targetId: 'agentBridgeCard',
       });
+  }
+}
+
+function updateTelemetryKpis(metrics) {
+  const data = metrics && typeof metrics === 'object' ? metrics : {};
+  const tone = data.tone || '';
+  const pairs = [
+    ['kpiFps', data.fps || '--'],
+    ['kpiEncoder', data.encoder || '--'],
+    ['kpiRtt', data.rtt || '--'],
+    ['kpiBitrate', data.bitrate || '--'],
+  ];
+  for (const [elId, val] of pairs) {
+    const el = document.getElementById(elId);
+    if (!el) continue;
+    el.textContent = val;
+    el.className = 'kpi-value' + (tone ? ' ' + tone : '');
   }
 }

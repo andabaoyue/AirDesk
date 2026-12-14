@@ -152,9 +152,9 @@
             <span id="livePill" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
           </div>
           <div class="actions">
-            <button id="btnStart">启动串流与配对 (Ctrl+Alt+S)</button>
+            <button id="btnStart" title="启动串流与配对 (快捷键 Ctrl+Alt+S)">启动共享</button>
             <button id="btnStop" class="danger" disabled>停止共享</button>
-            <button id="btnToggleCtrl" class="secondary" disabled>当前：仅观看（只读）(Ctrl+Alt+L)</button>
+            <button id="btnToggleCtrl" class="secondary" disabled title="快捷键 Ctrl+Alt+L 切换操控权限">仅观看</button>
             <button id="btnTogglePrivacyCurtain" type="button" class="secondary" style="display:none;" disabled title="隐藏本机物理显示器画面（仅 Windows 10 2004+，远端不受影响；移动本机鼠标或按 Ctrl+Alt+Esc 秒撤）">隐私幕布：关闭</button>
           </div>
         </div>
@@ -306,6 +306,24 @@
             <div class="card-title">实时串流遥测与链路状态</div>
             <span id="status" class="helper-text">未启动</span>
           </div>
+          <div class="kpi-grid" aria-label="实时关键指标">
+            <div class="kpi-tile">
+              <span class="kpi-label">帧率 (FPS)</span>
+              <span id="kpiFps" class="kpi-value">--</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">编码器</span>
+              <span id="kpiEncoder" class="kpi-value">--</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">网络延迟 (RTT)</span>
+              <span id="kpiRtt" class="kpi-value">--</span>
+            </div>
+            <div class="kpi-tile">
+              <span class="kpi-label">实时码率</span>
+              <span id="kpiBitrate" class="kpi-value">--</span>
+            </div>
+          </div>
           <div id="rtcStats" class="stats-box">等待启动串流或手机端接入后显示实时帧率、编解码耗时与网络 RTT...</div>
           <div id="overrideNotice" class="alert" style="display: none;"></div>
           <p id="netInfo" class="mono-value" style="margin: 10px 0 0; line-height: 1.55;">正在读取本机网卡、显示器与本地信令服务...</p>
@@ -321,7 +339,12 @@
           </div>
           <input id="fileSendInput" type="file" multiple style="display:none;" />
           <div id="fileDropZone" class="file-drop-zone">
-            将文件拖入此处，或点击「选择文件发往手机」（手机发来的文件自动保存至「下载/AirDesk」）
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+              <polyline points="17 8 12 3 7 8"></polyline>
+              <line x1="12" y1="3" x2="12" y2="15"></line>
+            </svg>
+            <span>将文件拖入此处，或点击「选择文件发往手机」（手机发来的文件自动保存至「下载/AirDesk」）</span>
           </div>
           <div id="fileTransferStatus" class="helper-text" style="margin-top:8px;">等待建立 WebRTC 连接后可互传文件（单文件上限 500MB）</div>
           <div id="fileProgressWrap" class="file-progress-track" style="display:none;">
@@ -461,6 +484,7 @@
 
       <!-- Tab 2: Trusted Devices, Security & Diagnostics -->
       <section id="tab-devices" class="tab-panel">
+        <div class="section-group-label">安全接入与 AI 代理</div>
         <div class="card">
           <div class="card-head">
             <div class="card-title">已信任免密设备管理（物理急停 Ctrl+Alt+Esc 自动清空）</div>
@@ -524,6 +548,7 @@
           <div id="hotkeyList" class="hk-grid"></div>
         </div>
 
+        <div class="section-group-label">中继托管、系统服务与诊断</div>
         <details id="managedRelayDetails" class="adv-drawer" style="margin-top:0;">
           <summary>
             <span style="display:inline-flex; align-items:center; gap:8px;">

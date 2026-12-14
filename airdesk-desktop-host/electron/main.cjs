@@ -1517,15 +1517,23 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
 ipcMain.handle('airdesk:set-titlebar-theme', (event, theme) => {
   validateIpcSender(event, 'host');
   const normalized = theme === 'light' ? 'light' : 'dark';
-  if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setTitleBarOverlay === 'function') {
-    try {
-      mainWindow.setTitleBarOverlay(
-        normalized === 'light'
-          ? { color: '#F4F6F9', symbolColor: '#475569', height: 34 }
-          : { color: '#0B0E14', symbolColor: '#94A3B8', height: 34 }
-      );
-    } catch {
-      // Non-fatal on platforms or window modes without titleBarOverlay support
+  const bgColor = normalized === 'light' ? '#F4F6F9' : '#0B0E14';
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (typeof mainWindow.setBackgroundColor === 'function') {
+      try {
+        mainWindow.setBackgroundColor(bgColor);
+      } catch {}
+    }
+    if (typeof mainWindow.setTitleBarOverlay === 'function') {
+      try {
+        mainWindow.setTitleBarOverlay(
+          normalized === 'light'
+            ? { color: '#F4F6F9', symbolColor: '#475569', height: 34 }
+            : { color: '#0B0E14', symbolColor: '#94A3B8', height: 34 }
+        );
+      } catch {
+        // Non-fatal on platforms or window modes without titleBarOverlay support
+      }
     }
   }
   return { ok: true, theme: normalized };

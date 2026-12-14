@@ -7232,6 +7232,35 @@ async function runV018Phase1UiShellTests() {
 
 await runV018Phase1UiShellTests();
 
+async function runV018Phase2UiPolishTests() {
+  const hostDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const themeCss = fs.readFileSync(path.join(hostDir, 'renderer', 'theme.css'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(hostDir, 'renderer', 'index.html'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+
+  for (const kpiId of ['kpiFps', 'kpiEncoder', 'kpiRtt', 'kpiBitrate']) {
+    assert.ok(indexHtml.includes(`id="${kpiId}"`), `index.html must include KPI tile #${kpiId}`);
+  }
+  assert.ok(themeCss.includes('.kpi-grid') && themeCss.includes('.kpi-tile'), 'theme.css must define .kpi-grid and .kpi-tile');
+  assert.ok(themeCss.includes('.file-drop-zone.is-dragover'), 'theme.css must define .file-drop-zone.is-dragover');
+  assert.ok(themeCss.includes('scroll-margin-top: 108px;'), 'theme.css must set scroll-margin-top to avoid sticky topbar overlap');
+  assert.ok(mainSrc.includes('mainWindow.setBackgroundColor('), 'main.cjs must sync window backgroundColor on theme switch');
+  assert.ok(hostSrc.includes('updateTelemetryKpis('), 'host.js must update and reset 4-tile KPI telemetry');
+  assert.ok(
+    !hostSrc.includes("hk.active ? '#CBD5E1' : '#F87171'") &&
+      !hostSrc.includes("fileDropZone.style.borderColor = '#60A5FA'"),
+    'host.js must not hardcode dark hex colors in hotkeys or fileDropZone'
+  );
+  assert.ok(
+    !viewerSrc.includes("title.style.color = '#E2E8F0'"),
+    'viewer.js must use .saved-host-title instead of hardcoded #E2E8F0'
+  );
+}
+
+await runV018Phase2UiPolishTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1 UI Shell & dual-theme tokens.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry.`
 );

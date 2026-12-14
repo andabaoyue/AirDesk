@@ -2837,7 +2837,7 @@ async function initViewer() {
       if (!targetUrl) {
         if (vRelayProbeHint) {
           vRelayProbeHint.style.display = 'block';
-          vRelayProbeHint.style.color = '#F87171';
+          vRelayProbeHint.style.color = 'var(--danger)';
           vRelayProbeHint.textContent = '请先填写公网中继地址';
         }
         return;
@@ -2845,14 +2845,14 @@ async function initViewer() {
       vBtnTestRelayHealth.disabled = true;
       if (vRelayProbeHint) {
         vRelayProbeHint.style.display = 'block';
-        vRelayProbeHint.style.color = '#94A3B8';
+        vRelayProbeHint.style.color = 'var(--text-secondary)';
         vRelayProbeHint.textContent = '正在探测 /health ...';
       }
       try {
         const res = await probeRelayHealth(targetUrl, { timeoutMs: 5000 });
         const fb = formatRelayProbeFeedback(res);
         let text = fb.text;
-        let hintColor = fb.ok ? '#34D399' : '#F87171';
+        let hintColor = fb.ok ? 'var(--ok)' : 'var(--danger)';
         if (res.isAirDeskRelay && res.hasTurn) {
           if (res.requiresAccessKey) {
             text += ' · 中继已开启访问密钥，TURN 将在接入会话后由服务端自动下发';
@@ -2868,14 +2868,14 @@ async function initViewer() {
             const iceRes = await fetchRelayIceServers(targetUrl, { timeoutMs: 5000 });
             if (!iceRes.ok) {
               text += ` · TURN 实测跳过：${iceRes.error}`;
-              hintColor = '#FBBF24';
+              hintColor = 'var(--warn)';
             } else {
               const turnRes = await probeTurnRelayReachability({ iceServers: iceRes.iceServers, timeoutMs: 3000 });
               if (turnRes.relayFound) {
                 text += ` · TURN 实测可达 (${turnRes.elapsedMs}ms)`;
               } else {
                 text += ` · TURN 实测未通（${turnRes.error || '未获得 relay 候选'}）`;
-                hintColor = '#FBBF24';
+                hintColor = 'var(--warn)';
               }
             }
             if (vRelayProbeHint) {
@@ -2935,7 +2935,7 @@ async function initViewer() {
       if (!decoded.ok) {
         if (vRelayProbeHint) {
           vRelayProbeHint.style.display = 'block';
-          vRelayProbeHint.style.color = '#F87171';
+          vRelayProbeHint.style.color = 'var(--danger)';
           vRelayProbeHint.textContent = `导入失败：${decoded.error}`;
         }
         return;
@@ -2978,7 +2978,7 @@ async function initViewer() {
           info.style.display = 'flex';
           info.style.flexDirection = 'column';
           const title = document.createElement('strong');
-          title.style.color = '#E2E8F0';
+          title.className = 'saved-host-title';
           title.textContent = item.hostname || item.ip;
           const sub = document.createElement('span');
           sub.className = 'mono';

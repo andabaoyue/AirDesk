@@ -773,10 +773,20 @@ select:focus {
   padding: 15px 17px;
   box-shadow: var(--shadow-card);
   transition: border-color 0.16s ease;
+  scroll-margin-top: 108px;
 }
 
 .card:hover {
   border-color: var(--border-default);
+}
+
+.section-group-label {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  margin: 4px 0 -4px 2px;
 }
 
 .card-accent {
@@ -839,6 +849,7 @@ details.adv-drawer {
   border-radius: var(--radius-md);
   background: var(--surface-2);
   overflow: hidden;
+  scroll-margin-top: 108px;
 }
 
 details.adv-drawer > summary {
@@ -911,12 +922,56 @@ details.adv-drawer[open] > summary::after {
 .code {
   font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
   font-variant-numeric: tabular-nums;
-  font-size: 38px;
-  line-height: 1.08;
+  font-size: 42px;
+  line-height: 1.05;
   letter-spacing: 0.18em;
   font-weight: 700;
   color: var(--accent-text);
 }
+
+/* 4-Tile Live Telemetry KPI Strip */
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.kpi-tile {
+  background: var(--surface-2);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.kpi-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value {
+  font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.kpi-value.tone-ok { color: var(--ok); }
+.kpi-value.tone-accent { color: var(--accent-text); }
+.kpi-value.tone-warn { color: var(--warn); }
+.kpi-value.tone-danger { color: var(--danger); }
 
 .quick-toggles {
   display: flex;
@@ -1019,20 +1074,26 @@ label.toggle-chip input {
 }
 
 .file-drop-zone {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-md);
-  padding: 12px 14px;
+  padding: 13px 14px;
   background: var(--surface-inset);
   text-align: center;
   color: var(--text-secondary);
   font-size: 12.5px;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
 }
 
-.file-drop-zone:hover {
-  border-color: var(--accent-border);
-  background: var(--surface-2);
+.file-drop-zone:hover,
+.file-drop-zone.is-dragover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--text-primary);
 }
 
 .file-progress-track {
@@ -1109,6 +1170,14 @@ label.toggle-chip input {
   padding: 2px 6px;
   border-radius: 5px;
   border: 1px solid var(--border-default);
+}
+
+.hk-desc {
+  color: var(--text-primary);
+}
+
+.hk-desc-conflict {
+  color: var(--danger);
 }
 
 /* ==========================================================================
@@ -1606,5 +1675,9 @@ body.viewer-popout-mode #vHudCollapseBtn,
   .hero-grid,
   .grid-2col {
     grid-template-columns: 1fr;
+  }
+
+  .kpi-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
