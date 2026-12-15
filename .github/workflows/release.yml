@@ -28,6 +28,9 @@ jobs:
           cache: npm
           cache-dependency-path: airdesk-desktop-host/package-lock.json
       - run: npm ci
+      - name: Install relay server deps for managed-relay fallback tests
+        working-directory: airdesk-relay-server
+        run: npm ci
       - run: npm test
       - name: Build Windows Installer (runs prebuild:win automatically)
         if: matrix.os == 'windows-latest'
