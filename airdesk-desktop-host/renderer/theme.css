@@ -1860,3 +1860,128 @@ body.viewer-popout-mode #vHudCollapseBtn,
   padding: 8px 10px;
   color: var(--text-primary);
 }
+
+/* ==========================================================================
+   v0.21.0 Phase D2: Remote Power, Audio Popover, Relay Probe Badges
+   ========================================================================== */
+
+.hud-power-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.hud-audio-popover {
+  width: 220px;
+  padding: 10px 12px;
+}
+
+.hud-audio-slider-row {
+  margin: 8px 0 10px;
+}
+
+.hud-audio-slider-row input[type="range"] {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.hud-audio-actions {
+  display: flex;
+  justify-content: stretch;
+}
+
+.viewer-power-confirm-modal {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(8, 12, 20, 0.72);
+  backdrop-filter: blur(4px);
+}
+
+.viewer-power-confirm-card {
+  width: min(380px, calc(100% - 32px));
+  background: rgba(17, 23, 36, 0.96);
+  border: 1px solid rgba(148, 163, 184, 0.24);
+  border-radius: 12px;
+  padding: 16px 18px;
+  color: #f1f5f9;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+
+.viewer-power-confirm-title {
+  font-size: 15px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.viewer-power-confirm-desc {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: #cbd5e1;
+  margin-bottom: 10px;
+}
+
+.viewer-power-confirm-wol {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(30, 41, 59, 0.85);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  color: #86efac;
+  margin-bottom: 14px;
+}
+
+.viewer-power-confirm-wol.is-warn {
+  color: #fca5a5;
+  border-color: rgba(248, 113, 113, 0.35);
+  background: rgba(69, 10, 10, 0.45);
+}
+
+.viewer-power-confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.saved-host-probe-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-inset);
+  color: var(--text-muted);
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
+.saved-host-probe-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.saved-host-probe-badge.is-online {
+  color: var(--ok);
+  border-color: rgba(34, 197, 94, 0.35);
+}
+
+.saved-host-probe-badge.is-busy {
+  color: var(--warn);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.saved-host-probe-badge.is-offline {
+  color: var(--text-muted);
+}

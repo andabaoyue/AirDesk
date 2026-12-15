@@ -101,6 +101,8 @@ const btnStop = document.getElementById('btnStop');
 const btnToggleCtrl = document.getElementById('btnToggleCtrl');
 const btnTogglePrivacyCurtain = document.getElementById('btnTogglePrivacyCurtain');
 const allowRemotePrivacyCurtainCheckbox = document.getElementById('allowRemotePrivacyCurtain');
+const allowRemoteLockCheckbox = document.getElementById('allowRemoteLock');
+const allowRemotePowerCheckbox = document.getElementById('allowRemotePower');
 const livePillEl = document.getElementById('livePill');
 const firewallBadgeEl = document.getElementById('firewallBadge');
 const btnFixFirewall = document.getElementById('btnFixFirewall');
@@ -931,6 +933,19 @@ function pushDisplayModeStateToClient(state) {
         originalMode: state.originalMode || null,
         confirmDeadlineMs: Number(state.confirmDeadlineMs) || 0,
         hasModifiedMode: Boolean(state.hasModifiedMode),
+      })
+    );
+  } catch {}
+}
+
+function pushPowerStateToClient(state, extra = null) {
+  if (!reliableDc || reliableDc.readyState !== 'open' || !state) return;
+  try {
+    reliableDc.send(
+      JSON.stringify({
+        t: 'sys:power_state',
+        ...state,
+        ...(extra && typeof extra === 'object' ? extra : {}),
       })
     );
   } catch {}
@@ -2709,6 +2724,14 @@ async function handleOffer(remoteSdp) {
           if (hostInSecureDesktop) {
             sendSecureDesktopToClient();
           }
+          if (window.airdeskAPI && typeof window.airdeskAPI.getRemotePowerState === 'function') {
+            window.airdeskAPI
+              .getRemotePowerState()
+              .then((st) => {
+                if (st) pushPowerStateToClient(st);
+              })
+              .catch(() => {});
+          }
         }
       };
       if (dc.readyState === 'open') {
@@ -2910,6 +2933,23 @@ async function handleOffer(remoteSdp) {
             );
           }
         }
+      } else if (data.t === 'sys:power') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.executeRemotePower === 'function') {
+          const action = typeof data.action === 'string' ? data.action.trim() : '';
+          const res = await window.airdeskAPI.executeRemotePower({
+            action,
+            caller: activeRemoteDeviceLabel || 'remote',
+          });
+          if (res && res.state) {
+            pushPowerStateToClient(res.state, {
+              ok: Boolean(res.ok),
+              accepted: Boolean(res.accepted),
+              action: res.action || action,
+              errorCode: res.errorCode || '',
+              error: res.error || '',
+            });
+          }
+        }
       } else if (data.t === 'video:pli') {
         lastPliHandledAt = Date.now();
       } else {
@@ -3079,6 +3119,12 @@ async function init() {
   if (allowRemotePrivacyCurtainCheckbox) {
     allowRemotePrivacyCurtainCheckbox.checked = Boolean(hostSettings.allowRemotePrivacyCurtain);
   }
+  if (allowRemoteLockCheckbox) {
+    allowRemoteLockCheckbox.checked = hostSettings.allowRemoteLock !== false;
+  }
+  if (allowRemotePowerCheckbox) {
+    allowRemotePowerCheckbox.checked = Boolean(hostSettings.allowRemotePower);
+  }
   if (window.airdeskAPI && typeof window.airdeskAPI.getPrivacyCurtainState === 'function') {
     window.airdeskAPI
       .getPrivacyCurtainState()
@@ -3110,6 +3156,26 @@ async function init() {
   if (window.airdeskAPI && typeof window.airdeskAPI.onDisplayModeState === 'function') {
     window.airdeskAPI.onDisplayModeState((st) => {
       pushDisplayModeStateToClient(st);
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onPowerPolicyChanged === 'function') {
+    window.airdeskAPI.onPowerPolicyChanged((st) => {
+      pushPowerStateToClient(st);
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onPowerBeforeDisconnect === 'function') {
+    window.airdeskAPI.onPowerBeforeDisconnect((payload) => {
+      const action = payload && typeof payload.action === 'string' ? payload.action : '';
+      if (action !== 'sleep' && action !== 'restart') return;
+      if (payload && payload.state) {
+        pushPowerStateToClient(payload.state, { ok: true, accepted: true, action });
+      }
+      if (activeSignalingChannel) {
+        sendOnChannel(activeSignalingChannel, {
+          type: 'session:close',
+          reason: action === 'sleep' ? 'host_sleeping' : 'host_restarting',
+        });
+      }
     });
   }
   displaysMeta = info.displays || [];
@@ -3885,6 +3951,28 @@ async function init() {
         actual
           ? '已允许远端授权设备开启隐私幕布（动本机鼠标或按 Ctrl+Alt+Esc 随时秒撤）'
           : '已关闭远端隐私幕布权限（默认安全模式）'
+      );
+    };
+  }
+  if (allowRemoteLockCheckbox) {
+    allowRemoteLockCheckbox.onchange = async () => {
+      const want = Boolean(allowRemoteLockCheckbox.checked);
+      const res = await window.airdeskAPI.updateHostSettings({ allowRemoteLock: want });
+      const actual = Boolean(res && res.settings && res.settings.allowRemoteLock);
+      allowRemoteLockCheckbox.checked = actual;
+      showNotice(actual ? '已允许受信任设备远程锁屏' : '已关闭受信任设备远程锁屏权限');
+    };
+  }
+  if (allowRemotePowerCheckbox) {
+    allowRemotePowerCheckbox.onchange = async () => {
+      const want = Boolean(allowRemotePowerCheckbox.checked);
+      const res = await window.airdeskAPI.updateHostSettings({ allowRemotePower: want });
+      const actual = Boolean(res && res.settings && res.settings.allowRemotePower);
+      allowRemotePowerCheckbox.checked = actual;
+      showNotice(
+        actual
+          ? '已开启受信任设备远程睡眠 / 重启权限（临时协助模式仍始终禁止）'
+          : '已关闭远程睡眠 / 重启权限（默认安全模式）'
       );
     };
   }

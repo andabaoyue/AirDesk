@@ -44,6 +44,7 @@ const {
 } = require('./modules/clipboard-image.cjs');
 const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
 const { createDisplayModeManager } = require('./modules/display-mode-manager.cjs');
+const { createRemotePowerManager } = require('./modules/remote-power.cjs');
 const { createManagedRelay } = require('./modules/managed-relay.cjs');
 const { createTailscaleFunnel } = require('./modules/tailscale-funnel.cjs');
 const { createProxyTunHelper } = require('./modules/proxy-tun-helper.cjs');
@@ -348,6 +349,32 @@ function getEffectiveAgentPolicy() {
 
 const agentAuditLogger = createAgentAuditLogger({
   userDataDir: app.getPath('userData'),
+});
+const remotePowerManager = createRemotePowerManager({
+  platform: process.platform,
+  getSessionGate: () => ({
+    hasActiveSession,
+    authoritativeControlEnabled,
+    ephemeral: Boolean(sessionCapabilities.get().ephemeral),
+    caller: 'remote',
+  }),
+  getPowerPolicy: () => {
+    const s = trustStore.getHostSettings();
+    return {
+      allowRemoteLock: s.allowRemoteLock,
+      allowRemotePower: s.allowRemotePower,
+    };
+  },
+  auditLogger: agentAuditLogger,
+  resolveWinHelperExePath: () => helperManager.resolveWinHelperExePath(),
+  onBeforeDisconnectPower: (action) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:power-before-disconnect', {
+        action,
+        state: remotePowerManager.getPolicyState(),
+      });
+    }
+  },
 });
 agentAuditLogger.subscribe((record) => {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -1204,6 +1231,14 @@ ipcMain.handle('airdesk:update-host-settings', (event, patch) => {
   if (Object.prototype.hasOwnProperty.call(safePatch, 'allowRemotePrivacyCurtain')) {
     privacyCurtain.notifyPolicyChanged();
   }
+  if (
+    Object.prototype.hasOwnProperty.call(safePatch, 'allowRemoteLock') ||
+    Object.prototype.hasOwnProperty.call(safePatch, 'allowRemotePower')
+  ) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:power-policy-changed', remotePowerManager.getPolicyState());
+    }
+  }
   let loginItemResult = null;
   if (Object.prototype.hasOwnProperty.call(safePatch, 'autoStartOnBoot')) {
     loginItemResult = applyLoginItemSetting(next.autoStartOnBoot);
@@ -1762,6 +1797,17 @@ ipcMain.handle('airdesk:display-mode-transport-event', (event, kind) => {
     displayModeManager.onTransportReconnected();
   }
   return { ok: true, state: displayModeManager.getState() };
+});
+
+ipcMain.handle('airdesk:remote-power-get-state', (event) => {
+  validateIpcSender(event, 'host');
+  return remotePowerManager.getPolicyState();
+});
+
+ipcMain.handle('airdesk:remote-power-execute', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  return remotePowerManager.execute(o.action, { caller: o.caller });
 });
 
 ipcMain.handle('airdesk:heartbeat', (event) => {

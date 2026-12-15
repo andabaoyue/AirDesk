@@ -319,6 +319,22 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:display-mode-state', listener);
     return () => ipcRenderer.removeListener('airdesk:display-mode-state', listener);
   },
+  getRemotePowerState: () => ipcRenderer.invoke('airdesk:remote-power-get-state'),
+  executeRemotePower: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:remote-power-execute',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  onPowerPolicyChanged: (cb) => {
+    const listener = (_e, state) => cb(state);
+    ipcRenderer.on('airdesk:power-policy-changed', listener);
+    return () => ipcRenderer.removeListener('airdesk:power-policy-changed', listener);
+  },
+  onPowerBeforeDisconnect: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:power-before-disconnect', listener);
+    return () => ipcRenderer.removeListener('airdesk:power-before-disconnect', listener);
+  },
   onWakeHostForReconnect: (cb) => {
     const listener = () => cb();
     ipcRenderer.on('airdesk:wake-host-for-reconnect', listener);

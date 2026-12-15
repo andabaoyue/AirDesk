@@ -493,6 +493,8 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       agentBridgeMode: 'off',
       agentAllowedRoots: [],
       allowRemotePrivacyCurtain: false,
+      allowRemoteLock: true,
+      allowRemotePower: false,
     });
     const verifiedNever = store1.verifyAndTouchToken(issued7d.sessionToken, { ipMasked: '5.6.7.8' });
     assert.equal(verifiedNever.ok, true);
@@ -8605,6 +8607,211 @@ async function runV0210PhaseD1Tests() {
 
 await runV0210PhaseD1Tests();
 
+async function runV0210PhaseD2Tests() {
+  const hostDir = path.join(__dirname, '..');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const { VALID_POWER_ACTIONS, createRemotePowerManager } = require(path.join(
+    hostDir,
+    'electron',
+    'modules',
+    'remote-power.cjs'
+  ));
+  const { probeRelayHosts, normalizeRelayProbeWsUrl } = await import(
+    '../renderer/modules/signaling-client.mjs'
+  );
+
+  // 1. remote-power.cjs: gating, default policy, ephemeral block, sleep/restart pre-disconnect hook & full audit
+  assert.deepEqual(VALID_POWER_ACTIONS, ['lock', 'sleep', 'restart']);
+  const auditLogs = [];
+  const callOrder = [];
+  let gate = {
+    hasActiveSession: true,
+    authoritativeControlEnabled: true,
+    ephemeral: false,
+    caller: 'viewer-a',
+  };
+  let policy = { allowRemoteLock: true, allowRemotePower: false };
+
+  const powerMgr = createRemotePowerManager({
+    platform: 'win32',
+    getSessionGate: () => gate,
+    getPowerPolicy: () => policy,
+    auditLogger: { log: (rec) => auditLogs.push(rec) },
+    execLock: async () => {
+      callOrder.push('exec:lock');
+    },
+    execSleep: async () => {
+      callOrder.push('exec:sleep');
+    },
+    execRestart: async () => {
+      callOrder.push('exec:restart');
+    },
+    onBeforeDisconnectPower: async (act) => {
+      callOrder.push(`before:${act}`);
+    },
+    graceDelayMs: 0,
+  });
+
+  // Default policy: lock allowed, sleep/restart denied
+  const lockOk = await powerMgr.execute('lock');
+  assert.equal(lockOk.ok, true);
+  assert.deepEqual(callOrder, ['exec:lock']);
+
+  const sleepDenied = await powerMgr.execute('sleep');
+  assert.equal(sleepDenied.ok, false);
+  assert.equal(sleepDenied.errorCode, 'remote_power_disabled');
+
+  const restartDenied = await powerMgr.execute('restart');
+  assert.equal(restartDenied.ok, false);
+  assert.equal(restartDenied.errorCode, 'remote_power_disabled');
+
+  // Enable allowRemotePower -> sleep/restart invoke onBeforeDisconnectPower before exec
+  policy.allowRemotePower = true;
+  callOrder.length = 0;
+  const sleepOk = await powerMgr.execute('sleep');
+  assert.equal(sleepOk.ok, true);
+  assert.deepEqual(callOrder, ['before:sleep', 'exec:sleep']);
+
+  callOrder.length = 0;
+  const restartOk = await powerMgr.execute('restart');
+  assert.equal(restartOk.ok, true);
+  assert.deepEqual(callOrder, ['before:restart', 'exec:restart']);
+
+  // Ephemeral session hard-blocks all power actions even when policies enabled
+  gate.ephemeral = true;
+  const ephLock = await powerMgr.execute('lock');
+  assert.equal(ephLock.ok, false);
+  assert.equal(ephLock.errorCode, 'ephemeral_forbidden');
+
+  // Read-only session rejects
+  gate.ephemeral = false;
+  gate.authoritativeControlEnabled = false;
+  const roLock = await powerMgr.execute('lock');
+  assert.equal(roLock.ok, false);
+  assert.equal(roLock.errorCode, 'control_disabled');
+
+  // Every attempt (allowed + denied) must be audited
+  assert.equal(auditLogs.length, 7, 'every power attempt (ok and denied) must write audit log');
+  assert.ok(auditLogs.every((e) => e.mode === 'power' && e.tool.startsWith('sys:power:')));
+
+  // 2. trust-store.cjs: allowRemoteLock (default true) & allowRemotePower (default false) persistence
+  const tmpTrustDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-d2-trust-'));
+  try {
+    const tA = createTrustStore({ userDataDir: tmpTrustDir });
+    const s0 = tA.getHostSettings();
+    assert.equal(s0.allowRemoteLock, true);
+    assert.equal(s0.allowRemotePower, false);
+    tA.updateHostSettings({ allowRemoteLock: false, allowRemotePower: true });
+    const tB = createTrustStore({ userDataDir: tmpTrustDir });
+    const s1 = tB.getHostSettings();
+    assert.equal(s1.allowRemoteLock, false);
+    assert.equal(s1.allowRemotePower, true);
+  } finally {
+    fs.rmSync(tmpTrustDir, { recursive: true, force: true });
+  }
+
+  // 3. viewer-store.cjs: audioVolume clamping & autoSyncClipboard default false persistence
+  const tmpViewerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-d2-viewer-'));
+  try {
+    const vA = createViewerStore({ userDataDir: tmpViewerDir });
+    assert.equal(vA.getPrefs().audioVolume, 1);
+    assert.equal(vA.getPrefs().autoSyncClipboard, false);
+    vA.updatePrefs({ audioVolume: -0.5, autoSyncClipboard: true });
+    assert.equal(vA.getPrefs().audioVolume, 0);
+    assert.equal(vA.getPrefs().autoSyncClipboard, true);
+    vA.updatePrefs({ audioVolume: 1.8 });
+    assert.equal(vA.getPrefs().audioVolume, 1);
+    vA.updatePrefs({ audioVolume: 0.45 });
+    const vB = createViewerStore({ userDataDir: tmpViewerDir });
+    assert.equal(vB.getPrefs().audioVolume, 0.45);
+    assert.equal(vB.getPrefs().autoSyncClipboard, true);
+  } finally {
+    fs.rmSync(tmpViewerDir, { recursive: true, force: true });
+  }
+
+  // 4. signaling-client.mjs: probeRelayHosts mock WS success, dedup, and timeout close
+  assert.equal(normalizeRelayProbeWsUrl('https://relay.example.com'), 'wss://relay.example.com/ws/signaling');
+  let sentProbePayload = null;
+  let mockClosedCount = 0;
+  class MockProbeWsOk {
+    constructor(url) {
+      this.url = url;
+      setTimeout(() => {
+        if (this.onopen) this.onopen();
+      }, 5);
+    }
+    send(raw) {
+      sentProbePayload = JSON.parse(raw);
+      setTimeout(() => {
+        if (this.onmessage) {
+          this.onmessage({
+            data: JSON.stringify({
+              type: 'client:hosts_status',
+              hosts: [
+                { hostId: 'host-1', online: true, busy: false },
+                { hostId: 'host-2', online: false, busy: false },
+              ],
+            }),
+          });
+        }
+      }, 5);
+    }
+    close() {
+      mockClosedCount += 1;
+    }
+  }
+  const probeOk = await probeRelayHosts('https://relay.example.com', ['host-1', 'host-1', 'host-2'], {
+    WebSocketImpl: MockProbeWsOk,
+    timeoutMs: 1000,
+  });
+  assert.equal(probeOk.ok, true);
+  assert.deepEqual(sentProbePayload, { type: 'client:probe_hosts', hostIds: ['host-1', 'host-2'] });
+  assert.equal(probeOk.hosts['host-1'].online, true);
+  assert.equal(probeOk.hosts['host-2'].online, false);
+  assert.equal(mockClosedCount, 1, 'probeRelayHosts must close temp WebSocket after response');
+
+  let timeoutClosed = false;
+  class MockProbeWsTimeout {
+    constructor() {}
+    send() {}
+    close() {
+      timeoutClosed = true;
+    }
+  }
+  const probeTimeout = await probeRelayHosts('wss://relay.example.com/ws/signaling', ['host-3'], {
+    WebSocketImpl: MockProbeWsTimeout,
+    timeoutMs: 320,
+  });
+  assert.equal(probeTimeout.ok, false);
+  assert.equal(probeTimeout.error, 'probe_timeout');
+  assert.equal(timeoutClosed, true, 'probeRelayHosts must close temp WebSocket on timeout');
+
+  // 5. Security isolation & native --power-sleep static assertions
+  const preloadViewerSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  assert.ok(!preloadViewerSrc.includes('remotePower'), 'preload-viewer.cjs must NOT expose remotePower IPCs');
+  assert.ok(!preloadViewerSrc.includes('power-before-disconnect'), 'preload-viewer.cjs must NOT expose power-before-disconnect');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(
+    mainSrc.includes('onBeforeDisconnectPower') && mainSrc.includes('airdesk:power-before-disconnect'),
+    'main.cjs must wire onBeforeDisconnectPower via Host-only airdesk:power-before-disconnect IPC'
+  );
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(
+    viewerSrc.includes('activeSessionEphemeral = Boolean(activeEndpoint && activeEndpoint.ephemeral)') &&
+      viewerSrc.includes("msg.reason === 'host_sleeping'") &&
+      viewerSrc.includes("msg.reason === 'host_restarting'"),
+    'viewer.js must restore activeSessionEphemeral after cleanupRtc in startRtc and map host_sleeping/host_restarting'
+  );
+  const winHelperSrc = fs.readFileSync(path.join(hostDir, 'native', 'win-input-helper.cs'), 'utf8');
+  assert.ok(
+    winHelperSrc.includes('--power-sleep') && winHelperSrc.includes('SetSuspendState(false, false, false)'),
+    'win-input-helper.cs must implement --power-sleep using SetSuspendState(false, false, false)'
+  );
+}
+
+await runV0210PhaseD2Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2.`
 );

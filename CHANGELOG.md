@@ -2,6 +2,22 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.21.0] - 2026-12-15
+
+### 电脑控电脑专版（全屏系统键、无驱动动态分辨率、多屏热键/侧键与远程电源闭环）
+- **CI 依赖修复与协议 v2 扩展（Phase D0）**：
+  - 修复 `.github/workflows/ci.yml` 的 `desktop-check`，在 `npm test` 前安装 `airdesk-relay-server` 依赖；
+  - `protocol/airdesk-protocol.v2.json` 登记 `display:*`（6 条）与 `sys:power*`（2 条）消息，`clientCapabilities.desktopViewer.relayProbe` 升级为 `supported`；收口 `saved-host-item` UI 修复。
+- **跨机办公与核心操控（Phase D1）**：
+  - **全屏系统键锁定 + HUD 快捷组合键**：全屏接入 `navigator.keyboard.lock()`（支持 `Ctrl+Alt+Shift+F` 逃生键、失焦、退全屏、只读与断连立即解锁，零低级钩子），新增 HUD「按键」弹层（`Alt+Tab`、`Win+D`、`Win+L`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Del` 与捕获开关）。
+  - **无驱动动态分辨率匹配（四层防黑屏安全网）**：`win-input-helper.cs` 新增 Win32 `EnumDisplaySettingsEx`/`ChangeDisplaySettingsEx(..., 0)` 临时切换与 `Main()` `finally` 崩溃自动还原；`native-helper.cjs` 新增直达用户态 Helper 的 `sendToUserHelperOnly`；新建 `display-mode-manager.cjs` 实现权限门控、`<=2%` 比例匹配与诚实降级、15 秒确认倒计时自动回滚及急停/断连/退出自动还原。
+  - **多屏热键秒切与鼠标侧键全链路**：双路径拦截 `Ctrl+Alt+Shift+1~9 / 0` 切屏；全链路补齐鼠标侧键 `x1`/`x2`（屏蔽 Electron `app-command` 前进/后退，Win/Mac 原生 Helper 显式分支与释放兜底）。
+- **远程电源闭环、中继探活与办公细节（Phase D2）**：
+  - **远程电源控制与真睡眠**：`win-input-helper.cs` 新增 `--power-sleep` 直接调用 `SetSuspendState(false, false, false)` 避免误触休眠导致主板无法 WoL；新建 `remote-power.cjs` 纯模块（`allowRemoteLock` 默认开、`allowRemotePower` 默认关、`ephemeral` 硬禁止、全量写入 `agentAudit`、睡眠/重启前优雅发送 `session:close`），Viewer HUD 提供锁屏与带 MAC/WoL 提示的二次确认弹窗。
+  - **中继批量在线探活 + WoL 上线轮询**：`signaling-client.mjs` 新增 `probeRelayHosts`，常用主机列表实时显示 `中继在线` / `在线·忙碌` / `离线` 状态徽标，WoL 唤醒后自动 30 秒轮询探活并提示一键秒连。
+  - **本地监听音量滑块 & 焦点自动同步剪贴板**：HUD「声音」按钮升级为紧凑音量滑块弹层（`0%–100%` 持久化至 `viewerPrefs.audioVolume`）；新增默认关闭的「切回窗口自动推送文字剪贴板」（非 `ephemeral` 会话生效，拉取同步去重防乒乓回推）。
+  - **版本号升级**：`airdesk-desktop-host` 版本号由 `0.18.1` 升级至 **`0.21.0`**。
+
 ## [v0.20.0] - 2026-12-15
 
 ### 手机连电脑专版（Android `v0.20.0` 拉齐 + 小屏触控专精与竖屏应急）

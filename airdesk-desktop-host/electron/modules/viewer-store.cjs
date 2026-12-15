@@ -62,6 +62,12 @@ function normalizeRelSensitivity(raw) {
   return Math.round(Math.max(0.2, Math.min(3, n)) * 100) / 100;
 }
 
+function normalizeAudioVolume(raw) {
+  if (!isFiniteNumericInput(raw)) return 1;
+  const n = Number(raw);
+  return Math.round(Math.max(0, Math.min(1, n)) * 100) / 100;
+}
+
 function normalizeMacAddress(raw) {
   const parsed = parseMacAddress(raw);
   return parsed ? parsed.mac : '';
@@ -135,6 +141,8 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         scaleMode: 'contain',
         relSensitivity: 1,
         captureSystemKeys: true,
+        audioVolume: 1,
+        autoSyncClipboard: false,
       },
     };
   }
@@ -197,6 +205,8 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
               parsed.prefs && typeof parsed.prefs.captureSystemKeys === 'boolean'
                 ? parsed.prefs.captureSystemKeys
                 : true,
+            audioVolume: normalizeAudioVolume(parsed.prefs && parsed.prefs.audioVolume),
+            autoSyncClipboard: Boolean(parsed.prefs && parsed.prefs.autoSyncClipboard),
           },
         };
         return cached;
@@ -509,8 +519,11 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       if (typeof patch.captureSystemKeys === 'boolean') {
         state.prefs.captureSystemKeys = patch.captureSystemKeys;
       }
-      if (typeof patch.captureSystemKeys === 'boolean') {
-        state.prefs.captureSystemKeys = patch.captureSystemKeys;
+      if (isFiniteNumericInput(patch.audioVolume)) {
+        state.prefs.audioVolume = normalizeAudioVolume(patch.audioVolume);
+      }
+      if (typeof patch.autoSyncClipboard === 'boolean') {
+        state.prefs.autoSyncClipboard = patch.autoSyncClipboard;
       }
     }
     persist();

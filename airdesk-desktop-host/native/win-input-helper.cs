@@ -479,6 +479,9 @@ namespace AirDeskWinHelper
         [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")]
         static extern int ChangeDisplaySettingsExW(string lpszDeviceName, ref DEVMODEW lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
 
+        [DllImport("powrprof.dll", SetLastError = true)]
+        static extern bool SetSuspendState(bool hibernate, bool forceCritical, bool disableWakeEvent);
+
         class DisplayMonitorRecord
         {
             public string DeviceName;
@@ -1395,6 +1398,31 @@ namespace AirDeskWinHelper
                 {
                     string devId = args.Length > 1 ? args[1] : "";
                     AudioRouter.SetDefaultDeviceJson(devId);
+                    return;
+                }
+                if (string.Equals(args[0], "--power-sleep", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        bool ok = SetSuspendState(false, false, false);
+                        if (ok)
+                        {
+                            Console.WriteLine("{\"ok\":true}");
+                        }
+                        else
+                        {
+                            int err = Marshal.GetLastWin32Error();
+                            Console.WriteLine("{\"ok\":false,\"error\":\"win32_" + err.ToString(CultureInfo.InvariantCulture) + "\"}");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        JavaScriptSerializer errJson = new JavaScriptSerializer();
+                        Dictionary<string, object> errObj = new Dictionary<string, object>();
+                        errObj["ok"] = false;
+                        errObj["error"] = ex.Message;
+                        Console.WriteLine(errJson.Serialize(errObj));
+                    }
                     return;
                 }
             }

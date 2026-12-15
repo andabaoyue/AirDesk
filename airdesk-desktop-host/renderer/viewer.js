@@ -39,6 +39,7 @@ import {
   fetchRelayIceServers,
   probeTurnRelayReachability,
   formatRelayProbeFeedback,
+  probeRelayHosts,
 } from './modules/signaling-client.mjs';
 import { analyzeIceDiagnostics } from './modules/ice-diagnostics.mjs';
 import { createAgentWssE2eeChannel } from './modules/agent-wss-e2ee.mjs';
@@ -119,6 +120,17 @@ const vHudKeysBtn = el('vHudKeysBtn');
 const vHudKeysPopover = el('vHudKeysPopover');
 const vHudKeysCloseBtn = el('vHudKeysCloseBtn');
 const vHudCaptureSysKeysCheck = el('vHudCaptureSysKeysCheck');
+const vHudAutoSyncClipCheck = el('vHudAutoSyncClipCheck');
+const vHudPowerLockBtn = el('vHudPowerLockBtn');
+const vHudPowerSleepBtn = el('vHudPowerSleepBtn');
+const vHudPowerRestartBtn = el('vHudPowerRestartBtn');
+const vHudPowerNote = el('vHudPowerNote');
+const vHudPowerConfirmModal = el('vHudPowerConfirmModal');
+const vHudPowerConfirmTitle = el('vHudPowerConfirmTitle');
+const vHudPowerConfirmDesc = el('vHudPowerConfirmDesc');
+const vHudPowerConfirmWolHint = el('vHudPowerConfirmWolHint');
+const vHudPowerConfirmCancelBtn = el('vHudPowerConfirmCancelBtn');
+const vHudPowerConfirmOkBtn = el('vHudPowerConfirmOkBtn');
 const vHudDisplayConfirmBar = el('vHudDisplayConfirmBar');
 const vHudDisplayConfirmText = el('vHudDisplayConfirmText');
 const vHudDisplayKeepBtn = el('vHudDisplayKeepBtn');
@@ -128,6 +140,11 @@ const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
+const vHudAudioPopover = el('vHudAudioPopover');
+const vHudAudioVolSlider = el('vHudAudioVolSlider');
+const vHudAudioVolLabel = el('vHudAudioVolLabel');
+const vHudAudioMuteBtn = el('vHudAudioMuteBtn');
+const vBtnProbeSavedHosts = el('vBtnProbeSavedHosts');
 const vHudPrivacyBtn = el('vHudPrivacyBtn');
 const vHudPinBtn = el('vHudPinBtn');
 const vHudCollapseBtn = el('vHudCollapseBtn');
@@ -198,6 +215,15 @@ let audioMuted = false;
 let remoteAudioTrack = null;
 let qualityPopoverOpen = false;
 let keysPopoverOpen = false;
+let audioPopoverOpen = false;
+let powerConfirmOpen = false;
+let pendingPowerAction = '';
+let remotePowerState = null;
+let activeSessionEphemeral = false;
+let lastAutoSyncedClip = '';
+const savedHostProbeStatus = new Map();
+let probeHostsInFlight = false;
+let wolPollTimer = null;
 let hudPinned = false;
 let hudHideTimer = null;
 let hostDisplayModesInfo = null;
@@ -347,10 +373,19 @@ function updateHudUi() {
     vHudModeBadge.className = 'pill ' + (controlEnabled ? 'live' : 'waiting');
   }
   if (vHudAudioBtn) {
-    vHudAudioBtn.textContent = '声音';
-    vHudAudioBtn.classList.toggle('hud-audio-on', !audioMuted);
-    vHudAudioBtn.classList.toggle('hud-audio-off', audioMuted);
-    vHudAudioBtn.title = audioMuted ? '远端声音已关闭（点击开启）' : '远端声音已开启（点击关闭）';
+    const volPct = Math.round(normalizeLocalAudioVolume(viewerPrefs && viewerPrefs.audioVolume) * 100);
+    const effectiveMuted = audioMuted || volPct === 0;
+    vHudAudioBtn.textContent = effectiveMuted ? '静音' : `声音 ${volPct}%`;
+    vHudAudioBtn.classList.toggle('hud-audio-on', !effectiveMuted);
+    vHudAudioBtn.classList.toggle('hud-audio-off', effectiveMuted);
+    vHudAudioBtn.title = effectiveMuted
+      ? '远端声音已静音（点击调节音量或取消静音）'
+      : `远端监听音量 ${volPct}%（点击调节音量或静音）`;
+  }
+  if (vHudAudioMuteBtn) {
+    const volPct = Math.round(normalizeLocalAudioVolume(viewerPrefs && viewerPrefs.audioVolume) * 100);
+    const effectiveMuted = audioMuted || volPct === 0;
+    vHudAudioMuteBtn.textContent = effectiveMuted ? '取消静音' : '静音远端声音';
   }
   if (vHudPrivacyBtn) {
     const st = remotePrivacyState || {};
@@ -475,10 +510,158 @@ function populatePresetSelect() {
   vHudPresetSelect.appendChild(customOpt);
 }
 
+function normalizeLocalAudioVolume(raw) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 1;
+  return Math.round(Math.max(0, Math.min(1, n)) * 100) / 100;
+}
+
+function applyLocalAudioVolume(vol) {
+  const safe = normalizeLocalAudioVolume(vol);
+  if (viewerAudio) {
+    viewerAudio.volume = safe;
+    viewerAudio.muted = audioMuted || safe === 0;
+  }
+  if (remoteAudioTrack) {
+    remoteAudioTrack.enabled = !(audioMuted || safe === 0);
+  }
+  const pct = Math.round(safe * 100);
+  if (vHudAudioVolSlider) vHudAudioVolSlider.value = String(pct);
+  if (vHudAudioVolLabel) vHudAudioVolLabel.textContent = `${pct}%`;
+  updateHudUi();
+}
+
+function setAudioPopoverOpen(open, { restoreStageFocus = false } = {}) {
+  audioPopoverOpen = Boolean(open);
+  if (audioPopoverOpen) {
+    if (qualityPopoverOpen) setQualityPopoverOpen(false);
+    if (keysPopoverOpen) setKeysPopoverOpen(false);
+  }
+  if (vHudAudioPopover) {
+    vHudAudioPopover.classList.toggle('open', audioPopoverOpen);
+  }
+  if (vHudAudioBtn) {
+    vHudAudioBtn.classList.toggle('hud-btn-active', audioPopoverOpen);
+  }
+  if (!audioPopoverOpen) {
+    if (restoreStageFocus && pc && viewerStage) {
+      viewerStage.focus();
+    }
+    if (isHudAutoHideActive()) {
+      scheduleFloatingHudHide();
+    }
+  }
+}
+
+function renderRemotePowerUi() {
+  const st = remotePowerState;
+  const connected = Boolean(pc && reliableDc && reliableDc.readyState === 'open');
+  const lockAllowed = Boolean(
+    connected &&
+      controlEnabled &&
+      !activeSessionEphemeral &&
+      st &&
+      st.supported &&
+      st.allowRemoteLock &&
+      !st.ephemeralBlocked
+  );
+  const powerAllowed = Boolean(
+    connected &&
+      controlEnabled &&
+      !activeSessionEphemeral &&
+      st &&
+      st.supported &&
+      st.allowRemotePower &&
+      !st.ephemeralBlocked
+  );
+  if (vHudPowerLockBtn) vHudPowerLockBtn.disabled = !lockAllowed;
+  if (vHudPowerSleepBtn) vHudPowerSleepBtn.disabled = !powerAllowed;
+  if (vHudPowerRestartBtn) vHudPowerRestartBtn.disabled = !powerAllowed;
+  if (vHudPowerNote) {
+    if (!connected) {
+      vHudPowerNote.textContent = '连接后显示被控端电源策略';
+    } else if (!st) {
+      vHudPowerNote.textContent = '等待被控端回报电源策略…';
+    } else if (!st.supported) {
+      vHudPowerNote.textContent = '当前被控端系统不支持远程电源控制';
+    } else if (activeSessionEphemeral || st.ephemeralBlocked) {
+      vHudPowerNote.textContent = '临时协助会话已硬禁止远程电源控制';
+    } else if (!controlEnabled) {
+      vHudPowerNote.textContent = '当前为只读观看模式，远程电源已禁用';
+    } else if (!st.allowRemotePower) {
+      vHudPowerNote.textContent = st.allowRemoteLock
+        ? '已允许锁屏；睡眠/重启需在被控端手动开启授权'
+        : '被控端已关闭全部远程电源权限';
+    } else {
+      vHudPowerNote.textContent = '已授权锁屏 / 睡眠 / 重启（睡眠与重启将二次确认）';
+    }
+  }
+}
+
+function findActiveHostMac() {
+  if (!activeEndpoint) return '';
+  const match = savedHosts.find(
+    (h) =>
+      (activeEndpoint.hostId && h.hostId === activeEndpoint.hostId) ||
+      (activeEndpoint.ip && h.lastLanIp === activeEndpoint.ip)
+  );
+  return (match && match.macAddress) || '';
+}
+
+function openPowerConfirmModal(action) {
+  if (action !== 'sleep' && action !== 'restart') return;
+  pendingPowerAction = action;
+  powerConfirmOpen = true;
+  setKeysPopoverOpen(false);
+  const label = action === 'sleep' ? '睡眠' : '重启';
+  if (vHudPowerConfirmTitle) {
+    vHudPowerConfirmTitle.textContent = `确认使远端电脑${label}？`;
+  }
+  if (vHudPowerConfirmDesc) {
+    vHudPowerConfirmDesc.textContent = `确定要使远端电脑进入${label}吗？请确认远端未保存的工作已妥善保存，执行后远程连接将自动断开。`;
+  }
+  const mac = findActiveHostMac();
+  if (vHudPowerConfirmWolHint) {
+    if (mac) {
+      vHudPowerConfirmWolHint.className = 'viewer-power-confirm-wol';
+      vHudPowerConfirmWolHint.textContent = `已记录该主机 MAC（${mac}），同局域网可通过「局域网唤醒 (WoL)」重新唤醒。`;
+    } else {
+      vHudPowerConfirmWolHint.className = 'viewer-power-confirm-wol is-warn';
+      vHudPowerConfirmWolHint.textContent =
+        action === 'sleep'
+          ? '未记录该主机 MAC 地址，睡眠后将无法通过 WoL 远程唤醒！'
+          : '未记录该主机 MAC 地址；重启后需等待被控端自动上线或手动开机。';
+    }
+  }
+  if (vHudPowerConfirmOkBtn) {
+    vHudPowerConfirmOkBtn.textContent = `确认${label}`;
+  }
+  if (vHudPowerConfirmModal) {
+    vHudPowerConfirmModal.style.display = 'flex';
+  }
+}
+
+function closePowerConfirmModal(restoreStageFocus = false) {
+  powerConfirmOpen = false;
+  pendingPowerAction = '';
+  if (vHudPowerConfirmModal) {
+    vHudPowerConfirmModal.style.display = 'none';
+  }
+  if (restoreStageFocus && pc && viewerStage) {
+    viewerStage.focus();
+  }
+}
+
 function setKeysPopoverOpen(open, { restoreStageFocus = false } = {}) {
   keysPopoverOpen = Boolean(open);
   if (keysPopoverOpen && qualityPopoverOpen) {
     setQualityPopoverOpen(false);
+  }
+  if (keysPopoverOpen && audioPopoverOpen) {
+    setAudioPopoverOpen(false);
+  }
+  if (keysPopoverOpen) {
+    renderRemotePowerUi();
   }
   if (vHudKeysPopover) {
     vHudKeysPopover.classList.toggle('open', keysPopoverOpen);
@@ -500,6 +683,9 @@ function setQualityPopoverOpen(open, { restoreStageFocus = false } = {}) {
   qualityPopoverOpen = Boolean(open);
   if (qualityPopoverOpen && keysPopoverOpen) {
     setKeysPopoverOpen(false);
+  }
+  if (qualityPopoverOpen && audioPopoverOpen) {
+    setAudioPopoverOpen(false);
   }
   if (vHudQualityPopover) {
     vHudQualityPopover.classList.toggle('open', qualityPopoverOpen);
@@ -550,6 +736,9 @@ function hideFloatingHud() {
   if (keysPopoverOpen) {
     setKeysPopoverOpen(false);
   }
+  if (audioPopoverOpen) {
+    setAudioPopoverOpen(false);
+  }
   if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
   if (vHudPeekHandle) vHudPeekHandle.classList.remove('peek-hidden');
 }
@@ -591,7 +780,7 @@ function scheduleFloatingHudHide() {
   }
   hudHideTimer = setTimeout(() => {
     hudHideTimer = null;
-    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen || keysPopoverOpen) return;
+    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
     const activeTag = document.activeElement && document.activeElement.tagName;
     if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
     if (viewerHudBar && viewerHudBar.matches(':hover')) return;
@@ -654,6 +843,10 @@ function syncTuningSelectsFromPrefs() {
   if (vHudCaptureSysKeysCheck) {
     vHudCaptureSysKeysCheck.checked = viewerPrefs.captureSystemKeys !== false;
   }
+  if (vHudAutoSyncClipCheck) {
+    vHudAutoSyncClipCheck.checked = Boolean(viewerPrefs.autoSyncClipboard);
+  }
+  applyLocalAudioVolume(viewerPrefs.audioVolume);
   if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 16000);
   if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'ultra_low';
   if (vHudRelSensSelect) vHudRelSensSelect.value = String(normalizeRelSensitivity(viewerPrefs.relSensitivity));
@@ -973,6 +1166,104 @@ function releaseAllRemoteKeys(reason = 'viewer_blur') {
   sendReliable({ t: 'k:release_all', reason });
 }
 
+function clearWolPollTimer() {
+  if (wolPollTimer) {
+    clearTimeout(wolPollTimer);
+    wolPollTimer = null;
+  }
+}
+
+async function probeSavedRelayHosts() {
+  if (probeHostsInFlight) return;
+  const groups = new Map();
+  for (const h of savedHosts) {
+    if (h && h.lastSignalingUrl && h.hostId) {
+      const url = String(h.lastSignalingUrl).trim();
+      if (!groups.has(url)) groups.set(url, []);
+      groups.get(url).push(h.hostId);
+    }
+  }
+  if (groups.size === 0) return;
+  probeHostsInFlight = true;
+  if (vBtnProbeSavedHosts) {
+    vBtnProbeSavedHosts.disabled = true;
+    vBtnProbeSavedHosts.textContent = '检测中…';
+  }
+  try {
+    const tasks = Array.from(groups.entries()).map(async ([url, ids]) => {
+      const res = await probeRelayHosts(url, ids, { timeoutMs: 3000 });
+      if (res && res.ok && res.hosts) {
+        const nowTs = Date.now();
+        for (const id of ids) {
+          const st = res.hosts[id];
+          savedHostProbeStatus.set(id, {
+            online: Boolean(st && st.online),
+            busy: Boolean(st && st.busy),
+            checkedAt: nowTs,
+          });
+        }
+      }
+    });
+    await Promise.all(tasks);
+    renderSavedHosts();
+  } finally {
+    probeHostsInFlight = false;
+    if (vBtnProbeSavedHosts) {
+      vBtnProbeSavedHosts.disabled = false;
+      vBtnProbeSavedHosts.textContent = '刷新在线状态';
+    }
+  }
+}
+
+function startWolOnlinePolling(hostEntry) {
+  clearWolPollTimer();
+  if (!hostEntry) return;
+  let attempts = 0;
+  const maxAttempts = 10;
+  const label = hostEntry.hostLabel || hostEntry.hostId || hostEntry.lastLanIp || '远程主机';
+
+  const tick = async () => {
+    attempts += 1;
+    if (pc) {
+      clearWolPollTimer();
+      return;
+    }
+    let isUp = false;
+    if (hostEntry.lastSignalingUrl && hostEntry.hostId) {
+      await probeSavedRelayHosts();
+      const st = savedHostProbeStatus.get(hostEntry.hostId);
+      if (st && st.online) isUp = true;
+    }
+    if (!isUp && hostEntry.lastLanIp && window.airdeskAPI && typeof window.airdeskAPI.viewerDiscoverLan === 'function') {
+      try {
+        const discovered = await window.airdeskAPI.viewerDiscoverLan();
+        if (
+          Array.isArray(discovered) &&
+          discovered.some(
+            (d) =>
+              d &&
+              ((hostEntry.hostId && d.hostId === hostEntry.hostId) ||
+                (hostEntry.lastLanIp && d.ip === hostEntry.lastLanIp))
+          )
+        ) {
+          isUp = true;
+        }
+      } catch {}
+    }
+    if (isUp) {
+      clearWolPollTimer();
+      setViewerStatus(`${label} 已上线，点击「秒连」即可直连`);
+      return;
+    }
+    if (attempts >= maxAttempts) {
+      clearWolPollTimer();
+      return;
+    }
+    wolPollTimer = setTimeout(tick, 3000);
+  };
+  wolPollTimer = setTimeout(tick, 3000);
+}
+
 function renderSavedHosts() {
   if (!vSavedHostsList) return;
   vSavedHostsList.innerHTML = '';
@@ -989,6 +1280,15 @@ function renderSavedHosts() {
     const title = document.createElement('strong');
     title.className = 'saved-host-title';
     title.textContent = h.hostLabel || h.hostId || h.lastLanIp;
+    const probeSt = h.hostId ? savedHostProbeStatus.get(h.hostId) : null;
+    if (probeSt) {
+      const badge = document.createElement('span');
+      badge.className =
+        'saved-host-probe-badge ' +
+        (probeSt.online ? (probeSt.busy ? 'is-busy' : 'is-online') : 'is-offline');
+      badge.textContent = probeSt.online ? (probeSt.busy ? '在线·忙碌' : '中继在线') : '离线';
+      title.appendChild(badge);
+    }
     const sub = document.createElement('span');
     sub.className = 'mono saved-host-sub';
     sub.textContent = [
@@ -1050,7 +1350,8 @@ function renderSavedHosts() {
             broadcastAddresses: h.wolBroadcast ? [h.wolBroadcast] : undefined,
           });
           if (res && res.ok) {
-            setViewerStatus(`已向 ${h.hostLabel || h.macAddress} 发送局域网唤醒魔术包 (${h.macAddress})`);
+            setViewerStatus(`已向 ${h.hostLabel || h.macAddress} 发送局域网唤醒魔术包 (${h.macAddress})，正在轮询上线状态…`);
+            startWolOnlinePolling(h);
           } else {
             setViewerStatus(`局域网唤醒发送失败：${(res && res.reason) || '未知错误'}`);
           }
@@ -1418,6 +1719,12 @@ async function cleanupRtc() {
   setKeysPopoverOpen(false);
   setQualityPopoverOpen(false);
   showFloatingHud();
+  setAudioPopoverOpen(false);
+  closePowerConfirmModal(false);
+  remotePowerState = null;
+  activeSessionEphemeral = false;
+  lastAutoSyncedClip = '';
+  renderRemotePowerUi();
   updateHudUi();
 }
 
@@ -1531,6 +1838,7 @@ async function startRtc(
   await cleanupRtc();
   if (manualDisconnect || rtcGen !== myRtcGen) return;
   controlEnabled = Boolean(initialControlEnabled);
+  activeSessionEphemeral = Boolean(activeEndpoint && activeEndpoint.ephemeral);
   activeMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
   activeAgentBridgeMode = normalizeAgentBridgeMode(
     agentBridge,
@@ -1602,9 +1910,11 @@ async function startRtc(
     if (evt.track.kind === 'audio') {
       audioReceiver = evt.receiver || null;
       remoteAudioTrack = evt.track;
-      evt.track.enabled = !audioMuted;
+      const vol = normalizeLocalAudioVolume(viewerPrefs && viewerPrefs.audioVolume);
+      evt.track.enabled = !(audioMuted || vol === 0);
       if (viewerAudio) {
-        viewerAudio.muted = audioMuted;
+        viewerAudio.volume = vol;
+        viewerAudio.muted = audioMuted || vol === 0;
         viewerAudio.srcObject = (evt.streams && evt.streams[0]) || new MediaStream([evt.track]);
         viewerAudio.play().catch(() => {});
       }
@@ -1874,9 +2184,27 @@ async function startRtc(
         renderHostDisplayModes(msg);
       } else if (msg.t === 'display:mode_state') {
         renderHostDisplayModeState(msg);
+      } else if (msg.t === 'sys:power_state') {
+        remotePowerState = {
+          supported: Boolean(msg.supported),
+          allowRemoteLock: Boolean(msg.allowRemoteLock),
+          allowRemotePower: Boolean(msg.allowRemotePower),
+          ephemeralBlocked: Boolean(msg.ephemeralBlocked),
+          controlEnabled: Boolean(msg.controlEnabled),
+        };
+        renderRemotePowerUi();
+        if (msg.action) {
+          if (msg.ok || msg.accepted) {
+            const labelMap = { lock: '锁屏', sleep: '睡眠', restart: '重启' };
+            setViewerStatus(`被控端已受理远程${labelMap[msg.action] || msg.action}指令`);
+          } else if (msg.error) {
+            setViewerStatus(`远程电源操作被拒绝：${msg.error}`, true);
+          }
+        }
       } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
         viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
+        lastAutoSyncedClip = msg.text;
         await window.airdeskAPI.viewerWriteClipboard(msg.text);
         setViewerStatus(`已拉取远端剪贴板 (${msg.text.length} 字符)`);
       }
@@ -2151,6 +2479,9 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       controlEnabled = msg.mode === 'full_control';
       const isEphemeral = msg.ephemeral === true || ep.sessionKind === 'ephemeral';
       ep.ephemeral = isEphemeral;
+      activeSessionEphemeral = isEphemeral;
+      clearWolPollTimer();
+      renderRemotePowerUi();
       if (msg.hostId) ep.hostId = msg.hostId;
       if (msg.hostLabel) ep.hostLabel = msg.hostLabel;
       if (IS_POPOUT_WINDOW && msg.hostLabel) {
@@ -2294,12 +2625,16 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
     } else if (msg.type === 'session:permission_updated') {
       controlEnabled = msg.controlEnabled === true;
+      if (!controlEnabled) {
+        closePowerConfirmModal(false);
+      }
       if (!controlEnabled && /急停|emergency/i.test(String(msg.reason || ''))) {
         destroyViewerAgentWssE2ee('emergency_stop');
         viewerAgentRpc.detachChannel('emergency_stop');
         syncViewerMcpBridge();
       }
       setViewerStatus(controlEnabled ? '远端已开启操控权' : '已切换为只读观看');
+      renderRemotePowerUi();
       updateHudUi();
     } else if (msg.type === 'session:closed' || msg.type === 'client:rejected') {
       if (msg.type === 'client:rejected' && ep.sessionToken) {
@@ -2310,7 +2645,13 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           signalingUrl: ep.mode === 'relay' ? ep.relayUrl : '',
         });
       }
-      await disconnectViewer(msg.reason || '远端已关闭会话');
+      const closeReasonText =
+        msg.reason === 'host_sleeping'
+          ? '被控端已进入睡眠模式，连接已断开'
+          : msg.reason === 'host_restarting'
+            ? '被控端正在重启，连接已断开'
+            : msg.reason || '远端已关闭会话';
+      await disconnectViewer(closeReasonText);
     } else if (msg.type === 'error') {
       const code = String(msg.code || '');
       if (code === 'TOKEN_INVALID' && ep.sessionToken) {
@@ -2917,7 +3258,7 @@ function wireStageInputHandlers() {
       return;
     }
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen) return;
+    if (keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     if (!pressedCodes.has(e.code) || (e.repeat && !isModifierKeyCode(e.code))) {
@@ -2928,7 +3269,7 @@ function wireStageInputHandlers() {
 
   viewerStage.addEventListener('keyup', (e) => {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen) return;
+    if (keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     pressedCodes.delete(e.code);
@@ -3194,7 +3535,38 @@ async function initViewer() {
   populatePresetSelect();
   syncTuningSelectsFromPrefs();
   renderSavedHosts();
+  if (!IS_POPOUT_WINDOW) {
+    probeSavedRelayHosts().catch(() => {});
+  }
   applyLastEndpointToForm();
+  window.addEventListener('beforeunload', () => {
+    clearWolPollTimer();
+  });
+  window.addEventListener('focus', async () => {
+    const viewerTabEl = document.getElementById('tab-viewer');
+    const viewerTabActive = IS_POPOUT_WINDOW || Boolean(viewerTabEl && viewerTabEl.classList.contains('active'));
+    if (
+      !viewerTabActive ||
+      !viewerPrefs ||
+      !viewerPrefs.autoSyncClipboard ||
+      !pc ||
+      !controlEnabled ||
+      activeSessionEphemeral ||
+      Boolean(activeEndpoint && activeEndpoint.ephemeral) ||
+      !reliableDc ||
+      reliableDc.readyState !== 'open'
+    ) {
+      return;
+    }
+    try {
+      const res = await window.airdeskAPI.viewerReadClipboard();
+      const text = res && typeof res.text === 'string' ? res.text : '';
+      if (!text || text.length > 100000 || text === lastAutoSyncedClip) return;
+      lastAutoSyncedClip = text;
+      sendReliable({ t: 'clip:push', text });
+      setViewerStatus(`已自动同步本机文字剪贴板到远端 (${text.length} 字符)`);
+    } catch {}
+  });
 
   if (window.airdeskAPI.onViewerCapturedKey) {
     window.airdeskAPI.onViewerCapturedKey((evt) => {
@@ -3568,11 +3940,13 @@ async function initViewer() {
     document.addEventListener(
       'keydown',
       (e) => {
-        if ((qualityPopoverOpen || keysPopoverOpen) && e.key === 'Escape') {
+        if ((qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           setQualityPopoverOpen(false, { restoreStageFocus: true });
           setKeysPopoverOpen(false, { restoreStageFocus: true });
+          setAudioPopoverOpen(false, { restoreStageFocus: true });
+          closePowerConfirmModal(true);
         }
       },
       { capture: true }
@@ -3622,6 +3996,52 @@ async function initViewer() {
       viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ captureSystemKeys: enabled });
       syncHotkeyCaptureState();
       setViewerStatus(enabled ? '已开启全屏系统键透传（Alt+Tab / Win）' : '已关闭全屏系统键透传');
+    };
+  }
+  if (vHudAutoSyncClipCheck) {
+    vHudAutoSyncClipCheck.onchange = async () => {
+      const enabled = Boolean(vHudAutoSyncClipCheck.checked);
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ autoSyncClipboard: enabled });
+      setViewerStatus(
+        enabled
+          ? '已开启切回窗口自动推送文字剪贴板（仅非临时会话生效）'
+          : '已关闭切回窗口自动推送文字剪贴板'
+      );
+    };
+  }
+  if (vHudKeysPopover) {
+    vHudKeysPopover.querySelectorAll('button[data-power-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const action = btn.getAttribute('data-power-action');
+        if (!action || btn.disabled) return;
+        if (action === 'lock') {
+          sendReliable({ t: 'sys:power', action: 'lock' });
+          setViewerStatus('已发送远程锁屏指令');
+          setKeysPopoverOpen(false, { restoreStageFocus: true });
+        } else if (action === 'sleep' || action === 'restart') {
+          openPowerConfirmModal(action);
+        }
+      });
+    });
+  }
+  if (vHudPowerConfirmCancelBtn) {
+    vHudPowerConfirmCancelBtn.onclick = () => {
+      closePowerConfirmModal(true);
+    };
+  }
+  if (vHudPowerConfirmOkBtn) {
+    vHudPowerConfirmOkBtn.onclick = () => {
+      const act = pendingPowerAction;
+      closePowerConfirmModal(false);
+      if (act === 'sleep' || act === 'restart') {
+        sendReliable({ t: 'sys:power', action: act });
+        setViewerStatus(act === 'sleep' ? '已发送远程睡眠指令…' : '已发送远程重启指令…');
+      }
+    };
+  }
+  if (vBtnProbeSavedHosts) {
+    vBtnProbeSavedHosts.onclick = () => {
+      probeSavedRelayHosts().catch(() => {});
     };
   }
   if (vHudHostModeRefreshBtn) {
@@ -3758,6 +4178,8 @@ async function initViewer() {
         !hudPinned &&
         !qualityPopoverOpen &&
         !keysPopoverOpen &&
+        !audioPopoverOpen &&
+        !powerConfirmOpen &&
         viewerHudBar &&
         !viewerHudBar.classList.contains('hud-hidden')
       ) {
@@ -3810,11 +4232,55 @@ async function initViewer() {
     };
   }
   if (vHudAudioBtn) {
-    vHudAudioBtn.onclick = () => {
-      audioMuted = !audioMuted;
-      if (remoteAudioTrack) remoteAudioTrack.enabled = !audioMuted;
-      if (viewerAudio) viewerAudio.muted = audioMuted;
-      updateHudUi();
+    vHudAudioBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (vHudAudioPopover) {
+        setAudioPopoverOpen(!audioPopoverOpen, { restoreStageFocus: audioPopoverOpen });
+      } else {
+        audioMuted = !audioMuted;
+        if (remoteAudioTrack) remoteAudioTrack.enabled = !audioMuted;
+        if (viewerAudio) viewerAudio.muted = audioMuted;
+        updateHudUi();
+      }
+    };
+  }
+  if (vHudAudioPopover) {
+    vHudAudioPopover.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', (e) => {
+      if (!audioPopoverOpen) return;
+      if (vHudAudioPopover.contains(e.target) || (vHudAudioBtn && vHudAudioBtn.contains(e.target))) {
+        return;
+      }
+      setAudioPopoverOpen(false, { restoreStageFocus: true });
+    });
+  }
+  if (vHudAudioVolSlider) {
+    vHudAudioVolSlider.oninput = () => {
+      const vol = normalizeLocalAudioVolume(Number(vHudAudioVolSlider.value) / 100);
+      if (vol > 0 && audioMuted) {
+        audioMuted = false;
+      }
+      viewerPrefs = { ...viewerPrefs, audioVolume: vol };
+      applyLocalAudioVolume(vol);
+    };
+    vHudAudioVolSlider.onchange = async () => {
+      const vol = normalizeLocalAudioVolume(Number(vHudAudioVolSlider.value) / 100);
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ audioVolume: vol });
+      applyLocalAudioVolume(viewerPrefs.audioVolume);
+    };
+  }
+  if (vHudAudioMuteBtn) {
+    vHudAudioMuteBtn.onclick = async () => {
+      const curVol = normalizeLocalAudioVolume(viewerPrefs && viewerPrefs.audioVolume);
+      if (audioMuted || curVol === 0) {
+        audioMuted = false;
+        if (curVol === 0) {
+          viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ audioVolume: 1 });
+        }
+      } else {
+        audioMuted = true;
+      }
+      applyLocalAudioVolume(viewerPrefs.audioVolume);
     };
   }
   if (vHudPrivacyBtn) {

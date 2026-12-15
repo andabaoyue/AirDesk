@@ -601,3 +601,131 @@ export function isNonTransientSignalingError(msg) {
     /hostSecret|主机身份密钥|身份校验失败|无权注册/i.test(text)
   );
 }
+
+export function normalizeRelayProbeWsUrl(rawUrl) {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  let normalized = trimmed;
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+    normalized = `wss://${normalized}`;
+  }
+  try {
+    const u = new URL(normalized);
+    if (u.protocol === 'http:') u.protocol = 'ws:';
+    else if (u.protocol === 'https:') u.protocol = 'wss:';
+    else if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return '';
+    if (!u.pathname || u.pathname === '/') {
+      u.pathname = '/ws/signaling';
+    }
+    return u.toString();
+  } catch {
+    return '';
+  }
+}
+
+export function probeRelayHosts(
+  relayUrl,
+  hostIds,
+  { WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : null, timeoutMs = 3000 } = {}
+) {
+  const wsUrl = normalizeRelayProbeWsUrl(relayUrl);
+  const uniqueIds = Array.from(
+    new Set(
+      (Array.isArray(hostIds) ? hostIds : [])
+        .map((id) => String(id || '').trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 32);
+
+  if (!wsUrl || uniqueIds.length === 0 || typeof WebSocketImpl !== 'function') {
+    return Promise.resolve({ ok: false, hosts: {}, error: 'invalid_probe_args' });
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let sock = null;
+    let timer = null;
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (sock) {
+        const old = sock;
+        sock = null;
+        old.onopen = null;
+        old.onmessage = null;
+        old.onerror = null;
+        old.onclose = null;
+        try {
+          old.close();
+        } catch {}
+      }
+      resolve(result);
+    };
+
+    try {
+      sock = new WebSocketImpl(wsUrl);
+    } catch (err) {
+      finish({ ok: false, hosts: {}, error: (err && err.message) || 'ws_construct_failed' });
+      return;
+    }
+
+    timer = setTimeout(() => {
+      finish({ ok: false, hosts: {}, error: 'probe_timeout' });
+    }, Math.max(300, Number(timeoutMs) || 3000));
+
+    sock.onopen = () => {
+      try {
+        sock.send(JSON.stringify({ type: 'client:probe_hosts', hostIds: uniqueIds }));
+      } catch (err) {
+        finish({ ok: false, hosts: {}, error: (err && err.message) || 'ws_send_failed' });
+      }
+    };
+
+    sock.onmessage = (ev) => {
+      let msg;
+      try {
+        msg = JSON.parse(typeof ev.data === 'string' ? ev.data : String(ev.data || ''));
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'client:hosts_status') {
+        const map = {};
+        const rawHosts = msg.hosts;
+        if (Array.isArray(rawHosts)) {
+          for (const item of rawHosts) {
+            if (item && typeof item.hostId === 'string') {
+              map[item.hostId] = {
+                online: Boolean(item.online),
+                busy: Boolean(item.busy),
+              };
+            }
+          }
+        } else if (rawHosts && typeof rawHosts === 'object') {
+          for (const [hid, item] of Object.entries(rawHosts)) {
+            if (item && typeof item === 'object') {
+              map[hid] = {
+                online: Boolean(item.online),
+                busy: Boolean(item.busy),
+              };
+            }
+          }
+        }
+        finish({ ok: true, hosts: map, error: '' });
+      }
+    };
+
+    sock.onerror = () => {
+      finish({ ok: false, hosts: {}, error: 'ws_error' });
+    };
+
+    sock.onclose = () => {
+      finish({ ok: false, hosts: {}, error: 'ws_closed' });
+    };
+  });
+}
