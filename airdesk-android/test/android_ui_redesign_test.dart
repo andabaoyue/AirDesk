@@ -76,6 +76,7 @@ void main() {
 
     await tester.pumpWidget(
       MaterialApp(
+        key: const ValueKey('bare-dark'),
         theme: ThemeData.dark(),
         home: Builder(
           builder: (ctx) {
