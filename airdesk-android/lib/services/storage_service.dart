@@ -620,11 +620,11 @@ class StorageService {
 
   Future<String> getAppThemeMode() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString(_kAppThemeMode);
-    if (raw == 'light' || raw == 'dark' || raw == 'system') {
-      return raw;
-    }
-    return 'system';
+    return switch (prefs.getString(_kAppThemeMode)) {
+      'light' => 'light',
+      'dark' => 'dark',
+      _ => 'system',
+    };
   }
 
   Future<void> setAppThemeMode(String mode) async {
