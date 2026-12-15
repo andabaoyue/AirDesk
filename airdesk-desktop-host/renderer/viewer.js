@@ -27,6 +27,7 @@ import {
   normalizeResolution,
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
+  parseViewerDisplaySwitchHotkey,
 } from './modules/viewer-protocol.mjs';
 import {
   canRenegotiateInPlace,
@@ -109,6 +110,19 @@ const vHudFpsSelect = el('vHudFpsSelect');
 const vHudBitrateSelect = el('vHudBitrateSelect');
 const vHudLatencySelect = el('vHudLatencySelect');
 const vHudRelSensSelect = el('vHudRelSensSelect');
+const vHudHostModeSelect = el('vHudHostModeSelect');
+const vHudHostModeRefreshBtn = el('vHudHostModeRefreshBtn');
+const vHudHostModeApplyBtn = el('vHudHostModeApplyBtn');
+const vHudHostModeRevertBtn = el('vHudHostModeRevertBtn');
+const vHudHostModeNotice = el('vHudHostModeNotice');
+const vHudKeysBtn = el('vHudKeysBtn');
+const vHudKeysPopover = el('vHudKeysPopover');
+const vHudKeysCloseBtn = el('vHudKeysCloseBtn');
+const vHudCaptureSysKeysCheck = el('vHudCaptureSysKeysCheck');
+const vHudDisplayConfirmBar = el('vHudDisplayConfirmBar');
+const vHudDisplayConfirmText = el('vHudDisplayConfirmText');
+const vHudDisplayKeepBtn = el('vHudDisplayKeepBtn');
+const vHudDisplayRevertBtn = el('vHudDisplayRevertBtn');
 const vHudClipPushBtn = el('vHudClipPushBtn');
 const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
@@ -141,6 +155,7 @@ let viewerPrefs = {
   latencyMode: 'ultra_low',
   scaleMode: 'contain',
   relSensitivity: 1,
+  captureSystemKeys: true,
 };
 
 let ws = null;
@@ -182,8 +197,14 @@ let controlEnabled = false;
 let audioMuted = false;
 let remoteAudioTrack = null;
 let qualityPopoverOpen = false;
+let keysPopoverOpen = false;
 let hudPinned = false;
 let hudHideTimer = null;
+let hostDisplayModesInfo = null;
+let hostDisplayModeState = null;
+let displayConfirmCountdownTimer = null;
+let keyboardLockActive = false;
+let sysKeyBannerTimer = null;
 
 let activeEndpoint = null; // { mode, ip, port, relayUrl, hostId, sessionToken, iceServers }
 let pendingRemoteIce = [];
@@ -454,13 +475,40 @@ function populatePresetSelect() {
   vHudPresetSelect.appendChild(customOpt);
 }
 
+function setKeysPopoverOpen(open, { restoreStageFocus = false } = {}) {
+  keysPopoverOpen = Boolean(open);
+  if (keysPopoverOpen && qualityPopoverOpen) {
+    setQualityPopoverOpen(false);
+  }
+  if (vHudKeysPopover) {
+    vHudKeysPopover.classList.toggle('open', keysPopoverOpen);
+  }
+  if (vHudKeysBtn) {
+    vHudKeysBtn.classList.toggle('hud-btn-active', keysPopoverOpen);
+  }
+  if (!keysPopoverOpen) {
+    if (restoreStageFocus && pc && viewerStage) {
+      viewerStage.focus();
+    }
+    if (isHudAutoHideActive()) {
+      scheduleFloatingHudHide();
+    }
+  }
+}
+
 function setQualityPopoverOpen(open, { restoreStageFocus = false } = {}) {
   qualityPopoverOpen = Boolean(open);
+  if (qualityPopoverOpen && keysPopoverOpen) {
+    setKeysPopoverOpen(false);
+  }
   if (vHudQualityPopover) {
     vHudQualityPopover.classList.toggle('open', qualityPopoverOpen);
   }
   if (vHudQualityBtn) {
     vHudQualityBtn.classList.toggle('hud-btn-active', qualityPopoverOpen);
+  }
+  if (qualityPopoverOpen && pc && reliableDc && reliableDc.readyState === 'open' && !hostDisplayModesInfo) {
+    requestHostDisplayModes();
   }
   if (!qualityPopoverOpen) {
     if (restoreStageFocus && pc && viewerStage) {
@@ -498,6 +546,9 @@ function hideFloatingHud() {
   }
   if (qualityPopoverOpen) {
     setQualityPopoverOpen(false);
+  }
+  if (keysPopoverOpen) {
+    setKeysPopoverOpen(false);
   }
   if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
   if (vHudPeekHandle) vHudPeekHandle.classList.remove('peek-hidden');
@@ -540,7 +591,7 @@ function scheduleFloatingHudHide() {
   }
   hudHideTimer = setTimeout(() => {
     hudHideTimer = null;
-    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen) return;
+    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen || keysPopoverOpen) return;
     const activeTag = document.activeElement && document.activeElement.tagName;
     if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
     if (viewerHudBar && viewerHudBar.matches(':hover')) return;
@@ -600,6 +651,9 @@ function syncTuningSelectsFromPrefs() {
   if (vHudPresetSelect) vHudPresetSelect.value = resolveMatchingPresetId(viewerPrefs);
   if (vHudResSelect) vHudResSelect.value = normalizeResolution(viewerPrefs.resolution, '1080p');
   if (vHudFpsSelect) vHudFpsSelect.value = String(viewerPrefs.fps || 60);
+  if (vHudCaptureSysKeysCheck) {
+    vHudCaptureSysKeysCheck.checked = viewerPrefs.captureSystemKeys !== false;
+  }
   if (vHudBitrateSelect) vHudBitrateSelect.value = String(viewerPrefs.maxBitrateKbps || 16000);
   if (vHudLatencySelect) vHudLatencySelect.value = viewerPrefs.latencyMode || 'ultra_low';
   if (vHudRelSensSelect) vHudRelSensSelect.value = String(normalizeRelSensitivity(viewerPrefs.relSensitivity));
@@ -658,14 +712,170 @@ function renderRemoteDisplays() {
     vHudDisplaySelect.style.display = 'none';
     return;
   }
+  const prevValue = vHudDisplaySelect.value;
   vHudDisplaySelect.innerHTML = '';
-  for (const d of remoteDisplays) {
+  remoteDisplays.forEach((d, idx) => {
     const opt = document.createElement('option');
     opt.value = String(d.id);
-    opt.textContent = `${d.label || '显示器'}${d.isPrimary ? ' (主)' : ''}`;
+    const hk = idx < 9 ? ` [Ctrl+Alt+Shift+${idx + 1}]` : '';
+    opt.textContent = `${d.label || '显示器'}${d.isPrimary ? ' (主)' : ''}${hk}`;
     vHudDisplaySelect.appendChild(opt);
+  });
+  if (prevValue && remoteDisplays.some((d) => String(d.id) === prevValue)) {
+    vHudDisplaySelect.value = prevValue;
   }
   vHudDisplaySelect.style.display = 'inline-block';
+}
+
+function switchRemoteDisplayByIndex(targetIndex) {
+  if (!pc || !Array.isArray(remoteDisplays) || remoteDisplays.length < 2) return false;
+  let nextIdx = targetIndex;
+  if (targetIndex < 0) {
+    const curVal = vHudDisplaySelect ? vHudDisplaySelect.value : '';
+    const curIdx = remoteDisplays.findIndex((d) => String(d.id) === curVal);
+    nextIdx = curIdx >= 0 ? (curIdx + 1) % remoteDisplays.length : 0;
+  }
+  if (nextIdx < 0 || nextIdx >= remoteDisplays.length) return false;
+  const target = remoteDisplays[nextIdx];
+  if (!target) return false;
+  if (vHudDisplaySelect) vHudDisplaySelect.value = String(target.id);
+  sendReliable({ t: 'display:switch', displayId: String(target.id) });
+  hostDisplayModesInfo = null;
+  setViewerStatus(`已切换至 ${target.label || `显示器 ${nextIdx + 1}`}`);
+  return true;
+}
+
+function sendRemoteKeyCombo(codes) {
+  if (!pc || !controlEnabled || !Array.isArray(codes) || codes.length === 0) return;
+  for (const code of codes) {
+    sendReliable({ t: 'k:down', code });
+  }
+  setTimeout(() => {
+    if (!pc) return;
+    for (let i = codes.length - 1; i >= 0; i -= 1) {
+      sendReliable({ t: 'k:up', code: codes[i] });
+    }
+  }, 25);
+}
+
+function clearDisplayConfirmBanner() {
+  if (displayConfirmCountdownTimer) {
+    clearInterval(displayConfirmCountdownTimer);
+    displayConfirmCountdownTimer = null;
+  }
+  if (vHudDisplayConfirmBar) {
+    vHudDisplayConfirmBar.style.display = 'none';
+  }
+}
+
+function requestHostDisplayModes() {
+  if (!pc || !reliableDc || reliableDc.readyState !== 'open') return;
+  const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+  const vw = Math.round((window.screen && window.screen.width ? window.screen.width : window.innerWidth) * dpr);
+  const vh = Math.round((window.screen && window.screen.height ? window.screen.height : window.innerHeight) * dpr);
+  const displayId = vHudDisplaySelect && vHudDisplaySelect.value ? vHudDisplaySelect.value : '';
+  sendReliable({
+    t: 'display:modes_req',
+    displayId,
+    viewerWidth: vw,
+    viewerHeight: vh,
+  });
+}
+
+function renderHostDisplayModes(msg) {
+  hostDisplayModesInfo = msg;
+  if (!vHudHostModeSelect) return;
+  vHudHostModeSelect.innerHTML = '';
+  if (!msg || !msg.ok || !Array.isArray(msg.modes) || msg.modes.length === 0) {
+    const opt = document.createElement('option');
+    opt.value = '';
+    const errReason = msg && msg.error ? msg.error : 'unavailable';
+    opt.textContent =
+      errReason === 'unsupported_platform'
+        ? '仅支持 Windows 被控端'
+        : errReason === 'ephemeral_forbidden'
+          ? '临时会话禁用分辨率切换'
+          : '暂无可用原生分辨率';
+    vHudHostModeSelect.appendChild(opt);
+    if (vHudHostModeApplyBtn) vHudHostModeApplyBtn.disabled = true;
+    if (vHudHostModeNotice) {
+      vHudHostModeNotice.style.display = 'none';
+      vHudHostModeNotice.textContent = '';
+    }
+    return;
+  }
+
+  const cur = msg.current || null;
+  for (const m of msg.modes) {
+    const opt = document.createElement('option');
+    opt.value = `${m.width}x${m.height}@${m.refreshRate}`;
+    const isCur = cur && cur.width === m.width && cur.height === m.height && cur.refreshRate === m.refreshRate;
+    const tags = [];
+    if (m.recommended) tags.push('推荐·贴合本机');
+    else if (m.aspectMatch) tags.push('同比例');
+    if (isCur) tags.push('当前');
+    opt.textContent = `${m.width}×${m.height} @ ${m.refreshRate}Hz${tags.length ? ` (${tags.join(' / ')})` : ''}`;
+    if (m.recommended) opt.selected = true;
+    vHudHostModeSelect.appendChild(opt);
+  }
+  if (!vHudHostModeSelect.value && cur) {
+    const curVal = `${cur.width}x${cur.height}@${cur.refreshRate}`;
+    if (Array.from(vHudHostModeSelect.options).some((o) => o.value === curVal)) {
+      vHudHostModeSelect.value = curVal;
+    }
+  }
+  if (vHudHostModeApplyBtn) vHudHostModeApplyBtn.disabled = !controlEnabled;
+  if (vHudHostModeNotice) {
+    if (msg.fallbackNotice) {
+      vHudHostModeNotice.textContent = msg.fallbackNotice;
+      vHudHostModeNotice.style.display = 'block';
+    } else {
+      vHudHostModeNotice.style.display = 'none';
+      vHudHostModeNotice.textContent = '';
+    }
+  }
+  if (msg.state) {
+    renderHostDisplayModeState(msg.state);
+  }
+}
+
+function renderHostDisplayModeState(msg) {
+  if (!msg) return;
+  hostDisplayModeState = msg;
+  if (vHudHostModeRevertBtn) {
+    vHudHostModeRevertBtn.style.display = msg.hasModifiedMode ? 'inline-flex' : 'none';
+  }
+  if (msg.error && msg.ok === false) {
+    setViewerStatus(`切换远端分辨率失败：${msg.error}`, true);
+  }
+  if (msg.status === 'pending_confirm' && Number(msg.confirmDeadlineMs) > 0) {
+    clearDisplayConfirmBanner();
+    const updateCountdown = () => {
+      const remainSec = Math.max(0, Math.ceil((Number(msg.confirmDeadlineMs) - Date.now()) / 1000));
+      const modeText =
+        msg.currentMode && msg.currentMode.width
+          ? `${msg.currentMode.width}×${msg.currentMode.height} @ ${msg.currentMode.refreshRate || 60}Hz`
+          : '新分辨率';
+      if (vHudDisplayConfirmText) {
+        vHudDisplayConfirmText.textContent = `已临时切换远端显示器为 ${modeText}，${remainSec} 秒后自动还原`;
+      }
+      if (remainSec <= 0) {
+        clearDisplayConfirmBanner();
+      }
+    };
+    if (vHudDisplayConfirmBar) vHudDisplayConfirmBar.style.display = 'flex';
+    updateCountdown();
+    displayConfirmCountdownTimer = setInterval(updateCountdown, 500);
+  } else {
+    clearDisplayConfirmBanner();
+    if (msg.status === 'reverted_timeout') {
+      setViewerStatus('15 秒未确认，已自动还原被控端原始分辨率');
+    } else if (msg.status === 'reverted_manual') {
+      setViewerStatus('已还原被控端原始分辨率');
+    } else if (msg.status === 'confirmed') {
+      setViewerStatus('已保留远端分辨率（断连或退出时将自动还原）');
+    }
+  }
 }
 
 function setTransferBanner(text) {
@@ -679,12 +889,51 @@ function setTransferBanner(text) {
   }
 }
 
+function unlockBrowserKeyboard() {
+  if (!keyboardLockActive) return;
+  keyboardLockActive = false;
+  if (sysKeyBannerTimer) {
+    clearTimeout(sysKeyBannerTimer);
+    sysKeyBannerTimer = null;
+  }
+  if (typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.unlock === 'function') {
+    try {
+      navigator.keyboard.unlock();
+    } catch {}
+  }
+}
+
 function syncHotkeyCaptureState() {
-  if (!window.airdeskAPI || !window.airdeskAPI.viewerSetHotkeyCapture) return;
-  const shouldCapture = Boolean(
-    pc && controlEnabled && viewerStage && document.fullscreenElement === viewerStage
+  const wantCapture = Boolean(
+    pc &&
+      controlEnabled &&
+      viewerPrefs.captureSystemKeys !== false &&
+      viewerStage &&
+      document.fullscreenElement === viewerStage
   );
-  window.airdeskAPI.viewerSetHotkeyCapture(shouldCapture).catch(() => {});
+  if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
+    window.airdeskAPI.viewerSetHotkeyCapture(wantCapture).catch(() => {});
+  }
+  if (wantCapture) {
+    if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
+      navigator.keyboard
+        .lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape', 'F11'])
+        .then(() => {
+          keyboardLockActive = true;
+          setTransferBanner('已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出');
+          if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+          sysKeyBannerTimer = setTimeout(() => {
+            sysKeyBannerTimer = null;
+            if (vHudTransferBar && vHudTransferBar.textContent.includes('系统键透传')) {
+              setTransferBanner('');
+            }
+          }, 3000);
+        })
+        .catch(() => {});
+    }
+  } else {
+    unlockBrowserKeyboard();
+  }
 }
 
 function releaseLocalPointerCapture() {
@@ -733,18 +982,15 @@ function renderSavedHosts() {
   }
   for (const h of savedHosts) {
     const row = document.createElement('div');
-    row.className = 'hk-item';
-    row.style.gap = '10px';
+    row.className = 'hk-item saved-host-item';
 
     const info = document.createElement('div');
-    info.style.display = 'flex';
-    info.style.flexDirection = 'column';
-    info.style.gap = '2px';
+    info.className = 'saved-host-info';
     const title = document.createElement('strong');
     title.className = 'saved-host-title';
     title.textContent = h.hostLabel || h.hostId || h.lastLanIp;
     const sub = document.createElement('span');
-    sub.className = 'mono';
+    sub.className = 'mono saved-host-sub';
     sub.textContent = [
       h.lastLanIp ? `${h.lastLanIp}:${h.lastLanPort || 47820}` : '',
       h.hostId ? `ID:${h.hostId}` : '',
@@ -756,8 +1002,7 @@ function renderSavedHosts() {
     info.appendChild(sub);
 
     const btns = document.createElement('div');
-    btns.style.display = 'flex';
-    btns.style.gap = '6px';
+    btns.className = 'saved-host-actions';
 
     const btnGo = document.createElement('button');
     btnGo.type = 'button';
@@ -1108,6 +1353,7 @@ async function cleanupRtc() {
   if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
     window.airdeskAPI.viewerSetHotkeyCapture(false).catch(() => {});
   }
+  unlockBrowserKeyboard();
   if (pc) {
     try {
       pc.close();
@@ -1135,6 +1381,15 @@ async function cleanupRtc() {
   rtcStartedAtMs = 0;
   activeAgentWssSupported = false;
   remotePrivacyState = { supported: false, allowRemote: false, active: false, reason: '' };
+  clearDisplayConfirmBanner();
+  hostDisplayModesInfo = null;
+  hostDisplayModeState = null;
+  if (vHudHostModeRevertBtn) vHudHostModeRevertBtn.style.display = 'none';
+  if (vHudHostModeApplyBtn) vHudHostModeApplyBtn.disabled = true;
+  if (vHudHostModeNotice) {
+    vHudHostModeNotice.style.display = 'none';
+    vHudHostModeNotice.textContent = '';
+  }
   latestRttMs = null;
   latestFps = null;
   latestKbps = null;
@@ -1160,6 +1415,7 @@ async function cleanupRtc() {
     } catch {}
   }
   releasePressedMouseButtons(false);
+  setKeysPopoverOpen(false);
   setQualityPopoverOpen(false);
   showFloatingHud();
   updateHudUi();
@@ -1586,6 +1842,9 @@ async function startRtc(
       const msg = JSON.parse(evt.data);
       if (msg.t === 'perm') {
         controlEnabled = Boolean(msg.controlEnabled);
+        if (vHudHostModeApplyBtn) {
+          vHudHostModeApplyBtn.disabled = !controlEnabled || !vHudHostModeSelect || !vHudHostModeSelect.value;
+        }
         syncHotkeyCaptureState();
         updateHudUi();
       } else if (msg.t === 'privacy:state') {
@@ -1611,6 +1870,10 @@ async function startRtc(
       } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
         remoteDisplays = msg.displays;
         renderRemoteDisplays();
+      } else if (msg.t === 'display:modes') {
+        renderHostDisplayModes(msg);
+      } else if (msg.t === 'display:mode_state') {
+        renderHostDisplayModeState(msg);
       } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
         viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
@@ -2565,6 +2828,9 @@ function wireStageInputHandlers() {
   });
 
   viewerVideo.addEventListener('pointerdown', (e) => {
+    if (e.button === 3 || e.button === 4) {
+      e.preventDefault();
+    }
     if (!controlEnabled || !pc) return;
     viewerStage.focus();
     const button = mapMouseButton(e.button);
@@ -2611,6 +2877,12 @@ function wireStageInputHandlers() {
     sendReliable({ t: 'm:btn', button, state: 'up' });
   });
 
+  viewerVideo.addEventListener('auxclick', (e) => {
+    if (e.button === 1 || e.button === 3 || e.button === 4) {
+      e.preventDefault();
+    }
+  });
+
   viewerVideo.addEventListener('pointercancel', () => {
     releasePressedMouseButtons(true);
   });
@@ -2637,7 +2909,15 @@ function wireStageInputHandlers() {
   );
 
   viewerStage.addEventListener('keydown', (e) => {
+    const dispHotkey = parseViewerDisplaySwitchHotkey(e);
+    if (dispHotkey) {
+      e.preventDefault();
+      e.stopPropagation();
+      switchRemoteDisplayByIndex(dispHotkey.targetIndex);
+      return;
+    }
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+    if (keysPopoverOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     if (!pressedCodes.has(e.code) || (e.repeat && !isModifierKeyCode(e.code))) {
@@ -2648,6 +2928,7 @@ function wireStageInputHandlers() {
 
   viewerStage.addEventListener('keyup', (e) => {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+    if (keysPopoverOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     pressedCodes.delete(e.code);
@@ -2656,10 +2937,12 @@ function wireStageInputHandlers() {
 
   viewerStage.addEventListener('blur', () => {
     clearPendingPointerFlush();
+    unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('stage_blur');
   });
   window.addEventListener('blur', () => {
     clearPendingPointerFlush();
+    unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('window_blur');
   });
   document.addEventListener('pointerlockchange', () => {
@@ -2916,7 +3199,12 @@ async function initViewer() {
   if (window.airdeskAPI.onViewerCapturedKey) {
     window.airdeskAPI.onViewerCapturedKey((evt) => {
       if (!evt || !pc) return;
+      if (evt.type === 'display_switch_hotkey') {
+        switchRemoteDisplayByIndex(Number(evt.targetIndex));
+        return;
+      }
       if (evt.type === 'escape') {
+        unlockBrowserKeyboard();
         releaseAllRemoteKeys('escape_hotkey');
         if (document.fullscreenElement === viewerStage) {
           document.exitFullscreen().catch(() => {});
@@ -3280,14 +3568,106 @@ async function initViewer() {
     document.addEventListener(
       'keydown',
       (e) => {
-        if (qualityPopoverOpen && e.key === 'Escape') {
+        if ((qualityPopoverOpen || keysPopoverOpen) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           setQualityPopoverOpen(false, { restoreStageFocus: true });
+          setKeysPopoverOpen(false, { restoreStageFocus: true });
         }
       },
       { capture: true }
     );
+  }
+  if (vHudKeysBtn && vHudKeysPopover) {
+    vHudKeysBtn.onclick = (e) => {
+      e.stopPropagation();
+      setKeysPopoverOpen(!keysPopoverOpen, { restoreStageFocus: keysPopoverOpen });
+    };
+    if (vHudKeysCloseBtn) {
+      vHudKeysCloseBtn.onclick = () => {
+        setKeysPopoverOpen(false, { restoreStageFocus: true });
+      };
+    }
+    vHudKeysPopover.addEventListener('click', (e) => e.stopPropagation());
+    document.addEventListener('click', (e) => {
+      if (!keysPopoverOpen) return;
+      if (vHudKeysPopover.contains(e.target) || vHudKeysBtn.contains(e.target)) return;
+      setKeysPopoverOpen(false, { restoreStageFocus: true });
+    });
+    vHudKeysPopover.querySelectorAll('button[data-key-combo], button[data-key-action]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (!pc || !controlEnabled) {
+          setViewerStatus('当前为只读模式，无法发送远端组合键', true);
+          return;
+        }
+        const action = btn.getAttribute('data-key-action');
+        if (action === 'sas') {
+          sendReliable({ t: 'sys:sas' });
+          setViewerStatus('已发送 Ctrl+Alt+Del (SAS) 至被控端（需已安装提权服务）');
+        } else {
+          const rawCombo = btn.getAttribute('data-key-combo') || '';
+          const codes = rawCombo.split(',').map((s) => s.trim()).filter(Boolean);
+          if (codes.length) {
+            sendRemoteKeyCombo(codes);
+            setViewerStatus(`已发送组合键：${btn.textContent.trim()}`);
+          }
+        }
+        setKeysPopoverOpen(false, { restoreStageFocus: true });
+      });
+    });
+  }
+  if (vHudCaptureSysKeysCheck) {
+    vHudCaptureSysKeysCheck.onchange = async () => {
+      const enabled = Boolean(vHudCaptureSysKeysCheck.checked);
+      viewerPrefs = await window.airdeskAPI.viewerUpdatePrefs({ captureSystemKeys: enabled });
+      syncHotkeyCaptureState();
+      setViewerStatus(enabled ? '已开启全屏系统键透传（Alt+Tab / Win）' : '已关闭全屏系统键透传');
+    };
+  }
+  if (vHudHostModeRefreshBtn) {
+    vHudHostModeRefreshBtn.onclick = () => {
+      requestHostDisplayModes();
+    };
+  }
+  if (vHudHostModeApplyBtn) {
+    vHudHostModeApplyBtn.onclick = () => {
+      if (!pc || !controlEnabled || !vHudHostModeSelect || !vHudHostModeSelect.value) return;
+      const m = /^(\d+)x(\d+)@(\d+)$/.exec(vHudHostModeSelect.value);
+      if (!m) return;
+      const displayId = vHudDisplaySelect && vHudDisplaySelect.value ? vHudDisplaySelect.value : '';
+      sendReliable({
+        t: 'display:set_mode',
+        displayId,
+        deviceName: (hostDisplayModesInfo && hostDisplayModesInfo.deviceName) || '',
+        width: Number(m[1]),
+        height: Number(m[2]),
+        refreshRate: Number(m[3]),
+      });
+      setQualityPopoverOpen(false, { restoreStageFocus: true });
+    };
+  }
+  if (vHudHostModeRevertBtn) {
+    vHudHostModeRevertBtn.onclick = () => {
+      if (!pc) return;
+      sendReliable({ t: 'display:revert_mode' });
+      setQualityPopoverOpen(false, { restoreStageFocus: true });
+    };
+  }
+  if (vHudDisplayKeepBtn) {
+    vHudDisplayKeepBtn.onclick = () => {
+      if (!pc) return;
+      sendReliable({ t: 'display:confirm_mode' });
+      clearDisplayConfirmBanner();
+      if (viewerStage) viewerStage.focus();
+    };
+  }
+  if (vHudDisplayRevertBtn) {
+    vHudDisplayRevertBtn.onclick = () => {
+      if (!pc) return;
+      sendReliable({ t: 'display:revert_mode' });
+      clearDisplayConfirmBanner();
+      if (viewerStage) viewerStage.focus();
+    };
   }
   if (vHudPinBtn) {
     vHudPinBtn.onclick = () => {
@@ -3377,6 +3757,7 @@ async function initViewer() {
         isHudAutoHideActive() &&
         !hudPinned &&
         !qualityPopoverOpen &&
+        !keysPopoverOpen &&
         viewerHudBar &&
         !viewerHudBar.classList.contains('hud-hidden')
       ) {
@@ -3388,6 +3769,7 @@ async function initViewer() {
   if (vHudDisplaySelect) {
     vHudDisplaySelect.onchange = () => {
       if (vHudDisplaySelect.value) {
+        hostDisplayModesInfo = null;
         sendReliable({ t: 'display:switch', displayId: vHudDisplaySelect.value });
       }
     };

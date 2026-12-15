@@ -15,6 +15,8 @@ if !AXIsProcessTrusted() {
 var leftDown = false
 var rightDown = false
 var middleDown = false
+var x1Down = false
+var x2Down = false
 var activeModifierFlags: CGEventFlags = []
 var activeKeyCodes = Set<CGKeyCode>()
 
@@ -193,22 +195,22 @@ while let line = readLine(strippingNewline: true) {
   case "m:btn":
     let btn = obj["button"] as? String ?? "left"
     let down = (obj["state"] as? String ?? "up") == "down"
-    let type: CGEventType
-    let cgBtn: CGMouseButton
-    if btn == "right" {
+    if btn == "left" {
+      leftDown = down
+      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left))
+    } else if btn == "right" {
       rightDown = down
-      type = down ? .rightMouseDown : .rightMouseUp
-      cgBtn = .right
+      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .rightMouseDown : .rightMouseUp, mouseCursorPosition: currentPos, mouseButton: .right))
     } else if btn == "middle" {
       middleDown = down
-      type = down ? .otherMouseDown : .otherMouseUp
-      cgBtn = .center
-    } else {
-      leftDown = down
-      type = down ? .leftMouseDown : .leftMouseUp
-      cgBtn = .left
+      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: .center))
+    } else if btn == "x1", let cgBtn = CGMouseButton(rawValue: 3) {
+      x1Down = down
+      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: cgBtn))
+    } else if btn == "x2", let cgBtn = CGMouseButton(rawValue: 4) {
+      x2Down = down
+      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: cgBtn))
     }
-    postTagged(CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: currentPos, mouseButton: cgBtn))
 
   case "m:whl":
     let dy = Int32(-(obj["dy"] as? Double ?? 0) * 4)
@@ -245,6 +247,18 @@ while let line = readLine(strippingNewline: true) {
     if middleDown {
       middleDown = false
       postTagged(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: .center))
+    }
+    if x1Down {
+      x1Down = false
+      if let cgBtn = CGMouseButton(rawValue: 3) {
+        postTagged(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: cgBtn))
+      }
+    }
+    if x2Down {
+      x2Down = false
+      if let cgBtn = CGMouseButton(rawValue: 4) {
+        postTagged(CGEvent(mouseEventSource: nil, mouseType: .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: cgBtn))
+      }
     }
 
   case "text:unicode":

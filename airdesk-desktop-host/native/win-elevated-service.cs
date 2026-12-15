@@ -28,10 +28,14 @@ namespace AirDeskElevatedService
         public const uint MOUSEEVENTF_RIGHTUP = 0x0010;
         public const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         public const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        public const uint MOUSEEVENTF_XDOWN = 0x0080;
+        public const uint MOUSEEVENTF_XUP = 0x0100;
         public const uint MOUSEEVENTF_WHEEL = 0x0800;
         public const uint MOUSEEVENTF_HWHEEL = 0x1000;
         public const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
         public const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+        public const uint XBUTTON1 = 0x0001;
+        public const uint XBUTTON2 = 0x0002;
 
         public const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         public const uint KEYEVENTF_KEYUP = 0x0002;
@@ -544,6 +548,8 @@ namespace AirDeskElevatedService
         private static bool _leftDown = false;
         private static bool _rightDown = false;
         private static bool _middleDown = false;
+        private static bool _x1Down = false;
+        private static bool _x2Down = false;
         private static bool _winAnimSuppressed = false;
         private static int _savedMinAnimate = 0;
 
@@ -1129,18 +1135,36 @@ namespace AirDeskElevatedService
                 {
                     string btn = GetStr(obj, "button");
                     bool down = GetStr(obj, "state") == "down";
-                    if (btn != "right" && btn != "middle" && TryHandleOwnHostNonClientLeftClick(down))
+                    if (btn == "left")
                     {
-                        _leftDown = false;
-                        return;
+                        if (TryHandleOwnHostNonClientLeftClick(down))
+                        {
+                            _leftDown = false;
+                            return;
+                        }
+                        _leftDown = down;
+                        SendMouse(0, 0, down ? NativeApi.MOUSEEVENTF_LEFTDOWN : NativeApi.MOUSEEVENTF_LEFTUP);
                     }
-                    if (btn == "right") _rightDown = down;
-                    else if (btn == "middle") _middleDown = down;
-                    else _leftDown = down;
-                    uint flag = btn == "right" ? (down ? NativeApi.MOUSEEVENTF_RIGHTDOWN : NativeApi.MOUSEEVENTF_RIGHTUP)
-                              : btn == "middle" ? (down ? NativeApi.MOUSEEVENTF_MIDDLEDOWN : NativeApi.MOUSEEVENTF_MIDDLEUP)
-                              : (down ? NativeApi.MOUSEEVENTF_LEFTDOWN : NativeApi.MOUSEEVENTF_LEFTUP);
-                    SendMouse(0, 0, flag);
+                    else if (btn == "right")
+                    {
+                        _rightDown = down;
+                        SendMouse(0, 0, down ? NativeApi.MOUSEEVENTF_RIGHTDOWN : NativeApi.MOUSEEVENTF_RIGHTUP);
+                    }
+                    else if (btn == "middle")
+                    {
+                        _middleDown = down;
+                        SendMouse(0, 0, down ? NativeApi.MOUSEEVENTF_MIDDLEDOWN : NativeApi.MOUSEEVENTF_MIDDLEUP);
+                    }
+                    else if (btn == "x1")
+                    {
+                        _x1Down = down;
+                        SendMouse(0, 0, down ? NativeApi.MOUSEEVENTF_XDOWN : NativeApi.MOUSEEVENTF_XUP, NativeApi.XBUTTON1);
+                    }
+                    else if (btn == "x2")
+                    {
+                        _x2Down = down;
+                        SendMouse(0, 0, down ? NativeApi.MOUSEEVENTF_XDOWN : NativeApi.MOUSEEVENTF_XUP, NativeApi.XBUTTON2);
+                    }
                 }
                 else if (t == "m:whl")
                 {
@@ -1278,6 +1302,8 @@ namespace AirDeskElevatedService
             if (_leftDown) { SendMouse(0, 0, NativeApi.MOUSEEVENTF_LEFTUP); _leftDown = false; }
             if (_rightDown) { SendMouse(0, 0, NativeApi.MOUSEEVENTF_RIGHTUP); _rightDown = false; }
             if (_middleDown) { SendMouse(0, 0, NativeApi.MOUSEEVENTF_MIDDLEUP); _middleDown = false; }
+            if (_x1Down) { SendMouse(0, 0, NativeApi.MOUSEEVENTF_XUP, NativeApi.XBUTTON1); _x1Down = false; }
+            if (_x2Down) { SendMouse(0, 0, NativeApi.MOUSEEVENTF_XUP, NativeApi.XBUTTON2); _x2Down = false; }
         }
 
         private static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)

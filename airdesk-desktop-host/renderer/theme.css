@@ -1157,6 +1157,7 @@ label.toggle-chip input {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  min-width: 0;
   font-size: 12px;
   color: var(--text-primary);
 }
@@ -1241,9 +1242,50 @@ label.toggle-chip input {
   word-break: break-all;
 }
 
+#vSavedHostsList.hk-grid {
+  grid-template-columns: repeat(auto-fill, minmax(380px, 1fr));
+  gap: 10px;
+}
+
+.saved-host-item {
+  padding: 10px 12px;
+  gap: 10px 12px;
+  flex-wrap: wrap;
+  align-items: center;
+  overflow: hidden;
+}
+
+.saved-host-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
 .saved-host-title {
   color: var(--text-primary);
   font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.saved-host-sub {
+  color: var(--text-secondary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.saved-host-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+.saved-host-actions button {
+  white-space: nowrap;
 }
 
 /* ICE Diagnostics Banner */
@@ -1523,6 +1565,79 @@ label.toggle-chip input {
   background: #0F172A;
   border-bottom: 1px solid rgba(148, 163, 184, 0.2);
   color: #93C5FD;
+}
+
+.hud-quality-section-sep {
+  height: 1px;
+  background: rgba(148, 163, 184, 0.18);
+  margin: 4px 0;
+}
+
+.hud-inline-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1;
+  min-width: 0;
+}
+
+.hud-inline-actions select {
+  flex: 1;
+  min-width: 0;
+}
+
+.hud-quality-note {
+  font-size: 11px;
+  line-height: 1.45;
+  color: #94A3B8;
+}
+
+.hud-keys-popover {
+  width: 268px;
+}
+
+.hud-keys-toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: #E2E8F0;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hud-keys-toggle input {
+  width: auto;
+  margin: 0;
+}
+
+.hud-keys-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.hud-keys-grid button {
+  width: 100%;
+  justify-content: center;
+}
+
+.viewer-display-confirm-bar {
+  position: relative;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 6px 14px;
+  background: rgba(15, 23, 42, 0.94);
+  border-bottom: 1px solid rgba(96, 165, 250, 0.45);
+  color: #E0F2FE;
+  font-size: 12px;
+}
+
+.viewer-display-confirm-bar .hud-inline-actions {
+  flex: 0 0 auto;
 }
 
 /* Popout & Fullscreen HUD floating refinements */

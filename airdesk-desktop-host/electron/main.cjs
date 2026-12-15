@@ -43,6 +43,7 @@ const {
   writeClipboardImagePng,
 } = require('./modules/clipboard-image.cjs');
 const { createPrivacyCurtainManager } = require('./modules/privacy-curtain.cjs');
+const { createDisplayModeManager } = require('./modules/display-mode-manager.cjs');
 const { createManagedRelay } = require('./modules/managed-relay.cjs');
 const { createTailscaleFunnel } = require('./modules/tailscale-funnel.cjs');
 const { createProxyTunHelper } = require('./modules/proxy-tun-helper.cjs');
@@ -244,6 +245,11 @@ const helperManager = createNativeHelperManager({
       privacyCurtain.disable('secure_desktop_entered');
     }
   },
+  onDisplayModeEvent: (evt) => {
+    if (typeof displayModeManager !== 'undefined' && displayModeManager) {
+      displayModeManager.handleHelperEvent(evt);
+    }
+  },
   activePressedKeys,
   activePressedMouseButtons,
 });
@@ -263,6 +269,29 @@ const privacyCurtain = createPrivacyCurtainManager({
   onStateChanged: (state) => {
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('airdesk:privacy-curtain-changed', state);
+    }
+  },
+});
+
+const displayModeManager = createDisplayModeManager({
+  platform: process.platform,
+  getSessionState: () => ({
+    hasActiveSession,
+    authoritativeControlEnabled,
+    ephemeral: Boolean(sessionCapabilities.get().ephemeral),
+    mediaMode: activeSessionMediaMode,
+  }),
+  sendToUserHelper: (payload) => helperManager.sendToUserHelperOnly(payload),
+  onStateChange: (state) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('airdesk:display-mode-state', state);
+    }
+  },
+  onDisplayChanged: () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try {
+        mainWindow.webContents.send('airdesk:displays-changed', inputRouter.getAllDisplayDescriptors());
+      } catch {}
     }
   },
 });
@@ -524,6 +553,7 @@ function wakeHostForReconnect() {
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
   privacyCurtain.disable(reason || 'emergency_stop_hotkey');
+  displayModeManager.onEmergencyStop().catch(() => {});
   sessionCapabilities.reset();
   agentExecutor.killAll(reason || 'emergency_stop_hotkey');
   for (const ctrl of activeAgentAbortControllers.values()) {
@@ -686,11 +716,33 @@ function applyLoginItemSetting(enabled) {
 
 function attachViewerHotkeyCapture(win) {
   if (!win || win.isDestroyed()) return;
+  win.on('app-command', (e, cmd) => {
+    if (cmd === 'browser-backward' || cmd === 'browser-forward') {
+      e.preventDefault();
+    }
+  });
   win.webContents.on('before-input-event', (event, input) => {
-    if (!viewerHotkeyCaptureActive) return;
     if (input.type !== 'keyDown' && input.type !== 'keyUp') return;
     const code = String(input.code || '');
     if (!code) return;
+    // Local multi-monitor quick switch family: Ctrl+Alt+Shift+0..9 (fullscreen & windowed)
+    if (input.control && input.alt && input.shift && !input.meta) {
+      const dm = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+      if (dm) {
+        if (input.type === 'keyDown' && !win.isDestroyed()) {
+          const d = Number(dm[1]);
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'display_switch_hotkey',
+            targetIndex: d === 0 ? -1 : d - 1,
+            digit: d,
+            code,
+          });
+        }
+        event.preventDefault();
+        return;
+      }
+    }
+    if (!viewerHotkeyCaptureActive) return;
     // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
     if (input.control && input.alt && input.shift && code === 'KeyF') {
       if (input.type === 'keyDown') {
@@ -974,6 +1026,7 @@ app.on('before-quit', () => {
 
 app.on('will-quit', () => {
   privacyCurtain.disable('app_quit');
+  displayModeManager.onAppQuit();
   stopHeartbeatWatchdog();
   inputRouter.clearCursorSyncTimer();
   agentExecutor.killAll('app_quit');
@@ -1301,6 +1354,7 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
     if (!hasActiveSession) {
       privacyCurtain.disable('session_inactive');
+      displayModeManager.onSessionClose().catch(() => {});
       stopHeartbeatWatchdog();
       stopPowerSaveBlockerIfActive();
       syncStreamingProcessPriority(false);
@@ -1337,6 +1391,7 @@ ipcMain.handle('airdesk:set-session-capabilities', (event, opts) => {
   const next = sessionCapabilities.update(opts);
   if (next.ephemeral) {
     privacyCurtain.disable('ephemeral_session');
+    displayModeManager.onSessionClose().catch(() => {});
   }
   if (!next.capabilities.fileTransfer) {
     abortAllActiveFileReceives();
@@ -1649,6 +1704,64 @@ ipcMain.handle('airdesk:privacy-curtain-set', (event, opts) => {
     return privacyCurtain.disable(source === 'remote' ? 'remote_manual' : 'host_manual');
   }
   return privacyCurtain.enable({ source });
+});
+
+function resolvePhysicalDisplayBounds(displayId) {
+  try {
+    const target = inputRouter.resolveTargetDisplay(displayId);
+    if (!target || !target.bounds) return null;
+    if (process.platform === 'win32' && typeof screen.dipToScreenRect === 'function') {
+      return screen.dipToScreenRect(null, target.bounds);
+    }
+    return target.bounds;
+  } catch {
+    return null;
+  }
+}
+
+ipcMain.handle('airdesk:display-mode-request', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const bounds = resolvePhysicalDisplayBounds(o.displayId);
+  return displayModeManager.requestModes({
+    deviceName: typeof o.deviceName === 'string' ? o.deviceName : '',
+    bounds,
+    viewerWidth: Number(o.viewerWidth) || 0,
+    viewerHeight: Number(o.viewerHeight) || 0,
+  });
+});
+
+ipcMain.handle('airdesk:display-mode-set', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const o = opts && typeof opts === 'object' ? opts : {};
+  const bounds = resolvePhysicalDisplayBounds(o.displayId);
+  return displayModeManager.setMode({
+    deviceName: typeof o.deviceName === 'string' ? o.deviceName : '',
+    bounds,
+    width: Number(o.width),
+    height: Number(o.height),
+    refreshRate: Number(o.refreshRate) || 0,
+  });
+});
+
+ipcMain.handle('airdesk:display-mode-confirm', (event) => {
+  validateIpcSender(event, 'host');
+  return displayModeManager.confirmMode();
+});
+
+ipcMain.handle('airdesk:display-mode-revert', (event, reason) => {
+  validateIpcSender(event, 'host');
+  return displayModeManager.revertMode(typeof reason === 'string' && reason ? reason : 'reverted_manual');
+});
+
+ipcMain.handle('airdesk:display-mode-transport-event', (event, kind) => {
+  validateIpcSender(event, 'host');
+  if (kind === 'disconnected') {
+    displayModeManager.onTransportDisconnected();
+  } else if (kind === 'reconnected') {
+    displayModeManager.onTransportReconnected();
+  }
+  return { ok: true, state: displayModeManager.getState() };
 });
 
 ipcMain.handle('airdesk:heartbeat', (event) => {

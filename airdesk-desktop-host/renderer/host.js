@@ -919,6 +919,23 @@ function pushPrivacyStateToClient(stateOverride = null) {
   } catch {}
 }
 
+function pushDisplayModeStateToClient(state) {
+  if (!reliableDc || reliableDc.readyState !== 'open' || !state) return;
+  try {
+    reliableDc.send(
+      JSON.stringify({
+        t: 'display:mode_state',
+        status: state.status || 'idle',
+        deviceName: state.deviceName || '',
+        currentMode: state.currentMode || null,
+        originalMode: state.originalMode || null,
+        confirmDeadlineMs: Number(state.confirmDeadlineMs) || 0,
+        hasModifiedMode: Boolean(state.hasModifiedMode),
+      })
+    );
+  } catch {}
+}
+
 function sendSecureDesktopToClient() {
   if (!reliableDc || reliableDc.readyState !== 'open') return;
   try {
@@ -2566,8 +2583,14 @@ async function handleOffer(remoteSdp) {
         active: true,
         mediaMode: activeSessionMediaMode,
       });
+      if (window.airdeskAPI && typeof window.airdeskAPI.displayModeTransportEvent === 'function') {
+        window.airdeskAPI.displayModeTransportEvent('reconnected').catch(() => {});
+      }
       updateControlButtonUi();
     } else if (state === 'disconnected') {
+      if (window.airdeskAPI && typeof window.airdeskAPI.displayModeTransportEvent === 'function') {
+        window.airdeskAPI.displayModeTransportEvent('disconnected').catch(() => {});
+      }
       if (!disconnectGraceTimer) {
         statusEl.textContent = 'WebRTC 链路波动 (disconnected)，等待切网恢复 / iceRestart...';
         disconnectGraceTimer = setTimeout(() => {
@@ -2827,6 +2850,66 @@ async function handleOffer(remoteSdp) {
             });
           }
         }
+      } else if (data.t === 'display:modes_req') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRequest === 'function') {
+          const res = await window.airdeskAPI.displayModeRequest({
+            displayId: data.displayId || activeDisplayId,
+            deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
+            viewerWidth: Number(data.viewerWidth) || 0,
+            viewerHeight: Number(data.viewerHeight) || 0,
+          });
+          if (dc.readyState === 'open') {
+            dc.send(JSON.stringify({ t: 'display:modes', ...(res || { ok: false, error: 'unavailable' }) }));
+          }
+        }
+      } else if (data.t === 'display:set_mode') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.displayModeSet === 'function') {
+          const res = await window.airdeskAPI.displayModeSet({
+            displayId: data.displayId || activeDisplayId,
+            deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
+            width: Number(data.width),
+            height: Number(data.height),
+            refreshRate: Number(data.refreshRate) || 0,
+          });
+          if (dc.readyState === 'open') {
+            dc.send(
+              JSON.stringify({
+                t: 'display:mode_state',
+                ...((res && res.state) || {}),
+                ok: Boolean(res && res.ok),
+                error: (res && res.error) || '',
+              })
+            );
+          }
+        }
+      } else if (data.t === 'display:confirm_mode') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.displayModeConfirm === 'function') {
+          const res = await window.airdeskAPI.displayModeConfirm();
+          if (dc.readyState === 'open') {
+            dc.send(
+              JSON.stringify({
+                t: 'display:mode_state',
+                ...((res && res.state) || {}),
+                ok: Boolean(res && res.ok),
+                error: (res && res.error) || '',
+              })
+            );
+          }
+        }
+      } else if (data.t === 'display:revert_mode') {
+        if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRevert === 'function') {
+          const res = await window.airdeskAPI.displayModeRevert('reverted_manual');
+          if (dc.readyState === 'open') {
+            dc.send(
+              JSON.stringify({
+                t: 'display:mode_state',
+                ...((res && res.state) || {}),
+                ok: Boolean(res && res.ok),
+                error: (res && res.error) || '',
+              })
+            );
+          }
+        }
       } else if (data.t === 'video:pli') {
         lastPliHandledAt = Date.now();
       } else {
@@ -3022,6 +3105,11 @@ async function init() {
           showNotice('已关闭远端隐私幕布权限：当前隐私幕布已自动撤幕');
         }
       }
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onDisplayModeState === 'function') {
+    window.airdeskAPI.onDisplayModeState((st) => {
+      pushDisplayModeStateToClient(st);
     });
   }
   displaysMeta = info.displays || [];

@@ -160,6 +160,38 @@ export function mapMouseButton(buttonIndex) {
   if (buttonIndex === 0) return 'left';
   if (buttonIndex === 1) return 'middle';
   if (buttonIndex === 2) return 'right';
+  if (buttonIndex === 3) return 'x1';
+  if (buttonIndex === 4) return 'x2';
+  return null;
+}
+
+/**
+ * Parses the local display-switch hotkey family: Ctrl+Alt+Shift+1..9 (0-based index 0..8)
+ * and Ctrl+Alt+Shift+0 (cycle next, returns -1).
+ * Works with both Electron before-input-event objects and DOM KeyboardEvent objects.
+ */
+export function parseViewerDisplaySwitchHotkey(input) {
+  if (!input || typeof input !== 'object') return null;
+  const isKeyDown =
+    input.type === undefined || input.type === 'keyDown' || input.type === 'keydown';
+  if (!isKeyDown) return null;
+  const ctrl = !!(input.control || input.ctrlKey);
+  const alt = !!(input.alt || input.altKey);
+  const shift = !!(input.shift || input.shiftKey);
+  const meta = !!(input.meta || input.metaKey);
+  if (!ctrl || !alt || !shift || meta) return null;
+
+  const code = typeof input.code === 'string' ? input.code : '';
+  const digitMatch = /^(?:Digit|Numpad)([0-9])$/.exec(code);
+  if (digitMatch) {
+    const d = Number(digitMatch[1]);
+    return { targetIndex: d === 0 ? -1 : d - 1, digit: d };
+  }
+  const key = typeof input.key === 'string' ? input.key : '';
+  if (/^[0-9]$/.test(key)) {
+    const d = Number(key);
+    return { targetIndex: d === 0 ? -1 : d - 1, digit: d };
+  }
   return null;
 }
 

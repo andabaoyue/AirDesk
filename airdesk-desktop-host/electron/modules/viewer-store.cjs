@@ -134,6 +134,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         latencyMode: 'ultra_low',
         scaleMode: 'contain',
         relSensitivity: 1,
+        captureSystemKeys: true,
       },
     };
   }
@@ -192,6 +193,10 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
                 : 'ultra_low',
             scaleMode: normalizeScaleMode(parsed.prefs && parsed.prefs.scaleMode),
             relSensitivity: normalizeRelSensitivity(parsed.prefs && parsed.prefs.relSensitivity),
+            captureSystemKeys:
+              parsed.prefs && typeof parsed.prefs.captureSystemKeys === 'boolean'
+                ? parsed.prefs.captureSystemKeys
+                : true,
           },
         };
         return cached;
@@ -500,6 +505,12 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       }
       if (isFiniteNumericInput(patch.relSensitivity)) {
         state.prefs.relSensitivity = normalizeRelSensitivity(patch.relSensitivity);
+      }
+      if (typeof patch.captureSystemKeys === 'boolean') {
+        state.prefs.captureSystemKeys = patch.captureSystemKeys;
+      }
+      if (typeof patch.captureSystemKeys === 'boolean') {
+        state.prefs.captureSystemKeys = patch.captureSystemKeys;
       }
     }
     persist();

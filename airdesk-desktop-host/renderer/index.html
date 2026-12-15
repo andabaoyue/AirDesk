@@ -884,6 +884,42 @@
                     <option value="2">2.0x（高速）</option>
                   </select>
                 </div>
+                <div class="hud-quality-section-sep"></div>
+                <div class="hud-quality-row">
+                  <label for="vHudHostModeSelect">远端物理屏</label>
+                  <div class="hud-inline-actions">
+                    <select id="vHudHostModeSelect" title="无驱动切换被控端显示器原生分辨率（断连自动还原）">
+                      <option value="">点击刷新枚举…</option>
+                    </select>
+                    <button id="vHudHostModeRefreshBtn" type="button" class="secondary sm" style="padding:0 7px; height:26px;" title="重新枚举被控端合法原生分辨率">↻</button>
+                  </div>
+                </div>
+                <div class="hud-quality-row" style="justify-content:flex-end; gap:6px;">
+                  <button id="vHudHostModeApplyBtn" type="button" class="primary sm" style="height:25px; padding:0 10px; font-size:11px;" disabled>切换分辨率</button>
+                  <button id="vHudHostModeRevertBtn" type="button" class="secondary sm" style="height:25px; padding:0 10px; font-size:11px; display:none;">还原原分辨率</button>
+                </div>
+                <div id="vHudHostModeNotice" class="hud-quality-note" style="display:none;"></div>
+              </div>
+            </div>
+            <div class="hud-quality-wrap">
+              <button id="vHudKeysBtn" type="button" class="secondary sm" title="发送系统组合键与全屏系统键捕获开关">⌨ 按键</button>
+              <div id="vHudKeysPopover" class="hud-quality-popover hud-keys-popover" role="dialog" aria-label="快捷系统组合键">
+                <div class="hud-quality-header">
+                  <span>快捷组合键</span>
+                  <button id="vHudKeysCloseBtn" type="button" class="secondary sm" style="padding:0 7px; font-size:11px; height:24px;">完成</button>
+                </div>
+                <label class="hud-keys-toggle">
+                  <input id="vHudCaptureSysKeysCheck" type="checkbox" checked />
+                  <span>全屏捕获系统键（Alt+Tab / Win）</span>
+                </label>
+                <div class="hud-keys-grid">
+                  <button type="button" class="secondary sm" data-key-combo="AltLeft,Tab">Alt + Tab</button>
+                  <button type="button" class="secondary sm" data-key-combo="MetaLeft,KeyD">Win + D</button>
+                  <button type="button" class="secondary sm" data-key-combo="MetaLeft,KeyL">Win + L</button>
+                  <button type="button" class="secondary sm" data-key-combo="ControlLeft,ShiftLeft,Escape">任务管理器</button>
+                  <button type="button" class="secondary sm" data-key-action="sas" title="需被控端已安装提权服务">Ctrl+Alt+Del</button>
+                </div>
+                <div class="hud-quality-note">全屏逃生键：Ctrl+Alt+Shift+F · 切屏：Ctrl+Alt+Shift+1~9 / 0</div>
               </div>
             </div>
             <span class="hud-divider" aria-hidden="true"></span>
@@ -901,6 +937,13 @@
         </div>
         <div id="vHudTransferBar" class="mono hud-transfer-bar" style="display:none;"></div>
         <div id="vHudScaleHint" class="viewer-scale-hint" role="button" tabindex="0" title="点击切回完整适配模式">当前为铺满模式，可能裁切远端画面边缘 · 点击一键切回「完整适配」</div>
+        <div id="vHudDisplayConfirmBar" class="viewer-display-confirm-bar" style="display:none;">
+          <span id="vHudDisplayConfirmText">已临时切换远端分辨率，15 秒后自动还原</span>
+          <div class="hud-inline-actions">
+            <button id="vHudDisplayKeepBtn" type="button" class="primary sm" style="height:24px; padding:0 10px; font-size:11.5px;">保留更改</button>
+            <button id="vHudDisplayRevertBtn" type="button" class="secondary sm" style="height:24px; padding:0 10px; font-size:11.5px;">立即还原</button>
+          </div>
+        </div>
         <div id="viewerVideoWrap" class="viewer-video-wrap" data-scale-mode="contain">
           <video id="viewerVideo" autoplay playsinline muted></video>
           <img id="vFallbackSnapshotImg" alt="远端单帧截图预览" style="display:none; position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; pointer-events:none; z-index:4;" />

@@ -299,6 +299,26 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:privacy-curtain-changed', listener);
     return () => ipcRenderer.removeListener('airdesk:privacy-curtain-changed', listener);
   },
+  displayModeRequest: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:display-mode-request',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  displayModeSet: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:display-mode-set',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  displayModeConfirm: () => ipcRenderer.invoke('airdesk:display-mode-confirm'),
+  displayModeRevert: (reason) =>
+    ipcRenderer.invoke('airdesk:display-mode-revert', typeof reason === 'string' ? reason : 'reverted_manual'),
+  displayModeTransportEvent: (kind) =>
+    ipcRenderer.invoke('airdesk:display-mode-transport-event', String(kind || '')),
+  onDisplayModeState: (cb) => {
+    const listener = (_e, state) => cb(state);
+    ipcRenderer.on('airdesk:display-mode-state', listener);
+    return () => ipcRenderer.removeListener('airdesk:display-mode-state', listener);
+  },
   onWakeHostForReconnect: (cb) => {
     const listener = () => cb();
     ipcRenderer.on('airdesk:wake-host-for-reconnect', listener);

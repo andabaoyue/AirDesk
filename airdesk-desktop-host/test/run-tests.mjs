@@ -8366,6 +8366,245 @@ async function runV0200Milestone0MacPassthroughTests() {
 
 await runV0200Milestone0MacPassthroughTests();
 
+async function runV0210PhaseD1Tests() {
+  const hostDir = path.join(__dirname, '..');
+  const {
+    mapMouseButton,
+    parseViewerDisplaySwitchHotkey,
+  } = await import('../renderer/modules/viewer-protocol.mjs');
+  const { createInputRouter } = require('../electron/modules/input-router.cjs');
+  const {
+    pickRecommendedModes,
+    createDisplayModeManager,
+  } = require('../electron/modules/display-mode-manager.cjs');
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+
+  // 1. D1.4 Mouse side buttons (x1/x2) & horizontal wheel validation
+  assert.equal(mapMouseButton(0), 'left');
+  assert.equal(mapMouseButton(1), 'middle');
+  assert.equal(mapMouseButton(2), 'right');
+  assert.equal(mapMouseButton(3), 'x1');
+  assert.equal(mapMouseButton(4), 'x2');
+  assert.equal(mapMouseButton(5), null);
+
+  const sentToHelper = [];
+  const activeKeys = new Set();
+  const activeBtns = new Set();
+  const mockScreen = {
+    getPrimaryDisplay: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }),
+    getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 }],
+    getCursorScreenPoint: () => ({ x: 100, y: 100 }),
+    dipToScreenPoint: (p) => p,
+  };
+  const router = createInputRouter({
+    screen: mockScreen,
+    getMainWindow: () => null,
+    getActiveDisplayId: () => '1',
+    getAuthoritativeControl: () => true,
+    getHasActiveSession: () => true,
+    getPhysicalMouseSilencedUntil: () => 0,
+    updateLastHeartbeat: () => {},
+    sendToHelper: (m) => sentToHelper.push(m),
+    releaseAllInputs: () => {},
+    activePressedKeys: activeKeys,
+    activePressedMouseButtons: activeBtns,
+  });
+
+  assert.equal(router.validateInputPayload({ t: 'm:btn', button: 'x1', state: 'down' }), true);
+  assert.equal(router.validateInputPayload({ t: 'm:btn', button: 'x2', state: 'up' }), true);
+  assert.equal(router.validateInputPayload({ t: 'm:btn', button: 'x3', state: 'down' }), false);
+  assert.equal(router.validateInputPayload({ t: 'm:whl', dx: 1.5 }), true);
+
+  router.handleValidatedInput({ t: 'm:btn', button: 'x1', state: 'down' });
+  assert.ok(activeBtns.has('x1'), 'x1 must be tracked in activePressedMouseButtons');
+  router.handleValidatedInput({ t: 'm:btn', button: 'x1', state: 'up' });
+  assert.ok(!activeBtns.has('x1'), 'x1 must be cleared on up');
+  router.handleValidatedInput({ t: 'm:whl', dx: -2.0, dy: 0 });
+  assert.equal(sentToHelper.length, 3);
+  assert.equal(sentToHelper[2].dx, -2.0);
+
+  // 2. D1.3 Multi-monitor hotkey family Ctrl+Alt+Shift+0..9
+  assert.deepEqual(
+    parseViewerDisplaySwitchHotkey({ control: true, alt: true, shift: true, code: 'Digit1', type: 'keyDown' }),
+    { targetIndex: 0, digit: 1 }
+  );
+  assert.deepEqual(
+    parseViewerDisplaySwitchHotkey({ ctrlKey: true, altKey: true, shiftKey: true, code: 'Numpad3' }),
+    { targetIndex: 2, digit: 3 }
+  );
+  assert.deepEqual(
+    parseViewerDisplaySwitchHotkey({ control: true, alt: true, shift: true, code: 'Digit0', type: 'keyDown' }),
+    { targetIndex: -1, digit: 0 }
+  );
+  assert.equal(
+    parseViewerDisplaySwitchHotkey({ control: true, alt: true, shift: false, code: 'Digit1', type: 'keyDown' }),
+    null
+  );
+  assert.equal(
+    parseViewerDisplaySwitchHotkey({ control: true, alt: true, shift: true, meta: true, code: 'Digit1', type: 'keyDown' }),
+    null
+  );
+  assert.equal(
+    parseViewerDisplaySwitchHotkey({ control: true, alt: true, shift: true, code: 'Digit1', type: 'keyUp' }),
+    null
+  );
+
+  // 3. D1.2 Dynamic Display Mode recommendation & state machine
+  const modes16x9Only = [
+    { width: 2560, height: 1440, refreshRate: 144 },
+    { width: 1920, height: 1080, refreshRate: 60 },
+  ];
+  const noExact = pickRecommendedModes(modes16x9Only, 2560, 1600);
+  assert.equal(noExact.exactAspectMatch, false);
+  assert.equal(noExact.recommendedMode, null);
+  assert.ok(noExact.fallbackNotice.length > 0, 'non-matching EDID must return honest fallbackNotice');
+
+  const modesWith16x10 = [
+    ...modes16x9Only,
+    { width: 1920, height: 1200, refreshRate: 60 },
+    { width: 2560, height: 1600, refreshRate: 60 },
+  ];
+  const exact = pickRecommendedModes(modesWith16x10, 2560, 1600);
+  assert.equal(exact.exactAspectMatch, true);
+  assert.deepEqual(exact.recommendedMode, { width: 2560, height: 1600, refreshRate: 60 });
+  assert.equal(exact.fallbackNotice, '');
+
+  // Fake timers & helper stub for displayModeManager
+  let fakeNow = 10000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const helperSent = [];
+  const emittedStates = [];
+  let sessionGate = {
+    hasActiveSession: true,
+    authoritativeControlEnabled: true,
+    ephemeral: false,
+    mediaMode: 'av',
+  };
+  let dmMgr;
+  dmMgr = createDisplayModeManager({
+    platform: 'win32',
+    getSessionState: () => sessionGate,
+    sendToUserHelper: (payload) => {
+      helperSent.push(payload);
+      if (payload.t === 'sys:display_set_mode') {
+        queueMicrotask(() =>
+          dmMgr.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            deviceName: '\\\\.\\DISPLAY1',
+            original: { width: 2560, height: 1440, refreshRate: 144 },
+            mode: { width: payload.width, height: payload.height, refreshRate: payload.refreshRate || 60 },
+          })
+        );
+      } else if (payload.t === 'sys:display_revert_mode') {
+        queueMicrotask(() =>
+          dmMgr.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            revertedCount: 1,
+          })
+        );
+      }
+      return true;
+    },
+    onStateChange: (st) => emittedStates.push(st),
+    confirmTimeoutMs: 15000,
+    disconnectRevertMs: 20000,
+    now: () => fakeNow,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId++;
+      timers.set(id, { fn, due: fakeNow + ms });
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id),
+  });
+
+  // Ephemeral session must be blocked from changing display mode
+  sessionGate.ephemeral = true;
+  const ephBlocked = await dmMgr.setMode({ width: 1920, height: 1200, refreshRate: 60 });
+  assert.equal(ephBlocked.ok, false);
+  assert.equal(ephBlocked.error, 'ephemeral_forbidden');
+
+  // Trusted session setMode -> pending_confirm -> 15s auto-revert
+  sessionGate.ephemeral = false;
+  const setRes = await dmMgr.setMode({ width: 1920, height: 1200, refreshRate: 60 });
+  assert.equal(setRes.ok, true);
+  assert.equal(setRes.state.status, 'pending_confirm');
+  assert.equal(setRes.state.hasModifiedMode, true);
+  assert.equal(setRes.state.confirmDeadlineMs, 25000);
+
+  // Fire 15s confirmation timeout
+  fakeNow = 25001;
+  for (const [id, entry] of Array.from(timers.entries())) {
+    if (entry.due <= fakeNow) {
+      timers.delete(id);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(dmMgr.getState().status, 'reverted_timeout');
+  assert.equal(dmMgr.getState().hasModifiedMode, false);
+
+  // Set -> Confirm -> Disconnect grace cancelled on reconnect -> Emergency stop reverts immediately
+  const setRes2 = await dmMgr.setMode({ width: 1920, height: 1080, refreshRate: 60 });
+  assert.equal(setRes2.ok, true);
+  const confRes = dmMgr.confirmMode();
+  assert.equal(confRes.ok, true);
+  assert.equal(confRes.state.status, 'confirmed');
+  dmMgr.onTransportDisconnected();
+  assert.equal(timers.size, 1, 'disconnect grace timer must be armed');
+  dmMgr.onTransportReconnected();
+  assert.equal(timers.size, 0, 'reconnect must cancel disconnect revert timer');
+  await dmMgr.onEmergencyStop();
+  assert.equal(dmMgr.getState().status, 'reverted_emergency_stop');
+  assert.equal(dmMgr.getState().hasModifiedMode, false);
+
+  // Set -> onAppQuit issues synchronous revert
+  await dmMgr.setMode({ width: 1920, height: 1080, refreshRate: 60 });
+  const quitReverted = dmMgr.onAppQuit();
+  assert.equal(quitReverted, true);
+  assert.equal(dmMgr.getState().hasModifiedMode, false);
+  dmMgr.destroy();
+
+  // 4. viewer-store captureSystemKeys preference persistence
+  const tmpPrefDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-d1-prefs-'));
+  try {
+    const storeA = createViewerStore({ userDataDir: tmpPrefDir });
+    assert.equal(storeA.getPrefs().captureSystemKeys, true);
+    storeA.updatePrefs({ captureSystemKeys: false });
+    const storeB = createViewerStore({ userDataDir: tmpPrefDir });
+    assert.equal(storeB.getPrefs().captureSystemKeys, false);
+  } finally {
+    fs.rmSync(tmpPrefDir, { recursive: true, force: true });
+  }
+
+  // 5. Security isolation & static wiring checks
+  const preloadViewerSrc = fs.readFileSync(path.join(hostDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  assert.ok(!preloadViewerSrc.includes('displayMode'), 'preload-viewer.cjs must NOT expose host displayMode IPCs');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(mainSrc.includes("win.on('app-command'"), 'main.cjs must block browser-backward/forward app-command');
+  assert.ok(mainSrc.includes('display_switch_hotkey'), 'main.cjs must handle Ctrl+Alt+Shift+0..9 display switch hotkey');
+  const viewerSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(viewerSrc.includes('navigator.keyboard'), 'viewer.js must integrate navigator.keyboard.lock/unlock');
+  assert.ok(viewerSrc.includes('vHudKeysPopover') && viewerSrc.includes('vHudDisplayConfirmBar'), 'viewer.js must wire HUD Keys popover and 15s confirm bar');
+  const winHelperSrc = fs.readFileSync(path.join(hostDir, 'native', 'win-input-helper.cs'), 'utf8');
+  assert.ok(
+    winHelperSrc.includes('MOUSEEVENTF_XDOWN') &&
+      winHelperSrc.includes('XBUTTON1') &&
+      winHelperSrc.includes('RevertAllSavedDisplayModes'),
+    'win-input-helper.cs must support XButton1/2 and finally RevertAllSavedDisplayModes'
+  );
+  const winSvcSrc = fs.readFileSync(path.join(hostDir, 'native', 'win-elevated-service.cs'), 'utf8');
+  assert.ok(winSvcSrc.includes('MOUSEEVENTF_XDOWN') && winSvcSrc.includes('XBUTTON2'), 'win-elevated-service.cs must support XButton1/2');
+  const macHelperSrc = fs.readFileSync(path.join(hostDir, 'native', 'mac-input-helper.swift'), 'utf8');
+  assert.ok(macHelperSrc.includes('rawValue: 3') && macHelperSrc.includes('rawValue: 4'), 'mac-input-helper.swift must support x1/x2');
+}
+
+await runV0210PhaseD1Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1.`
 );

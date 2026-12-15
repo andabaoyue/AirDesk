@@ -24,6 +24,7 @@ function createNativeHelperManager({
   getHasActiveSession,
   onPhysicalOverride,
   onSecureDesktop = null,
+  onDisplayModeEvent = null,
   activePressedKeys,
   activePressedMouseButtons,
   elevatedReconnectDelaysMs = [2000, 4000, 8000, 15000, 30000, 30000],
@@ -107,6 +108,33 @@ function createNativeHelperManager({
       if (err && err.code !== 'EPIPE') {
         console.error('[AirDesk Helper] Write error:', err.message);
       }
+    }
+  }
+
+  // Always write directly to the interactive user-session helper (skipping Session 0 elevated pipe).
+  // Required for Win32 EnumDisplaySettingsEx/ChangeDisplaySettingsEx display mode operations.
+  function sendToUserHelperOnly(payload) {
+    if ((!nativeHelper || nativeHelper.killed) && !getIsQuitting() && process.platform === 'win32') {
+      spawnNativeHelper();
+    }
+    if (
+      !nativeHelper ||
+      nativeHelper.killed ||
+      !nativeHelper.stdin ||
+      !nativeHelper.stdin.writable ||
+      nativeHelper.stdin.destroyed ||
+      nativeHelper.stdin.writableEnded
+    ) {
+      return false;
+    }
+    try {
+      nativeHelper.stdin.write(JSON.stringify(payload) + '\n', () => {});
+      return true;
+    } catch (err) {
+      if (err && err.code !== 'EPIPE') {
+        console.error('[AirDesk Helper] User-only write error:', err.message);
+      }
+      return false;
     }
   }
 
@@ -237,6 +265,14 @@ function createNativeHelperManager({
       return;
     }
     const win = getMainWindow();
+    if (evt.event === 'display_modes_result' || evt.event === 'display_mode_changed') {
+      if (typeof onDisplayModeEvent === 'function') {
+        try {
+          onDisplayModeEvent(evt);
+        } catch {}
+      }
+      return;
+    }
     if (evt.event === 'cursor_shape') {
       if (!getHasActiveSession()) return;
       const shape = typeof evt.shape === 'string' && VALID_CURSOR_SHAPES.has(evt.shape) ? evt.shape : 'default';
@@ -746,6 +782,7 @@ function createNativeHelperManager({
     installElevatedService,
     uninstallElevatedService,
     sendToHelper,
+    sendToUserHelperOnly,
     releaseHeldMouseButtons,
     releaseAllInputs,
     isHelperReady,

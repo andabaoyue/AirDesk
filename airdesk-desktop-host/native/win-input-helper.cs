@@ -23,10 +23,22 @@ namespace AirDeskWinHelper
         private const uint MOUSEEVENTF_RIGHTUP = 0x0010;
         private const uint MOUSEEVENTF_MIDDLEDOWN = 0x0020;
         private const uint MOUSEEVENTF_MIDDLEUP = 0x0040;
+        private const uint MOUSEEVENTF_XDOWN = 0x0080;
+        private const uint MOUSEEVENTF_XUP = 0x0100;
         private const uint MOUSEEVENTF_WHEEL = 0x0800;
         private const uint MOUSEEVENTF_HWHEEL = 0x1000;
         private const uint MOUSEEVENTF_VIRTUALDESK = 0x4000;
         private const uint MOUSEEVENTF_ABSOLUTE = 0x8000;
+        private const uint XBUTTON1 = 0x0001;
+        private const uint XBUTTON2 = 0x0002;
+
+        private const int ENUM_CURRENT_SETTINGS = -1;
+        private const uint MONITORINFOF_PRIMARY = 0x00000001;
+        private const int DISP_CHANGE_SUCCESSFUL = 0;
+        private const uint DM_BITSPERPEL = 0x00040000;
+        private const uint DM_PELSWIDTH = 0x00080000;
+        private const uint DM_PELSHEIGHT = 0x00100000;
+        private const uint DM_DISPLAYFREQUENCY = 0x00400000;
 
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
@@ -400,8 +412,414 @@ namespace AirDeskWinHelper
         private static bool _leftDown = false;
         private static bool _rightDown = false;
         private static bool _middleDown = false;
+        private static bool _x1Down = false;
+        private static bool _x2Down = false;
         private static bool _winAnimSuppressed = false;
         private static int _savedMinAnimate = 0;
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct MONITORINFOEXW
+        {
+            public int cbSize;
+            public RECT rcMonitor;
+            public RECT rcWork;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string szDevice;
+        }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct DEVMODEW
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public ushort dmSpecVersion;
+            public ushort dmDriverVersion;
+            public ushort dmSize;
+            public ushort dmDriverExtra;
+            public uint dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public uint dmDisplayOrientation;
+            public uint dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public ushort dmLogPixels;
+            public uint dmBitsPerPel;
+            public uint dmPelsWidth;
+            public uint dmPelsHeight;
+            public uint dmDisplayFlags;
+            public uint dmDisplayFrequency;
+            public uint dmICMMethod;
+            public uint dmICMIntent;
+            public uint dmMediaType;
+            public uint dmDitherType;
+            public uint dmReserved1;
+            public uint dmReserved2;
+            public uint dmPanningWidth;
+            public uint dmPanningHeight;
+        }
+
+        delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+        [DllImport("user32.dll")]
+        static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "GetMonitorInfoW")]
+        static extern bool GetMonitorInfoExW(IntPtr hMonitor, ref MONITORINFOEXW lpmi);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "EnumDisplaySettingsExW")]
+        static extern bool EnumDisplaySettingsExW(string lpszDeviceName, int iModeNum, ref DEVMODEW lpDevMode, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "ChangeDisplaySettingsExW")]
+        static extern int ChangeDisplaySettingsExW(string lpszDeviceName, ref DEVMODEW lpDevMode, IntPtr hwnd, uint dwflags, IntPtr lParam);
+
+        class DisplayMonitorRecord
+        {
+            public string DeviceName;
+            public RECT Bounds;
+            public bool Primary;
+        }
+
+        private static readonly object _displayModeLock = new object();
+        private static readonly Dictionary<string, DEVMODEW> _savedDisplayModes = new Dictionary<string, DEVMODEW>(StringComparer.OrdinalIgnoreCase);
+
+        static List<DisplayMonitorRecord> EnumeratePhysicalMonitors()
+        {
+            List<DisplayMonitorRecord> list = new List<DisplayMonitorRecord>();
+            try
+            {
+                EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, ref RECT rc, IntPtr data)
+                {
+                    MONITORINFOEXW mi = new MONITORINFOEXW();
+                    mi.cbSize = Marshal.SizeOf(typeof(MONITORINFOEXW));
+                    if (GetMonitorInfoExW(hMon, ref mi) && !string.IsNullOrEmpty(mi.szDevice))
+                    {
+                        list.Add(new DisplayMonitorRecord
+                        {
+                            DeviceName = mi.szDevice,
+                            Bounds = mi.rcMonitor,
+                            Primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0
+                        });
+                    }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return list;
+        }
+
+        static string ResolveDisplayDeviceName(Dictionary<string, object> obj)
+        {
+            string explicitDev = GetStr(obj, "deviceName");
+            if (!string.IsNullOrEmpty(explicitDev))
+            {
+                DEVMODEW check = new DEVMODEW();
+                check.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+                if (EnumDisplaySettingsExW(explicitDev, ENUM_CURRENT_SETTINGS, ref check, 0))
+                {
+                    return explicitDev;
+                }
+            }
+
+            List<DisplayMonitorRecord> monitors = EnumeratePhysicalMonitors();
+            if (monitors.Count == 0) return "";
+
+            double px = 0, py = 0, pw = 0, ph = 0;
+            bool hasBounds = TryGetDouble(obj, "px", out px) && TryGetDouble(obj, "py", out py)
+                && TryGetDouble(obj, "pw", out pw) && TryGetDouble(obj, "ph", out ph)
+                && pw > 0 && ph > 0;
+            if (hasBounds)
+            {
+                DisplayMonitorRecord best = null;
+                double bestScore = double.MaxValue;
+                foreach (DisplayMonitorRecord m in monitors)
+                {
+                    int mw = m.Bounds.Right - m.Bounds.Left;
+                    int mh = m.Bounds.Bottom - m.Bounds.Top;
+                    double score = Math.Abs(m.Bounds.Left - px) + Math.Abs(m.Bounds.Top - py)
+                        + Math.Abs(mw - pw) + Math.Abs(mh - ph);
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        best = m;
+                    }
+                }
+                if (best != null) return best.DeviceName;
+            }
+
+            foreach (DisplayMonitorRecord m in monitors)
+            {
+                if (m.Primary) return m.DeviceName;
+            }
+            return monitors[0].DeviceName;
+        }
+
+        static Dictionary<string, object> DevModeToDict(DEVMODEW dm)
+        {
+            Dictionary<string, object> d = new Dictionary<string, object>();
+            d["width"] = (int)dm.dmPelsWidth;
+            d["height"] = (int)dm.dmPelsHeight;
+            d["refreshRate"] = (int)dm.dmDisplayFrequency;
+            d["bitsPerPel"] = (int)dm.dmBitsPerPel;
+            return d;
+        }
+
+        static void HandleDisplayModes(Dictionary<string, object> obj, JavaScriptSerializer serializer)
+        {
+            string reqId = GetStr(obj, "reqId");
+            string deviceName = ResolveDisplayDeviceName(obj);
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["event"] = "display_modes_result";
+            res["reqId"] = reqId;
+            if (string.IsNullOrEmpty(deviceName))
+            {
+                res["ok"] = false;
+                res["error"] = "monitor_not_found";
+                EmitJsonLine(serializer.Serialize(res));
+                return;
+            }
+
+            DEVMODEW curDm = new DEVMODEW();
+            curDm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+            if (!EnumDisplaySettingsExW(deviceName, ENUM_CURRENT_SETTINGS, ref curDm, 0))
+            {
+                res["ok"] = false;
+                res["deviceName"] = deviceName;
+                res["error"] = "enum_current_failed";
+                EmitJsonLine(serializer.Serialize(res));
+                return;
+            }
+
+            Dictionary<string, List<int>> ratesByRes = new Dictionary<string, List<int>>();
+            Dictionary<string, int[]> dimsByRes = new Dictionary<string, int[]>();
+            int modeIdx = 0;
+            while (true)
+            {
+                DEVMODEW dm = new DEVMODEW();
+                dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+                if (!EnumDisplaySettingsExW(deviceName, modeIdx, ref dm, 0)) break;
+                modeIdx++;
+                if (dm.dmPelsWidth < 800 || dm.dmPelsHeight < 600 || dm.dmBitsPerPel < 32) continue;
+                string key = dm.dmPelsWidth.ToString(CultureInfo.InvariantCulture) + "x" + dm.dmPelsHeight.ToString(CultureInfo.InvariantCulture);
+                List<int> rates;
+                if (!ratesByRes.TryGetValue(key, out rates))
+                {
+                    rates = new List<int>();
+                    ratesByRes[key] = rates;
+                    dimsByRes[key] = new int[] { (int)dm.dmPelsWidth, (int)dm.dmPelsHeight };
+                }
+                int hz = (int)dm.dmDisplayFrequency;
+                if (hz > 0 && !rates.Contains(hz)) rates.Add(hz);
+            }
+
+            List<Dictionary<string, object>> modes = new List<Dictionary<string, object>>();
+            foreach (KeyValuePair<string, List<int>> kv in ratesByRes)
+            {
+                int[] dims = dimsByRes[kv.Key];
+                List<int> rates = kv.Value;
+                if (rates.Count == 0) continue;
+                rates.Sort();
+                int maxHz = rates[rates.Count - 1];
+                List<int> picked = new List<int>();
+                picked.Add(maxHz);
+                int hz60 = rates.Contains(60) ? 60 : (rates.Contains(59) ? 59 : 0);
+                if (hz60 > 0 && hz60 != maxHz) picked.Add(hz60);
+                foreach (int hz in picked)
+                {
+                    Dictionary<string, object> m = new Dictionary<string, object>();
+                    m["width"] = dims[0];
+                    m["height"] = dims[1];
+                    m["refreshRate"] = hz;
+                    modes.Add(m);
+                }
+            }
+
+            modes.Sort(delegate(Dictionary<string, object> a, Dictionary<string, object> b)
+            {
+                long areaA = (long)(int)a["width"] * (long)(int)a["height"];
+                long areaB = (long)(int)b["width"] * (long)(int)b["height"];
+                if (areaB != areaA) return areaB.CompareTo(areaA);
+                int wCmp = ((int)b["width"]).CompareTo((int)a["width"]);
+                if (wCmp != 0) return wCmp;
+                return ((int)b["refreshRate"]).CompareTo((int)a["refreshRate"]);
+            });
+
+            res["ok"] = true;
+            res["deviceName"] = deviceName;
+            res["current"] = DevModeToDict(curDm);
+            res["modes"] = modes;
+            EmitJsonLine(serializer.Serialize(res));
+        }
+
+        static void HandleDisplaySetMode(Dictionary<string, object> obj, JavaScriptSerializer serializer)
+        {
+            string reqId = GetStr(obj, "reqId");
+            string deviceName = ResolveDisplayDeviceName(obj);
+            double wVal, hVal, hzVal;
+            int width = TryGetDouble(obj, "width", out wVal) ? (int)Math.Round(wVal) : 0;
+            int height = TryGetDouble(obj, "height", out hVal) ? (int)Math.Round(hVal) : 0;
+            int reqHz = TryGetDouble(obj, "refreshRate", out hzVal) ? (int)Math.Round(hzVal) : 0;
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["event"] = "display_mode_changed";
+            res["reqId"] = reqId;
+            res["action"] = "set";
+            res["deviceName"] = deviceName;
+
+            if (string.IsNullOrEmpty(deviceName) || width < 800 || height < 600)
+            {
+                res["ok"] = false;
+                res["error"] = "invalid_mode_request";
+                EmitJsonLine(serializer.Serialize(res));
+                return;
+            }
+
+            bool found = false;
+            DEVMODEW bestDm = new DEVMODEW();
+            int bestScore = -1;
+            int modeIdx = 0;
+            while (true)
+            {
+                DEVMODEW dm = new DEVMODEW();
+                dm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+                if (!EnumDisplaySettingsExW(deviceName, modeIdx, ref dm, 0)) break;
+                modeIdx++;
+                if ((int)dm.dmPelsWidth != width || (int)dm.dmPelsHeight != height || dm.dmBitsPerPel < 32) continue;
+                int hz = (int)dm.dmDisplayFrequency;
+                int score = hz;
+                if (reqHz > 0)
+                {
+                    if (hz == reqHz) score = 100000 + hz;
+                    else if (Math.Abs(hz - reqHz) <= 1) score = 50000 + hz;
+                }
+                if (!found || score > bestScore)
+                {
+                    found = true;
+                    bestScore = score;
+                    bestDm = dm;
+                }
+            }
+
+            if (!found)
+            {
+                res["ok"] = false;
+                res["error"] = "mode_not_supported";
+                EmitJsonLine(serializer.Serialize(res));
+                return;
+            }
+
+            DEVMODEW origDm = new DEVMODEW();
+            origDm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+            lock (_displayModeLock)
+            {
+                bool addedToSaved = false;
+                if (!_savedDisplayModes.TryGetValue(deviceName, out origDm))
+                {
+                    DEVMODEW curDm = new DEVMODEW();
+                    curDm.dmSize = (ushort)Marshal.SizeOf(typeof(DEVMODEW));
+                    if (!EnumDisplaySettingsExW(deviceName, ENUM_CURRENT_SETTINGS, ref curDm, 0))
+                    {
+                        res["ok"] = false;
+                        res["error"] = "enum_current_failed";
+                        EmitJsonLine(serializer.Serialize(res));
+                        return;
+                    }
+                    _savedDisplayModes[deviceName] = curDm;
+                    origDm = curDm;
+                    addedToSaved = true;
+                }
+
+                bestDm.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                // Temporary mode change ONLY (dwflags = 0; NEVER CDS_UPDATEREGISTRY)
+                int rc = ChangeDisplaySettingsExW(deviceName, ref bestDm, IntPtr.Zero, 0, IntPtr.Zero);
+                if (rc != DISP_CHANGE_SUCCESSFUL)
+                {
+                    if (addedToSaved) _savedDisplayModes.Remove(deviceName);
+                    res["ok"] = false;
+                    res["error"] = "change_failed_" + rc.ToString(CultureInfo.InvariantCulture);
+                    res["code"] = rc;
+                    EmitJsonLine(serializer.Serialize(res));
+                    return;
+                }
+            }
+
+            RefreshVirtualScreenBounds(true);
+            res["ok"] = true;
+            res["mode"] = DevModeToDict(bestDm);
+            res["original"] = DevModeToDict(origDm);
+            EmitJsonLine(serializer.Serialize(res));
+        }
+
+        static int RevertAllSavedDisplayModes()
+        {
+            int count = 0;
+            lock (_displayModeLock)
+            {
+                if (_savedDisplayModes.Count == 0) return 0;
+                List<KeyValuePair<string, DEVMODEW>> entries = new List<KeyValuePair<string, DEVMODEW>>(_savedDisplayModes);
+                _savedDisplayModes.Clear();
+                foreach (KeyValuePair<string, DEVMODEW> kv in entries)
+                {
+                    try
+                    {
+                        DEVMODEW orig = kv.Value;
+                        orig.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                        ChangeDisplaySettingsExW(kv.Key, ref orig, IntPtr.Zero, 0, IntPtr.Zero);
+                        count++;
+                    }
+                    catch { }
+                }
+            }
+            if (count > 0) RefreshVirtualScreenBounds(true);
+            return count;
+        }
+
+        static void HandleDisplayRevertMode(Dictionary<string, object> obj, JavaScriptSerializer serializer)
+        {
+            string reqId = GetStr(obj, "reqId");
+            string deviceName = GetStr(obj, "deviceName");
+            int revertedCount = 0;
+            DEVMODEW restoredDm = new DEVMODEW();
+            bool hasRestored = false;
+
+            if (!string.IsNullOrEmpty(deviceName))
+            {
+                lock (_displayModeLock)
+                {
+                    DEVMODEW orig;
+                    if (_savedDisplayModes.TryGetValue(deviceName, out orig))
+                    {
+                        _savedDisplayModes.Remove(deviceName);
+                        orig.dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+                        ChangeDisplaySettingsExW(deviceName, ref orig, IntPtr.Zero, 0, IntPtr.Zero);
+                        restoredDm = orig;
+                        hasRestored = true;
+                        revertedCount = 1;
+                    }
+                }
+                if (revertedCount > 0) RefreshVirtualScreenBounds(true);
+            }
+            else
+            {
+                revertedCount = RevertAllSavedDisplayModes();
+            }
+
+            Dictionary<string, object> res = new Dictionary<string, object>();
+            res["event"] = "display_mode_changed";
+            res["reqId"] = reqId;
+            res["action"] = "revert";
+            res["deviceName"] = deviceName;
+            res["ok"] = true;
+            res["revertedCount"] = revertedCount;
+            if (hasRestored) res["mode"] = DevModeToDict(restoredDm);
+            EmitJsonLine(serializer.Serialize(res));
+        }
 
         static void SetWindowAnimationSuppressed(bool suppress)
         {
@@ -455,6 +873,8 @@ namespace AirDeskWinHelper
             if (_leftDown) { SendMouse(0, 0, MOUSEEVENTF_LEFTUP); _leftDown = false; }
             if (_rightDown) { SendMouse(0, 0, MOUSEEVENTF_RIGHTUP); _rightDown = false; }
             if (_middleDown) { SendMouse(0, 0, MOUSEEVENTF_MIDDLEUP); _middleDown = false; }
+            if (_x1Down) { SendMouse(0, 0, MOUSEEVENTF_XUP, XBUTTON1); _x1Down = false; }
+            if (_x2Down) { SendMouse(0, 0, MOUSEEVENTF_XUP, XBUTTON2); _x2Down = false; }
         }
 
         static IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1033,18 +1453,36 @@ namespace AirDeskWinHelper
                         {
                             string btn = GetStr(obj, "button");
                             bool down = GetStr(obj, "state") == "down";
-                            if (btn != "right" && btn != "middle" && TryHandleOwnHostNonClientLeftClick(down))
+                            if (btn == "left")
                             {
-                                _leftDown = false;
-                                continue;
+                                if (TryHandleOwnHostNonClientLeftClick(down))
+                                {
+                                    _leftDown = false;
+                                    continue;
+                                }
+                                _leftDown = down;
+                                SendMouse(0, 0, down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
                             }
-                            if (btn == "right") _rightDown = down;
-                            else if (btn == "middle") _middleDown = down;
-                            else _leftDown = down;
-                            uint flag = btn == "right" ? (down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP)
-                                      : btn == "middle" ? (down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP)
-                                      : (down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP);
-                            SendMouse(0, 0, flag);
+                            else if (btn == "right")
+                            {
+                                _rightDown = down;
+                                SendMouse(0, 0, down ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_RIGHTUP);
+                            }
+                            else if (btn == "middle")
+                            {
+                                _middleDown = down;
+                                SendMouse(0, 0, down ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_MIDDLEUP);
+                            }
+                            else if (btn == "x1")
+                            {
+                                _x1Down = down;
+                                SendMouse(0, 0, down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, XBUTTON1);
+                            }
+                            else if (btn == "x2")
+                            {
+                                _x2Down = down;
+                                SendMouse(0, 0, down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP, XBUTTON2);
+                            }
                         }
                         else if (t == "m:whl")
                         {
@@ -1093,6 +1531,18 @@ namespace AirDeskWinHelper
                             bool act = obj.TryGetValue("active", out actVal) && actVal is bool && (bool)actVal;
                             SetSessionActive(act);
                         }
+                        else if (t == "sys:display_modes")
+                        {
+                            HandleDisplayModes(obj, serializer);
+                        }
+                        else if (t == "sys:display_set_mode")
+                        {
+                            HandleDisplaySetMode(obj, serializer);
+                        }
+                        else if (t == "sys:display_revert_mode")
+                        {
+                            HandleDisplayRevertMode(obj, serializer);
+                        }
                     }
                     catch
                     {
@@ -1102,6 +1552,7 @@ namespace AirDeskWinHelper
             }
             finally
             {
+                RevertAllSavedDisplayModes();
                 SetSessionActive(false);
                 SetWindowAnimationSuppressed(false);
                 ReleaseAllKeysAndMouse();

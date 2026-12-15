@@ -10,7 +10,7 @@ const ALLOWED_INPUT_TYPES = new Set([
   'sys:sas',
   'sys:fast_win_anim',
 ]);
-const ALLOWED_BUTTONS = new Set(['left', 'right', 'middle']);
+const ALLOWED_BUTTONS = new Set(['left', 'right', 'middle', 'x1', 'x2']);
 const ALLOWED_BTN_STATES = new Set(['down', 'up']);
 
 // --- 输入链路诊断计数器（排障用，零外部依赖）---
