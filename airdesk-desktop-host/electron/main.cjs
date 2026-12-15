@@ -1784,9 +1784,15 @@ ipcMain.handle('airdesk:display-mode-confirm', (event) => {
   return displayModeManager.confirmMode();
 });
 
-ipcMain.handle('airdesk:display-mode-revert', (event, reason) => {
+ipcMain.handle('airdesk:display-mode-revert', (event, arg) => {
   validateIpcSender(event, 'host');
-  return displayModeManager.revertMode(typeof reason === 'string' && reason ? reason : 'reverted_manual');
+  if (arg && typeof arg === 'object') {
+    const reason = typeof arg.reason === 'string' && arg.reason ? arg.reason : 'reverted_manual';
+    const deviceName = typeof arg.deviceName === 'string' ? arg.deviceName : '';
+    const requireControl = Boolean(arg.requireControl);
+    return displayModeManager.revertMode(reason, { deviceName, requireControl });
+  }
+  return displayModeManager.revertMode(typeof arg === 'string' && arg ? arg : 'reverted_manual');
 });
 
 ipcMain.handle('airdesk:display-mode-transport-event', (event, kind) => {

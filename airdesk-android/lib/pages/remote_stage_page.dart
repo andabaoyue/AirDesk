@@ -4,10 +4,13 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../models/airdesk_models.dart';
+import '../services/display_mode_selector.dart';
 import '../services/double_tap_snap.dart';
 import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
+import '../widgets/stage/stage_display_confirm_banner.dart';
+import '../widgets/stage/stage_host_display_panel.dart';
 import '../widgets/stage/stage_overlays.dart';
 import '../widgets/stage/stage_secure_desktop_banner.dart';
 import '../widgets/stage/stage_shortcut_bar.dart';
@@ -43,6 +46,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   String _lastSyncedClip = '';
   bool _showHud = false;
   bool _drawerOpen = false;
+  bool _showManualDisplayModes = false;
+  VoidCallback? _dismissPortraitManualSheet;
   bool _showVkb = false;
   int _drawerTab = 0;
   bool _touchpadSplitLayout = true;
@@ -53,6 +58,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   List<ShortcutBarItem> _shortcutItems = List<ShortcutBarItem>.from(defaultShortcutBarItems);
   String _streamOrientation = 'landscape';
   Size? _lastStageSize;
+  Size? _lastVideoFrameSize;
   Orientation? _lastOrientation;
   double _kbPanOffsetY = 0.0;
   bool _userOverrodeKbPan = false;
@@ -68,6 +74,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   String _lastUiActiveDisplayId = '';
   String _lastUiStatusMsg = '';
   PrivacyCurtainState _lastUiPrivacyCurtain = const PrivacyCurtainState();
+  HostDisplayModesSnapshot? _lastUiHostDisplayModes;
+  HostDisplayModeState _lastUiHostDisplayModeState = const HostDisplayModeState();
+  bool _lastUiHostDisplayModesLoading = false;
 
   // Floating orb position
   double _orbX = 16;
@@ -115,6 +124,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
     widget.session.addListener(_onSessionUpdated);
     widget.session.remoteCursorNorm.addListener(_onRemoteCursorUpdated);
+    widget.session.remoteRenderer.addListener(_onRendererValueChanged);
     _toastSub = widget.session.toasts.listen(_showToast);
     _clipSub = widget.session.remoteClipboards.listen((txt) async {
       _lastSyncedClip = txt;
@@ -247,6 +257,101 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     }
   }
 
+  void _onRendererValueChanged() {
+    if (!mounted) return;
+    final rv = widget.session.remoteRenderer.value;
+    if (rv.width <= 0 || rv.height <= 0) return;
+    final rotated = (rv.rotation ~/ 90).isOdd;
+    final nextSize = Size(
+      rotated ? rv.height : rv.width,
+      rotated ? rv.width : rv.height,
+    );
+    final prevSize = _lastVideoFrameSize;
+    _lastVideoFrameSize = nextSize;
+    if (prevSize != null && prevSize != nextSize) {
+      _zoomCtrl.value = Matrix4.identity();
+      _doubleTapSnap.reset();
+      _kbPanOffsetY = 0.0;
+      _userOverrodeKbPan = false;
+      setState(() {});
+    }
+  }
+
+  void _requestHostDisplayModes({bool force = false}) {
+    if (!mounted) return;
+    if (widget.session.phase != SessionPhase.connected) return;
+    if (!force &&
+        (widget.session.hostDisplayModes != null ||
+            widget.session.hostDisplayModesLoading)) {
+      return;
+    }
+    final mq = MediaQuery.of(context);
+    final physW = mq.size.width * mq.devicePixelRatio;
+    final physH = mq.size.height * mq.devicePixelRatio;
+    final longSide = math.max(physW, physH).round();
+    final shortSide = math.min(physW, physH).round();
+    widget.session.requestHostDisplayModes(
+      viewerWidth: longSide,
+      viewerHeight: shortSide,
+    );
+  }
+
+  void _handleSelectHostDisplayMode(HostDisplayMode mode) {
+    final dev = widget.session.hostDisplayModes?.deviceName;
+    widget.session.setHostDisplayMode(
+      width: mode.width,
+      height: mode.height,
+      refreshRate: mode.refreshRate,
+      deviceName: dev,
+    );
+    setState(() {
+      _showManualDisplayModes = false;
+      _drawerOpen = false;
+    });
+    _syncPointerCaptureWithUi();
+  }
+
+  Future<void> _handleOpenManualDisplayModes(GroupedDisplayModes grouped) async {
+    if (!widget.session.controlEnabled) return;
+    final size = MediaQuery.of(context).size;
+    final isPortrait = size.height > size.width;
+    if (!isPortrait) {
+      setState(() => _showManualDisplayModes = true);
+      return;
+    }
+    final snap = widget.session.hostDisplayModes;
+    final currentMode = snap?.current ?? widget.session.hostDisplayModeState.currentMode;
+    final currentDevice = snap?.deviceName.isNotEmpty == true
+        ? snap!.deviceName
+        : widget.session.hostDisplayModeState.deviceName;
+    final originalForCurrent =
+        widget.session.hostDisplayModeState.originalModeForDevice(currentDevice);
+    RemoteDisplayInfo? activeDisp;
+    for (final d in widget.session.displays) {
+      if (d.id == widget.session.activeDisplayId) {
+        activeDisp = d;
+        break;
+      }
+    }
+    final touchMode = pickTouchFriendlyMode(
+      modes: snap?.modes ?? const [],
+      currentMode: currentMode,
+      hostScaleFactor: activeDisp?.scaleFactor ?? 1.0,
+    );
+    final picked = await showPortraitDisplayModeSheet(
+      context: context,
+      grouped: grouped,
+      currentMode: currentMode,
+      originalMode: originalForCurrent,
+      recommendedMode: touchMode,
+      onRegisterDismiss: (dismiss) => _dismissPortraitManualSheet = dismiss,
+    );
+    _dismissPortraitManualSheet = null;
+    if (picked != null && mounted) {
+      _handleSelectHostDisplayMode(picked);
+    }
+  }
+
   void _onSessionUpdated() {
     if (!mounted) return;
     final s = widget.session;
@@ -254,6 +359,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.phase != _lastUiPhase) {
       _showToast(s.statusMessage);
     }
+    final displayChanged = s.activeDisplayId != _lastUiActiveDisplayId;
+    final controlRevoked = _lastUiControlEnabled && !s.controlEnabled;
     final uiChanged = s.phase != _lastUiPhase ||
         s.controlEnabled != _lastUiControlEnabled ||
         s.hostAudioEnabled != _lastUiHostAudioEnabled ||
@@ -261,14 +368,23 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.hostInSecureDesktop != _lastUiSecureDesktop ||
         s.hostElevatedConnected != _lastUiElevatedConnected ||
         s.displays.length != _lastUiDisplayCount ||
-        s.activeDisplayId != _lastUiActiveDisplayId ||
+        displayChanged ||
         s.privacyCurtain != _lastUiPrivacyCurtain ||
+        !identical(s.hostDisplayModes, _lastUiHostDisplayModes) ||
+        !identical(s.hostDisplayModeState, _lastUiHostDisplayModeState) ||
+        s.hostDisplayModesLoading != _lastUiHostDisplayModesLoading ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
     _lastUiPhase = s.phase;
     _lastUiControlEnabled = s.controlEnabled;
     if (!s.controlEnabled && _dragLocked) {
       _dragLocked = false;
+    }
+    if (controlRevoked) {
+      _showManualDisplayModes = false;
+      final dismissSheet = _dismissPortraitManualSheet;
+      _dismissPortraitManualSheet = null;
+      dismissSheet?.call();
     }
     _lastUiHostAudioEnabled = s.hostAudioEnabled;
     _lastUiAudioMuted = s.audioMuted;
@@ -277,9 +393,15 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _lastUiDisplayCount = s.displays.length;
     _lastUiActiveDisplayId = s.activeDisplayId;
     _lastUiPrivacyCurtain = s.privacyCurtain;
+    _lastUiHostDisplayModes = s.hostDisplayModes;
+    _lastUiHostDisplayModeState = s.hostDisplayModeState;
+    _lastUiHostDisplayModesLoading = s.hostDisplayModesLoading;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
     setState(() {});
+    if (displayChanged && _drawerOpen && _drawerTab == 0) {
+      _requestHostDisplayModes(force: true);
+    }
   }
 
   void _showToast(String msg) {
@@ -333,6 +455,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _hwSub?.cancel();
     _intentSub?.cancel();
     NativeBridge.clearClipboardImageCache();
+    widget.session.remoteRenderer.removeListener(_onRendererValueChanged);
     widget.session.remoteCursorNorm.removeListener(_onRemoteCursorUpdated);
     widget.session.removeListener(_onSessionUpdated);
     NativeBridge.setPointerCapture(false);
@@ -950,6 +1073,27 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                     ),
                   ),
 
+                if (widget.session.phase == SessionPhase.connected &&
+                    widget.session.controlEnabled &&
+                    widget.session.hostDisplayModeState.isPendingConfirm)
+                  Positioned(
+                    top: widget.session.hostInSecureDesktop ? 92.0 : 12.0,
+                    left: 16,
+                    right: 16,
+                    child: SafeArea(
+                      bottom: false,
+                      child: Center(
+                        child: StageDisplayConfirmBanner(
+                          state: widget.session.hostDisplayModeState,
+                          onConfirm: () => widget.session.confirmHostDisplayMode(),
+                          onRevert: () => widget.session.revertHostDisplayMode(
+                            deviceName: widget.session.hostDisplayModeState.deviceName,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
                 if (_inputMode == InputControlMode.touchpad)
                   Positioned(
                     left: (_touchpadSplitLayout && _touchpadLeftHanded) ? null : 14,
@@ -1016,8 +1160,15 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       });
                     },
                     onTap: () {
-                      setState(() => _drawerOpen = !_drawerOpen);
+                      final nextOpen = !_drawerOpen;
+                      setState(() {
+                        _drawerOpen = nextOpen;
+                        if (!nextOpen) _showManualDisplayModes = false;
+                      });
                       _syncPointerCaptureWithUi();
+                      if (nextOpen && _drawerTab == 0) {
+                        _requestHostDisplayModes();
+                      }
                     },
                     child: Opacity(
                       opacity: _drawerOpen ? 0.96 : 0.42,
@@ -1072,8 +1223,30 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       touchpadSplitLayout: _touchpadSplitLayout,
                       touchpadLeftHanded: _touchpadLeftHanded,
                       showShortcutBar: _showShortcutBar,
-                      onTabChanged: (i) => setState(() => _drawerTab = i),
+                      showManualDisplayModes: _showManualDisplayModes,
+                      onTabChanged: (i) {
+                        setState(() {
+                          _drawerTab = i;
+                          if (i != 0) _showManualDisplayModes = false;
+                        });
+                        if (i == 0) {
+                          _requestHostDisplayModes();
+                        }
+                      },
                       onApplyPreset: _applyPreset,
+                      onRefreshHostDisplayModes: () => _requestHostDisplayModes(force: true),
+                      onSelectHostDisplayMode: _handleSelectHostDisplayMode,
+                      onRevertHostDisplayMode: (dev) {
+                        widget.session.revertHostDisplayMode(deviceName: dev);
+                      },
+                      onOpenManualDisplayModes: _handleOpenManualDisplayModes,
+                      onCloseManualDisplayModes: () {
+                        setState(() => _showManualDisplayModes = false);
+                      },
+                      onSwitchDisplay: (displayId) {
+                        setState(() => _showManualDisplayModes = false);
+                        widget.session.switchDisplay(displayId);
+                      },
                       onChangeScaleMode: (m) async {
                         await widget.storage.setViewScaleMode(m);
                         if (!mounted) return;
@@ -1190,7 +1363,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                         widget.session.reconnectSaved();
                       },
                       onCloseDrawer: () {
-                        setState(() => _drawerOpen = false);
+                        setState(() {
+                          _drawerOpen = false;
+                          _showManualDisplayModes = false;
+                        });
                         _syncPointerCaptureWithUi();
                       },
                       onExitStage: _exitStage,

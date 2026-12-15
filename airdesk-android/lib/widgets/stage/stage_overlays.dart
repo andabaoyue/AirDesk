@@ -2,7 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../models/airdesk_models.dart';
+import '../../services/display_mode_selector.dart';
 import '../../services/webrtc_session_service.dart';
+import 'stage_host_display_panel.dart';
 import 'stage_video_layer.dart';
 
 class StageTouchpadQuickButtons extends StatefulWidget {
@@ -405,8 +407,15 @@ class StageControlDrawer extends StatelessWidget {
   final bool touchpadSplitLayout;
   final bool touchpadLeftHanded;
   final bool showShortcutBar;
+  final bool showManualDisplayModes;
   final ValueChanged<int> onTabChanged;
   final ValueChanged<ScenePreset> onApplyPreset;
+  final VoidCallback? onRefreshHostDisplayModes;
+  final ValueChanged<HostDisplayMode>? onSelectHostDisplayMode;
+  final ValueChanged<String>? onRevertHostDisplayMode;
+  final ValueChanged<GroupedDisplayModes>? onOpenManualDisplayModes;
+  final VoidCallback? onCloseManualDisplayModes;
+  final ValueChanged<String>? onSwitchDisplay;
   final ValueChanged<ViewScaleMode> onChangeScaleMode;
   final ValueChanged<double> onPreviewFillRatio;
   final ValueChanged<double> onCommitFillRatio;
@@ -450,8 +459,15 @@ class StageControlDrawer extends StatelessWidget {
     this.touchpadSplitLayout = true,
     this.touchpadLeftHanded = false,
     this.showShortcutBar = true,
+    this.showManualDisplayModes = false,
     required this.onTabChanged,
     required this.onApplyPreset,
+    this.onRefreshHostDisplayModes,
+    this.onSelectHostDisplayMode,
+    this.onRevertHostDisplayMode,
+    this.onOpenManualDisplayModes,
+    this.onCloseManualDisplayModes,
+    this.onSwitchDisplay,
     required this.onChangeScaleMode,
     required this.onPreviewFillRatio,
     required this.onCommitFillRatio,
@@ -734,10 +750,76 @@ class StageControlDrawer extends StatelessWidget {
       );
     }
 
+    RemoteDisplayInfo? activeDisp;
+    for (final d in session.displays) {
+      if (d.id == session.activeDisplayId) {
+        activeDisp = d;
+        break;
+      }
+    }
+    activeDisp ??= session.displays.isNotEmpty ? session.displays.first : null;
+    final displayLabel = activeDisp?.label.isNotEmpty == true
+        ? activeDisp!.label
+        : (activeDisp?.isPrimary == false ? '副屏' : '主屏');
+    final hostScaleFactor = activeDisp?.scaleFactor ?? 1.0;
+
+    if (showManualDisplayModes && session.hostDisplayModes != null) {
+      final snap = session.hostDisplayModes!;
+      final currentMode = snap.current ?? session.hostDisplayModeState.currentMode;
+      final currentDevice = snap.deviceName.isNotEmpty
+          ? snap.deviceName
+          : session.hostDisplayModeState.deviceName;
+      final originalForCurrent =
+          session.hostDisplayModeState.originalModeForDevice(currentDevice);
+      final grouped = groupDisplayModes(
+        modes: snap.modes,
+        currentMode: currentMode,
+        originalMode: originalForCurrent,
+      );
+      final touchMode = pickTouchFriendlyMode(
+        modes: snap.modes,
+        currentMode: currentMode,
+        hostScaleFactor: hostScaleFactor,
+      );
+      return StageManualDisplayModeList(
+        grouped: grouped,
+        currentMode: currentMode,
+        originalMode: originalForCurrent,
+        recommendedMode: touchMode,
+        onBack: onCloseManualDisplayModes,
+        onSelect: (m) {
+          onSelectHostDisplayMode?.call(m);
+        },
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('画质与流量预设', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
+        StageHostDisplayModePanel(
+          controlEnabled: session.controlEnabled,
+          displayLabel: displayLabel,
+          hostScaleFactor: hostScaleFactor,
+          snapshot: session.hostDisplayModes,
+          modeState: session.hostDisplayModeState,
+          loading: session.hostDisplayModesLoading,
+          scaleMode: scaleMode,
+          fillRatio: fillRatio,
+          onRefresh: () => onRefreshHostDisplayModes?.call(),
+          onSelectMode: (m) => onSelectHostDisplayMode?.call(m),
+          onRevert: (dev) => onRevertHostDisplayMode?.call(dev),
+          onOpenManualList: (grouped) => onOpenManualDisplayModes?.call(grouped),
+        ),
+        const SizedBox(height: 10),
+        const Text(
+          '推流画质与帧率（仅影响传输编码）',
+          style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0), fontWeight: FontWeight.w600),
+        ),
+        const SizedBox(height: 2),
+        const Text(
+          '调整传输码率与采集上限，不改变电脑桌面大小',
+          style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+        ),
         const SizedBox(height: 6),
         ...rows,
         const SizedBox(height: 6),
@@ -808,7 +890,13 @@ class StageControlDrawer extends StatelessWidget {
                   (d) => ChoiceChip(
                     label: Text(d.label, style: const TextStyle(fontSize: 11)),
                     selected: session.activeDisplayId == d.id,
-                    onSelected: (_) => session.switchDisplay(d.id),
+                    onSelected: (_) {
+                      if (onSwitchDisplay != null) {
+                        onSwitchDisplay!(d.id);
+                      } else {
+                        session.switchDisplay(d.id);
+                      }
+                    },
                   ),
                 )
                 .toList(),

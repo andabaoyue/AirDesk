@@ -932,7 +932,9 @@ function pushDisplayModeStateToClient(state) {
         currentMode: state.currentMode || null,
         originalMode: state.originalMode || null,
         confirmDeadlineMs: Number(state.confirmDeadlineMs) || 0,
+        confirmRemainingMs: Math.max(0, Number(state.confirmRemainingMs) || 0),
         hasModifiedMode: Boolean(state.hasModifiedMode),
+        modifiedDevices: Array.isArray(state.modifiedDevices) ? state.modifiedDevices : [],
       })
     );
   } catch {}
@@ -2879,14 +2881,21 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'display:modes_req') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRequest === 'function') {
+          const reqDisplayId = String(data.displayId || activeDisplayId || '');
           const res = await window.airdeskAPI.displayModeRequest({
-            displayId: data.displayId || activeDisplayId,
+            displayId: reqDisplayId,
             deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
             viewerWidth: Number(data.viewerWidth) || 0,
             viewerHeight: Number(data.viewerHeight) || 0,
           });
           if (dc.readyState === 'open') {
-            dc.send(JSON.stringify({ t: 'display:modes', ...(res || { ok: false, error: 'unavailable' }) }));
+            dc.send(
+              JSON.stringify({
+                t: 'display:modes',
+                displayId: reqDisplayId,
+                ...(res || { ok: false, error: 'unavailable' }),
+              })
+            );
           }
         }
       } else if (data.t === 'display:set_mode') {
@@ -2925,7 +2934,12 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'display:revert_mode') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRevert === 'function') {
-          const res = await window.airdeskAPI.displayModeRevert('reverted_manual');
+          const targetDevice = typeof data.deviceName === 'string' ? data.deviceName : '';
+          const res = await window.airdeskAPI.displayModeRevert({
+            reason: 'reverted_manual',
+            deviceName: targetDevice,
+            requireControl: true,
+          });
           if (dc.readyState === 'open') {
             dc.send(
               JSON.stringify({

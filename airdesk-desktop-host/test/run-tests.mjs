@@ -8650,6 +8650,207 @@ async function runV0210PhaseD1Tests() {
   assert.equal(dmMgr.getState().hasModifiedMode, false);
   dmMgr.destroy();
 
+  // 3b. v0.22.0 Multi-monitor Map isolation + confirmRemainingMs + superseded protection
+  let fakeNow2 = 50000;
+  let nextTimerId2 = 1;
+  const timers2 = new Map();
+  const helperSent2 = [];
+  let dmMulti;
+  dmMulti = createDisplayModeManager({
+    platform: 'win32',
+    getSessionState: () => ({
+      hasActiveSession: true,
+      authoritativeControlEnabled: true,
+      ephemeral: false,
+      mediaMode: 'av',
+    }),
+    sendToUserHelper: (payload) => {
+      helperSent2.push(payload);
+      if (payload.t === 'sys:display_set_mode') {
+        const dev = payload.deviceName || '\\\\.\\DISPLAY1';
+        queueMicrotask(() =>
+          dmMulti.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            deviceName: dev,
+            original:
+              dev === '\\\\.\\DISPLAY2'
+                ? { width: 1920, height: 1080, refreshRate: 60 }
+                : { width: 2560, height: 1440, refreshRate: 144 },
+            mode: { width: payload.width, height: payload.height, refreshRate: payload.refreshRate || 60 },
+          })
+        );
+      } else if (payload.t === 'sys:display_revert_mode') {
+        queueMicrotask(() =>
+          dmMulti.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            revertedCount: payload.deviceName ? 1 : 2,
+          })
+        );
+      }
+      return true;
+    },
+    confirmTimeoutMs: 15000,
+    disconnectRevertMs: 20000,
+    now: () => fakeNow2,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId2++;
+      timers2.set(id, { fn, due: fakeNow2 + ms });
+      return id;
+    },
+    clearTimer: (id) => timers2.delete(id),
+  });
+
+  // confirmRemainingMs tracks remaining ms and resets to 0 after confirm
+  const r1 = await dmMulti.setMode({ deviceName: '\\\\.\\DISPLAY1', width: 1600, height: 900, refreshRate: 60 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.state.confirmRemainingMs, 15000);
+  fakeNow2 = 54000;
+  assert.equal(dmMulti.getState().confirmRemainingMs, 11000);
+  const c1 = dmMulti.confirmMode();
+  assert.equal(c1.ok, true);
+  assert.equal(c1.state.confirmRemainingMs, 0);
+  assert.equal(c1.state.modifiedDevices.length, 1);
+
+  // Modify DISPLAY2 and let 15s timeout revert ONLY DISPLAY2, keeping DISPLAY1 intact
+  const r2 = await dmMulti.setMode({ deviceName: '\\\\.\\DISPLAY2', width: 1280, height: 720, refreshRate: 60 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.state.modifiedDevices.length, 2);
+  fakeNow2 = 69001;
+  for (const [id, entry] of Array.from(timers2.entries())) {
+    if (entry.due <= fakeNow2) {
+      timers2.delete(id);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  const afterTimeoutState = dmMulti.getState();
+  assert.equal(afterTimeoutState.status, 'reverted_timeout');
+  assert.equal(afterTimeoutState.hasModifiedMode, true);
+  assert.equal(afterTimeoutState.modifiedDevices.length, 1);
+  assert.equal(afterTimeoutState.modifiedDevices[0].deviceName, '\\\\.\\DISPLAY1');
+  const lastRevertPayload = helperSent2.filter((x) => x.t === 'sys:display_revert_mode').pop();
+  assert.equal(lastRevertPayload.deviceName, '\\\\.\\DISPLAY2');
+
+  // Re-modify DISPLAY2 & confirm, then onSessionClose must revert ALL with empty deviceName
+  await dmMulti.setMode({ deviceName: '\\\\.\\DISPLAY2', width: 1280, height: 720, refreshRate: 60 });
+  dmMulti.confirmMode();
+  assert.equal(dmMulti.getState().modifiedDevices.length, 2);
+  await dmMulti.onSessionClose();
+  assert.equal(dmMulti.getState().hasModifiedMode, false);
+  assert.equal(dmMulti.getState().modifiedDevices.length, 0);
+  const closeRevertPayload = helperSent2.filter((x) => x.t === 'sys:display_revert_mode').pop();
+  assert.equal(closeRevertPayload.deviceName, '');
+
+  // Unconfirmed DISPLAY1 superseded by DISPLAY2 must auto-revert DISPLAY1 first
+  await dmMulti.setMode({ deviceName: '\\\\.\\DISPLAY1', width: 1600, height: 900, refreshRate: 60 });
+  await dmMulti.setMode({ deviceName: '\\\\.\\DISPLAY2', width: 1280, height: 720, refreshRate: 60 });
+  const supState = dmMulti.getState();
+  assert.equal(supState.modifiedDevices.length, 1);
+  assert.equal(supState.modifiedDevices[0].deviceName, '\\\\.\\DISPLAY2');
+  dmMulti.destroy();
+
+  // 3c. P0/P1 red-team regressions: failed setMode must NOT cancel active 15s confirm timer,
+  // and confirmMode / remote revertMode must enforce authoritativeControlEnabled.
+  let fakeNow3 = 80000;
+  let nextTimerId3 = 1;
+  const timers3 = new Map();
+  let failNextSetMode = false;
+  const sessionGate3 = {
+    hasActiveSession: true,
+    authoritativeControlEnabled: true,
+    ephemeral: false,
+    mediaMode: 'av',
+  };
+  let dmGuard;
+  dmGuard = createDisplayModeManager({
+    platform: 'win32',
+    getSessionState: () => sessionGate3,
+    sendToUserHelper: (payload) => {
+      if (payload.t === 'sys:display_set_mode') {
+        if (failNextSetMode) {
+          failNextSetMode = false;
+          queueMicrotask(() =>
+            dmGuard.handleHelperEvent({
+              event: 'display_mode_changed',
+              reqId: payload.reqId,
+              ok: false,
+              error: 'set_mode_failed',
+            })
+          );
+          return true;
+        }
+        queueMicrotask(() =>
+          dmGuard.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            deviceName: '\\\\.\\DISPLAY1',
+            original: { width: 2560, height: 1440, refreshRate: 144 },
+            mode: { width: payload.width, height: payload.height, refreshRate: payload.refreshRate || 60 },
+          })
+        );
+      } else if (payload.t === 'sys:display_revert_mode') {
+        queueMicrotask(() =>
+          dmGuard.handleHelperEvent({
+            event: 'display_mode_changed',
+            reqId: payload.reqId,
+            ok: true,
+            revertedCount: 1,
+          })
+        );
+      }
+      return true;
+    },
+    confirmTimeoutMs: 15000,
+    disconnectRevertMs: 20000,
+    now: () => fakeNow3,
+    setTimer: (fn, ms) => {
+      const id = nextTimerId3++;
+      timers3.set(id, { fn, due: fakeNow3 + ms });
+      return id;
+    },
+    clearTimer: (id) => timers3.delete(id),
+  });
+
+  const okSet = await dmGuard.setMode({ deviceName: '\\\\.\\DISPLAY1', width: 1600, height: 900, refreshRate: 60 });
+  assert.equal(okSet.ok, true);
+  assert.equal(timers3.size, 1);
+
+  // Second setMode fails -> existing 15s confirm timer MUST remain armed and fire
+  failNextSetMode = true;
+  const badSet = await dmGuard.setMode({ deviceName: '\\\\.\\DISPLAY1', width: 1280, height: 720, refreshRate: 60 });
+  assert.equal(badSet.ok, false);
+  assert.equal(timers3.size, 1, 'failed setMode must NOT clear active confirm timer');
+  fakeNow3 = 95001;
+  for (const [id, entry] of Array.from(timers3.entries())) {
+    if (entry.due <= fakeNow3) {
+      timers3.delete(id);
+      entry.fn();
+    }
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(dmGuard.getState().status, 'reverted_timeout');
+  assert.equal(dmGuard.getState().hasModifiedMode, false);
+
+  // Control revoked during pending_confirm -> confirmMode & remote revertMode must be blocked,
+  // while internal onSessionClose still reverts safely
+  await dmGuard.setMode({ deviceName: '\\\\.\\DISPLAY1', width: 1600, height: 900, refreshRate: 60 });
+  sessionGate3.authoritativeControlEnabled = false;
+  const blockedConfirm = dmGuard.confirmMode();
+  assert.equal(blockedConfirm.ok, false);
+  assert.equal(blockedConfirm.error, 'control_disabled');
+  const blockedRemoteRevert = await dmGuard.revertMode('reverted_manual', { requireControl: true });
+  assert.equal(blockedRemoteRevert.ok, false);
+  assert.equal(blockedRemoteRevert.error, 'control_disabled');
+  const internalCloseRevert = await dmGuard.onSessionClose();
+  assert.equal(internalCloseRevert.ok, true);
+  assert.equal(dmGuard.getState().hasModifiedMode, false);
+  dmGuard.destroy();
+
   // 4. viewer-store captureSystemKeys preference persistence
   const tmpPrefDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-d1-prefs-'));
   try {

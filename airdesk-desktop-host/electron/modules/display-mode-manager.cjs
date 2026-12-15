@@ -130,11 +130,11 @@ function createDisplayModeManager({
   const pendingRequests = new Map();
 
   let status = 'idle';
-  let activeDeviceName = '';
-  let originalMode = null;
-  let currentMode = null;
+  const modifiedDisplays = new Map();
+  let pendingDeviceName = '';
+  let lastDeviceName = '';
+  let lastCurrentMode = null;
   let confirmDeadlineMs = 0;
-  let hasModifiedMode = false;
   let confirmTimer = null;
   let disconnectTimer = null;
 
@@ -153,13 +153,30 @@ function createDisplayModeManager({
   }
 
   function getState() {
+    const focusDev = pendingDeviceName || lastDeviceName || '';
+    const focusEntry = focusDev ? modifiedDisplays.get(focusDev) || null : null;
+    const remainingMs =
+      status === 'pending_confirm' && confirmDeadlineMs > 0
+        ? Math.max(0, confirmDeadlineMs - now())
+        : 0;
     return {
       status,
-      deviceName: activeDeviceName,
-      currentMode: currentMode ? { ...currentMode } : null,
-      originalMode: originalMode ? { ...originalMode } : null,
+      deviceName: focusDev,
+      currentMode: focusEntry?.currentMode
+        ? { ...focusEntry.currentMode }
+        : lastCurrentMode
+          ? { ...lastCurrentMode }
+          : null,
+      originalMode: focusEntry?.originalMode ? { ...focusEntry.originalMode } : null,
       confirmDeadlineMs,
-      hasModifiedMode,
+      confirmRemainingMs: remainingMs,
+      hasModifiedMode: modifiedDisplays.size > 0,
+      modifiedDevices: Array.from(modifiedDisplays.entries()).map(([dev, item]) => ({
+        deviceName: dev,
+        originalMode: item.originalMode ? { ...item.originalMode } : null,
+        currentMode: item.currentMode ? { ...item.currentMode } : null,
+        confirmed: Boolean(item.confirmed),
+      })),
     };
   }
 
@@ -273,8 +290,14 @@ function createDisplayModeManager({
       return { ok: false, error: 'invalid_mode', state: getState() };
     }
 
-    clearConfirmTimer();
-    clearDisconnectTimer();
+    if (
+      status === 'pending_confirm' &&
+      pendingDeviceName &&
+      deviceName &&
+      pendingDeviceName !== deviceName
+    ) {
+      await revertMode('reverted_superseded', { deviceName: pendingDeviceName });
+    }
 
     const payload = { t: 'sys:display_set_mode', width: w, height: h, refreshRate: hz };
     if (deviceName) payload.deviceName = String(deviceName);
@@ -294,83 +317,163 @@ function createDisplayModeManager({
       };
     }
 
-    activeDeviceName = res.deviceName || deviceName || activeDeviceName;
-    if (!hasModifiedMode && res.original) {
-      originalMode = { ...res.original };
+    const dev = res.deviceName || deviceName || lastDeviceName || 'default';
+    if (status === 'pending_confirm' && pendingDeviceName && pendingDeviceName !== dev) {
+      await revertMode('reverted_superseded', { deviceName: pendingDeviceName });
     }
-    currentMode = res.mode ? { ...res.mode } : { width: w, height: h, refreshRate: hz || 60 };
-    hasModifiedMode = true;
+
+    clearConfirmTimer();
+    clearDisconnectTimer();
+
+    const nextMode = res.mode
+      ? { ...res.mode }
+      : { width: w, height: h, refreshRate: hz || 60 };
+    const existing = modifiedDisplays.get(dev);
+    if (!existing) {
+      modifiedDisplays.set(dev, {
+        originalMode: res.original ? { ...res.original } : null,
+        currentMode: nextMode,
+        confirmed: false,
+      });
+    } else {
+      modifiedDisplays.set(dev, {
+        originalMode: existing.originalMode || (res.original ? { ...res.original } : null),
+        currentMode: nextMode,
+        confirmed: false,
+      });
+    }
+
+    pendingDeviceName = dev;
+    lastDeviceName = dev;
+    lastCurrentMode = nextMode;
     status = 'pending_confirm';
     confirmDeadlineMs = now() + confirmTimeoutMs;
 
     confirmTimer = setTimer(() => {
       confirmTimer = null;
-      if (status === 'pending_confirm') {
-        revertMode('reverted_timeout').catch(() => {});
+      if (status === 'pending_confirm' && pendingDeviceName === dev) {
+        revertMode('reverted_timeout', { deviceName: dev }).catch(() => {});
       }
     }, confirmTimeoutMs);
 
     try {
-      onDisplayChanged({ action: 'set', deviceName: activeDeviceName, mode: currentMode });
+      onDisplayChanged({ action: 'set', deviceName: dev, mode: nextMode });
     } catch {}
     emitState();
     return { ok: true, state: getState() };
   }
 
   function confirmMode() {
-    if (status !== 'pending_confirm') {
+    const perm = checkPermission({ requireControl: true });
+    if (!perm.ok) {
+      return { ok: false, error: perm.reason, state: getState() };
+    }
+    if (status !== 'pending_confirm' || !pendingDeviceName || !modifiedDisplays.has(pendingDeviceName)) {
       return { ok: false, error: 'not_pending_confirm', state: getState() };
     }
     clearConfirmTimer();
-    status = 'confirmed';
+    const entry = modifiedDisplays.get(pendingDeviceName);
+    modifiedDisplays.set(pendingDeviceName, {
+      ...entry,
+      confirmed: true,
+    });
+    lastDeviceName = pendingDeviceName;
+    lastCurrentMode = entry.currentMode ? { ...entry.currentMode } : lastCurrentMode;
+    pendingDeviceName = '';
     confirmDeadlineMs = 0;
+    status = 'confirmed';
     emitState();
     return { ok: true, state: getState() };
   }
 
-  async function revertMode(reason = 'reverted_manual') {
-    clearConfirmTimer();
-    clearDisconnectTimer();
-    if (!hasModifiedMode) {
+  async function revertMode(reason = 'reverted_manual', { deviceName = '', requireControl = false } = {}) {
+    if (requireControl) {
+      const perm = checkPermission({ requireControl: true });
+      if (!perm.ok) {
+        return { ok: false, error: perm.reason, state: getState() };
+      }
+    }
+    const targetDev = typeof deviceName === 'string' ? deviceName : '';
+    if (modifiedDisplays.size === 0) {
+      clearConfirmTimer();
+      clearDisconnectTimer();
+      pendingDeviceName = '';
       status = 'idle';
       confirmDeadlineMs = 0;
       return { ok: true, reverted: false, state: getState() };
     }
 
-    const dev = activeDeviceName;
-    const prevOrig = originalMode ? { ...originalMode } : null;
-    hasModifiedMode = false;
-    status = reason;
-    confirmDeadlineMs = 0;
-    currentMode = prevOrig;
-    activeDeviceName = '';
-    originalMode = null;
+    if (targetDev) {
+      if (!modifiedDisplays.has(targetDev)) {
+        return { ok: true, reverted: false, state: getState() };
+      }
+      if (pendingDeviceName === targetDev) {
+        clearConfirmTimer();
+        pendingDeviceName = '';
+        confirmDeadlineMs = 0;
+      }
+      const entry = modifiedDisplays.get(targetDev);
+      const prevOrig = entry && entry.originalMode ? { ...entry.originalMode } : null;
+      modifiedDisplays.delete(targetDev);
+      lastDeviceName = targetDev;
+      lastCurrentMode = prevOrig;
+      status = reason;
+      if (modifiedDisplays.size === 0) {
+        clearDisconnectTimer();
+      }
 
-    await sendHelperRequest({ t: 'sys:display_revert_mode', deviceName: dev });
+      await sendHelperRequest({ t: 'sys:display_revert_mode', deviceName: targetDev });
+
+      try {
+        onDisplayChanged({ action: 'revert', reason, deviceName: targetDev, mode: prevOrig });
+      } catch {}
+      emitState();
+      return { ok: true, reverted: true, state: getState() };
+    }
+
+    clearConfirmTimer();
+    clearDisconnectTimer();
+    const entries = Array.from(modifiedDisplays.entries());
+    modifiedDisplays.clear();
+    pendingDeviceName = '';
+    confirmDeadlineMs = 0;
+    status = reason;
+    if (entries.length === 1) {
+      lastDeviceName = entries[0][0];
+      lastCurrentMode = entries[0][1].originalMode ? { ...entries[0][1].originalMode } : null;
+    } else {
+      lastCurrentMode = null;
+    }
+
+    await sendHelperRequest({ t: 'sys:display_revert_mode', deviceName: '' });
 
     try {
-      onDisplayChanged({ action: 'revert', reason, deviceName: dev, mode: prevOrig });
+      onDisplayChanged({ action: 'revert', reason, deviceName: '', mode: lastCurrentMode });
     } catch {}
     emitState();
     return { ok: true, reverted: true, state: getState() };
   }
 
   function onEmergencyStop() {
-    if (!hasModifiedMode) return Promise.resolve({ ok: true, reverted: false, state: getState() });
+    if (modifiedDisplays.size === 0) {
+      return Promise.resolve({ ok: true, reverted: false, state: getState() });
+    }
     return revertMode('reverted_emergency_stop');
   }
 
   function onSessionClose() {
-    if (!hasModifiedMode) return Promise.resolve({ ok: true, reverted: false, state: getState() });
+    if (modifiedDisplays.size === 0) {
+      return Promise.resolve({ ok: true, reverted: false, state: getState() });
+    }
     return revertMode('reverted_session_close');
   }
 
   function onTransportDisconnected() {
-    if (!hasModifiedMode) return;
+    if (modifiedDisplays.size === 0) return;
     clearDisconnectTimer();
     disconnectTimer = setTimer(() => {
       disconnectTimer = null;
-      if (hasModifiedMode) {
+      if (modifiedDisplays.size > 0) {
         revertMode('reverted_disconnect_timeout').catch(() => {});
       }
     }, disconnectRevertMs);
@@ -383,14 +486,13 @@ function createDisplayModeManager({
   function onAppQuit() {
     clearConfirmTimer();
     clearDisconnectTimer();
-    if (!hasModifiedMode) return false;
-    const dev = activeDeviceName;
-    hasModifiedMode = false;
+    if (modifiedDisplays.size === 0) return false;
+    modifiedDisplays.clear();
+    pendingDeviceName = '';
     status = 'reverted_app_quit';
     confirmDeadlineMs = 0;
-    activeDeviceName = '';
-    originalMode = null;
-    return Boolean(sendToUserHelper({ t: 'sys:display_revert_mode', deviceName: dev }));
+    lastCurrentMode = null;
+    return Boolean(sendToUserHelper({ t: 'sys:display_revert_mode', deviceName: '' }));
   }
 
   function destroy() {

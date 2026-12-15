@@ -5,6 +5,7 @@ import 'dart:ui' show Offset;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../models/airdesk_models.dart';
+import 'display_mode_selector.dart';
 import 'file_transfer_manager.dart';
 import 'jitter_buffer_guard.dart';
 import 'native_bridge.dart';
@@ -133,6 +134,14 @@ class WebRtcSessionService extends ChangeNotifier {
 
   List<RemoteDisplayInfo> displays = [];
   String activeDisplayId = '';
+  HostDisplayModesSnapshot? hostDisplayModes;
+  HostDisplayModeState hostDisplayModeState = const HostDisplayModeState();
+  bool hostDisplayModesLoading = false;
+  bool _hasRequestedHostDisplayModes = false;
+  int _lastDisplayModesViewerWidth = 0;
+  int _lastDisplayModesViewerHeight = 0;
+  String _lastModeStateSig = '';
+  Timer? _displayModesTimeoutTimer;
   TelemetrySnapshot telemetry = const TelemetrySnapshot();
   PrivacyCurtainState privacyCurtain = const PrivacyCurtainState();
 
@@ -1343,11 +1352,62 @@ class WebRtcSessionService extends ChangeNotifier {
       telemetry = telemetry.copyWithRx(rttMs: rtt);
       notifyListeners();
     } else if (t == 'displays:list' && d['displays'] is List) {
+      final prevDisplayId = activeDisplayId;
       displays = (d['displays'] as List<dynamic>)
           .whereType<Map<String, dynamic>>()
           .map(RemoteDisplayInfo.fromJson)
           .toList();
       activeDisplayId = (d['activeDisplayId'] ?? '').toString();
+      if (prevDisplayId.isNotEmpty && activeDisplayId != prevDisplayId) {
+        _displayModesTimeoutTimer?.cancel();
+        _displayModesTimeoutTimer = null;
+        hostDisplayModes = null;
+        hostDisplayModesLoading = false;
+      }
+      notifyListeners();
+    } else if (t == 'display:modes') {
+      final snap = HostDisplayModesSnapshot.fromJson(d);
+      if (snap.displayId.isNotEmpty &&
+          activeDisplayId.isNotEmpty &&
+          snap.displayId != activeDisplayId) {
+        return;
+      }
+      _displayModesTimeoutTimer?.cancel();
+      _displayModesTimeoutTimer = null;
+      hostDisplayModesLoading = false;
+      hostDisplayModes = snap;
+      if (snap.state != null) {
+        hostDisplayModeState = snap.state!;
+      }
+      notifyListeners();
+    } else if (t == 'display:mode_state') {
+      final nextState = HostDisplayModeState.fromJson(d);
+      final sig =
+          '${nextState.status}|${nextState.deviceName}|${nextState.confirmDeadlineMs}|${nextState.ok}|${nextState.error}';
+      final isDuplicate = sig == _lastModeStateSig;
+      _lastModeStateSig = sig;
+      hostDisplayModeState = nextState;
+      if (!isDuplicate) {
+        if (!nextState.ok && nextState.error.isNotEmpty) {
+          _emitToast(formatDisplayModeError(nextState.error));
+        } else if (nextState.status == 'reverted_timeout') {
+          _emitToast('15 秒未确认，已自动还原电脑原始分辨率');
+        } else if (nextState.status == 'reverted_manual') {
+          _emitToast('已还原电脑原始分辨率');
+        } else if (nextState.status == 'confirmed') {
+          _emitToast('已保留新分辨率（退出或断连将自动还原）');
+        }
+        if (_hasRequestedHostDisplayModes &&
+            (nextState.status == 'pending_confirm' ||
+                nextState.status == 'confirmed' ||
+                nextState.status.startsWith('reverted_'))) {
+          requestHostDisplayModes(
+            viewerWidth: _lastDisplayModesViewerWidth,
+            viewerHeight: _lastDisplayModesViewerHeight,
+            silent: true,
+          );
+        }
+      }
       notifyListeners();
     } else if (t == 'diag:tx') {
       _lastRxAliveAtMs = DateTime.now().millisecondsSinceEpoch;
@@ -1734,9 +1794,81 @@ class WebRtcSessionService extends ChangeNotifier {
       _fileTransfer.sendClipboardImagePng(pngBytes);
 
   void switchDisplay(String displayId) {
+    final changed = activeDisplayId != displayId;
     activeDisplayId = displayId;
+    if (changed) {
+      _displayModesTimeoutTimer?.cancel();
+      _displayModesTimeoutTimer = null;
+      hostDisplayModes = null;
+      hostDisplayModesLoading = false;
+    }
     sendReliable({'t': 'display:switch', 'displayId': displayId});
     notifyListeners();
+  }
+
+  void requestHostDisplayModes({
+    int viewerWidth = 0,
+    int viewerHeight = 0,
+    bool silent = false,
+  }) {
+    _hasRequestedHostDisplayModes = true;
+    if (viewerWidth > 0 && viewerHeight > 0) {
+      _lastDisplayModesViewerWidth = viewerWidth;
+      _lastDisplayModesViewerHeight = viewerHeight;
+    }
+    final reqW = viewerWidth > 0 ? viewerWidth : _lastDisplayModesViewerWidth;
+    final reqH = viewerHeight > 0 ? viewerHeight : _lastDisplayModesViewerHeight;
+    if (!silent) {
+      _displayModesTimeoutTimer?.cancel();
+      hostDisplayModesLoading = true;
+      _displayModesTimeoutTimer = Timer(const Duration(seconds: 6), () {
+        _displayModesTimeoutTimer = null;
+        if (!hostDisplayModesLoading) return;
+        hostDisplayModesLoading = false;
+        _emitToast('获取电脑分辨率列表超时，请确认电脑端版本并重试');
+        notifyListeners();
+      });
+      notifyListeners();
+    }
+    sendReliable({
+      't': 'display:modes_req',
+      if (activeDisplayId.isNotEmpty) 'displayId': activeDisplayId,
+      'viewerWidth': reqW,
+      'viewerHeight': reqH,
+    });
+  }
+
+  void setHostDisplayMode({
+    required int width,
+    required int height,
+    int refreshRate = 0,
+    String? deviceName,
+  }) {
+    if (!controlEnabled) {
+      _emitToast(formatDisplayModeError('control_disabled'));
+      return;
+    }
+    sendReliable({
+      't': 'display:set_mode',
+      if (activeDisplayId.isNotEmpty) 'displayId': activeDisplayId,
+      if (deviceName != null && deviceName.isNotEmpty) 'deviceName': deviceName,
+      'width': width,
+      'height': height,
+      'refreshRate': refreshRate,
+    });
+  }
+
+  void confirmHostDisplayMode() {
+    if (!controlEnabled) return;
+    sendReliable({'t': 'display:confirm_mode'});
+  }
+
+  void revertHostDisplayMode({String deviceName = ''}) {
+    if (!controlEnabled) return;
+    sendReliable({
+      't': 'display:revert_mode',
+      if (deviceName.isNotEmpty) 'deviceName': deviceName,
+    });
   }
 
   void requestHostAudio(bool enabled) {
@@ -1787,6 +1919,15 @@ class WebRtcSessionService extends ChangeNotifier {
     _remoteAudioTrack = null;
     hostInSecureDesktop = false;
     hostElevatedConnected = false;
+    _displayModesTimeoutTimer?.cancel();
+    _displayModesTimeoutTimer = null;
+    hostDisplayModes = null;
+    hostDisplayModeState = const HostDisplayModeState();
+    hostDisplayModesLoading = false;
+    _hasRequestedHostDisplayModes = false;
+    _lastDisplayModesViewerWidth = 0;
+    _lastDisplayModesViewerHeight = 0;
+    _lastModeStateSig = '';
     privacyCurtain = const PrivacyCurtainState();
     telemetry = const TelemetrySnapshot();
     _pendingRemoteIce.clear();

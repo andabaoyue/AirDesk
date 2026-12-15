@@ -583,3 +583,256 @@ class FileTransferProgress {
     );
   }
 }
+
+class HostDisplayMode {
+  final int width;
+  final int height;
+  final int refreshRate;
+  final bool aspectMatch;
+  final bool recommended;
+
+  const HostDisplayMode({
+    required this.width,
+    required this.height,
+    required this.refreshRate,
+    this.aspectMatch = false,
+    this.recommended = false,
+  });
+
+  String get key => '${width}x$height@$refreshRate';
+  String get resolutionLabel => '$width×$height';
+  String get fullLabel => '$width×$height @ ${refreshRate}Hz';
+  double get aspectRatio => height > 0 ? width / height : 1.0;
+
+  bool sameMode(HostDisplayMode? other) =>
+      other != null &&
+      width == other.width &&
+      height == other.height &&
+      refreshRate == other.refreshRate;
+
+  bool sameResolution(HostDisplayMode? other) =>
+      other != null && width == other.width && height == other.height;
+
+  factory HostDisplayMode.fromJson(Map<String, dynamic> j) {
+    final w = (j['width'] as num?)?.round() ?? 0;
+    final h = (j['height'] as num?)?.round() ?? 0;
+    final hz = ((j['refreshRate'] as num?)?.round() ?? 60).clamp(1, 1000);
+    return HostDisplayMode(
+      width: w,
+      height: h,
+      refreshRate: hz,
+      aspectMatch: j['aspectMatch'] == true,
+      recommended: j['recommended'] == true,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'width': width,
+        'height': height,
+        'refreshRate': refreshRate,
+        'aspectMatch': aspectMatch,
+        'recommended': recommended,
+      };
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is HostDisplayMode &&
+          runtimeType == other.runtimeType &&
+          width == other.width &&
+          height == other.height &&
+          refreshRate == other.refreshRate &&
+          aspectMatch == other.aspectMatch &&
+          recommended == other.recommended;
+
+  @override
+  int get hashCode =>
+      Object.hash(width, height, refreshRate, aspectMatch, recommended);
+}
+
+class ModifiedDisplayEntry {
+  final String deviceName;
+  final HostDisplayMode? originalMode;
+  final HostDisplayMode? currentMode;
+  final bool confirmed;
+
+  const ModifiedDisplayEntry({
+    required this.deviceName,
+    this.originalMode,
+    this.currentMode,
+    this.confirmed = false,
+  });
+
+  factory ModifiedDisplayEntry.fromJson(Map<String, dynamic> j) {
+    final origRaw = j['originalMode'];
+    final curRaw = j['currentMode'];
+    return ModifiedDisplayEntry(
+      deviceName: (j['deviceName'] ?? '').toString(),
+      originalMode: origRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(origRaw)
+          : (origRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(origRaw))
+              : null),
+      currentMode: curRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(curRaw)
+          : (curRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(curRaw))
+              : null),
+      confirmed: j['confirmed'] == true,
+    );
+  }
+}
+
+class HostDisplayModeState {
+  final String status;
+  final String deviceName;
+  final HostDisplayMode? currentMode;
+  final HostDisplayMode? originalMode;
+  final int confirmDeadlineMs;
+  final int confirmRemainingMs;
+  final bool hasModifiedMode;
+  final List<ModifiedDisplayEntry> modifiedDevices;
+  final bool ok;
+  final String error;
+
+  const HostDisplayModeState({
+    this.status = 'idle',
+    this.deviceName = '',
+    this.currentMode,
+    this.originalMode,
+    this.confirmDeadlineMs = 0,
+    this.confirmRemainingMs = 0,
+    this.hasModifiedMode = false,
+    this.modifiedDevices = const [],
+    this.ok = true,
+    this.error = '',
+  });
+
+  bool get isPendingConfirm => status == 'pending_confirm';
+
+  bool isModifiedForDevice(String targetDeviceName) {
+    if (targetDeviceName.isEmpty) return hasModifiedMode;
+    return modifiedDevices.any((e) => e.deviceName == targetDeviceName);
+  }
+
+  HostDisplayMode? originalModeForDevice(String targetDeviceName) {
+    if (targetDeviceName.isEmpty) return originalMode;
+    for (final entry in modifiedDevices) {
+      if (entry.deviceName == targetDeviceName) {
+        return entry.originalMode;
+      }
+    }
+    return targetDeviceName == deviceName ? originalMode : null;
+  }
+
+  factory HostDisplayModeState.fromJson(Map<String, dynamic> j) {
+    final curRaw = j['currentMode'];
+    final origRaw = j['originalMode'];
+    final listRaw = j['modifiedDevices'];
+    final modifiedList = <ModifiedDisplayEntry>[];
+    if (listRaw is List) {
+      for (final item in listRaw) {
+        if (item is Map<String, dynamic>) {
+          modifiedList.add(ModifiedDisplayEntry.fromJson(item));
+        } else if (item is Map) {
+          modifiedList.add(
+            ModifiedDisplayEntry.fromJson(Map<String, dynamic>.from(item)),
+          );
+        }
+      }
+    }
+    return HostDisplayModeState(
+      status: (j['status'] ?? 'idle').toString(),
+      deviceName: (j['deviceName'] ?? '').toString(),
+      currentMode: curRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(curRaw)
+          : (curRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(curRaw))
+              : null),
+      originalMode: origRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(origRaw)
+          : (origRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(origRaw))
+              : null),
+      confirmDeadlineMs: (j['confirmDeadlineMs'] as num?)?.toInt() ?? 0,
+      confirmRemainingMs: (j['confirmRemainingMs'] as num?)?.toInt() ?? 0,
+      hasModifiedMode: j['hasModifiedMode'] == true,
+      modifiedDevices: modifiedList,
+      ok: j['ok'] is bool ? j['ok'] == true : true,
+      error: (j['error'] ?? '').toString(),
+    );
+  }
+}
+
+class HostDisplayModesSnapshot {
+  final bool ok;
+  final String error;
+  final String displayId;
+  final String deviceName;
+  final HostDisplayMode? current;
+  final List<HostDisplayMode> modes;
+  final bool exactAspectMatch;
+  final HostDisplayMode? recommendedMode;
+  final String fallbackNotice;
+  final HostDisplayModeState? state;
+
+  const HostDisplayModesSnapshot({
+    this.ok = false,
+    this.error = '',
+    this.displayId = '',
+    this.deviceName = '',
+    this.current,
+    this.modes = const [],
+    this.exactAspectMatch = false,
+    this.recommendedMode,
+    this.fallbackNotice = '',
+    this.state,
+  });
+
+  factory HostDisplayModesSnapshot.fromJson(Map<String, dynamic> j) {
+    final rawModes = j['modes'];
+    final parsedModes = <HostDisplayMode>[];
+    if (rawModes is List) {
+      for (final item in rawModes) {
+        if (item is Map<String, dynamic>) {
+          final m = HostDisplayMode.fromJson(item);
+          if (m.width >= 800 && m.height >= 600) {
+            parsedModes.add(m);
+          }
+        } else if (item is Map) {
+          final m = HostDisplayMode.fromJson(Map<String, dynamic>.from(item));
+          if (m.width >= 800 && m.height >= 600) {
+            parsedModes.add(m);
+          }
+        }
+      }
+    }
+    final curRaw = j['current'];
+    final recRaw = j['recommendedMode'];
+    final stRaw = j['state'];
+    return HostDisplayModesSnapshot(
+      ok: j['ok'] == true,
+      error: (j['error'] ?? '').toString(),
+      displayId: (j['displayId'] ?? '').toString(),
+      deviceName: (j['deviceName'] ?? '').toString(),
+      current: curRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(curRaw)
+          : (curRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(curRaw))
+              : null),
+      modes: parsedModes,
+      exactAspectMatch: j['exactAspectMatch'] == true,
+      recommendedMode: recRaw is Map<String, dynamic>
+          ? HostDisplayMode.fromJson(recRaw)
+          : (recRaw is Map
+              ? HostDisplayMode.fromJson(Map<String, dynamic>.from(recRaw))
+              : null),
+      fallbackNotice: (j['fallbackNotice'] ?? '').toString(),
+      state: stRaw is Map<String, dynamic>
+          ? HostDisplayModeState.fromJson(stRaw)
+          : (stRaw is Map
+              ? HostDisplayModeState.fromJson(Map<String, dynamic>.from(stRaw))
+              : null),
+    );
+  }
+}

@@ -310,8 +310,19 @@ const airdeskAPI = Object.freeze({
       opts && typeof opts === 'object' ? opts : {}
     ),
   displayModeConfirm: () => ipcRenderer.invoke('airdesk:display-mode-confirm'),
-  displayModeRevert: (reason) =>
-    ipcRenderer.invoke('airdesk:display-mode-revert', typeof reason === 'string' ? reason : 'reverted_manual'),
+  displayModeRevert: (arg) => {
+    if (arg && typeof arg === 'object') {
+      return ipcRenderer.invoke('airdesk:display-mode-revert', {
+        reason: typeof arg.reason === 'string' && arg.reason ? arg.reason : 'reverted_manual',
+        deviceName: typeof arg.deviceName === 'string' ? arg.deviceName : '',
+        requireControl: Boolean(arg.requireControl),
+      });
+    }
+    return ipcRenderer.invoke(
+      'airdesk:display-mode-revert',
+      typeof arg === 'string' && arg ? arg : 'reverted_manual'
+    );
+  },
   displayModeTransportEvent: (kind) =>
     ipcRenderer.invoke('airdesk:display-mode-transport-event', String(kind || '')),
   onDisplayModeState: (cb) => {

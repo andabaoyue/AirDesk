@@ -1041,10 +1041,18 @@ function renderHostDisplayModeState(msg) {
   if (msg.error && msg.ok === false) {
     setViewerStatus(`切换远端分辨率失败：${msg.error}`, true);
   }
-  if (msg.status === 'pending_confirm' && Number(msg.confirmDeadlineMs) > 0) {
+  const hasRemaining = Number(msg.confirmRemainingMs) > 0;
+  const hasDeadline = Number(msg.confirmDeadlineMs) > 0;
+  if (msg.status === 'pending_confirm' && (hasRemaining || hasDeadline)) {
     clearDisplayConfirmBanner();
+    const localDeadlinePerfMs = hasRemaining
+      ? performance.now() + Number(msg.confirmRemainingMs)
+      : 0;
     const updateCountdown = () => {
-      const remainSec = Math.max(0, Math.ceil((Number(msg.confirmDeadlineMs) - Date.now()) / 1000));
+      const remainMs = hasRemaining
+        ? localDeadlinePerfMs - performance.now()
+        : Number(msg.confirmDeadlineMs) - Date.now();
+      const remainSec = Math.max(0, Math.ceil(remainMs / 1000));
       const modeText =
         msg.currentMode && msg.currentMode.width
           ? `${msg.currentMode.width}×${msg.currentMode.height} @ ${msg.currentMode.refreshRate || 60}Hz`

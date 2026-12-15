@@ -236,7 +236,8 @@
       "passwordChallenge": "supported",
       "relayProbe": "na",
       "dataOnly": "supported",
-      "agentBridge": "supported"
+      "agentBridge": "supported",
+      "dynamicDisplayMode": "supported"
     },
     "desktopViewer": {
       "ephemeral": "supported",
@@ -244,7 +245,8 @@
       "passwordChallenge": "supported",
       "relayProbe": "supported",
       "dataOnly": "supported",
-      "agentBridge": "supported"
+      "agentBridge": "supported",
+      "dynamicDisplayMode": "supported"
     },
     "android": {
       "ephemeral": "planned",
@@ -252,7 +254,8 @@
       "passwordChallenge": "supported",
       "relayProbe": "supported",
       "dataOnly": "na",
-      "agentBridge": "na"
+      "agentBridge": "na",
+      "dynamicDisplayMode": "supported"
     },
     "webPwa": {
       "ephemeral": "planned",
@@ -260,7 +263,8 @@
       "passwordChallenge": "planned",
       "relayProbe": "na",
       "dataOnly": "na",
-      "agentBridge": "na"
+      "agentBridge": "na",
+      "dynamicDisplayMode": "planned"
     }
   }
 }
