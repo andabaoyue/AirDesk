@@ -2,6 +2,7 @@ import 'package:airdesk_app/models/airdesk_models.dart';
 import 'package:airdesk_app/services/display_mode_selector.dart';
 import 'package:airdesk_app/widgets/stage/stage_display_confirm_banner.dart';
 import 'package:airdesk_app/widgets/stage/stage_host_display_panel.dart';
+// ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
