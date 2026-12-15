@@ -1407,7 +1407,7 @@ class WebRtcSessionService extends ChangeNotifier {
       final jbMDel = (v['jitterBufferMinimumDelay'] as num?)?.toDouble();
 
       if (_prevInSnap != null) {
-        final dt = (inStat.timestamp - _prevInSnap!.ts) / 1000.0;
+        final dt = computeStatsDeltaSeconds(inStat.timestamp, _prevInSnap!.ts);
         final dF = framesDec - _prevInSnap!.framesDecoded;
         final dDecT = totDec - _prevInSnap!.totalDecodeTime;
         final dEmit = jbEmit - _prevInSnap!.jbEmit;

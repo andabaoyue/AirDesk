@@ -989,8 +989,10 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate, scaleDownBy = 
     params.encodings[0].priority = 'high';
     params.encodings[0].networkPriority = 'high';
     params.encodings[0].scalabilityMode = 'L1T1';
-    // Prioritize smooth 60fps responsiveness on WAN without touching contentHint (keeping HW NVENC).
-    params.degradationPreference = 'maintain-framerate';
+    // Keep desktop text razor-sharp: let AirDesk's own ABR (scaleResolutionDownBy + adaptiveFpsCap)
+    // manage downscaling & fps instead of letting Chromium's maintain-framerate silently collapse
+    // static screens to 640x360 / 427x240 and deadlock GCC bandwidth estimation.
+    params.degradationPreference = 'maintain-resolution';
     try {
       await videoSender.setParameters(params);
     } catch {
@@ -1289,6 +1291,7 @@ function startRtcStatsMonitor() {
         encodeMs,
         rttMs,
         txFps: fps,
+        txKbps,
         lastClientDiag,
         lastClientDiagAt,
       });
@@ -2823,6 +2826,7 @@ async function handleOffer(remoteSdp) {
         const targetBitrate = Math.min(maxPolicyCap, Math.max(1000, Number(data.maxBitrateKbps) || 15000));
         const targetFps = reqFps > 0 ? reqFps : data.preset === 'office_saver' ? 20 : captureMaxFps();
         resetAdaptiveBitrate(targetBitrate);
+        lastAppliedVideoParams = null;
         await applyVideoParameters(abr.state.currentTargetKbps, targetFps);
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;

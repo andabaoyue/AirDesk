@@ -3576,12 +3576,12 @@ async function runV0121FixesTests() {
     'viewer.js must apply playoutDelayHint/jitterBufferTarget to both videoReceiver and audioReceiver'
   );
 
-  // 8. Decoupled audio/video MediaStreams (distinct SDP msid) + top-level maintain-framerate + wan_game preset
+  // 8. Decoupled audio/video MediaStreams (distinct SDP msid) + top-level maintain-resolution + wan_game preset
   const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
   const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
   assert.ok(
-    hostSrc.includes("params.degradationPreference = 'maintain-framerate';"),
-    'host.js must set top-level params.degradationPreference = maintain-framerate'
+    hostSrc.includes("params.degradationPreference = 'maintain-resolution';"),
+    'host.js must set top-level params.degradationPreference = maintain-resolution so Chromium does not silently downscale desktop text to 240p/360p'
   );
   assert.ok(
     !hostSrc.includes("contentHint = 'motion'"),
@@ -7446,6 +7446,85 @@ async function runWeakNetPhase1AbrScalingTests() {
   }
   assert.ok(relayRamp && relayRamp.action === 'ramp_up', '210ms stable relay with jbTargetMs=0 must recover bitrate');
   assert.ok(relayRamp.targetKbps > 800, '210ms relay recovery must raise bitrate above 800kbps floor');
+
+  // 5b. LAN Android HW decoder benign VSync drops (jbMs=0, rttMs=4, deltaDropped=1..5) MUST NOT throttle or downscale
+  const abrLanAndroid = createAbrController();
+  abrLanAndroid.reset({ baseMaxOverride: 12000, isLanLike: true });
+  let lanNow = 10000;
+  let droppedCounter = 700;
+  let freezeCounter = 190;
+  for (let i = 0; i < 6; i++) {
+    lanNow += 2000;
+    droppedCounter += 3;
+    freezeCounter += 1;
+    const res = abrLanAndroid.evaluate({
+      hasActivePeer: true,
+      hasPc: true,
+      hasVideoSender: true,
+      isIdleThrottled: false,
+      hostInSecureDesktop: false,
+      isLanLike: true,
+      captureMaxFps: 30,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      limitReason: 'none',
+      encodeMs: 12,
+      rttMs: 4,
+      txFps: 23,
+      txKbps: 120,
+      lastClientDiag: {
+        jbMs: 0,
+        jbTargetMs: 48,
+        jbBloated: false,
+        dropped: droppedCounter,
+        freezes: freezeCounter,
+      },
+      lastClientDiagAt: lanNow - 300,
+      nowMs: lanNow,
+    });
+    assert.equal(res, null, 'benign Android VSync drops on clean 4ms LAN must not step down bitrate/resolution');
+  }
+  assert.equal(abrLanAndroid.state.currentTargetKbps, 12000);
+  assert.equal(abrLanAndroid.state.adaptiveScaleDownBy, 1.0);
+
+  // 5c. Stale ALR bandwidth limit on static low-bitrate LAN desktop (txKbps=35, rtt=4ms, jb=0ms) MUST recover instead of deadlocking
+  const abrAlr = createAbrController();
+  abrAlr.reset({ baseMaxOverride: 12000, isLanLike: true });
+  abrAlr.state.currentTargetKbps = 2500;
+  abrAlr.state.adaptiveScaleDownBy = 1.5;
+  abrAlr.state.state = 'throttled';
+  let alrNow = 40000;
+  let alrRamp = null;
+  for (let i = 0; i < 4; i++) {
+    alrNow += 2000;
+    alrRamp = abrAlr.evaluate({
+      hasActivePeer: true,
+      hasPc: true,
+      hasVideoSender: true,
+      isIdleThrottled: false,
+      hostInSecureDesktop: false,
+      isLanLike: true,
+      captureMaxFps: 30,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      limitReason: 'bandwidth',
+      encodeMs: 3.1,
+      rttMs: 4,
+      txFps: 22,
+      txKbps: 35,
+      lastClientDiag: {
+        jbMs: 0,
+        jbTargetMs: 65,
+        jbBloated: false,
+        dropped: 3600 + i * 2,
+        freezes: 1400 + i,
+      },
+      lastClientDiagAt: alrNow - 300,
+      nowMs: alrNow,
+    });
+  }
+  assert.ok(alrRamp && alrRamp.action === 'ramp_up', 'stale ALR bandwidth flag on clean 4ms static LAN must recover');
+  assert.equal(alrRamp.scaleDownBy, 1.0, 'stale ALR recovery at 2500kbps on 1080p must restore 1.5x -> 1.0x');
 
   // 6. Aspect-preserving capture bounds prevent cropping non-16:9 displays (16:10, 21:9, portrait)
   assert.deepEqual(

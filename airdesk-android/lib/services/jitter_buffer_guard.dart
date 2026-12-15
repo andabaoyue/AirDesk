@@ -146,3 +146,15 @@ class JitterBufferGuard {
     return null;
   }
 }
+
+/// Computes elapsed seconds between two WebRTC `StatsReport.timestamp` values.
+/// Android `flutter_webrtc` reports libwebrtc timestamps in microseconds (~1e15),
+/// while web/iOS report milliseconds (~1e12). Normalizes both to seconds.
+double computeStatsDeltaSeconds(double currentTs, double prevTs) {
+  final rawDt = currentTs - prevTs;
+  if (rawDt <= 0) return 0.0;
+  if (currentTs > 1e14 || rawDt > 100000.0) {
+    return rawDt / 1000000.0;
+  }
+  return rawDt / 1000.0;
+}

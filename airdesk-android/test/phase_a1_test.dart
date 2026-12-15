@@ -129,6 +129,20 @@ void main() {
       guard.evaluate(isWan: false, rxFps: 30, jbMs: 90, nowMs: 15000);
       expect(guard.jbBloated, isFalse);
     });
+
+    test('computeStatsDeltaSeconds normalizes both Android microsecond and millisecond WebRTC timestamps', () {
+      // Android libwebrtc microseconds (~1.79e15, 2s apart = 2,000,000 us)
+      expect(
+        computeStatsDeltaSeconds(1797322002000000.0, 1797322000000000.0),
+        closeTo(2.0, 0.001),
+      );
+      // Milliseconds (~1.79e12, 2s apart = 2,000 ms)
+      expect(
+        computeStatsDeltaSeconds(1797322002000.0, 1797322000000.0),
+        closeTo(2.0, 0.001),
+      );
+      expect(computeStatsDeltaSeconds(1000.0, 2000.0), 0.0);
+    });
   });
 
   group('A1.3 Relay share token encode/decode', () {

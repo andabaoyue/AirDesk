@@ -147,6 +147,7 @@ export function createAbrController() {
     encodeMs,
     rttMs,
     txFps = null,
+    txKbps = null,
     lastClientDiag,
     lastClientDiagAt,
     nowMs = Date.now(),
@@ -186,14 +187,40 @@ export function createAbrController() {
     // instead of permanently deadlocking below rttLimit at 800kbps + 2.0x downscale.
     const rttLimit = isLanLike ? 60 : 280;
     const freezeRttThreshold = isLanLike ? 120 : rttLimit;
-    const limitCongested = limitReason === 'bandwidth' || limitReason === 'cpu';
+    // On static/low-motion desktops, Chromium GCC can remain in ALR (Application-Limited
+    // Region) reporting a stale qualityLimitationReason='bandwidth' even on a 4ms LAN at
+    // 20-300 kbps. Do not treat stale ALR bandwidth flags as active congestion or block recovery.
+    const staleAlrBandwidth =
+      limitReason === 'bandwidth' &&
+      typeof txKbps === 'number' &&
+      txKbps < Math.min(500, Math.round(state.currentTargetKbps * 0.25)) &&
+      rttMs !== null &&
+      rttMs <= (isLanLike ? 30 : 80) &&
+      (clientJbMs === null || clientJbMs <= 20) &&
+      (clientJbTargetMs === null || clientJbTargetMs <= 120) &&
+      !clientJbBloated;
+    const limitCongested =
+      (limitReason === 'bandwidth' && !staleAlrBandwidth) || limitReason === 'cpu';
+    // Android hardware decoders (e.g. Qualcomm c2.qti.avc.decoder) can report 1-7 framesDropped
+    // per 2s interval from SurfaceView VSync presentation drops even with 0ms jitter buffer and
+    // 4ms LAN RTT. Ignore benign trickling receiver drops when network metrics are completely clean.
+    const benignReceiverDrops =
+      !limitCongested &&
+      !clientJbBloated &&
+      deltaDropped < 8 &&
+      rttMs !== null &&
+      rttMs <= (isLanLike ? 30 : 80) &&
+      clientJbMs !== null &&
+      clientJbMs <= 15 &&
+      (clientJbTargetMs === null || clientJbTargetMs <= 120);
+    const effectiveDropped = benignReceiverDrops ? 0 : deltaDropped;
     // On desktop/emulator/game capture, static frames or host GPU contention can create
     // inter-frame gaps > 150-200ms that increment WebRTC inbound freezeCount even with zero
     // packet loss. Only treat freezes as real network congestion when accompanied by a real
     // congestion signal (dropped frames, jitter buffer > 60ms, jbTargetMs > 250ms,
     // jbBloated, RTT > freezeRttThreshold, or encoder/network limit).
     const isStaticIdleStream =
-      typeof txFps === 'number' && txFps < 6 && deltaDropped === 0 && !limitCongested && !clientJbBloated;
+      typeof txFps === 'number' && txFps < 6 && effectiveDropped === 0 && !limitCongested && !clientJbBloated;
     const staticZeroBacklog =
       isStaticIdleStream && clientJbTargetMs !== null && clientJbTargetMs <= 60;
     const rttCongested =
@@ -204,7 +231,7 @@ export function createAbrController() {
         (clientJbMs !== null && clientJbMs > 85) ||
         (clientJbTargetMs !== null && clientJbTargetMs > 220));
     const hasRealFreezeSignal =
-      deltaDropped > 0 ||
+      effectiveDropped > 0 ||
       (!staticZeroBacklog && clientJbMs !== null && clientJbMs > 60) ||
       (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
       clientJbBloated ||
@@ -213,7 +240,7 @@ export function createAbrController() {
     const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
     const clientCongested =
       freshClient &&
-      (deltaDropped >= 3 ||
+      (effectiveDropped >= 3 ||
         effectiveFreezes > 0 ||
         (!staticZeroBacklog && clientJbMs !== null && clientJbMs > 75) ||
         (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
@@ -228,7 +255,7 @@ export function createAbrController() {
           ? effectiveFreezes > 0
           : effectiveFreezes >= 2 ||
             (effectiveFreezes > 0 &&
-              (deltaDropped >= 3 ||
+              (effectiveDropped >= 3 ||
                 (clientJbMs !== null && clientJbMs > 75) ||
                 (clientJbTargetMs !== null && clientJbTargetMs > 250)))));
     const isCongested = limitCongested || rttCongested || clientCongested;
@@ -303,7 +330,7 @@ export function createAbrController() {
     }
 
     const isHealthy =
-      limitReason === 'none' &&
+      (limitReason === 'none' || staleAlrBandwidth) &&
       (rttMs === null || rttMs <= rttLimit) &&
       (clientJbMs === null || clientJbMs <= 55 || staticZeroBacklog) &&
       (clientJbTargetMs === null || clientJbTargetMs <= 140) &&
