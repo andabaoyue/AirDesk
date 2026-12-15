@@ -33,7 +33,7 @@ const { createProcessPriorityManager } = require('./modules/process-priority.cjs
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
 const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
-const { sendWakeOnLan, isAllowedWolBroadcast } = require('./modules/wol.cjs');
+const { sendWakeOnLan, isAllowedWolBroadcast, pickPrimaryPhysicalMac } = require('./modules/wol.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor } = require('./modules/agent-executor.cjs');
@@ -1168,17 +1168,25 @@ ipcMain.handle('airdesk:issue-relay-trusted-token', (event, opts) => {
     ipMasked: typeof safe.ipMasked === 'string' ? safe.ipMasked : 'WAN',
     source: 'relay',
   });
-  return { sessionToken: issued.sessionToken, expiresAt: issued.record.expiresAt };
+  return {
+    sessionToken: issued.sessionToken,
+    expiresAt: issued.record.expiresAt,
+    macAddress: pickPrimaryPhysicalMac(),
+  };
 });
 
 ipcMain.handle('airdesk:verify-relay-trusted-token', (event, opts) => {
   validateIpcSender(event);
   const safe = opts && typeof opts === 'object' ? opts : {};
-  return trustStore.verifyAndTouchToken(typeof safe.sessionToken === 'string' ? safe.sessionToken : '', {
+  const res = trustStore.verifyAndTouchToken(typeof safe.sessionToken === 'string' ? safe.sessionToken : '', {
     ipMasked: typeof safe.ipMasked === 'string' ? safe.ipMasked : undefined,
     deviceLabel: typeof safe.deviceLabel === 'string' ? safe.deviceLabel : undefined,
     platformHint: typeof safe.platformHint === 'string' ? safe.platformHint : undefined,
   });
+  if (res && res.ok) {
+    return { ...res, macAddress: pickPrimaryPhysicalMac() };
+  }
+  return res;
 });
 
 ipcMain.handle('airdesk:update-relay-token-mode', (event, opts) => {
@@ -1216,13 +1224,17 @@ ipcMain.handle('airdesk:create-password-challenge', (event, opts) => {
 ipcMain.handle('airdesk:verify-password-challenge', (event, opts) => {
   validateIpcSender(event);
   const safe = opts && typeof opts === 'object' ? opts : {};
-  return trustStore.verifyPasswordChallenge({
+  const res = trustStore.verifyPasswordChallenge({
     challengeId: typeof safe.challengeId === 'string' ? safe.challengeId : '',
     proof: typeof safe.proof === 'string' ? safe.proof : '',
     deviceLabel: typeof safe.deviceLabel === 'string' ? safe.deviceLabel : '远程移动设备',
     platformHint: typeof safe.platformHint === 'string' ? safe.platformHint : 'Mobile',
     ipMasked: typeof safe.ipMasked === 'string' ? safe.ipMasked : 'WAN',
   });
+  if (res && res.ok) {
+    return { ...res, macAddress: pickPrimaryPhysicalMac() };
+  }
+  return res;
 });
 
 ipcMain.handle('airdesk:generate-qr', async (event, text) => {

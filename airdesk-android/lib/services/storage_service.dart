@@ -50,6 +50,11 @@ class StorageService {
   static const _kPreferHevc = 'airdesk_prefer_hevc_v1';
   static const _kPointerCapture = 'airdesk_pointer_capture_v1';
   static const _kAutoClipboard = 'airdesk_auto_clipboard_v1';
+  static const _kTouchpadSplitLayout = 'airdesk_touchpad_split_v1';
+  static const _kTouchpadLeftHanded = 'airdesk_touchpad_left_handed_v1';
+  static const _kShowShortcutBar = 'airdesk_show_shortcut_bar_v1';
+  static const _kShortcutBarItems = 'airdesk_shortcut_bar_items_v1';
+  static const _kStreamOrientation = 'airdesk_stream_orientation_v1';
 
   Future<Map<String, String>> _getTokensMap() async {
     final prefs = await SharedPreferences.getInstance();
@@ -383,6 +388,60 @@ class StorageService {
     await prefs.setBool(_kShowHud, show);
   }
 
+  Future<bool> getTouchpadSplitLayout() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kTouchpadSplitLayout) ?? true;
+  }
+
+  Future<void> setTouchpadSplitLayout(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kTouchpadSplitLayout, enabled);
+  }
+
+  Future<bool> getTouchpadLeftHanded() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kTouchpadLeftHanded) ?? false;
+  }
+
+  Future<void> setTouchpadLeftHanded(bool leftHanded) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kTouchpadLeftHanded, leftHanded);
+  }
+
+  Future<bool> getShowShortcutBar() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kShowShortcutBar) ?? true;
+  }
+
+  Future<void> setShowShortcutBar(bool show) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kShowShortcutBar, show);
+  }
+
+  Future<String?> getShortcutBarItemsJson() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_kShortcutBarItems);
+  }
+
+  Future<void> setShortcutBarItemsJson(String rawJson) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kShortcutBarItems, rawJson);
+  }
+
+  Future<String> getStreamOrientation() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = (prefs.getString(_kStreamOrientation) ?? 'landscape').trim().toLowerCase();
+    if (raw == 'portrait' || raw == 'auto') return raw;
+    return 'landscape';
+  }
+
+  Future<void> setStreamOrientation(String orientation) async {
+    final prefs = await SharedPreferences.getInstance();
+    final norm = orientation.trim().toLowerCase();
+    final safe = (norm == 'portrait' || norm == 'auto') ? norm : 'landscape';
+    await prefs.setString(_kStreamOrientation, safe);
+  }
+
   Future<String> getDeviceLabel(String defaultLabel) async {
     final prefs = await SharedPreferences.getInstance();
     final val = prefs.getString(_kDeviceLabel);
@@ -521,13 +580,19 @@ class StorageService {
     }
   }
 
-  Future<void> upsertHostProfile(SavedHostProfile incoming) async {
+  Future<void> upsertHostProfile(
+    SavedHostProfile incoming, {
+    bool allowClearMac = false,
+  }) async {
     final cleanId = incoming.hostId.trim();
     if (cleanId.isEmpty) return;
     final prefs = await SharedPreferences.getInstance();
     final current = await getSavedHostProfiles();
     final idx = current.indexWhere((e) => e.hostId == cleanId);
-    final merged = idx >= 0 ? current[idx].mergeWith(incoming) : incoming;
+    var merged = idx >= 0 ? current[idx].mergeWith(incoming) : incoming;
+    if (allowClearMac && incoming.macAddress.isEmpty) {
+      merged = merged.copyWith(macAddress: '');
+    }
     if (idx >= 0) {
       current.removeAt(idx);
     }

@@ -23,7 +23,7 @@
       "host:approval_decision": {
         "direction": "host->server",
         "requiredFields": ["approved"],
-        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken"]
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress"]
       },
       "host:code_rotated": {
         "direction": "server->host",
@@ -61,7 +61,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -140,7 +140,7 @@
       "host:token_verified": {
         "direction": "host->server",
         "requiredFields": ["verifyId", "approved"],
-        "optionalFields": ["reattached", "mode", "capabilities", "reason"]
+        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
@@ -160,7 +160,7 @@
       "host:password_verified": {
         "direction": "host->server",
         "requiredFields": ["challengeId", "approved"],
-        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message"]
+        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"

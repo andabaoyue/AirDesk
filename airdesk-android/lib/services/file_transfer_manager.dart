@@ -9,6 +9,19 @@ import 'native_bridge.dart';
 class FileTransferManager {
   static const int _fileChunkBytes = 16384;
   static const int _maxFileBytes = 500 * 1024 * 1024;
+  static const int _maxClipboardImageBytes = 8 * 1024 * 1024;
+
+  static bool isPngBytes(Uint8List bytes) {
+    if (bytes.length < 8) return false;
+    return bytes[0] == 0x89 &&
+        bytes[1] == 0x50 &&
+        bytes[2] == 0x4E &&
+        bytes[3] == 0x47 &&
+        bytes[4] == 0x0D &&
+        bytes[5] == 0x0A &&
+        bytes[6] == 0x1A &&
+        bytes[7] == 0x0A;
+  }
 
   final void Function(String message) onToast;
   final void Function() onNotify;
@@ -20,12 +33,14 @@ class FileTransferManager {
   String? _pendingAckId;
   Completer<Map<String, dynamic>>? _pendingAckCompleter;
   String? _incomingFileId;
+  String? _incomingFileKind;
   String? _incomingFileName;
   String? _incomingFileMime;
   int _incomingFileTotal = 0;
   int _incomingFileReceived = 0;
   File? _incomingTempFile;
   IOSink? _incomingSink;
+  BytesBuilder? _incomingClipImageBuilder;
   DateTime _lastFileUiNotifyAt = DateTime.fromMillisecondsSinceEpoch(0);
   Future<void> _incomingFileChain = Future<void>.value();
 
@@ -104,10 +119,98 @@ class FileTransferManager {
       } catch (_) {}
     }
     _incomingFileId = null;
+    _incomingFileKind = null;
     _incomingFileName = null;
     _incomingFileMime = null;
     _incomingFileTotal = 0;
     _incomingFileReceived = 0;
+    _incomingClipImageBuilder = null;
+  }
+
+  Future<bool> sendClipboardImagePng(Uint8List pngBytes) async {
+    if (!channelReady) {
+      onToast('文件传输通道尚未就绪，无法发送图片剪贴板');
+      return false;
+    }
+    if (_sendingFile) {
+      onToast('当前有文件正在传输，请稍后再发送图片');
+      return false;
+    }
+    if (pngBytes.isEmpty || pngBytes.length > _maxClipboardImageBytes) {
+      onToast('图片超过 8MB 剪贴板上限');
+      return false;
+    }
+    if (!isPngBytes(pngBytes)) {
+      onToast('仅支持 PNG 格式图片剪贴板');
+      return false;
+    }
+
+    _sendingFile = true;
+    final transferId = 'clipimg_${DateTime.now().millisecondsSinceEpoch}';
+    try {
+      final offerCompleter = Completer<void>();
+      _pendingOfferId = transferId;
+      _pendingOfferCompleter = offerCompleter;
+
+      _sendFileJson({
+        't': 'file:offer',
+        'id': transferId,
+        'kind': 'clipboard_image',
+        'name': 'clipboard.png',
+        'mime': 'image/png',
+        'size': pngBytes.length,
+      });
+
+      await offerCompleter.future.timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => throw TimeoutException('电脑端响应超时'),
+      );
+
+      var offset = 0;
+      var chunkCounter = 0;
+      while (offset < pngBytes.length) {
+        if (!channelReady) throw StateError('文件传输通道已断开');
+        final end = (offset + _fileChunkBytes <= pngBytes.length)
+            ? offset + _fileChunkBytes
+            : pngBytes.length;
+        final slice = Uint8List.sublistView(pngBytes, offset, end);
+        await _fileDc!.send(RTCDataChannelMessage.fromBinary(slice));
+        offset = end;
+        chunkCounter++;
+        if (chunkCounter % 8 == 0) {
+          try {
+            var buffered = await _fileDc!.getBufferedAmount();
+            while (buffered > 524288 && channelReady) {
+              await Future<void>.delayed(const Duration(milliseconds: 15));
+              buffered = await _fileDc!.getBufferedAmount();
+            }
+          } catch (_) {}
+        }
+      }
+
+      final ackCompleter = Completer<Map<String, dynamic>>();
+      _pendingAckId = transferId;
+      _pendingAckCompleter = ackCompleter;
+      _sendFileJson({'t': 'file:done', 'id': transferId, 'bytes': pngBytes.length});
+
+      await ackCompleter.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () => throw TimeoutException('等待电脑确认图片剪贴板超时'),
+      );
+      onToast('已推送图片到电脑剪贴板 (${(pngBytes.length / 1024).round()}KB)');
+      return true;
+    } catch (e) {
+      _sendFileJson({'t': 'file:cancel', 'id': transferId, 'reason': e.toString()});
+      onToast('图片剪贴板推送失败：$e');
+      return false;
+    } finally {
+      _sendingFile = false;
+      _pendingOfferId = null;
+      _pendingOfferCompleter = null;
+      _pendingAckId = null;
+      _pendingAckCompleter = null;
+      onNotify();
+    }
   }
 
   Future<void> _deleteTempFileSilently(String path) async {
@@ -322,11 +425,27 @@ class FileTransferManager {
         return;
       }
       if (t == 'file:offer') {
+        final kind = (d['kind'] ?? 'file').toString();
         final size = (d['size'] as num?)?.toInt() ?? 0;
         final name = (d['name'] ?? 'airdesk-file.bin').toString();
         final mime = (d['mime'] ?? 'application/octet-stream').toString();
         if (_incomingFileId != null) {
           _sendFileJson({'t': 'file:reject', 'id': id, 'reason': '手机正在接收另一个文件'});
+          return;
+        }
+        if (kind == 'clipboard_image') {
+          if (size <= 0 || size > _maxClipboardImageBytes) {
+            _sendFileJson({'t': 'file:reject', 'id': id, 'reason': '剪贴板图片超过 8MB 上限'});
+            return;
+          }
+          _incomingFileId = id;
+          _incomingFileKind = 'clipboard_image';
+          _incomingFileName = name;
+          _incomingFileMime = 'image/png';
+          _incomingFileTotal = size;
+          _incomingFileReceived = 0;
+          _incomingClipImageBuilder = BytesBuilder(copy: false);
+          _sendFileJson({'t': 'file:accept', 'id': id});
           return;
         }
         if (size < 0 || size > _maxFileBytes) {
@@ -340,6 +459,7 @@ class FileTransferManager {
           _incomingSink = tempFile.openWrite();
           _incomingTempFile = tempFile;
           _incomingFileId = id;
+          _incomingFileKind = 'file';
           _incomingFileName = name;
           _incomingFileMime = mime;
           _incomingFileTotal = size;
@@ -362,7 +482,35 @@ class FileTransferManager {
         return;
       }
       if (t == 'file:done') {
-        if (_incomingFileId != id || _incomingTempFile == null) return;
+        if (_incomingFileId != id) return;
+        if (_incomingFileKind == 'clipboard_image') {
+          final builder = _incomingClipImageBuilder;
+          final total = _incomingFileTotal;
+          final received = _incomingFileReceived;
+          final declaredDone = (d['bytes'] as num?)?.toInt() ?? total;
+          await _closeIncomingTemp(deleteFile: true);
+          if (builder == null || received != total || received != declaredDone) {
+            _sendFileJson({'t': 'file:ack', 'id': id, 'ok': false, 'message': '图片分片不完整'});
+            onToast('接收电脑图片剪贴板失败：分片不完整');
+            return;
+          }
+          final pngBytes = builder.takeBytes();
+          if (!isPngBytes(pngBytes)) {
+            _sendFileJson({'t': 'file:ack', 'id': id, 'ok': false, 'message': '无效 PNG 图片数据'});
+            onToast('接收电脑图片失败：非有效 PNG');
+            return;
+          }
+          final ok = await NativeBridge.writeClipboardImagePng(pngBytes);
+          _sendFileJson({
+            't': 'file:ack',
+            'id': id,
+            'ok': ok,
+            if (!ok) 'message': '写入手机剪贴板失败',
+          });
+          onToast(ok ? '已同步电脑图片到手机剪贴板' : '写入手机图片剪贴板失败');
+          return;
+        }
+        if (_incomingTempFile == null) return;
         final fileName = _incomingFileName ?? 'airdesk-file.bin';
         final mime = _incomingFileMime ?? 'application/octet-stream';
         final total = _incomingFileTotal;
@@ -458,7 +606,21 @@ class FileTransferManager {
       return;
     }
 
-    if (_incomingFileId == null || _incomingSink == null) return;
+    if (_incomingFileId == null) return;
+    if (_incomingFileKind == 'clipboard_image') {
+      final bytes = message.binary;
+      if (_incomingClipImageBuilder == null ||
+          _incomingFileReceived + bytes.length > _maxClipboardImageBytes) {
+        final badId = _incomingFileId!;
+        await _closeIncomingTemp(deleteFile: true);
+        _sendFileJson({'t': 'file:cancel', 'id': badId, 'reason': '剪贴板图片超过 8MB 上限'});
+        return;
+      }
+      _incomingClipImageBuilder!.add(bytes);
+      _incomingFileReceived += bytes.length;
+      return;
+    }
+    if (_incomingSink == null) return;
     final bytes = message.binary;
     if (_incomingFileReceived + bytes.length > _maxFileBytes) {
       final badId = _incomingFileId!;

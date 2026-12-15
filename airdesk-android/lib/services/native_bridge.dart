@@ -47,8 +47,10 @@ class PickedLocalFile {
 class NativeBridge {
   static const _method = MethodChannel('dev.airdesk.app/native');
   static const _events = EventChannel('dev.airdesk.app/input_events');
+  static const _intentEvents = EventChannel('dev.airdesk.app/app_intents');
 
   static Stream<NativeInputEvent>? _cachedStream;
+  static Stream<Map<String, dynamic>>? _cachedIntentStream;
 
   static Stream<NativeInputEvent> get hardwareInputEvents {
     _cachedStream ??= _events
@@ -56,6 +58,24 @@ class NativeBridge {
         .where((e) => e is Map)
         .map((e) => NativeInputEvent.fromMap(e as Map<dynamic, dynamic>));
     return _cachedStream!;
+  }
+
+  static Stream<Map<String, dynamic>> get appIntents {
+    _cachedIntentStream ??= _intentEvents
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => Map<String, dynamic>.from(e as Map<dynamic, dynamic>));
+    return _cachedIntentStream!;
+  }
+
+  static Future<Map<String, dynamic>?> consumePendingAppIntent() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('consumePendingAppIntent');
+      if (raw is Map) {
+        return Map<String, dynamic>.from(raw);
+      }
+    } catch (_) {}
+    return null;
   }
 
   static Future<String> getDeviceModelName() async {
@@ -66,9 +86,15 @@ class NativeBridge {
     return 'Android 设备';
   }
 
-  static Future<void> enterStreamFullscreen() async {
+  static Future<void> enterStreamFullscreen({String orientation = 'landscape'}) async {
     try {
-      await _method.invokeMethod('enterStreamFullscreen');
+      await _method.invokeMethod('enterStreamFullscreen', {'orientation': orientation});
+    } catch (_) {}
+  }
+
+  static Future<void> setStreamOrientation(String orientation) async {
+    try {
+      await _method.invokeMethod('setStreamOrientation', {'orientation': orientation});
     } catch (_) {}
   }
 
@@ -139,6 +165,74 @@ class NativeBridge {
     try {
       await _method.invokeMethod('setLanOnlyNetFilter', {'enabled': enabled});
     } catch (_) {}
+  }
+
+  static Future<void> setNetworkFilterMode({required bool dropTailscaleTunForTurn}) async {
+    try {
+      await _method.invokeMethod('setNetworkFilterMode', {
+        'dropTailscaleTunForTurn': dropTailscaleTunForTurn,
+      });
+    } catch (_) {}
+  }
+
+  static Future<({bool ok, String reason, String error, List<String> targets})> sendWakeOnLan(
+    String macAddress, {
+    int port = 9,
+  }) async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('sendWakeOnLan', {
+        'macAddress': macAddress,
+        'port': port,
+      });
+      if (raw is Map) {
+        final targetsRaw = raw['targets'];
+        final targets = targetsRaw is List
+            ? targetsRaw.map((e) => e.toString()).toList()
+            : <String>[];
+        return (
+          ok: raw['ok'] == true,
+          reason: (raw['reason'] ?? '').toString(),
+          error: (raw['error'] ?? '').toString(),
+          targets: targets,
+        );
+      }
+    } catch (e) {
+      return (ok: false, reason: 'exception', error: e.toString(), targets: <String>[]);
+    }
+    return (ok: false, reason: 'unknown', error: '发送唤醒包失败', targets: <String>[]);
+  }
+
+  static Future<bool> writeClipboardImagePng(Uint8List pngBytes) async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('writeClipboardImagePng', {
+        'bytes': pngBytes,
+      });
+      return raw is Map && raw['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<Uint8List?> readClipboardImagePng() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('readClipboardImagePng');
+      if (raw is Uint8List && raw.isNotEmpty) return raw;
+    } catch (_) {}
+    return null;
+  }
+
+  static Future<void> clearClipboardImageCache() async {
+    try {
+      await _method.invokeMethod('clearClipboardImageCache');
+    } catch (_) {}
+  }
+
+  static Future<Uint8List?> pickImageForClipboard() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('pickImageForClipboard');
+      if (raw is Uint8List && raw.isNotEmpty) return raw;
+    } catch (_) {}
+    return null;
   }
 
   static Future<({bool hasTailscale, String? tailscaleIp, List<String> overlayIps})>

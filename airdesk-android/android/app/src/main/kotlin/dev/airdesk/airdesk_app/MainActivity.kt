@@ -2,11 +2,18 @@ package dev.airdesk.airdesk_app
 
 import android.app.Activity
 import android.app.PictureInPictureParams
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -24,6 +31,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -34,9 +42,12 @@ import io.flutter.plugin.common.MethodChannel
 import org.webrtc.NetworkChangeDetector
 import org.webrtc.NetworkChangeDetectorFactory
 import org.webrtc.NetworkMonitor
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
@@ -46,24 +57,34 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val METHOD_CHANNEL = "dev.airdesk.app/native"
         private const val EVENT_CHANNEL = "dev.airdesk.app/input_events"
+        private const val INTENT_EVENT_CHANNEL = "dev.airdesk.app/app_intents"
         private const val REQ_PICK_FILE = 47821
         private const val REQ_SCAN_QR = 47822
+        private const val REQ_PICK_CLIP_IMAGE = 47823
         private const val MAX_FILE_TRANSFER_BYTES = 500L * 1024 * 1024
+        private const val MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024
+        private const val CLIP_CACHE_DIR_NAME = "airdesk_clip"
+        private const val CLIP_CACHE_FILE_NAME = "airdesk_clip_latest.png"
         private const val WAKE_LOCK_TIMEOUT_MS = 4 * 60 * 60 * 1000L
         private const val WAKE_LOCK_REFRESH_INTERVAL_MS = 60 * 60 * 1000L
     }
 
     private var eventSink: EventChannel.EventSink? = null
+    private var intentEventSink: EventChannel.EventSink? = null
+    private var pendingAppIntentPayload: Map<String, Any?>? = null
     private var captureExternalInput = false
     private var pointerCaptureEnabled = false
     private var capturedMouseButtons = 0
     private var pendingFilePickResult: MethodChannel.Result? = null
     private var pendingQrScanResult: MethodChannel.Result? = null
+    private var pendingClipImagePickResult: MethodChannel.Result? = null
     private val fileIoExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var allowAllOverlayTun = false
     @Volatile
     private var lanOnlyNetFilter = false
+    @Volatile
+    private var dropTailscaleTunForTurn = false
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lowLatencyLocksActive = false
@@ -143,8 +164,12 @@ class MainActivity : FlutterActivity() {
                         continue
                     }
                     if (isTun) {
-                        val accept = isTailscaleIpv4(host) || isTailscaleIpv6(host) || allowAllOverlayTun
+                        val isTs = isTailscaleIpv4(host) || isTailscaleIpv6(host)
+                        if (isTs && dropTailscaleTunForTurn) continue
+                        val accept = isTs || allowAllOverlayTun
                         if (!accept) continue
+                    } else if (dropTailscaleTunForTurn && (isTailscaleIpv4(host) || isTailscaleIpv6(host))) {
+                        continue
                     }
                     validIps.add(addr)
                 }
@@ -216,6 +241,13 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         volumeControlStream = AudioManager.STREAM_MUSIC
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -250,8 +282,25 @@ class MainActivity : FlutterActivity() {
                         f.delete()
                     }
                 }
+                clearClipboardImageCacheSync()
             } catch (_: Exception) {}
         }
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, INTENT_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    intentEventSink = events
+                    val pending = pendingAppIntentPayload
+                    if (pending != null && events != null) {
+                        pendingAppIntentPayload = null
+                        events.success(pending)
+                    }
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    intentEventSink = null
+                }
+            })
 
         EventChannel(flutterEngine.dartExecutor.binaryMessenger, EVENT_CHANNEL)
             .setStreamHandler(object : EventChannel.StreamHandler {
@@ -278,7 +327,13 @@ class MainActivity : FlutterActivity() {
                         result.success(label)
                     }
                     "enterStreamFullscreen" -> {
-                        runOnUiThread { enterFullscreenMode() }
+                        val orientation = call.argument<String>("orientation") ?: "landscape"
+                        runOnUiThread { enterFullscreenMode(orientation) }
+                        result.success(true)
+                    }
+                    "setStreamOrientation" -> {
+                        val orientation = call.argument<String>("orientation") ?: "landscape"
+                        runOnUiThread { applyStreamOrientation(orientation) }
                         result.success(true)
                     }
                     "exitStreamFullscreen" -> {
@@ -350,6 +405,53 @@ class MainActivity : FlutterActivity() {
                         lanOnlyNetFilter = call.argument<Boolean>("enabled") ?: false
                         result.success(true)
                     }
+                    "setNetworkFilterMode" -> {
+                        dropTailscaleTunForTurn = call.argument<Boolean>("dropTailscaleTunForTurn") ?: false
+                        result.success(true)
+                    }
+                    "sendWakeOnLan" -> {
+                        val mac = call.argument<String>("macAddress") ?: ""
+                        val port = call.argument<Int>("port") ?: 9
+                        sendWakeOnLanAsync(mac, port, result)
+                    }
+                    "writeClipboardImagePng" -> {
+                        val bytes = call.argument<ByteArray>("bytes")
+                        if (bytes == null || bytes.isEmpty()) {
+                            result.success(mapOf("ok" to false, "error" to "Empty PNG bytes"))
+                        } else {
+                            writeClipboardImagePngAsync(bytes, result)
+                        }
+                    }
+                    "readClipboardImagePng" -> {
+                        readClipboardImagePngAsync(result)
+                    }
+                    "clearClipboardImageCache" -> {
+                        fileIoExecutor.execute { clearClipboardImageCacheSync() }
+                        result.success(true)
+                    }
+                    "pickImageForClipboard" -> {
+                        if (pendingClipImagePickResult != null) {
+                            result.error("BUSY", "Image picker already open", null)
+                            return@setMethodCallHandler
+                        }
+                        pendingClipImagePickResult = result
+                        try {
+                            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "image/*"
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_PICK_CLIP_IMAGE)
+                        } catch (e: Exception) {
+                            pendingClipImagePickResult = null
+                            result.error("PICK_FAILED", e.message, null)
+                        }
+                    }
+                    "consumePendingAppIntent" -> {
+                        val pending = pendingAppIntentPayload
+                        pendingAppIntentPayload = null
+                        result.success(pending)
+                    }
                     "getOverlayNetworkInfo" -> {
                         result.success(queryOverlayNetworkInfo())
                     }
@@ -397,8 +499,16 @@ class MainActivity : FlutterActivity() {
             }
     }
 
-    private fun enterFullscreenMode() {
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+    private fun applyStreamOrientation(mode: String) {
+        requestedOrientation = when (mode.lowercase()) {
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            "auto" -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
+    }
+
+    private fun enterFullscreenMode(orientation: String = "landscape") {
+        applyStreamOrientation(orientation)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val lp = window.attributes
@@ -487,6 +597,27 @@ class MainActivity : FlutterActivity() {
 
     @Suppress("DEPRECATION")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == REQ_PICK_CLIP_IMAGE) {
+            val cb = pendingClipImagePickResult
+            pendingClipImagePickResult = null
+            if (cb == null) return
+            val uri = data?.data
+            if (resultCode != Activity.RESULT_OK || uri == null) {
+                cb.success(null)
+                return
+            }
+            fileIoExecutor.execute {
+                val pngBytes = decodeUriToPngBytes(uri)
+                runOnUiThread {
+                    if (pngBytes != null) {
+                        cb.success(pngBytes)
+                    } else {
+                        cb.error("IMAGE_DECODE_FAILED", "无法读取图片或图片超过 8MB 上限", null)
+                    }
+                }
+            }
+            return
+        }
         if (requestCode == REQ_SCAN_QR) {
             val cb = pendingQrScanResult
             pendingQrScanResult = null
@@ -697,7 +828,342 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun clearClipboardImageCacheSync() {
+        try {
+            val clipDir = File(cacheDir, CLIP_CACHE_DIR_NAME)
+            if (clipDir.exists()) {
+                clipDir.listFiles()?.forEach { f ->
+                    try {
+                        if (f.isFile) f.delete()
+                    } catch (_: Exception) {}
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
+    private fun isPngBytes(bytes: ByteArray): Boolean {
+        if (bytes.size < 8) return false
+        return bytes[0] == 0x89.toByte() &&
+            bytes[1] == 0x50.toByte() &&
+            bytes[2] == 0x4E.toByte() &&
+            bytes[3] == 0x47.toByte() &&
+            bytes[4] == 0x0D.toByte() &&
+            bytes[5] == 0x0A.toByte() &&
+            bytes[6] == 0x1A.toByte() &&
+            bytes[7] == 0x0A.toByte()
+    }
+
+    private fun decodeUriToPngBytes(uri: Uri): ByteArray? {
+        return try {
+            val rawBytes = contentResolver.openInputStream(uri)?.use { input ->
+                val baos = ByteArrayOutputStream()
+                val buf = ByteArray(16384)
+                var total = 0
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > MAX_CLIPBOARD_IMAGE_BYTES * 2) return null
+                    baos.write(buf, 0, n)
+                }
+                baos.toByteArray()
+            } ?: return null
+            if (isPngBytes(rawBytes) && rawBytes.size <= MAX_CLIPBOARD_IMAGE_BYTES) {
+                return rawBytes
+            }
+            val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            val maxDim = maxOf(boundsOpts.outWidth, boundsOpts.outHeight)
+            var sampleSize = 1
+            if (maxDim > 2560) {
+                var half = maxDim / 2
+                while (half / sampleSize >= 2560) {
+                    sampleSize *= 2
+                }
+            }
+            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
+                ?: return null
+            var working: Bitmap = decoded
+            try {
+                val curMax = maxOf(decoded.width, decoded.height)
+                if (curMax > 2560) {
+                    val scale = 2560.0 / curMax.toDouble()
+                    val dstW = maxOf(1, (decoded.width * scale).toInt())
+                    val dstH = maxOf(1, (decoded.height * scale).toInt())
+                    working = Bitmap.createScaledBitmap(decoded, dstW, dstH, true)
+                }
+                val out = ByteArrayOutputStream()
+                working.compress(Bitmap.CompressFormat.PNG, 100, out)
+                val png = out.toByteArray()
+                if (png.isNotEmpty() && png.size <= MAX_CLIPBOARD_IMAGE_BYTES && isPngBytes(png)) {
+                    png
+                } else {
+                    null
+                }
+            } finally {
+                if (working !== decoded && !working.isRecycled) {
+                    working.recycle()
+                }
+                if (!decoded.isRecycled) {
+                    decoded.recycle()
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("AirDeskClip", "decodeUriToPngBytes failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun writeClipboardImagePngAsync(bytes: ByteArray, result: MethodChannel.Result) {
+        if (bytes.size > MAX_CLIPBOARD_IMAGE_BYTES || !isPngBytes(bytes)) {
+            result.success(mapOf("ok" to false, "error" to "Invalid or oversized PNG"))
+            return
+        }
+        fileIoExecutor.execute {
+            try {
+                val clipDir = File(cacheDir, CLIP_CACHE_DIR_NAME)
+                if (!clipDir.exists()) clipDir.mkdirs()
+                val outFile = File(clipDir, CLIP_CACHE_FILE_NAME)
+                FileOutputStream(outFile, false).use { fos ->
+                    fos.write(bytes)
+                    fos.flush()
+                }
+                val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", outFile)
+                runOnUiThread {
+                    try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (cm == null) {
+                            result.success(mapOf("ok" to false, "error" to "ClipboardManager unavailable"))
+                            return@runOnUiThread
+                        }
+                        val clip = ClipData.newUri(contentResolver, "AirDesk Image", uri)
+                        cm.setPrimaryClip(clip)
+                        result.success(mapOf("ok" to true))
+                    } catch (e: Exception) {
+                        result.success(mapOf("ok" to false, "error" to (e.message ?: "Clipboard write failed")))
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    result.success(mapOf("ok" to false, "error" to (e.message ?: "Cache write failed")))
+                }
+            }
+        }
+    }
+
+    private fun readClipboardImagePngAsync(result: MethodChannel.Result) {
+        runOnUiThread {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip == null || clip.itemCount == 0) {
+                    result.success(null)
+                    return@runOnUiThread
+                }
+                val uri = clip.getItemAt(0)?.uri
+                if (uri == null) {
+                    result.success(null)
+                    return@runOnUiThread
+                }
+                val mime = contentResolver.getType(uri) ?: ""
+                if (!mime.startsWith("image/")) {
+                    result.success(null)
+                    return@runOnUiThread
+                }
+                fileIoExecutor.execute {
+                    val png = decodeUriToPngBytes(uri)
+                    runOnUiThread { result.success(png) }
+                }
+            } catch (_: Exception) {
+                result.success(null)
+            }
+        }
+    }
+
+    private fun findActiveWifiNetwork(): Network? {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val active = cm.activeNetwork
+            if (active != null) {
+                val caps = cm.getNetworkCapabilities(active)
+                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                    return active
+                }
+            }
+        }
+        @Suppress("DEPRECATION")
+        for (net in cm.allNetworks) {
+            val caps = cm.getNetworkCapabilities(net) ?: continue
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                return net
+            }
+        }
+        return null
+    }
+
+    private fun sendWakeOnLanAsync(rawMac: String, port: Int, result: MethodChannel.Result) {
+        val clean = rawMac.trim().replace("-", ":").uppercase()
+        if (!Regex("^([0-9A-F]{2}:){5}[0-9A-F]{2}$").matches(clean) ||
+            clean == "00:00:00:00:00:00" ||
+            clean == "FF:FF:FF:FF:FF:FF"
+        ) {
+            result.success(mapOf("ok" to false, "reason" to "invalid_mac", "error" to "无效的 MAC 地址"))
+            return
+        }
+        val wifiNet = findActiveWifiNetwork()
+        if (wifiNet == null) {
+            result.success(mapOf("ok" to false, "reason" to "wifi_required", "error" to "请先连接局域网 Wi-Fi 再执行远程唤醒"))
+            return
+        }
+        val macBytes = clean.split(":").map { it.toInt(16).toByte() }.toByteArray()
+        val magic = ByteArray(102)
+        for (i in 0 until 6) magic[i] = 0xFF.toByte()
+        for (i in 0 until 16) {
+            System.arraycopy(macBytes, 0, magic, 6 + i * 6, 6)
+        }
+        val targetPort = port.coerceIn(1, 65535)
+        fileIoExecutor.execute {
+            try {
+                val targets = linkedSetOf<String>()
+                try {
+                    val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                    val linkProps = cm?.getLinkProperties(wifiNet)
+                    if (linkProps != null) {
+                        for (la in linkProps.linkAddresses) {
+                            val addr = la.address
+                            val prefix = la.prefixLength
+                            if (addr is Inet4Address && !addr.isLoopbackAddress && prefix in 1..31) {
+                                val rawIp = addr.address
+                                val ipInt = ((rawIp[0].toInt() and 0xFF) shl 24) or
+                                    ((rawIp[1].toInt() and 0xFF) shl 16) or
+                                    ((rawIp[2].toInt() and 0xFF) shl 8) or
+                                    (rawIp[3].toInt() and 0xFF)
+                                val mask = (-1 shl (32 - prefix))
+                                val bcastInt = ipInt or mask.inv()
+                                val bcastBytes = byteArrayOf(
+                                    ((bcastInt ushr 24) and 0xFF).toByte(),
+                                    ((bcastInt ushr 16) and 0xFF).toByte(),
+                                    ((bcastInt ushr 8) and 0xFF).toByte(),
+                                    (bcastInt and 0xFF).toByte()
+                                )
+                                val bcastHost = InetAddress.getByAddress(bcastBytes).hostAddress
+                                if (!bcastHost.isNullOrBlank()) targets.add(bcastHost)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                try {
+                    val ifaces = NetworkInterface.getNetworkInterfaces()
+                    if (ifaces != null) {
+                        for (iface in ifaces.toList()) {
+                            if (!iface.isUp || iface.isLoopback) continue
+                            val lower = (iface.name ?: "").lowercase()
+                            if (!lower.startsWith("wlan") && !lower.startsWith("ap") && !lower.startsWith("eth")) continue
+                            for (ia in iface.interfaceAddresses) {
+                                val bcast = ia.broadcast
+                                if (bcast is Inet4Address && !bcast.isLoopbackAddress) {
+                                    val host = bcast.hostAddress
+                                    if (!host.isNullOrBlank()) targets.add(host)
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                targets.add("255.255.255.255")
+
+                var sentCount = 0
+                DatagramSocket().use { socket ->
+                    socket.broadcast = true
+                    wifiNet.bindSocket(socket)
+                    for (round in 0 until 3) {
+                        for (addrStr in targets) {
+                            try {
+                                val dest = InetAddress.getByName(addrStr)
+                                socket.send(DatagramPacket(magic, magic.size, dest, targetPort))
+                                sentCount += 1
+                            } catch (e: Exception) {
+                                Log.w("AirDeskWol", "send to $addrStr failed: ${e.message}")
+                            }
+                        }
+                        if (round < 2) {
+                            try {
+                                Thread.sleep(80)
+                            } catch (_: InterruptedException) {}
+                        }
+                    }
+                }
+                if (sentCount == 0) {
+                    runOnUiThread {
+                        result.success(
+                            mapOf(
+                                "ok" to false,
+                                "reason" to "send_failed",
+                                "error" to "未能通过当前 Wi-Fi 发送任何唤醒包"
+                            )
+                        )
+                    }
+                } else {
+                    runOnUiThread {
+                        result.success(
+                            mapOf(
+                                "ok" to true,
+                                "macAddress" to clean,
+                                "sentCount" to sentCount,
+                                "targets" to targets.toList()
+                            )
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    result.success(mapOf("ok" to false, "reason" to "send_failed", "error" to (e.message ?: "发送唤醒包失败")))
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_VIEW) {
+            val dataStr = intent.dataString?.trim() ?: return
+            if (dataStr.startsWith("airdesk-relay://")) {
+                dispatchAppIntent(mapOf("kind" to "relay_token", "token" to dataStr))
+            }
+            return
+        }
+        if (action == Intent.ACTION_SEND && (intent.type?.startsWith("image/") == true)) {
+            @Suppress("DEPRECATION")
+            val uri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+            } else {
+                intent.getParcelableExtra(Intent.EXTRA_STREAM)
+            }
+            if (uri != null) {
+                fileIoExecutor.execute {
+                    val png = decodeUriToPngBytes(uri)
+                    if (png != null) {
+                        runOnUiThread {
+                            dispatchAppIntent(mapOf("kind" to "shared_image_png", "bytes" to png))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dispatchAppIntent(payload: Map<String, Any?>) {
+        val sink = intentEventSink
+        if (sink != null) {
+            sink.success(payload)
+        } else {
+            pendingAppIntentPayload = payload
+        }
+    }
+
     override fun onDestroy() {
+        clearClipboardImageCacheSync()
         fileIoExecutor.shutdownNow()
         setLowLatencyLocks(false)
         super.onDestroy()

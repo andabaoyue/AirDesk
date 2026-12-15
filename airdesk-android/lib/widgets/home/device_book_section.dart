@@ -13,6 +13,8 @@ class DeviceBookSection extends StatelessWidget {
   final ValueChanged<SavedHostProfile> onConnect;
   final ValueChanged<SavedHostProfile> onDelete;
   final void Function(AirDeskHostInfo lanHost)? onQuickFile;
+  final ValueChanged<SavedHostProfile>? onWakeOnLan;
+  final ValueChanged<SavedHostProfile>? onEditMac;
 
   const DeviceBookSection({
     super.key,
@@ -26,6 +28,8 @@ class DeviceBookSection extends StatelessWidget {
     required this.onConnect,
     required this.onDelete,
     this.onQuickFile,
+    this.onWakeOnLan,
+    this.onEditMac,
   });
 
   AirDeskHostInfo? _findUsbHost(String hostId) {
@@ -130,6 +134,10 @@ class DeviceBookSection extends StatelessWidget {
     if (profile.relayUrl.isNotEmpty) {
       endpointParts.add('Relay ${profile.relayUrl}');
     }
+    if (profile.macAddress.isNotEmpty) {
+      endpointParts.add('MAC ${profile.macAddress}');
+    }
+    final canWol = profile.macAddress.isNotEmpty && (!route.isOnline || route.channel == SmartRouteChannel.relay);
 
     return Container(
       margin: const EdgeInsets.only(top: 8),
@@ -199,6 +207,30 @@ class DeviceBookSection extends StatelessWidget {
               ],
             ),
           ),
+          if (canWol && onWakeOnLan != null)
+            IconButton(
+              tooltip: '局域网唤醒 (WoL)',
+              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
+              padding: EdgeInsets.zero,
+              visualDensity: VisualDensity.compact,
+              onPressed: busy ? null : () => onWakeOnLan!(profile),
+              icon: const Icon(Icons.power_settings_new_rounded, size: 18, color: Color(0xFFF59E0B)),
+            ),
+          if (onEditMac != null)
+            IconButton(
+              tooltip: profile.macAddress.isEmpty ? '录入 MAC（用于局域网唤醒）' : '编辑 MAC 地址',
+              constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+              padding: EdgeInsets.zero,
+              visualDensity: VisualDensity.compact,
+              onPressed: busy ? null : () => onEditMac!(profile),
+              icon: Icon(
+                Icons.settings_ethernet_rounded,
+                size: 16,
+                color: profile.macAddress.isNotEmpty
+                    ? const Color(0xFF34D399)
+                    : const Color(0xFF64748B),
+              ),
+            ),
           if (quickFileTarget != null && onQuickFile != null)
             IconButton(
               tooltip: '局域网快传',

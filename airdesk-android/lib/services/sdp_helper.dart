@@ -2,12 +2,69 @@ class SdpHelper {
   static const String playoutDelayExtUri =
       'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';
 
+  static bool _isClashFakeIpv4(String addr) {
+    return RegExp(r'^198\.1[89]\.').hasMatch(addr) ||
+        addr == '172.19.0.1' ||
+        addr == '172.19.0.2';
+  }
+
+  static bool isTailscaleAddr(String addr) {
+    final lower = addr.trim().toLowerCase();
+    if (lower.startsWith('fd7a:115c:a1e0:')) return true;
+    final m = RegExp(r'^100\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(lower);
+    if (m != null) {
+      final second = int.tryParse(m.group(1)!) ?? -1;
+      if (second >= 64 && second <= 127) return true;
+    }
+    return false;
+  }
+
+  static String? extractCandidateAddress(String candStr) {
+    final parts = candStr.trim().split(RegExp(r'\s+'));
+    if (parts.length < 5) return null;
+    return parts[4].trim();
+  }
+
+  static String? extractCandidateType(String candStr) {
+    final m = RegExp(r'\btyp\s+(host|srflx|prflx|relay)\b', caseSensitive: false)
+        .firstMatch(candStr);
+    return m?.group(1)?.toLowerCase();
+  }
+
   static bool isVirtualCandidate(String candStr) {
-    final parts = candStr.split(' ');
-    if (parts.length < 5) return false;
-    final addr = parts[4];
-    if (RegExp(r'^198\.1[89]\.').hasMatch(addr)) return true;
-    if (RegExp(r'^172\.19\.').hasMatch(addr)) return true;
+    final addr = extractCandidateAddress(candStr);
+    if (addr == null || addr.isEmpty) return false;
+    final typ = extractCandidateType(candStr);
+    if (_isClashFakeIpv4(addr)) {
+      return typ == null || typ == 'host';
+    }
+    return false;
+  }
+
+  /// Aligns with desktop v0.19.1 ICE candidate filtering:
+  /// - 198.18.0.0/15 and 172.19.0.1/2 are only dropped when typ == host (never drops relay/srflx)
+  /// - 100.64.0.0/10 and fd7a:115c:a1e0:* (Tailscale) are dropped on relay+TURN to prevent
+  ///   slow TCP DERP preemption over Cloudflare UDP TURN; otherwise honors [allowOverlayTun].
+  static bool shouldDropIceCandidate({
+    required String candidateStr,
+    required bool isRelayChannel,
+    required bool hasTurnServer,
+    required bool allowOverlayTun,
+  }) {
+    final addr = extractCandidateAddress(candidateStr);
+    if (addr == null || addr.isEmpty) return false;
+    final typ = extractCandidateType(candidateStr);
+    if (_isClashFakeIpv4(addr)) {
+      return typ == null || typ == 'host';
+    }
+    if (isTailscaleAddr(addr)) {
+      if (isRelayChannel && hasTurnServer) {
+        return true;
+      }
+      if (!allowOverlayTun && (typ == null || typ == 'host')) {
+        return true;
+      }
+    }
     return false;
   }
 

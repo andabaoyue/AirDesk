@@ -10,6 +10,7 @@ import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
 import '../widgets/stage/stage_overlays.dart';
 import '../widgets/stage/stage_secure_desktop_banner.dart';
+import '../widgets/stage/stage_shortcut_bar.dart';
 import '../widgets/stage/stage_telemetry_hud.dart';
 import '../widgets/stage/stage_video_layer.dart';
 
@@ -44,6 +45,17 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   bool _drawerOpen = false;
   bool _showVkb = false;
   int _drawerTab = 0;
+  bool _touchpadSplitLayout = true;
+  bool _touchpadLeftHanded = false;
+  bool _dragLocked = false;
+  bool _showShortcutBar = true;
+  bool _shortcutBarExpanded = true;
+  List<ShortcutBarItem> _shortcutItems = List<ShortcutBarItem>.from(defaultShortcutBarItems);
+  String _streamOrientation = 'landscape';
+  Size? _lastStageSize;
+  Orientation? _lastOrientation;
+  double _kbPanOffsetY = 0.0;
+  bool _userOverrodeKbPan = false;
 
   // Track UI-relevant session fields so 1s ping / 2s diag updates never rebuild the whole stage
   SessionPhase _lastUiPhase = SessionPhase.idle;
@@ -55,6 +67,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   int _lastUiDisplayCount = 0;
   String _lastUiActiveDisplayId = '';
   String _lastUiStatusMsg = '';
+  PrivacyCurtainState _lastUiPrivacyCurtain = const PrivacyCurtainState();
 
   // Floating orb position
   double _orbX = 16;
@@ -66,6 +79,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   // Gesture & raw pointer state for zero-delay Direct Touch + Touchpad
   final Set<int> _activePointers = {};
   int? _directPointerId;
+  int? _touchpadPointerId;
   Offset? _lastSingleFocal;
   Offset? _downFocal;
   DateTime? _downAt;
@@ -89,6 +103,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   StreamSubscription<String>? _toastSub;
   StreamSubscription<String>? _clipSub;
   StreamSubscription<NativeInputEvent>? _hwSub;
+  StreamSubscription<Map<String, dynamic>>? _intentSub;
 
   @override
   void initState() {
@@ -120,6 +135,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         widget.session.sendPointerFast({'t': 'm:whl', 'dy': evt.dy});
       }
     });
+    _intentSub = NativeBridge.appIntents.listen((payload) {
+      if (payload['kind'] == 'shared_image_png' && payload['bytes'] is Uint8List) {
+        widget.session.sendClipboardImagePng(payload['bytes'] as Uint8List);
+      }
+    });
 
     _loadPrefs();
   }
@@ -133,7 +153,15 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final preferHevc = await widget.storage.getPreferHevc();
     final pointerCapture = await widget.storage.getPointerCaptureEnabled();
     final autoClip = await widget.storage.getAutoSyncClipboard();
+    final splitLayout = await widget.storage.getTouchpadSplitLayout();
+    final leftHanded = await widget.storage.getTouchpadLeftHanded();
+    final showShortcut = await widget.storage.getShowShortcutBar();
+    final shortcutJson = await widget.storage.getShortcutBarItemsJson();
+    final streamOrientation = await widget.storage.getStreamOrientation();
     if (!mounted) return;
+    if (streamOrientation != 'landscape') {
+      unawaited(NativeBridge.setStreamOrientation(streamOrientation));
+    }
     setState(() {
       _preset = preset;
       _scaleMode = scale;
@@ -144,6 +172,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _preferHevc = preferHevc;
       _pointerCaptureEnabled = pointerCapture;
       _autoSyncClipboard = autoClip;
+      _touchpadSplitLayout = splitLayout;
+      _touchpadLeftHanded = leftHanded;
+      _showShortcutBar = showShortcut;
+      _shortcutItems = decodeShortcutItemsJson(shortcutJson);
+      _streamOrientation = streamOrientation;
     });
     _syncPointerCaptureWithUi();
   }
@@ -162,8 +195,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       _longPressTimer?.cancel();
-      if (_lockedMods.isNotEmpty) {
-        setState(() => _lockedMods.clear());
+      if (_lockedMods.isNotEmpty || _dragLocked) {
+        setState(() {
+          _lockedMods.clear();
+          _dragLocked = false;
+        });
       }
       _dragSent = false;
       _activePointers.clear();
@@ -180,7 +216,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       return;
     }
     if (state == AppLifecycleState.resumed) {
-      NativeBridge.enterStreamFullscreen();
+      NativeBridge.enterStreamFullscreen(orientation: _streamOrientation);
       NativeBridge.setLowLatencyLocks(true);
       NativeBridge.setCaptureExternalInput(true);
       _syncPointerCaptureWithUi();
@@ -226,16 +262,21 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.hostElevatedConnected != _lastUiElevatedConnected ||
         s.displays.length != _lastUiDisplayCount ||
         s.activeDisplayId != _lastUiActiveDisplayId ||
+        s.privacyCurtain != _lastUiPrivacyCurtain ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
     _lastUiPhase = s.phase;
     _lastUiControlEnabled = s.controlEnabled;
+    if (!s.controlEnabled && _dragLocked) {
+      _dragLocked = false;
+    }
     _lastUiHostAudioEnabled = s.hostAudioEnabled;
     _lastUiAudioMuted = s.audioMuted;
     _lastUiSecureDesktop = s.hostInSecureDesktop;
     _lastUiElevatedConnected = s.hostElevatedConnected;
     _lastUiDisplayCount = s.displays.length;
     _lastUiActiveDisplayId = s.activeDisplayId;
+    _lastUiPrivacyCurtain = s.privacyCurtain;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
     setState(() {});
@@ -265,14 +306,33 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       );
   }
 
+  void _releaseDragLockIfNeeded({bool notifyUi = false}) {
+    if (!_dragLocked) return;
+    _dragLocked = false;
+    if (widget.session.controlEnabled) {
+      widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'up'});
+    }
+    if (notifyUi && mounted) setState(() {});
+  }
+
+  void _toggleDragLock() {
+    if (!widget.session.controlEnabled) return;
+    final next = !_dragLocked;
+    setState(() => _dragLocked = next);
+    widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': next ? 'down' : 'up'});
+  }
+
   @override
   void dispose() {
+    _releaseDragLockIfNeeded();
     WidgetsBinding.instance.removeObserver(this);
     _longPressTimer?.cancel();
     _cursorHideTimer?.cancel();
     _toastSub?.cancel();
     _clipSub?.cancel();
     _hwSub?.cancel();
+    _intentSub?.cancel();
+    NativeBridge.clearClipboardImageCache();
     widget.session.remoteCursorNorm.removeListener(_onRemoteCursorUpdated);
     widget.session.removeListener(_onSessionUpdated);
     NativeBridge.setPointerCapture(false);
@@ -286,6 +346,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   Future<void> _exitStage() async {
+    _releaseDragLockIfNeeded();
     await widget.session.disconnect();
     if (mounted) Navigator.of(context).pop();
   }
@@ -334,6 +395,21 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   void _handlePointerDown(PointerDownEvent ev, Size stageSize) {
     _activePointers.add(ev.pointer);
     _maxPointerCount = math.max(_maxPointerCount, _activePointers.length);
+    if (_inputMode == InputControlMode.touchpad) {
+      final isZoomedIn = _zoomCtrl.value.getMaxScaleOnAxis() > 1.01;
+      if (_activePointers.length == 1 && !isZoomedIn) {
+        _touchpadPointerId = ev.pointer;
+        _downFocal = ev.localPosition;
+        _lastSingleFocal = ev.localPosition;
+        _downAt = DateTime.now();
+        _isTouchpadSliding = true;
+        _cursorHideTimer?.cancel();
+      } else {
+        _touchpadPointerId = null;
+        _isTouchpadSliding = false;
+      }
+      return;
+    }
     if (_inputMode != InputControlMode.direct || !widget.session.controlEnabled) return;
 
     if (_activePointers.length > 1) {
@@ -381,6 +457,40 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   void _handlePointerMove(PointerMoveEvent ev, Size stageSize) {
+    if (_inputMode == InputControlMode.touchpad) {
+      if (!widget.session.controlEnabled ||
+          _activePointers.length > 1 ||
+          ev.pointer != _touchpadPointerId ||
+          _zoomCtrl.value.getMaxScaleOnAxis() > 1.01) {
+        return;
+      }
+      final prev = _lastSingleFocal ?? ev.localPosition;
+      final dx = ev.localPosition.dx - prev.dx;
+      final dy = ev.localPosition.dy - prev.dy;
+      _lastSingleFocal = ev.localPosition;
+
+      final speed = math.sqrt(dx * dx + dy * dy);
+      final gain = 1.2 + math.min(2.2, speed * 0.08);
+      if (dx.abs() > 0.2 || dy.abs() > 0.2) {
+        final relDx = dx * gain;
+        final relDy = dy * gain;
+        widget.session.sendPointerFast({'t': 'm:rel', 'dx': relDx, 'dy': relDy});
+
+        _isTouchpadSliding = true;
+        final eff = effectiveStageVideoSize(
+          renderer: widget.session.remoteRenderer,
+          fallbackTxW: widget.session.telemetry.txW,
+          fallbackTxH: widget.session.telemetry.txH,
+          rotation: widget.session.remoteRenderer.value.rotation,
+        );
+        final nextX = (_virtualCursorPos.dx + relDx / eff.width).clamp(0.0, 1.0);
+        final nextY = (_virtualCursorPos.dy + relDy / eff.height).clamp(0.0, 1.0);
+        _virtualCursorPos = Offset(nextX, nextY);
+        _localCursorNorm.value = _virtualCursorPos;
+        _cursorHideTimer?.cancel();
+      }
+      return;
+    }
     if (_inputMode != InputControlMode.direct || !widget.session.controlEnabled) return;
     if (_activePointers.length > 1 || ev.pointer != _directPointerId || _longPressTriggered) return;
 
@@ -403,6 +513,34 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
   void _handlePointerUp(PointerUpEvent ev, Size stageSize) {
     _activePointers.remove(ev.pointer);
+    if (_inputMode == InputControlMode.touchpad) {
+      if (_activePointers.isEmpty) {
+        _isTouchpadSliding = false;
+        if (_localCursorNorm.value != null) {
+          _cursorHideTimer?.cancel();
+          _cursorHideTimer = Timer(const Duration(milliseconds: 450), () {
+            if (mounted) _localCursorNorm.value = null;
+          });
+        }
+        if (widget.session.controlEnabled && _zoomCtrl.value.getMaxScaleOnAxis() <= 1.01) {
+          final elapsedMs = _downAt != null
+              ? DateTime.now().difference(_downAt!).inMilliseconds
+              : 999;
+          final totalMove = _downFocal != null ? (ev.localPosition - _downFocal!).distance : 0.0;
+          if (elapsedMs < 260 && totalMove < 12.0) {
+            if (_maxPointerCount == 1) {
+              widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'down'});
+              widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'up'});
+            } else if (_maxPointerCount == 2) {
+              widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'down'});
+              widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'up'});
+            }
+          }
+        }
+        _resetGestureState();
+      }
+      return;
+    }
     if (_inputMode != InputControlMode.direct) return;
     _longPressTimer?.cancel();
 
@@ -433,6 +571,14 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
   void _handlePointerCancel(PointerCancelEvent ev) {
     _activePointers.remove(ev.pointer);
+    if (_inputMode == InputControlMode.touchpad) {
+      if (ev.pointer == _touchpadPointerId) {
+        _touchpadPointerId = null;
+        _isTouchpadSliding = false;
+      }
+      if (_activePointers.isEmpty) _resetGestureState();
+      return;
+    }
     if (_inputMode != InputControlMode.direct) return;
     _longPressTimer?.cancel();
     _doubleTapSnap.reset();
@@ -444,90 +590,29 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
   void _onScaleStart(ScaleStartDetails details, Size stageSize) {
     _lastSingleFocal = details.localFocalPoint;
-    if (_inputMode == InputControlMode.direct) return;
-    _maxPointerCount = details.pointerCount;
-    _downFocal ??= details.localFocalPoint;
-    _downAt ??= DateTime.now();
-    if (details.pointerCount == 1) {
-      _isTouchpadSliding = true;
-      _cursorHideTimer?.cancel();
-    }
   }
 
-  void _onScaleUpdate(ScaleUpdateDetails details, Size stageSize) {
+  void _onScaleUpdate(ScaleUpdateDetails details, Size stageSize, {required bool enableInteractiveZoom}) {
     if (details.pointerCount >= 2) {
-      if (_scaleMode != ViewScaleMode.freeZoom && _lastSingleFocal != null && widget.session.controlEnabled) {
+      if (!enableInteractiveZoom && _lastSingleFocal != null && widget.session.controlEnabled) {
         final dy = details.localFocalPoint.dy - _lastSingleFocal!.dy;
         if (dy.abs() >= 2.0) {
           widget.session.sendPointerFast({'t': 'm:whl', 'dy': (-dy / 22.0).clamp(-4.0, 4.0)});
         }
       }
       _lastSingleFocal = details.localFocalPoint;
-      return;
-    }
-
-    if (_inputMode != InputControlMode.touchpad || !widget.session.controlEnabled) return;
-    _maxPointerCount = math.max(_maxPointerCount, details.pointerCount);
-    final prev = _lastSingleFocal ?? details.localFocalPoint;
-    final dx = details.localFocalPoint.dx - prev.dx;
-    final dy = details.localFocalPoint.dy - prev.dy;
-    _lastSingleFocal = details.localFocalPoint;
-
-    final speed = math.sqrt(dx * dx + dy * dy);
-    final gain = 1.2 + math.min(2.2, speed * 0.08);
-    if (dx.abs() > 0.2 || dy.abs() > 0.2) {
-      final relDx = dx * gain;
-      final relDy = dy * gain;
-      widget.session.sendPointerFast({'t': 'm:rel', 'dx': relDx, 'dy': relDy});
-
-      _isTouchpadSliding = true;
-      final eff = effectiveStageVideoSize(
-        renderer: widget.session.remoteRenderer,
-        fallbackTxW: widget.session.telemetry.txW,
-        fallbackTxH: widget.session.telemetry.txH,
-        rotation: widget.session.remoteRenderer.value.rotation,
-      );
-      final nextX = (_virtualCursorPos.dx + relDx / eff.width).clamp(0.0, 1.0);
-      final nextY = (_virtualCursorPos.dy + relDy / eff.height).clamp(0.0, 1.0);
-      _virtualCursorPos = Offset(nextX, nextY);
-      _localCursorNorm.value = _virtualCursorPos;
-      _cursorHideTimer?.cancel();
     }
   }
 
   void _onScaleEnd(ScaleEndDetails details, Size stageSize) {
-    if (_inputMode != InputControlMode.touchpad) return;
-    _isTouchpadSliding = false;
-    if (_localCursorNorm.value != null) {
-      _cursorHideTimer?.cancel();
-      _cursorHideTimer = Timer(const Duration(milliseconds: 450), () {
-        if (mounted) _localCursorNorm.value = null;
-      });
-    }
-    if (!widget.session.controlEnabled) {
-      _resetGestureState();
-      return;
-    }
-
-    final elapsedMs = _downAt != null
-        ? DateTime.now().difference(_downAt!).inMilliseconds
-        : 999;
-
-    if (elapsedMs < 260) {
-      if (_maxPointerCount == 1) {
-        widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'down'});
-        widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': 'up'});
-      } else if (_maxPointerCount == 2) {
-        widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'down'});
-        widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'up'});
-      }
-    }
-    _resetGestureState();
+    // Touchpad single-finger cursor movement and taps are handled directly in Listener
+    // so InteractiveViewer in portrait/freeZoom never steals single-finger touchpad gestures.
   }
 
   void _resetGestureState() {
     _isTouchpadSliding = false;
     _directPointerId = null;
+    _touchpadPointerId = null;
     _downFocal = null;
     _lastSingleFocal = null;
     _downAt = null;
@@ -632,7 +717,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
   @override
   Widget build(BuildContext context) {
-    final screenSize = MediaQuery.of(context).size;
+    final screenSize = MediaQuery.sizeOf(context);
+    final orientation = MediaQuery.orientationOf(context);
+    final kbHeight = MediaQuery.viewInsetsOf(context).bottom;
+    final bottomSafePad = MediaQuery.paddingOf(context).bottom;
 
     return PopScope(
       canPop: false,
@@ -659,9 +747,51 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       },
       child: Scaffold(
         backgroundColor: Colors.black,
+        resizeToAvoidBottomInset: false,
         body: LayoutBuilder(
           builder: (ctx, constraints) {
             final stageSize = Size(constraints.maxWidth, constraints.maxHeight);
+            final isPortrait = stageSize.height > stageSize.width;
+            final orientationChanged = _lastOrientation != null && _lastOrientation != orientation;
+            final sizeFlipped = _lastStageSize != null &&
+                ((_lastStageSize!.width - stageSize.width).abs() > 24 &&
+                    (_lastStageSize!.height - stageSize.height).abs() > 24);
+            if (orientationChanged || sizeFlipped) {
+              _doubleTapSnap.reset();
+              _zoomCtrl.value = Matrix4.identity();
+              _activePointers.clear();
+              _resetGestureState();
+              _kbPanOffsetY = 0.0;
+              _userOverrodeKbPan = false;
+              _releaseDragLockIfNeeded();
+            }
+            _lastOrientation = orientation;
+            _lastStageSize = stageSize;
+
+            if (!isPortrait || kbHeight <= 80) {
+              _userOverrodeKbPan = false;
+              _kbPanOffsetY = 0.0;
+            } else if (!_userOverrodeKbPan) {
+              final videoRect = computeStageVideoRect(
+                stageSize: stageSize,
+                renderer: widget.session.remoteRenderer,
+                scaleMode: _scaleMode,
+                fillRatio: _fillRatio,
+                fallbackTxW: widget.session.telemetry.txW,
+                fallbackTxH: widget.session.telemetry.txH,
+                rotation: widget.session.remoteRenderer.value.rotation,
+              );
+              final cursorNormY = _inputMode == InputControlMode.touchpad
+                  ? _virtualCursorPos.dy
+                  : (widget.session.remoteCursorNorm.value?.dy ?? _virtualCursorPos.dy);
+              _kbPanOffsetY = computePortraitKeyboardPanOffsetY(
+                stageHeight: stageSize.height,
+                keyboardHeight: kbHeight,
+                videoRect: videoRect,
+                cursorNormY: cursorNormY,
+              );
+            }
+
             final videoWidget = StageVideoLayer(
               stageSize: stageSize,
               renderer: widget.session.remoteRenderer,
@@ -672,30 +802,48 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
               localCursorNorm: _localCursorNorm,
               inputMode: _inputMode,
             );
+            final enableInteractiveZoom = _scaleMode == ViewScaleMode.freeZoom || isPortrait;
 
             return Stack(
               children: [
                 Positioned.fill(
-                  child: Listener(
-                    onPointerDown: (ev) => _handlePointerDown(ev, stageSize),
-                    onPointerMove: (ev) => _handlePointerMove(ev, stageSize),
-                    onPointerUp: (ev) => _handlePointerUp(ev, stageSize),
-                    onPointerCancel: _handlePointerCancel,
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onScaleStart: (d) => _onScaleStart(d, stageSize),
-                      onScaleUpdate: (d) => _onScaleUpdate(d, stageSize),
-                      onScaleEnd: (d) => _onScaleEnd(d, stageSize),
-                      child: _scaleMode == ViewScaleMode.freeZoom
-                          ? InteractiveViewer(
-                              transformationController: _zoomCtrl,
-                              minScale: 1.0,
-                              maxScale: 4.0,
-                              panEnabled: true,
-                              scaleEnabled: true,
-                              child: SizedBox.expand(child: videoWidget),
-                            )
-                          : SizedBox.expand(child: videoWidget),
+                  child: Transform.translate(
+                    offset: Offset(0, -_kbPanOffsetY),
+                    child: Listener(
+                      onPointerDown: (ev) => _handlePointerDown(ev, stageSize),
+                      onPointerMove: (ev) => _handlePointerMove(ev, stageSize),
+                      onPointerUp: (ev) => _handlePointerUp(ev, stageSize),
+                      onPointerCancel: _handlePointerCancel,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onScaleStart: (d) => _onScaleStart(d, stageSize),
+                        onScaleUpdate: (d) {
+                          if (isPortrait && kbHeight > 80 && d.pointerCount >= 2) {
+                            _userOverrodeKbPan = true;
+                          }
+                          _onScaleUpdate(
+                            d,
+                            stageSize,
+                            enableInteractiveZoom: enableInteractiveZoom,
+                          );
+                        },
+                        onScaleEnd: (d) => _onScaleEnd(d, stageSize),
+                        child: enableInteractiveZoom
+                            ? InteractiveViewer(
+                                transformationController: _zoomCtrl,
+                                minScale: 1.0,
+                                maxScale: 4.0,
+                                panEnabled: true,
+                                scaleEnabled: true,
+                                onInteractionStart: (_) {
+                                  if (isPortrait && kbHeight > 80) {
+                                    _userOverrodeKbPan = true;
+                                  }
+                                },
+                                child: SizedBox.expand(child: videoWidget),
+                              )
+                            : SizedBox.expand(child: videoWidget),
+                      ),
                     ),
                   ),
                 ),
@@ -767,14 +915,66 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                     child: StageTelemetryHud(session: widget.session),
                   ),
 
+                if (_showShortcutBar && !_showVkb && widget.session.phase == SessionPhase.connected)
+                  Positioned(
+                    top: _showHud ? 58.0 : 10.0,
+                    left: _shortcutBarExpanded ? 64 : 12,
+                    right: _shortcutBarExpanded ? 64 : null,
+                    child: SafeArea(
+                      bottom: false,
+                      child: Align(
+                        alignment: _shortcutBarExpanded ? Alignment.topCenter : Alignment.topLeft,
+                        child: StageShortcutBar(
+                          items: _shortcutItems,
+                          expanded: _shortcutBarExpanded,
+                          controlEnabled: widget.session.controlEnabled,
+                          onToggleExpanded: (exp) => setState(() => _shortcutBarExpanded = exp),
+                          onTriggerCombo: (codes) {
+                            if (codes.length == 1) {
+                              _sendKeyTap(codes.first);
+                            } else if (codes.length > 1) {
+                              _sendCombo(codes);
+                            }
+                          },
+                          onEdit: () async {
+                            final updated = await showShortcutBarEditorDialog(context, _shortcutItems);
+                            if (updated == null || !mounted) return;
+                            await widget.storage.setShortcutBarItemsJson(
+                              encodeShortcutItemsJson(updated),
+                            );
+                            if (!mounted) return;
+                            setState(() => _shortcutItems = updated);
+                          },
+                        ),
+                      ),
+                    ),
+                  ),
+
                 if (_inputMode == InputControlMode.touchpad)
                   Positioned(
-                    left: 16,
-                    bottom: _showVkb ? 175 : 16,
+                    left: (_touchpadSplitLayout && _touchpadLeftHanded) ? null : 14,
+                    right: (_touchpadSplitLayout && _touchpadLeftHanded) ? 14 : null,
+                    bottom: (_showVkb ? 175.0 : 16.0) + bottomSafePad + (kbHeight > 0 ? kbHeight : 0.0),
                     child: StageTouchpadQuickButtons(
                       controlEnabled: widget.session.controlEnabled,
+                      splitLayout: _touchpadSplitLayout,
+                      dragLocked: _dragLocked,
+                      onToggleDragLock: _toggleDragLock,
                       onMouseButton: (button, state) {
                         widget.session.sendReliable({'t': 'm:btn', 'button': button, 'state': state});
+                      },
+                    ),
+                  ),
+
+                if (_inputMode == InputControlMode.touchpad && _touchpadSplitLayout)
+                  Positioned(
+                    left: _touchpadLeftHanded ? 10 : null,
+                    right: _touchpadLeftHanded ? null : 10,
+                    top: math.max(56.0, (stageSize.height - 156.0) / 2),
+                    child: StageTouchpadScrollStrip(
+                      controlEnabled: widget.session.controlEnabled,
+                      onScrollDelta: (dy) {
+                        widget.session.sendPointerFast({'t': 'm:whl', 'dy': dy});
                       },
                     ),
                   ),
@@ -783,7 +983,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                   Positioned(
                     left: 0,
                     right: 0,
-                    bottom: 0,
+                    bottom: kbHeight,
                     child: StageVirtualKeyboard(
                       imeController: _imeCtrl,
                       lockedMods: _lockedMods,
@@ -852,7 +1052,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                     right: 12,
                     top: 12,
                     bottom: 12,
-                    width: math.min(350, screenSize.width * 0.46),
+                    width: screenSize.width < 520
+                        ? math.min(340, screenSize.width * 0.84)
+                        : math.min(350, screenSize.width * 0.46),
                     child: StageControlDrawer(
                       session: widget.session,
                       activeTab: _drawerTab,
@@ -866,6 +1068,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       autoSyncClipboard: _autoSyncClipboard,
                       showHud: _showHud,
                       showVkb: _showVkb,
+                      streamOrientation: _streamOrientation,
+                      touchpadSplitLayout: _touchpadSplitLayout,
+                      touchpadLeftHanded: _touchpadLeftHanded,
+                      showShortcutBar: _showShortcutBar,
                       onTabChanged: (i) => setState(() => _drawerTab = i),
                       onApplyPreset: _applyPreset,
                       onChangeScaleMode: (m) async {
@@ -884,9 +1090,30 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                         await widget.storage.setFillRatio(ratio);
                       },
                       onChangeInputMode: (m) async {
+                        _releaseDragLockIfNeeded();
                         await widget.storage.setInputControlMode(m);
                         if (mounted) setState(() => _inputMode = m);
                         _doubleTapSnap.reset();
+                      },
+                      onChangeStreamOrientation: (mode) async {
+                        await widget.storage.setStreamOrientation(mode);
+                        await NativeBridge.setStreamOrientation(mode);
+                        if (!mounted) return;
+                        setState(() => _streamOrientation = mode);
+                        _showToast(mode == 'portrait' ? '已切换至竖屏单手应急模式' : '已切换至横屏模式');
+                      },
+                      onChangeTouchpadSplitLayout: (v) async {
+                        if (!v) _releaseDragLockIfNeeded();
+                        await widget.storage.setTouchpadSplitLayout(v);
+                        if (mounted) setState(() => _touchpadSplitLayout = v);
+                      },
+                      onChangeTouchpadLeftHanded: (v) async {
+                        await widget.storage.setTouchpadLeftHanded(v);
+                        if (mounted) setState(() => _touchpadLeftHanded = v);
+                      },
+                      onToggleShortcutBar: (v) async {
+                        await widget.storage.setShowShortcutBar(v);
+                        if (mounted) setState(() => _showShortcutBar = v);
                       },
                       onChangeContentHint: (hint) {
                         setState(() => _contentHint = hint);
@@ -927,8 +1154,13 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                         });
                         _syncPointerCaptureWithUi();
                       },
-                      onPullClipboard: () => widget.session.sendReliable({'t': 'clip:pull'}),
+                      onPullClipboard: () => widget.session.sendReliable({'t': 'clip:pull', 'prefer': 'auto'}),
                       onPushClipboard: () async {
+                        final imgPng = await NativeBridge.readClipboardImagePng();
+                        if (imgPng != null && imgPng.isNotEmpty) {
+                          await widget.session.sendClipboardImagePng(imgPng);
+                          return;
+                        }
                         final data = await Clipboard.getData(Clipboard.kTextPlain);
                         final txt = data?.text ?? '';
                         if (txt.isEmpty) {
@@ -938,6 +1170,14 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                           widget.session.sendReliable({'t': 'clip:push', 'text': txt});
                           _showToast('已发送剪贴板到电脑');
                         }
+                      },
+                      onPickAndSendClipboardImage: () async {
+                        final pngBytes = await NativeBridge.pickImageForClipboard();
+                        if (pngBytes == null || pngBytes.isEmpty) return;
+                        await widget.session.sendClipboardImagePng(pngBytes);
+                      },
+                      onTogglePrivacyCurtain: (enabled) {
+                        widget.session.setRemotePrivacyCurtain(enabled);
                       },
                       onPickAndSendFile: _pickAndSendFile,
                       onEnterPip: () async {

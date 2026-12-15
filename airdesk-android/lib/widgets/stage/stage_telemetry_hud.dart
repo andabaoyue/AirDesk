@@ -27,12 +27,14 @@ class StageTelemetryHud extends StatelessWidget {
                     : '${(t.txKbps! / 1000).toStringAsFixed(1)}Mbps')
                 : (t.txMbps != null ? '${t.txMbps!.toStringAsFixed(1)}Mbps' : '--');
             final abrTag = t.abrState == 'throttled' ? ' · ABR' : '';
+            final pathTag = t.routeTransport.isNotEmpty ? ' · ${t.routeTransport}' : '';
+            final jbTag = t.jbBloated ? ' · JB自愈' : '';
             final line1 =
                 'PC: $codecStr [${t.encoder}$txHw ${t.encodeMs ?? "--"}ms] '
-                '${t.txW ?? "--"}x${t.txH ?? "--"} @ ${t.txFps ?? "--"}fps · $rateStr$abrTag · RTT:$rttStr';
+                '${t.txW ?? "--"}x${t.txH ?? "--"} @ ${t.txFps ?? "--"}fps · $rateStr$abrTag$pathTag · RTT:$rttStr';
             final line2 =
                 '手机: ${t.rxFps ?? "--"}fps [${t.decoder}$rxHw ${t.decodeMs ?? "--"}ms] · '
-                '缓冲:${t.jbMs ?? "--"}/${t.jbTargetMs ?? "--"}ms · 掉帧:${t.dropped ?? 0}';
+                '缓冲:${t.jbMs ?? "--"}/${t.jbTargetMs ?? "--"}ms$jbTag · 掉帧:${t.dropped ?? 0}';
 
             return Container(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),

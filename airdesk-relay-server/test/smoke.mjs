@@ -7,6 +7,7 @@ import {
   buildIceServersFromConfig,
   isPublicIpv4Literal,
   expandIceServersWithResolvedIps,
+  sanitizeOptionalMac,
 } from '../server.mjs';
 
 function openWs(url) {
@@ -1675,7 +1676,213 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_16_CHECKS_PASSED');
+    // 17. v0.20.0 Milestone 0: macAddress passthrough on trusted approval/token/password & strict ephemeral strip
+    {
+      assert.equal(sanitizeOptionalMac('aa:bb:cc:dd:ee:ff'), 'AA:BB:CC:DD:EE:FF');
+      assert.equal(sanitizeOptionalMac(' 12:34:56:78:9a:bc '), '12:34:56:78:9A:BC');
+      assert.equal(sanitizeOptionalMac('00:00:00:00:00:00'), '');
+      assert.equal(sanitizeOptionalMac('FF:FF:FF:FF:FF:FF'), '');
+      assert.equal(sanitizeOptionalMac('invalid-mac'), '');
+      assert.equal(sanitizeOptionalMac(null), '');
+
+      const macHostWs = await openWs(baseWs);
+      const macHostId = 'host-mac-test-01';
+      const macCreatedP = nextMsg(macHostWs, (m) => m.type === 'host:created');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:create',
+          protoVersion: 2,
+          hostLabel: 'MAC-Test-PC',
+          hostId: macHostId,
+          hostSecret: 'sec-mac-test-0123456789abcdef',
+          accessKey: 'secret-room-key',
+        })
+      );
+      const macCreated = await macCreatedP;
+
+      // 17a. Trusted host:approval_decision forwards valid MAC (normalized uppercase)
+      const c1 = await openWs(baseWs);
+      const req1P = nextMsg(macHostWs, (m) => m.type === 'host:approval_request');
+      c1.send(JSON.stringify({ type: 'client:join', protoVersion: 2, code: macCreated.code }));
+      await req1P;
+      const app1P = nextMsg(c1, (m) => m.type === 'client:approved');
+      const tok1 = crypto.randomBytes(16).toString('hex');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:approval_decision',
+          approved: true,
+          mode: 'full_control',
+          ephemeral: false,
+          sessionToken: tok1,
+          macAddress: 'a4:bb:6d:12:34:56',
+        })
+      );
+      const app1 = await app1P;
+      assert.equal(app1.macAddress, 'A4:BB:6D:12:34:56');
+      c1.close();
+
+      // 17b. Ephemeral host:approval_decision MUST strip macAddress even if supplied
+      const c2 = await openWs(baseWs);
+      const req2P = nextMsg(macHostWs, (m) => m.type === 'host:approval_request');
+      c2.send(
+        JSON.stringify({
+          type: 'client:join',
+          protoVersion: 2,
+          code: macCreated.code,
+          sessionKind: 'ephemeral',
+        })
+      );
+      await req2P;
+      const app2P = nextMsg(c2, (m) => m.type === 'client:approved');
+      const rotP = nextMsg(macHostWs, (m) => m.type === 'host:code_rotated');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:approval_decision',
+          approved: true,
+          mode: 'view_only',
+          ephemeral: true,
+          macAddress: 'A4:BB:6D:12:34:56',
+        })
+      );
+      const app2 = await app2P;
+      await rotP;
+      assert.equal(app2.ephemeral, true);
+      assert.equal(app2.macAddress, undefined, 'ephemeral approval must NEVER expose macAddress');
+      c2.close();
+
+      // 17c. host:token_verified forwards valid MAC and drops invalid MAC
+      const c3 = await openWs(baseWs);
+      const verReqP = nextMsg(macHostWs, (m) => m.type === 'host:verify_token');
+      c3.send(
+        JSON.stringify({
+          type: 'client:join',
+          protoVersion: 2,
+          hostId: macHostId,
+          sessionToken: tok1,
+        })
+      );
+      const verReq = await verReqP;
+      const app3P = nextMsg(c3, (m) => m.type === 'client:approved');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:token_verified',
+          verifyId: verReq.verifyId,
+          approved: true,
+          mode: 'full_control',
+          macAddress: '10:20:30:40:50:60',
+        })
+      );
+      const app3 = await app3P;
+      assert.equal(app3.macAddress, '10:20:30:40:50:60');
+      c3.close();
+
+      // 17d. host:password_verified forwards valid MAC and drops invalid MAC
+      const c4 = await openWs(baseWs);
+      const chalReqP = nextMsg(macHostWs, (m) => m.type === 'host:password_challenge_request');
+      c4.send(
+        JSON.stringify({
+          type: 'client:join',
+          protoVersion: 2,
+          authMode: 'password',
+          hostId: macHostId,
+        })
+      );
+      const chalReq = await chalReqP;
+      const chalMsgP = nextMsg(c4, (m) => m.type === 'client:password_challenge');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:password_challenge_reply',
+          challengeId: chalReq.challengeId,
+          ok: true,
+          nonce: 'n9'.repeat(12),
+          salt: 's9'.repeat(8),
+          kdf: 'scrypt',
+          n: 16384,
+          r: 8,
+          p: 1,
+          dkLen: 32,
+        })
+      );
+      await chalMsgP;
+      const pwVerP = nextMsg(macHostWs, (m) => m.type === 'host:password_verify');
+      c4.send(
+        JSON.stringify({
+          type: 'client:password_response',
+          challengeId: chalReq.challengeId,
+          proof: 'cd'.repeat(32),
+        })
+      );
+      const pwVer = await pwVerP;
+      const app4P = nextMsg(c4, (m) => m.type === 'client:approved');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:password_verified',
+          challengeId: pwVer.challengeId,
+          approved: true,
+          mode: 'full_control',
+          sessionToken: crypto.randomBytes(16).toString('hex'),
+          macAddress: '00:00:00:00:00:00',
+        })
+      );
+      const app4 = await app4P;
+      assert.equal(app4.macAddress, undefined, 'all-zero MAC must be dropped');
+      c4.close();
+
+      // 17e. host:password_verified with valid MAC
+      const c5 = await openWs(baseWs);
+      const chalReq5P = nextMsg(macHostWs, (m) => m.type === 'host:password_challenge_request');
+      c5.send(
+        JSON.stringify({
+          type: 'client:join',
+          protoVersion: 2,
+          authMode: 'password',
+          hostId: macHostId,
+        })
+      );
+      const chalReq5 = await chalReq5P;
+      const chalMsg5P = nextMsg(c5, (m) => m.type === 'client:password_challenge');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:password_challenge_reply',
+          challengeId: chalReq5.challengeId,
+          ok: true,
+          nonce: 'n8'.repeat(12),
+          salt: 's8'.repeat(8),
+          kdf: 'scrypt',
+          n: 16384,
+          r: 8,
+          p: 1,
+          dkLen: 32,
+        })
+      );
+      await chalMsg5P;
+      const pwVer5P = nextMsg(macHostWs, (m) => m.type === 'host:password_verify');
+      c5.send(
+        JSON.stringify({
+          type: 'client:password_response',
+          challengeId: chalReq5.challengeId,
+          proof: 'ef'.repeat(32),
+        })
+      );
+      const pwVer5 = await pwVer5P;
+      const app5P = nextMsg(c5, (m) => m.type === 'client:approved');
+      macHostWs.send(
+        JSON.stringify({
+          type: 'host:password_verified',
+          challengeId: pwVer5.challengeId,
+          approved: true,
+          mode: 'full_control',
+          sessionToken: crypto.randomBytes(16).toString('hex'),
+          macAddress: 'de:ad:be:ef:01:23',
+        })
+      );
+      const app5 = await app5P;
+      assert.equal(app5.macAddress, 'DE:AD:BE:EF:01:23');
+      c5.close();
+      macHostWs.close();
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_17_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

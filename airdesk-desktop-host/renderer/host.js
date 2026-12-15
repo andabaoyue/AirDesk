@@ -2054,18 +2054,20 @@ async function handleSignalingMessage(channel, msg, sock) {
       updateUnattendedPasswordUi(await window.airdeskAPI.getUnattendedPasswordStatus());
     }
     if (getChannelWs(channel) === sock && sock.readyState === WebSocket.OPEN) {
-      sock.send(
-        JSON.stringify({
-          type: 'host:password_verified',
-          challengeId: msg.challengeId,
-          approved: Boolean(verifyRes && verifyRes.ok),
-          sessionToken: (verifyRes && verifyRes.sessionToken) || '',
-          mode: (verifyRes && verifyRes.mode) || 'full_control',
-          capabilities: buildHostSessionCapabilities(false),
-          code: (verifyRes && verifyRes.code) || '',
-          message: (verifyRes && verifyRes.message) || '',
-        })
-      );
+      const pwPayload = {
+        type: 'host:password_verified',
+        challengeId: msg.challengeId,
+        approved: Boolean(verifyRes && verifyRes.ok),
+        sessionToken: (verifyRes && verifyRes.sessionToken) || '',
+        mode: (verifyRes && verifyRes.mode) || 'full_control',
+        capabilities: buildHostSessionCapabilities(false),
+        code: (verifyRes && verifyRes.code) || '',
+        message: (verifyRes && verifyRes.message) || '',
+      };
+      if (pwPayload.approved && verifyRes && verifyRes.macAddress) {
+        pwPayload.macAddress = verifyRes.macAddress;
+      }
+      sock.send(JSON.stringify(pwPayload));
     }
   } else if (msg.type === 'host:verify_token') {
     const clientMeta = msg.client || {};
@@ -2094,17 +2096,19 @@ async function handleSignalingMessage(channel, msg, sock) {
       activeSignalingWs = sock;
     }
     if (getChannelWs(channel) === sock && sock.readyState === WebSocket.OPEN) {
-      sock.send(
-        JSON.stringify({
-          type: 'host:token_verified',
-          verifyId: msg.verifyId,
-          approved,
-          reattached: canReattach,
-          mode: (verifyRes && verifyRes.mode) || 'view_only',
-          capabilities: buildHostSessionCapabilities(false),
-          reason: (verifyRes && verifyRes.reason) || '',
-        })
-      );
+      const tokenPayload = {
+        type: 'host:token_verified',
+        verifyId: msg.verifyId,
+        approved,
+        reattached: canReattach,
+        mode: (verifyRes && verifyRes.mode) || 'view_only',
+        capabilities: buildHostSessionCapabilities(false),
+        reason: (verifyRes && verifyRes.reason) || '',
+      };
+      if (approved && verifyRes && verifyRes.macAddress) {
+        tokenPayload.macAddress = verifyRes.macAddress;
+      }
+      sock.send(JSON.stringify(tokenPayload));
     }
   } else if (msg.type === 'host:approval_request') {
     if (
@@ -2950,6 +2954,9 @@ async function approveRequest(mode) {
     if (issued && issued.sessionToken) {
       decisionPayload.sessionToken = issued.sessionToken;
       activeRelaySessionToken = issued.sessionToken;
+    }
+    if (issued && issued.macAddress) {
+      decisionPayload.macAddress = issued.macAddress;
     }
   }
   sendOnChannel(targetChannel, decisionPayload);

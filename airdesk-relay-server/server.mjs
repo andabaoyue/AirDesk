@@ -66,6 +66,15 @@ function parseNonTlsIceUrl(rawUrl) {
   return { scheme, host, portPart, queryPart, raw: trimmed };
 }
 
+export function sanitizeOptionalMac(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!/^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$/.test(trimmed)) return '';
+  const upper = trimmed.toUpperCase();
+  if (upper === '00:00:00:00:00:00' || upper === 'FF:FF:FF:FF:FF:FF') return '';
+  return upper;
+}
+
 export function expandIceServersWithResolvedIps(iceServers, resolvedIpMap = {}) {
   if (!Array.isArray(iceServers) || iceServers.length === 0) return [];
   const ipMap = resolvedIpMap && typeof resolvedIpMap === 'object' ? resolvedIpMap : {};
@@ -1396,6 +1405,8 @@ export function createRelayServer(options = {}) {
         };
         if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
+        const safeMac = sanitizeOptionalMac(msg.macAddress);
+        if (safeMac) approvedPayload.macAddress = safeMac;
         sendWs(pending.ws, approvedPayload);
         sendWs(room.hostWs, {
           type: 'host:client_reconnected',
@@ -1464,6 +1475,8 @@ export function createRelayServer(options = {}) {
         };
         if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
+        const safeMac = sanitizeOptionalMac(msg.macAddress);
+        if (safeMac) approvedPayload.macAddress = safeMac;
         sendWs(pending.ws, approvedPayload);
         sendWs(room.hostWs, {
           type: isReattach ? 'host:client_reattached' : 'host:client_reconnected',
@@ -1546,6 +1559,8 @@ export function createRelayServer(options = {}) {
         };
         if (!pending || pending.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
+        const safeMac = sanitizeOptionalMac(msg.macAddress);
+        if (safeMac) approvedPayload.macAddress = safeMac;
         sendWs(pending, approvedPayload);
         return;
       }

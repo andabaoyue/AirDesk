@@ -8325,6 +8325,47 @@ async function runV0191VpnAgnosticTurnAndUxTests() {
 
 await runV0191VpnAgnosticTurnAndUxTests();
 
+async function runV0200Milestone0MacPassthroughTests() {
+  const hostDir = path.join(__dirname, '..');
+  const mainSrc = fs.readFileSync(path.join(hostDir, 'electron', 'main.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(hostDir, 'renderer', 'host.js'), 'utf8');
+  const protoJson = JSON.parse(
+    fs.readFileSync(path.join(hostDir, '..', 'protocol', 'airdesk-protocol.v2.json'), 'utf8')
+  );
+
+  // 1. Protocol v2 contract registers macAddress on all 4 signaling messages
+  assert.ok(protoJson.signaling.shared['host:approval_decision'].optionalFields.includes('macAddress'));
+  assert.ok(protoJson.signaling.shared['client:approved'].optionalFields.includes('macAddress'));
+  assert.ok(protoJson.signaling.relayOnly['host:token_verified'].optionalFields.includes('macAddress'));
+  assert.ok(protoJson.signaling.relayOnly['host:password_verified'].optionalFields.includes('macAddress'));
+
+  // 2. main.cjs imports pickPrimaryPhysicalMac and returns it on the 3 relay IPC handlers
+  assert.ok(mainSrc.includes('pickPrimaryPhysicalMac'), 'main.cjs must import pickPrimaryPhysicalMac');
+  for (const ipcName of [
+    'airdesk:issue-relay-trusted-token',
+    'airdesk:verify-relay-trusted-token',
+    'airdesk:verify-password-challenge',
+  ]) {
+    const idx = mainSrc.indexOf(`ipcMain.handle('${ipcName}'`);
+    assert.ok(idx > 0, `main.cjs must define ${ipcName}`);
+    const slice = mainSrc.slice(idx, idx + 700);
+    assert.ok(slice.includes('pickPrimaryPhysicalMac()'), `${ipcName} must attach pickPrimaryPhysicalMac()`);
+  }
+
+  // 3. host.js attaches macAddress only on approved / non-ephemeral paths
+  assert.ok(hostSrc.includes('pwPayload.macAddress = verifyRes.macAddress'), 'host.js must attach macAddress on password_verified');
+  assert.ok(hostSrc.includes('tokenPayload.macAddress = verifyRes.macAddress'), 'host.js must attach macAddress on token_verified');
+  const approveIdx = hostSrc.indexOf("if (!isEphemeral && targetChannel === 'relay'");
+  assert.ok(approveIdx > 0, 'host.js must guard relay approval with !isEphemeral');
+  const approveSlice = hostSrc.slice(approveIdx, approveIdx + 650);
+  assert.ok(
+    approveSlice.includes('decisionPayload.macAddress = issued.macAddress'),
+    'host.js must attach macAddress inside !isEphemeral && targetChannel === relay block'
+  );
+}
+
+await runV0200Milestone0MacPassthroughTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough.`
 );

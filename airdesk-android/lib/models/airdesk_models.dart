@@ -69,6 +69,19 @@ class RelayHostProbeStatus {
 
 enum SmartRouteChannel { usb, lan, relay, offline }
 
+String sanitizeMacAddress(String? raw) {
+  if (raw == null) return '';
+  final trimmed = raw.trim().replaceAll('-', ':');
+  if (!RegExp(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$').hasMatch(trimmed)) {
+    return '';
+  }
+  final upper = trimmed.toUpperCase();
+  if (upper == '00:00:00:00:00:00' || upper == 'FF:FF:FF:FF:FF:FF') {
+    return '';
+  }
+  return upper;
+}
+
 class SavedHostProfile {
   final String hostId;
   final String hostLabel;
@@ -78,6 +91,7 @@ class SavedHostProfile {
   final String customIceRaw;
   final int lastUsedMs;
   final bool preferLanFirst;
+  final String macAddress;
 
   const SavedHostProfile({
     required this.hostId,
@@ -88,7 +102,31 @@ class SavedHostProfile {
     this.customIceRaw = '',
     required this.lastUsedMs,
     this.preferLanFirst = true,
+    this.macAddress = '',
   });
+
+  SavedHostProfile copyWith({
+    String? hostLabel,
+    String? relayUrl,
+    String? lastLanIp,
+    int? lastLanPort,
+    String? customIceRaw,
+    int? lastUsedMs,
+    bool? preferLanFirst,
+    String? macAddress,
+  }) {
+    return SavedHostProfile(
+      hostId: hostId,
+      hostLabel: hostLabel ?? this.hostLabel,
+      relayUrl: relayUrl ?? this.relayUrl,
+      lastLanIp: lastLanIp ?? this.lastLanIp,
+      lastLanPort: lastLanPort ?? this.lastLanPort,
+      customIceRaw: customIceRaw ?? this.customIceRaw,
+      lastUsedMs: lastUsedMs ?? this.lastUsedMs,
+      preferLanFirst: preferLanFirst ?? this.preferLanFirst,
+      macAddress: macAddress ?? this.macAddress,
+    );
+  }
 
   SavedHostProfile mergeWith(SavedHostProfile incoming) {
     final nextLabel = incoming.hostLabel.trim().isNotEmpty ? incoming.hostLabel.trim() : hostLabel;
@@ -101,6 +139,8 @@ class SavedHostProfile {
     final nextCustomIce =
         incoming.customIceRaw.trim().isNotEmpty ? incoming.customIceRaw.trim() : customIceRaw;
     final nextLastUsedMs = incoming.lastUsedMs > lastUsedMs ? incoming.lastUsedMs : lastUsedMs;
+    final incomingMac = sanitizeMacAddress(incoming.macAddress);
+    final nextMac = incomingMac.isNotEmpty ? incomingMac : sanitizeMacAddress(macAddress);
     return SavedHostProfile(
       hostId: hostId.isNotEmpty ? hostId : incoming.hostId,
       hostLabel: nextLabel,
@@ -110,6 +150,7 @@ class SavedHostProfile {
       customIceRaw: nextCustomIce,
       lastUsedMs: nextLastUsedMs,
       preferLanFirst: incoming.preferLanFirst,
+      macAddress: nextMac,
     );
   }
 
@@ -122,6 +163,7 @@ class SavedHostProfile {
         'customIceRaw': customIceRaw,
         'lastUsedMs': lastUsedMs,
         'preferLanFirst': preferLanFirst,
+        if (macAddress.isNotEmpty) 'macAddress': macAddress,
       };
 
   factory SavedHostProfile.fromJson(Map<String, dynamic> j) => SavedHostProfile(
@@ -133,6 +175,7 @@ class SavedHostProfile {
         customIceRaw: (j['customIceRaw'] ?? '').toString().trim(),
         lastUsedMs: (j['lastUsedMs'] as num?)?.toInt() ?? 0,
         preferLanFirst: j['preferLanFirst'] is bool ? j['preferLanFirst'] as bool : true,
+        macAddress: sanitizeMacAddress(j['macAddress']?.toString()),
       );
 }
 
@@ -197,12 +240,11 @@ ResolvedHostRoute resolveSmartRoutePriority({
 }
 
 enum ScenePreset {
-  officeClear('office_clear', '清晰办公', '1080p@30 · 12Mbps · 锐利稳帧', '1080p', 30, 12000, 'auto'),
-  ultraFast('ultra_fast', '极速跟手', '900p@60 · 10Mbps · 零卡顿', '900p', 60, 10000, 'motion'),
-  highFps('high_fps', '高刷流畅', '900p@60 · 20Mbps · 高清高刷', '900p', 60, 20000, 'auto'),
-  nativeUltra('native_ultra', '极清原生', '原生@30 · 30Mbps · 点对点', 'native', 30, 30000, 'detail'),
-  remoteNet('remote_net', '异地省流', '900p@30 · 5Mbps · 跨网稳连', '900p', 30, 5000, 'auto'),
-  powerSaver('power_saver', '省电伴随', '720p@20 · 4Mbps · 续航', '720p', 20, 4000, 'motion');
+  lanHighFps('lan_high_fps', '局域网高帧', '1080p@60 · 16Mbps · 硬编顺滑', '1080p', 60, 16000, ''),
+  officeClear('office_clear', '清晰办公', '1080p@30 · 10Mbps · 锐利稳帧', '1080p', 30, 10000, 'detail'),
+  nativeUltra('native_ultra', '极清原生', '原生@30 · 25Mbps · 点对点', 'native', 30, 25000, 'detail'),
+  wanHighFps('wan_high_fps', '异地高帧', '1080p@60 · 8Mbps · 跨网流畅', '1080p', 60, 8000, ''),
+  wanEco('wan_eco', '蜂窝省流', '720p@30 · 2.5Mbps · 省流稳连', '720p', 30, 2500, '');
 
   final String id;
   final String label;
@@ -223,11 +265,54 @@ enum ScenePreset {
   );
 
   static ScenePreset fromId(String? id) {
+    switch (id) {
+      case 'ultra_fast':
+      case 'high_fps':
+        return ScenePreset.lanHighFps;
+      case 'remote_net':
+        return ScenePreset.wanHighFps;
+      case 'power_saver':
+        return ScenePreset.wanEco;
+    }
     return ScenePreset.values.firstWhere(
       (e) => e.id == id,
       orElse: () => ScenePreset.officeClear,
     );
   }
+}
+
+class PrivacyCurtainState {
+  final bool supported;
+  final bool allowRemote;
+  final bool active;
+  final String reason;
+
+  const PrivacyCurtainState({
+    this.supported = false,
+    this.allowRemote = false,
+    this.active = false,
+    this.reason = '',
+  });
+
+  factory PrivacyCurtainState.fromJson(Map<String, dynamic> j) => PrivacyCurtainState(
+        supported: j['supported'] == true,
+        allowRemote: j['allowRemote'] == true,
+        active: j['active'] == true,
+        reason: (j['reason'] ?? '').toString(),
+      );
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is PrivacyCurtainState &&
+          runtimeType == other.runtimeType &&
+          supported == other.supported &&
+          allowRemote == other.allowRemote &&
+          active == other.active &&
+          reason == other.reason;
+
+  @override
+  int get hashCode => Object.hash(supported, allowRemote, active, reason);
 }
 
 enum ViewScaleMode {
@@ -328,6 +413,8 @@ class TelemetrySnapshot {
   final int? freezes;
   final int? rxW;
   final int? rxH;
+  final String routeTransport;
+  final bool jbBloated;
 
   const TelemetrySnapshot({
     this.txFps,
@@ -357,6 +444,8 @@ class TelemetrySnapshot {
     this.freezes,
     this.rxW,
     this.rxH,
+    this.routeTransport = '',
+    this.jbBloated = false,
   });
 
   TelemetrySnapshot copyWithTx(Map<String, dynamic> d) {
@@ -388,6 +477,8 @@ class TelemetrySnapshot {
       freezes: freezes,
       rxW: rxW,
       rxH: rxH,
+      routeTransport: routeTransport,
+      jbBloated: jbBloated,
     );
   }
 
@@ -405,6 +496,8 @@ class TelemetrySnapshot {
     int? rxW,
     int? rxH,
     int? rttMs,
+    String? routeTransport,
+    bool? jbBloated,
   }) {
     return TelemetrySnapshot(
       txFps: txFps,
@@ -434,6 +527,8 @@ class TelemetrySnapshot {
       freezes: freezes ?? this.freezes,
       rxW: rxW ?? this.rxW,
       rxH: rxH ?? this.rxH,
+      routeTransport: routeTransport ?? this.routeTransport,
+      jbBloated: jbBloated ?? this.jbBloated,
     );
   }
 }

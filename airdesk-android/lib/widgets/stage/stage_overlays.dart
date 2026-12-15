@@ -1,52 +1,263 @@
 import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/webrtc_session_service.dart';
 import 'stage_video_layer.dart';
 
-class StageTouchpadQuickButtons extends StatelessWidget {
+class StageTouchpadQuickButtons extends StatefulWidget {
   final bool controlEnabled;
+  final bool splitLayout;
+  final bool dragLocked;
+  final VoidCallback onToggleDragLock;
   final void Function(String button, String state) onMouseButton;
 
   const StageTouchpadQuickButtons({
     super.key,
     required this.controlEnabled,
+    this.splitLayout = true,
+    this.dragLocked = false,
+    required this.onToggleDragLock,
     required this.onMouseButton,
   });
 
-  Widget _quickMouseBtn(String label, String button) {
-    return GestureDetector(
-      onTapDown: (_) {
-        if (controlEnabled) {
-          onMouseButton(button, 'down');
-        }
-      },
-      onTapUp: (_) {
-        if (controlEnabled) {
-          onMouseButton(button, 'up');
-        }
+  @override
+  State<StageTouchpadQuickButtons> createState() => _StageTouchpadQuickButtonsState();
+}
+
+class _StageTouchpadQuickButtonsState extends State<StageTouchpadQuickButtons> {
+  final Map<int, String> _activePointers = {};
+
+  void _pressPointer(int pointerId, String button) {
+    if (!widget.controlEnabled) return;
+    if (_activePointers.containsKey(pointerId)) return;
+    if (button == 'left' && widget.dragLocked) {
+      HapticFeedback.selectionClick();
+      widget.onToggleDragLock();
+      return;
+    }
+    setState(() => _activePointers[pointerId] = button);
+    HapticFeedback.selectionClick();
+    widget.onMouseButton(button, 'down');
+  }
+
+  void _releasePointer(int pointerId) {
+    final button = _activePointers.remove(pointerId);
+    if (button == null) return;
+    if (mounted) setState(() {});
+    if (widget.controlEnabled) {
+      widget.onMouseButton(button, 'up');
+    }
+  }
+
+  @override
+  void dispose() {
+    final dangling = _activePointers.values.toList();
+    _activePointers.clear();
+    if (widget.controlEnabled) {
+      for (final btn in dangling) {
+        widget.onMouseButton(btn, 'up');
+      }
+    }
+    super.dispose();
+  }
+
+  Widget _holdButton({
+    required String label,
+    required String button,
+    double minWidth = 58,
+    double verticalPadding = 12,
+    bool highlight = false,
+  }) {
+    final pressed = _activePointers.values.contains(button) || highlight;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (ev) => _pressPointer(ev.pointer, button),
+      onPointerUp: (ev) => _releasePointer(ev.pointer),
+      onPointerCancel: (ev) => _releasePointer(ev.pointer),
+      child: Container(
+        constraints: BoxConstraints(minWidth: minWidth),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: verticalPadding),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: pressed ? const Color(0xCC2563EB) : const Color(0xB80F172A),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: pressed ? const Color(0xFF60A5FA) : const Color(0xFF334155),
+          ),
+        ),
+        child: Text(
+          label,
+          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white),
+        ),
+      ),
+    );
+  }
+
+  Widget _dragLockButton() {
+    final active = widget.dragLocked;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (_) {
+        if (!widget.controlEnabled) return;
+        HapticFeedback.mediumImpact();
+        widget.onToggleDragLock();
       },
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        constraints: const BoxConstraints(minWidth: 58),
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
+        alignment: Alignment.center,
         decoration: BoxDecoration(
-          color: const Color(0xAA0F172A),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: const Color(0xFF334155)),
+          color: active ? const Color(0xD9D97706) : const Color(0xB80F172A),
+          borderRadius: BorderRadius.circular(11),
+          border: Border.all(
+            color: active ? const Color(0xFFFBBF24) : const Color(0xFF334155),
+          ),
         ),
-        child: Text(label, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              active ? Icons.lock_rounded : Icons.open_with_rounded,
+              size: 13,
+              color: Colors.white,
+            ),
+            const SizedBox(width: 3),
+            Text(
+              active ? '拖拽中' : '拖拽锁',
+              style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
+            ),
+          ],
+        ),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    if (!widget.splitLayout) {
+      return Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _holdButton(label: '左键', button: 'left', highlight: widget.dragLocked),
+          const SizedBox(width: 8),
+          _holdButton(label: '右键', button: 'right'),
+        ],
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _quickMouseBtn('左键', 'left'),
-        const SizedBox(width: 8),
-        _quickMouseBtn('右键', 'right'),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _dragLockButton(),
+            const SizedBox(width: 6),
+            _holdButton(label: '中键', button: 'middle', minWidth: 50, verticalPadding: 11),
+          ],
+        ),
+        const SizedBox(height: 6),
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _holdButton(
+              label: '左键',
+              button: 'left',
+              minWidth: 74,
+              verticalPadding: 14,
+              highlight: widget.dragLocked,
+            ),
+            const SizedBox(width: 6),
+            _holdButton(label: '右键', button: 'right', minWidth: 62, verticalPadding: 14),
+          ],
+        ),
       ],
+    );
+  }
+}
+
+class StageTouchpadScrollStrip extends StatefulWidget {
+  final bool controlEnabled;
+  final ValueChanged<double> onScrollDelta;
+
+  const StageTouchpadScrollStrip({
+    super.key,
+    required this.controlEnabled,
+    required this.onScrollDelta,
+  });
+
+  @override
+  State<StageTouchpadScrollStrip> createState() => _StageTouchpadScrollStripState();
+}
+
+class _StageTouchpadScrollStripState extends State<StageTouchpadScrollStrip> {
+  int? _activePointerId;
+  double? _lastY;
+  double _hapticAccum = 0.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = _activePointerId != null;
+    return Listener(
+      behavior: HitTestBehavior.opaque,
+      onPointerDown: (ev) {
+        if (!widget.controlEnabled || _activePointerId != null) return;
+        setState(() {
+          _activePointerId = ev.pointer;
+          _lastY = ev.localPosition.dy;
+          _hapticAccum = 0.0;
+        });
+      },
+      onPointerMove: (ev) {
+        if (!widget.controlEnabled || ev.pointer != _activePointerId || _lastY == null) return;
+        final dy = ev.localPosition.dy - _lastY!;
+        _lastY = ev.localPosition.dy;
+        if (dy.abs() < 0.8) return;
+        widget.onScrollDelta((-dy / 18.0).clamp(-4.0, 4.0));
+        _hapticAccum += dy.abs();
+        if (_hapticAccum >= 22.0) {
+          _hapticAccum = 0.0;
+          HapticFeedback.selectionClick();
+        }
+      },
+      onPointerUp: (ev) {
+        if (ev.pointer != _activePointerId) return;
+        setState(() {
+          _activePointerId = null;
+          _lastY = null;
+          _hapticAccum = 0.0;
+        });
+      },
+      onPointerCancel: (ev) {
+        if (ev.pointer != _activePointerId) return;
+        setState(() {
+          _activePointerId = null;
+          _lastY = null;
+          _hapticAccum = 0.0;
+        });
+      },
+      child: Container(
+        width: 28,
+        height: 156,
+        decoration: BoxDecoration(
+          color: active ? const Color(0xBB1E3A8A) : const Color(0x880F172A),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: active ? const Color(0xFF60A5FA) : const Color(0xFF334155),
+          ),
+        ),
+        child: const Column(
+          mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+          children: [
+            Icon(Icons.keyboard_arrow_up_rounded, size: 15, color: Color(0xFF94A3B8)),
+            Icon(Icons.drag_handle_rounded, size: 14, color: Color(0xFFCBD5E1)),
+            Icon(Icons.keyboard_arrow_down_rounded, size: 15, color: Color(0xFF94A3B8)),
+          ],
+        ),
+      ),
     );
   }
 }
@@ -191,6 +402,10 @@ class StageControlDrawer extends StatelessWidget {
   final bool autoSyncClipboard;
   final bool showHud;
   final bool showVkb;
+  final String streamOrientation;
+  final bool touchpadSplitLayout;
+  final bool touchpadLeftHanded;
+  final bool showShortcutBar;
   final ValueChanged<int> onTabChanged;
   final ValueChanged<ScenePreset> onApplyPreset;
   final ValueChanged<ViewScaleMode> onChangeScaleMode;
@@ -201,11 +416,17 @@ class StageControlDrawer extends StatelessWidget {
   final ValueChanged<bool> onChangePreferHevc;
   final ValueChanged<bool> onChangePointerCapture;
   final ValueChanged<bool> onChangeAutoClipboard;
+  final ValueChanged<String>? onChangeStreamOrientation;
+  final ValueChanged<bool>? onChangeTouchpadSplitLayout;
+  final ValueChanged<bool>? onChangeTouchpadLeftHanded;
+  final ValueChanged<bool>? onToggleShortcutBar;
   final VoidCallback onToggleAudio;
   final VoidCallback onToggleHud;
   final VoidCallback onToggleVkb;
   final VoidCallback onPullClipboard;
   final VoidCallback onPushClipboard;
+  final VoidCallback? onPickAndSendClipboardImage;
+  final ValueChanged<bool>? onTogglePrivacyCurtain;
   final VoidCallback onPickAndSendFile;
   final VoidCallback onEnterPip;
   final VoidCallback onReconnect;
@@ -226,6 +447,10 @@ class StageControlDrawer extends StatelessWidget {
     required this.autoSyncClipboard,
     required this.showHud,
     required this.showVkb,
+    this.streamOrientation = 'landscape',
+    this.touchpadSplitLayout = true,
+    this.touchpadLeftHanded = false,
+    this.showShortcutBar = true,
     required this.onTabChanged,
     required this.onApplyPreset,
     required this.onChangeScaleMode,
@@ -236,11 +461,17 @@ class StageControlDrawer extends StatelessWidget {
     required this.onChangePreferHevc,
     required this.onChangePointerCapture,
     required this.onChangeAutoClipboard,
+    this.onChangeStreamOrientation,
+    this.onChangeTouchpadSplitLayout,
+    this.onChangeTouchpadLeftHanded,
+    this.onToggleShortcutBar,
     required this.onToggleAudio,
     required this.onToggleHud,
     required this.onToggleVkb,
     required this.onPullClipboard,
     required this.onPushClipboard,
+    this.onPickAndSendClipboardImage,
+    this.onTogglePrivacyCurtain,
     required this.onPickAndSendFile,
     required this.onEnterPip,
     required this.onReconnect,
@@ -264,8 +495,9 @@ class StageControlDrawer extends StatelessWidget {
 
   Widget _buildResolutionAdapterSection(BuildContext context) {
     final mq = MediaQuery.of(context);
-    final stageW = math.max(mq.size.width, mq.size.height);
-    final stageH = math.min(mq.size.width, mq.size.height);
+    final stageW = mq.size.width;
+    final stageH = mq.size.height;
+    final isPortrait = stageH > stageW;
     final stageSize = Size(stageW, stageH);
     final physW = (stageW * mq.devicePixelRatio).round();
     final physH = (stageH * mq.devicePixelRatio).round();
@@ -295,11 +527,13 @@ class StageControlDrawer extends StatelessWidget {
     final stretchRatio = pcAspect > 0 ? (drawAspect / pcAspect) : 1.0;
 
     final pct = (fillRatio * 100).round();
-    final summaryText = scaleMode == ViewScaleMode.adaptiveFill
-        ? '填充 $pct% · 横向 ${stretchRatio.toStringAsFixed(2)}× · 零裁切'
-        : (scaleMode == ViewScaleMode.freeZoom
-            ? '双指缩放漫游 · 原比例 1.00×'
-            : '原比例完整 · 1.00×');
+    final summaryText = isPortrait
+        ? '竖屏等比防拉伸 · 支持双指缩放漫游'
+        : (scaleMode == ViewScaleMode.adaptiveFill
+            ? '填充 $pct% · 横向 ${stretchRatio.toStringAsFixed(2)}× · 零裁切'
+            : (scaleMode == ViewScaleMode.freeZoom
+                ? '双指缩放漫游 · 原比例 1.00×'
+                : '原比例完整 · 1.00×'));
 
     Widget quickPresetBtn(String label, double ratio) {
       final selected = (fillRatio - ratio).abs() < 0.025;
@@ -509,6 +743,60 @@ class StageControlDrawer extends StatelessWidget {
         ...rows,
         const SizedBox(height: 6),
         _buildResolutionAdapterSection(context),
+        if (onChangeStreamOrientation != null) ...[
+          const SizedBox(height: 8),
+          const Text('屏幕方向', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
+          const SizedBox(height: 5),
+          Row(
+            children: [
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => onChangeStreamOrientation!('landscape'),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: streamOrientation != 'portrait'
+                          ? const Color(0xFF1E3A8A)
+                          : const Color(0xFF141D2B),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: streamOrientation != 'portrait'
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFF263346),
+                      ),
+                    ),
+                    child: const Text('横屏（默认）', style: TextStyle(fontSize: 11.5, color: Colors.white)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => onChangeStreamOrientation!('portrait'),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(vertical: 7),
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: streamOrientation == 'portrait'
+                          ? const Color(0xFF1E3A8A)
+                          : const Color(0xFF141D2B),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: streamOrientation == 'portrait'
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFF263346),
+                      ),
+                    ),
+                    child: const Text('竖屏单手', style: TextStyle(fontSize: 11.5, color: Colors.white)),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
         if (session.displays.length > 1) ...[
           const SizedBox(height: 8),
           const Text('切换电脑显示器', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
@@ -563,7 +851,7 @@ class StageControlDrawer extends StatelessWidget {
       );
     }
 
-    final hints = [('auto', '自动硬编'), ('detail', '锐利硬编'), ('motion', '低延迟')];
+    final hints = [('auto', '自动硬编'), ('detail', '锐利硬编'), ('text', '文字锐化')];
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -577,6 +865,77 @@ class StageControlDrawer extends StatelessWidget {
             modeCard(InputControlMode.touchpad, '双指滚轮 · 相对移动'),
           ],
         ),
+        if (inputMode == InputControlMode.touchpad &&
+            (onChangeTouchpadSplitLayout != null || onChangeTouchpadLeftHanded != null)) ...[
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141D2B),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF263346)),
+            ),
+            child: Column(
+              children: [
+                if (onChangeTouchpadSplitLayout != null)
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '分体触控板（拖拽锁 + 边缘滚轮）',
+                          style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
+                        ),
+                      ),
+                      Switch(
+                        value: touchpadSplitLayout,
+                        onChanged: onChangeTouchpadSplitLayout,
+                      ),
+                    ],
+                  ),
+                if (onChangeTouchpadLeftHanded != null && touchpadSplitLayout)
+                  Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '左手镜像（按键移至右下 · 滚轮移至左侧）',
+                          style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                        ),
+                      ),
+                      Switch(
+                        value: touchpadLeftHanded,
+                        onChanged: onChangeTouchpadLeftHanded,
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ],
+        if (onToggleShortcutBar != null) ...[
+          const SizedBox(height: 6),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: const Color(0xFF141D2B),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: const Color(0xFF263346)),
+            ),
+            child: Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    '单行快捷组合键悬浮条',
+                    style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
+                  ),
+                ),
+                Switch(
+                  value: showShortcutBar,
+                  onChanged: onToggleShortcutBar,
+                ),
+              ],
+            ),
+          ),
+        ],
         const SizedBox(height: 10),
         const Text('PC 编码策略', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
         const SizedBox(height: 6),
@@ -642,6 +1001,83 @@ class StageControlDrawer extends StatelessWidget {
             ),
           ],
         ),
+        if (onPickAndSendClipboardImage != null) ...[
+          const SizedBox(height: 6),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: onPickAndSendClipboardImage,
+              icon: const Icon(Icons.image_outlined, size: 15),
+              label: const Text('选图粘贴到电脑剪贴板 (PNG)', style: TextStyle(fontSize: 11.5)),
+            ),
+          ),
+        ],
+        if (onTogglePrivacyCurtain != null) ...[
+          const SizedBox(height: 10),
+          Builder(
+            builder: (_) {
+              final pc = session.privacyCurtain;
+              final canToggle = pc.supported && pc.allowRemote && session.controlEnabled;
+              String subtitle;
+              if (!session.controlEnabled) {
+                subtitle = '当前为只读模式，无法切换隐私幕布';
+              } else if (!pc.supported) {
+                subtitle = pc.reason.isNotEmpty
+                    ? pc.reason
+                    : '电脑端不支持隐私幕布（需 Windows 10 2004+）';
+              } else if (!pc.allowRemote) {
+                subtitle = '需在电脑端开启“允许远端隐私幕布”';
+              } else {
+                subtitle = pc.active ? '电脑物理屏幕已黑屏防窥' : '隐藏电脑物理屏幕，仅手机可见';
+              }
+              return Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF141D2B),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: pc.active ? const Color(0xFF34D399) : const Color(0xFF263346),
+                  ),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      pc.active ? Icons.visibility_off_rounded : Icons.visibility_rounded,
+                      size: 16,
+                      color: canToggle
+                          ? (pc.active ? const Color(0xFF34D399) : const Color(0xFF93C5FD))
+                          : const Color(0xFF64748B),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '电脑防窥黑屏（隐私幕布）',
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                              color: canToggle ? Colors.white : const Color(0xFF64748B),
+                            ),
+                          ),
+                          Text(
+                            subtitle,
+                            style: const TextStyle(fontSize: 10.5, color: Color(0xFF94A3B8)),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Switch(
+                      value: pc.active,
+                      onChanged: canToggle ? onTogglePrivacyCurtain : null,
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        ],
         const SizedBox(height: 10),
         const Text('视频编码格式偏好（重连后生效）', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
         const SizedBox(height: 6),

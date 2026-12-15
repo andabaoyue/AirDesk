@@ -32,6 +32,72 @@ Size effectiveStageVideoSize({
   return Size(vw, vh);
 }
 
+/// Pure video layout rect calculation without platform renderer dependencies.
+/// In portrait mode (`stageSize.height > stageSize.width`), always falls back to
+/// aspect-preserving `contain` to prevent severe vertical stretching.
+Rect computeStageVideoRectPure({
+  required Size stageSize,
+  required Size videoSize,
+  required ViewScaleMode scaleMode,
+  required double fillRatio,
+}) {
+  if (stageSize.width <= 0 || stageSize.height <= 0) {
+    return Rect.zero;
+  }
+  final vw = videoSize.width > 0 ? videoSize.width : 1920.0;
+  final vh = videoSize.height > 0 ? videoSize.height : 1080.0;
+  final va = vw / vh;
+  final ba = stageSize.width / stageSize.height;
+
+  double containW = stageSize.width;
+  double containH = stageSize.height;
+  if (ba > va) {
+    containW = stageSize.height * va;
+  } else {
+    containH = stageSize.width / va;
+  }
+
+  final isPortrait = stageSize.height > stageSize.width;
+  double drawW = containW;
+  double drawH = containH;
+  if (scaleMode == ViewScaleMode.adaptiveFill && !isPortrait) {
+    final t = fillRatio.clamp(0.0, 1.0);
+    drawW = containW + (stageSize.width - containW) * t;
+    drawH = containH + (stageSize.height - containH) * t;
+  }
+
+  final drawLeft = (stageSize.width - drawW) / 2;
+  final drawTop = (stageSize.height - drawH) / 2;
+  return Rect.fromLTWH(drawLeft, drawTop, drawW, drawH);
+}
+
+/// Computes the vertical upward canvas pan offset (in logical pixels, >= 0) needed
+/// in portrait mode so the remote cursor stays visible above the soft keyboard.
+double computePortraitKeyboardPanOffsetY({
+  required double stageHeight,
+  required double keyboardHeight,
+  required Rect videoRect,
+  required double? cursorNormY,
+  double marginAboveKeyboard = 48.0,
+}) {
+  if (stageHeight <= 0 ||
+      keyboardHeight <= 80 ||
+      cursorNormY == null ||
+      videoRect.height <= 0) {
+    return 0.0;
+  }
+  final visibleHeight = stageHeight - keyboardHeight;
+  if (visibleHeight <= 0) return 0.0;
+  final cursorScreenY = videoRect.top + cursorNormY.clamp(0.0, 1.0) * videoRect.height;
+  final thresholdY = visibleHeight - marginAboveKeyboard;
+  if (cursorScreenY <= thresholdY) {
+    return 0.0;
+  }
+  final targetY = visibleHeight * 0.5;
+  final desired = cursorScreenY - targetY;
+  return desired.clamp(0.0, keyboardHeight);
+}
+
 /// Single source of truth for video layout rectangle and touch inverse-mapping.
 /// Guarantees zero cropping in all modes while dynamically adapting to any phone/PC aspect ratio.
 Rect computeStageVideoRect({
@@ -56,28 +122,12 @@ Rect computeStageVideoRect({
     videoH: videoH,
     rotation: rotation,
   );
-  final va = eff.width / eff.height;
-  final ba = stageSize.width / stageSize.height;
-
-  double containW = stageSize.width;
-  double containH = stageSize.height;
-  if (ba > va) {
-    containW = stageSize.height * va;
-  } else {
-    containH = stageSize.width / va;
-  }
-
-  double drawW = containW;
-  double drawH = containH;
-  if (scaleMode == ViewScaleMode.adaptiveFill) {
-    final t = fillRatio.clamp(0.0, 1.0);
-    drawW = containW + (stageSize.width - containW) * t;
-    drawH = containH + (stageSize.height - containH) * t;
-  }
-
-  final drawLeft = (stageSize.width - drawW) / 2;
-  final drawTop = (stageSize.height - drawH) / 2;
-  return Rect.fromLTWH(drawLeft, drawTop, drawW, drawH);
+  return computeStageVideoRectPure(
+    stageSize: stageSize,
+    videoSize: eff,
+    scaleMode: scaleMode,
+    fillRatio: fillRatio,
+  );
 }
 
 class StageVideoLayer extends StatelessWidget {

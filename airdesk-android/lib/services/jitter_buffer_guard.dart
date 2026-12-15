@@ -1,0 +1,148 @@
+enum JitterBufferAction {
+  softReclamp,
+  hardEscalate,
+}
+
+class JitterBufferProfile {
+  final int softMs;
+  final int hardMs;
+  final int healthyMs;
+
+  const JitterBufferProfile({
+    required this.softMs,
+    required this.hardMs,
+    required this.healthyMs,
+  });
+
+  static const lan = JitterBufferProfile(softMs: 200, hardMs: 380, healthyMs: 120);
+  static const wan = JitterBufferProfile(softMs: 260, hardMs: 440, healthyMs: 160);
+}
+
+class JitterBufferDecision {
+  final JitterBufferAction action;
+  final bool jbBloated;
+  final bool requestTrackRebind;
+  final bool sendPli;
+
+  const JitterBufferDecision({
+    required this.action,
+    required this.jbBloated,
+    required this.requestTrackRebind,
+    required this.sendPli,
+  });
+}
+
+/// Pure Dart port of desktop `jitter-buffer-guard.mjs` for Android WebRTC RX self-healing
+/// and `diag:rx` `jbBloated` feedback to Host ABR.
+class JitterBufferGuard {
+  static const int _softStreakRequired = 2;
+  static const int _hardStreakRequired = 3;
+  static const int _healthyStreakRequired = 3;
+  static const int _softCooldownMs = 8000;
+  static const int _hardCooldownMs = 20000;
+  static const int _rebindCooldownMs = 30000;
+  static const int _rebindThresholdMs = 600;
+
+  int _softStreak = 0;
+  int _hardStreak = 0;
+  int _healthyStreak = 0;
+  int _lastSoftHealAtMs = 0;
+  int _lastHardHealAtMs = 0;
+  int _lastRebindAtMs = 0;
+  bool _jbBloated = false;
+  int _healCount = 0;
+
+  bool get jbBloated => _jbBloated;
+  int get healCount => _healCount;
+
+  void reset() {
+    _softStreak = 0;
+    _hardStreak = 0;
+    _healthyStreak = 0;
+    _lastSoftHealAtMs = 0;
+    _lastHardHealAtMs = 0;
+    _lastRebindAtMs = 0;
+    _jbBloated = false;
+    _healCount = 0;
+  }
+
+  JitterBufferDecision? evaluate({
+    required bool isWan,
+    required num? rxFps,
+    int? jbMs,
+    int? jbTargetMs,
+    int? jbMinMs,
+    int? nowMs,
+  }) {
+    if (rxFps == null || rxFps <= 0) return null;
+    final hasAny =
+        (jbMs != null && jbMs >= 0) ||
+        (jbTargetMs != null && jbTargetMs >= 0) ||
+        (jbMinMs != null && jbMinMs >= 0);
+    if (!hasAny) return null;
+
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final profile = isWan ? JitterBufferProfile.wan : JitterBufferProfile.lan;
+    final observedMs = (jbMs ?? 0) > (jbTargetMs ?? 0) ? (jbMs ?? 0) : (jbTargetMs ?? 0);
+
+    if (observedMs > profile.hardMs) {
+      _healthyStreak = 0;
+      _softStreak += 1;
+      _hardStreak += 1;
+
+      if (_hardStreak >= _hardStreakRequired &&
+          (_lastHardHealAtMs == 0 || ts - _lastHardHealAtMs >= _hardCooldownMs)) {
+        _lastHardHealAtMs = ts;
+        _lastSoftHealAtMs = ts;
+        _hardStreak = 0;
+        _softStreak = 0;
+        _jbBloated = true;
+        _healCount += 1;
+        final canRebind = observedMs > _rebindThresholdMs &&
+            (_lastRebindAtMs == 0 || ts - _lastRebindAtMs >= _rebindCooldownMs);
+        if (canRebind) {
+          _lastRebindAtMs = ts;
+        }
+        return JitterBufferDecision(
+          action: JitterBufferAction.hardEscalate,
+          jbBloated: true,
+          requestTrackRebind: canRebind,
+          sendPli: true,
+        );
+      }
+    } else if (observedMs > profile.softMs) {
+      _healthyStreak = 0;
+      _hardStreak = 0;
+      _softStreak += 1;
+    } else if (observedMs <= profile.healthyMs) {
+      _softStreak = 0;
+      _hardStreak = 0;
+      _healthyStreak += 1;
+      if (_healthyStreak >= _healthyStreakRequired && _jbBloated) {
+        _jbBloated = false;
+        _healthyStreak = 0;
+      }
+      return null;
+    } else {
+      _softStreak = 0;
+      _hardStreak = 0;
+      _healthyStreak = 0;
+      return null;
+    }
+
+    if (_softStreak >= _softStreakRequired &&
+        (_lastSoftHealAtMs == 0 || ts - _lastSoftHealAtMs >= _softCooldownMs)) {
+      _lastSoftHealAtMs = ts;
+      _softStreak = 0;
+      _healCount += 1;
+      return JitterBufferDecision(
+        action: JitterBufferAction.softReclamp,
+        jbBloated: _jbBloated,
+        requestTrackRebind: false,
+        sendPli: true,
+      );
+    }
+
+    return null;
+  }
+}

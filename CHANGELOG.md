@@ -2,6 +2,21 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.20.0] - 2026-12-15
+
+### 手机连电脑专版（Android `v0.20.0` 拉齐 + 小屏触控专精与竖屏应急）
+- **协议 v2 `macAddress` 透传与临时会话安全剥离（Milestone 0）**：`airdesk-protocol.v2.json`、`main.cjs`、`host.js` 与 `airdesk-relay-server/server.mjs` 在受信任 Relay 认证路径（批准/Token/密码）下安全透传主物理网卡 MAC（过滤全 0/广播与非法格式），`ephemeral` 临时会话强制剥离不泄露。
+- **Android P0 硬编保活、弱网自愈与全链路能力拉齐（Phase A1）**：
+  - 重构 `ScenePreset` 为 5 档无 `motion` / 无 `900p` 预设并平滑迁移旧配置，避免 Windows 端退化为 OpenH264 软编；
+  - 对齐 `v0.19.1` VPN/Tailscale ICE 过滤与 `JitterBufferGuard` 两阶段膨胀自愈，`diag:rx` 上报 `jbBloated` 与路由传输类型；
+  - 新增 `airdesk-relay://v1/` 分享口令同构解析与 Deep Link Intent Filter、Wi-Fi 绑定双广播（精准子网广播 + `255.255.255.255`）WoL 与 MAC 自动学习/手动编辑、远端隐私幕布开关；
+  - 新增双向 PNG 剪贴板（`≤ 8MB`、8 字节 PNG 魔数校验、大图自动降采样、`FileProvider` 单文件缓存自动清理与系统分享 `ACTION_SEND` 一等入口）。
+- **Android P1 小屏触控手感专精与竖屏应急模式（Phase A2）**：
+  - **分体触控板模式**：新增 `touchpadSplitLayout` / `touchpadLeftHanded` 持久化配置，升级底角分体按键区（左键 + 拖拽锁 Drag Lock + 右键 + 中键）与另一侧 28dp 独立垂直滚轮条（独立指针 ID 拦截与轻触觉反馈）；
+  - **可自定义单行快捷组合键悬浮条**：新建 `StageShortcutBar`（支持一键收放为边缘小胶囊，默认 9 枚高频快捷键，支持显隐、排序与 2–3 键自定义组合持久化）；
+  - **竖屏应急模式 + 软键盘光标跟随避让**：解除 `MainActivity.kt` 强制横屏锁死，抽屉支持横竖屏切换；竖屏下强制等比 `contain` 防纵向拉伸并支持捏合缩放；方向切换瞬间复位双指/缩放/双击锚点；竖屏弹出软键盘时自动抬升被遮挡光标至可视区中央，且支持手动拖拽覆盖直至键盘收起复位。
+  - **版本号对齐**：Android 客户端版本号由 `0.12.1+1201` 升至 `0.20.0+2000`。
+
 ## [v0.18.1] - 2026-12-14
 
 ### 弱网与中转低延迟优化（动态分辨率降采样 + JitterBuffer 防膨胀自愈）

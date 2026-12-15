@@ -1,11 +1,13 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'dart:async';
 import 'dart:io';
 import '../models/airdesk_models.dart';
 import '../services/discovery_service.dart';
 import '../services/lan_file_service.dart';
 import '../services/native_bridge.dart';
+import '../services/relay_share_token.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
 import '../widgets/home/device_book_section.dart';
@@ -35,6 +37,13 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   final _relayHostIdCtrl = TextEditingController();
   final _relayPasswordCtrl = TextEditingController();
   final _customIceCtrl = TextEditingController();
+  final _manualRelayTokenCtrl = TextEditingController();
+  bool _showManualRelayTokenInput = false;
+  StreamSubscription<Map<String, dynamic>>? _appIntentSub;
+  Timer? _wolProbeTimer;
+  int _wolProbeTicks = 0;
+  String? _wolTargetHostId;
+  String? _wolTargetLabel;
 
   List<AirDeskHostInfo> _discovered = [];
   List<RecentHostEntry> _recent = [];
@@ -63,11 +72,17 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   void initState() {
     super.initState();
     widget.session.addListener(_onSessionChange);
+    _appIntentSub = NativeBridge.appIntents.listen(_handleAppIntent);
     _initData();
+    NativeBridge.consumePendingAppIntent().then((pending) {
+      if (pending != null && mounted) _handleAppIntent(pending);
+    });
   }
 
   @override
   void dispose() {
+    _appIntentSub?.cancel();
+    _wolProbeTimer?.cancel();
     widget.session.removeListener(_onSessionChange);
     _ipCtrl.dispose();
     _pinCtrl.dispose();
@@ -76,6 +91,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     _relayHostIdCtrl.dispose();
     _relayPasswordCtrl.dispose();
     _customIceCtrl.dispose();
+    _manualRelayTokenCtrl.dispose();
     super.dispose();
   }
 
@@ -166,6 +182,12 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   void _onSessionChange() {
     if (!mounted) return;
     final p = widget.session.phase;
+    if (p != SessionPhase.idle &&
+        p != SessionPhase.disconnected &&
+        p != SessionPhase.error) {
+      _wolProbeTimer?.cancel();
+      _wolProbeTimer = null;
+    }
     if ((p == SessionPhase.negotiatingRtc || p == SessionPhase.connected) &&
         !_navigatedToStage) {
       _navigatedToStage = true;
@@ -397,15 +419,214 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   }
 
   Future<void> _pasteClipboardToRelay() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    ClipboardData? data;
+    try {
+      data = await Clipboard.getData(Clipboard.kTextPlain);
+    } catch (_) {
+      data = null;
+    }
     final txt = (data?.text ?? '').trim();
     if (txt.isEmpty) {
-      _showSnack('剪贴板为空');
+      setState(() => _showManualRelayTokenInput = true);
+      _showSnack('剪贴板为空或读取受限，请手动粘贴分享口令');
+      return;
+    }
+    if (txt.startsWith(relaySharePrefix)) {
+      await _applyRelayShareToken(txt);
       return;
     }
     _relayUrlCtrl.text = txt;
     _parseRelayInput(txt);
     _showSnack('已填充中继地址');
+  }
+
+  Future<bool> _applyRelayShareToken(String rawToken) async {
+    final decoded = decodeRelayShareToken(rawToken);
+    if (!decoded.ok) {
+      setState(() => _showManualRelayTokenInput = true);
+      _showSnack(decoded.error);
+      return false;
+    }
+    if (decoded.role == 'host') {
+      _showSnack('这是被控端专用口令，请在控制端使用控制端口令');
+      return false;
+    }
+    _relayUrlCtrl.text = decoded.url;
+    _parseRelayInput(decoded.url);
+    await widget.storage.setRemoteRelayUrl(decoded.url);
+    if (decoded.hostId.isNotEmpty) {
+      _relayHostIdCtrl.text = decoded.hostId;
+      await widget.storage.upsertHostProfile(
+        SavedHostProfile(
+          hostId: decoded.hostId,
+          hostLabel: decoded.label.isNotEmpty ? decoded.label : decoded.hostId,
+          relayUrl: decoded.url,
+          lastUsedMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    }
+    if (!mounted) return true;
+    setState(() {
+      _homeTab = 2;
+      _showManualRelayTokenInput = false;
+      _manualRelayTokenCtrl.clear();
+    });
+    await _initData();
+    final labelSuffix = decoded.label.isNotEmpty ? '（${decoded.label}）' : '';
+    _showSnack('已导入公网中继分享口令$labelSuffix');
+    return true;
+  }
+
+  void _handleAppIntent(Map<String, dynamic> payload) {
+    if (!mounted) return;
+    final kind = (payload['kind'] ?? '').toString();
+    if (kind == 'relay_token') {
+      final token = (payload['token'] ?? '').toString().trim();
+      if (token.isEmpty) return;
+      final decoded = decodeRelayShareToken(token);
+      if (!decoded.ok) {
+        _showSnack(decoded.error);
+        return;
+      }
+      if (decoded.role == 'host') {
+        _showSnack('这是被控端专用口令，请在控制端使用控制端口令');
+        return;
+      }
+      showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF111824),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFF283548)),
+          ),
+          title: const Text('导入公网中继口令', style: TextStyle(fontSize: 16)),
+          content: Text(
+            '中继地址：${decoded.url}'
+            '${decoded.label.isNotEmpty ? "\n主机：${decoded.label}" : ""}'
+            '${decoded.hostId.isNotEmpty ? "\nID：${decoded.hostId}" : ""}',
+            style: const TextStyle(fontSize: 12.5, color: Color(0xFFCBD5E1)),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                _applyRelayShareToken(token);
+              },
+              child: const Text('确认导入'),
+            ),
+          ],
+        ),
+      );
+    } else if (kind == 'shared_image_png' && payload['bytes'] is Uint8List) {
+      if (ModalRoute.of(context)?.isCurrent != true) return;
+      if (widget.session.phase == SessionPhase.connected && widget.session.fileChannelReady) {
+        widget.session.sendClipboardImagePng(payload['bytes'] as Uint8List);
+      } else {
+        _showSnack('请先连接目标电脑，再通过系统分享推送图片到电脑剪贴板');
+      }
+    }
+  }
+
+  Future<void> _triggerWakeOnLan(SavedHostProfile profile) async {
+    final mac = sanitizeMacAddress(profile.macAddress);
+    if (mac.isEmpty) {
+      _showEditMacDialog(profile);
+      return;
+    }
+    final res = await NativeBridge.sendWakeOnLan(mac);
+    if (!mounted) return;
+    if (!res.ok) {
+      _showSnack(res.error.isNotEmpty ? res.error : '发送唤醒包失败');
+      return;
+    }
+    _showSnack('已通过当前 Wi-Fi 发送唤醒魔术包（需与电脑同局域网且主板已开 WoL）');
+    _wolProbeTimer?.cancel();
+    _wolTargetHostId = profile.hostId;
+    _wolTargetLabel = profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId;
+    _wolProbeTicks = 0;
+    _wolProbeTimer = Timer.periodic(const Duration(seconds: 3), (timer) async {
+      _wolProbeTicks += 1;
+      if (!mounted || _wolProbeTicks > 10) {
+        timer.cancel();
+        return;
+      }
+      await _refreshAll();
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      final targetId = _wolTargetHostId;
+      if (targetId == null) {
+        timer.cancel();
+        return;
+      }
+      final lanHit = _discovered.any((h) => h.hostId == targetId);
+      final relayHit = _relayProbeStatus[targetId]?.online == true;
+      if (lanHit || relayHit) {
+        timer.cancel();
+        _showSnack('${_wolTargetLabel ?? "电脑"} 已上线，点击设备簿即可直连');
+      }
+    });
+  }
+
+  Future<void> _showEditMacDialog(SavedHostProfile profile) async {
+    final macCtrl = TextEditingController(text: profile.macAddress);
+    try {
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          backgroundColor: const Color(0xFF111824),
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+            side: const BorderSide(color: Color(0xFF283548)),
+          ),
+          title: Text(
+            '配置 MAC 地址 · ${profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId}',
+            style: const TextStyle(fontSize: 15),
+          ),
+          content: TextField(
+            controller: macCtrl,
+            decoration: const InputDecoration(
+              labelText: '物理网卡 MAC（如 AA:BB:CC:DD:EE:FF）',
+              hintText: '留空可清除',
+              border: OutlineInputBorder(),
+              isDense: true,
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                final raw = macCtrl.text.trim();
+                final clean = raw.isEmpty ? '' : sanitizeMacAddress(raw);
+                if (raw.isNotEmpty && clean.isEmpty) {
+                  _showSnack('MAC 格式无效，请输入 6 组十六进制（如 AA:BB:CC:DD:EE:FF）');
+                  return;
+                }
+                await widget.storage.upsertHostProfile(
+                  profile.copyWith(macAddress: clean),
+                  allowClearMac: clean.isEmpty,
+                );
+                if (ctx.mounted) Navigator.of(ctx).pop();
+                await _initData();
+                _showSnack(clean.isEmpty ? '已清除 MAC 地址' : '已保存 MAC：$clean');
+              },
+              child: const Text('保存'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      macCtrl.dispose();
+    }
   }
 
   ({String ip, int port}) _parseHostAndPort(String raw, int fallbackPort) {
@@ -1382,7 +1603,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                       border: Border.all(color: const Color(0xFF2563EB)),
                     ),
                     child: const Text(
-                      'v0.12.1',
+                      'v0.20.0',
                       style: TextStyle(fontSize: 10, color: Color(0xFF93C5FD), fontWeight: FontWeight.w600),
                     ),
                   ),
@@ -1968,7 +2189,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
               minimumSize: const Size(0, 30),
             ),
             onPressed: _pasteClipboardToRelay,
-            child: const Text('粘贴', style: TextStyle(fontSize: 12)),
+            child: const Text('粘贴口令', style: TextStyle(fontSize: 12)),
           ),
           TextButton(
             style: TextButton.styleFrom(
@@ -1987,6 +2208,30 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
             '不依赖 Tailscale，通过自建 airDesk 信令与 STUN/TURN 端到端加密穿透。',
             style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8)),
           ),
+          if (_showManualRelayTokenInput) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _manualRelayTokenCtrl,
+                    decoration: const InputDecoration(
+                      labelText: '手动粘贴分享口令 (airdesk-relay://v1/...)',
+                      border: OutlineInputBorder(),
+                      isDense: true,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                FilledButton(
+                  onPressed: busy
+                      ? null
+                      : () => _applyRelayShareToken(_manualRelayTokenCtrl.text),
+                  child: const Text('导入', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            ),
+          ],
           const SizedBox(height: 10),
           TextField(
             controller: _relayUrlCtrl,
@@ -2191,6 +2436,8 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                   scanning: _scanning || _probingRelay,
                   onRefresh: _refreshAll,
                   onConnect: _smartConnectProfile,
+                  onWakeOnLan: _triggerWakeOnLan,
+                  onEditMac: _showEditMacDialog,
                   onQuickFile: (h) => _showLanFileTransferSheet(h.ip, h.port, h.hostname),
                   onDelete: (p) async {
                     await widget.storage.removeHostProfile(p.hostId);

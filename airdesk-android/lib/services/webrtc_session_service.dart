@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../models/airdesk_models.dart';
 import 'file_transfer_manager.dart';
+import 'jitter_buffer_guard.dart';
 import 'native_bridge.dart';
 import 'scrypt_helper.dart';
 import 'sdp_helper.dart';
@@ -76,6 +77,9 @@ class WebRtcSessionService extends ChangeNotifier {
   int? _prevRxDropped;
   int? _prevRxFreezes;
   DateTime _lastPliSentAt = DateTime.fromMillisecondsSinceEpoch(0);
+  final JitterBufferGuard _jbGuard = JitterBufferGuard();
+  bool _hasTurnServer = false;
+  bool _allowOverlayTun = false;
   final List<RTCIceCandidate> _pendingRemoteIce = [];
   MediaStream? _fallbackRemoteStream;
   MediaStreamTrack? _remoteAudioTrack;
@@ -130,6 +134,7 @@ class WebRtcSessionService extends ChangeNotifier {
   List<RemoteDisplayInfo> displays = [];
   String activeDisplayId = '';
   TelemetrySnapshot telemetry = const TelemetrySnapshot();
+  PrivacyCurtainState privacyCurtain = const PrivacyCurtainState();
 
   final StreamController<String> _toastCtrl = StreamController<String>.broadcast();
   final StreamController<String> _clipboardCtrl = StreamController<String>.broadcast();
@@ -902,6 +907,7 @@ class WebRtcSessionService extends ChangeNotifier {
       if (!isRelayMode && hostIp.isNotEmpty) {
         await storage.saveRecentHost(hostIp, port, hostLabel);
       }
+      final approvedMac = sanitizeMacAddress(msg['macAddress']?.toString());
       final profileHostId = approvedHostId.isNotEmpty ? approvedHostId : (_activeHostId ?? '').trim();
       if (profileHostId.isNotEmpty) {
         await storage.upsertHostProfile(
@@ -913,6 +919,7 @@ class WebRtcSessionService extends ChangeNotifier {
             lastLanPort: !isRelayMode ? port : 47820,
             customIceRaw: isRelayMode ? (_activeCustomIceRaw ?? '') : '',
             lastUsedMs: DateTime.now().millisecondsSinceEpoch,
+            macAddress: approvedMac,
           ),
         );
       }
@@ -952,8 +959,17 @@ class WebRtcSessionService extends ChangeNotifier {
       _pendingRemoteIce.clear();
     } else if (type == 'rtc:ice' && msg['candidate'] is Map) {
       final cm = msg['candidate'] as Map<String, dynamic>;
+      final candStr = (cm['candidate'] ?? '').toString();
+      if (SdpHelper.shouldDropIceCandidate(
+        candidateStr: candStr,
+        isRelayChannel: isRelayMode,
+        hasTurnServer: _hasTurnServer,
+        allowOverlayTun: _allowOverlayTun,
+      )) {
+        return;
+      }
       final cand = RTCIceCandidate(
-        (cm['candidate'] ?? '').toString(),
+        candStr,
         (cm['sdpMid'] ?? '').toString(),
         (cm['sdpMLineIndex'] as num?)?.toInt(),
       );
@@ -993,6 +1009,27 @@ class WebRtcSessionService extends ChangeNotifier {
       if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
       final forceTurn = await storage.getForceTurnRelay();
+      _allowOverlayTun = await storage.getAllowOverlayTun();
+      if (_manualDisconnect || _rtcGen != myRtcGen) return;
+
+      _hasTurnServer = iceServers.any((s) {
+        final rawUrls = s['urls'];
+        if (rawUrls is String) {
+          final l = rawUrls.toLowerCase();
+          return l.startsWith('turn:') || l.startsWith('turns:');
+        }
+        if (rawUrls is List) {
+          return rawUrls.any((u) {
+            final l = u.toString().toLowerCase();
+            return l.startsWith('turn:') || l.startsWith('turns:');
+          });
+        }
+        return false;
+      });
+      final isRelayChan = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+      await NativeBridge.setNetworkFilterMode(
+        dropTailscaleTunForTurn: isRelayChan && _hasTurnServer,
+      );
       if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
       final config = buildRtcConfig(iceServers, forceTurnRelay: forceTurn);
@@ -1092,7 +1129,15 @@ class WebRtcSessionService extends ChangeNotifier {
     pc.onIceCandidate = (RTCIceCandidate candidate) {
       if (isStale()) return;
       final cs = candidate.candidate ?? '';
-      if (SdpHelper.isVirtualCandidate(cs)) return;
+      final isRelay = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+      if (SdpHelper.shouldDropIceCandidate(
+        candidateStr: cs,
+        isRelayChannel: isRelay,
+        hasTurnServer: _hasTurnServer,
+        allowOverlayTun: _allowOverlayTun,
+      )) {
+        return;
+      }
       _sendWs({
         'type': 'rtc:ice',
         'candidate': {
@@ -1325,6 +1370,9 @@ class WebRtcSessionService extends ChangeNotifier {
         hostElevatedConnected = nextElevated;
         notifyListeners();
       }
+    } else if (t == 'privacy:state') {
+      privacyCurtain = PrivacyCurtainState.fromJson(d);
+      notifyListeners();
     }
   }
 
@@ -1415,6 +1463,78 @@ class WebRtcSessionService extends ChangeNotifier {
       final roundedRxFps = rxFps != null ? double.parse(rxFps.toStringAsFixed(1)) : null;
       final roundedDecodeMs = decodeMs != null ? double.parse(decodeMs.toStringAsFixed(2)) : null;
 
+      final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+      final isOverlayConn = !isRelayConn && _activeHostIp != null && isOverlayHost(_activeHostIp!);
+      final isWanPath = isRelayConn || isOverlayConn;
+      final jbDecision = _jbGuard.evaluate(
+        isWan: isWanPath,
+        rxFps: roundedRxFps,
+        jbMs: jbMs,
+        jbTargetMs: jbTargetStatMs,
+        jbMinMs: jbMinMs,
+      );
+      if (jbDecision != null) {
+        if (jbDecision.sendPli) {
+          final now = DateTime.now();
+          if (now.difference(_lastPliSentAt).inMilliseconds >= 300) {
+            _lastPliSentAt = now;
+            sendReliable({'t': 'video:pli'});
+          }
+        }
+        if (jbDecision.requestTrackRebind && _rendererInitialized) {
+          final curObj = remoteRenderer.srcObject;
+          if (curObj != null) {
+            final capturedGen = _rtcGen;
+            remoteRenderer.srcObject = null;
+            Future<void>.delayed(const Duration(milliseconds: 30), () {
+              if (!_manualDisconnect &&
+                  _rtcGen == capturedGen &&
+                  _rendererInitialized &&
+                  _pc != null &&
+                  remoteRenderer.srcObject == null) {
+                remoteRenderer.srcObject = curObj;
+              }
+            });
+          }
+        }
+      }
+
+      String routeTransport = telemetry.routeTransport;
+      try {
+        StatsReport? activePair;
+        final localCands = <String, Map<dynamic, dynamic>>{};
+        final remoteCands = <String, Map<dynamic, dynamic>>{};
+        for (final s in stats) {
+          if (s.type == 'local-candidate') {
+            localCands[s.id] = s.values;
+          } else if (s.type == 'remote-candidate') {
+            remoteCands[s.id] = s.values;
+          } else if (s.type == 'candidate-pair') {
+            if (s.values['nominated'] == true || s.values['state'] == 'succeeded') {
+              activePair ??= s;
+              if (s.values['nominated'] == true) activePair = s;
+            }
+          }
+        }
+        if (activePair != null) {
+          final lc = localCands[(activePair.values['localCandidateId'] ?? '').toString()];
+          final rc = remoteCands[(activePair.values['remoteCandidateId'] ?? '').toString()];
+          final lType = (lc?['candidateType'] ?? '').toString().toLowerCase();
+          final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
+          final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
+          final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
+          if (lType == 'relay' || rType == 'relay') {
+            routeTransport = 'TURN 中继';
+          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
+            routeTransport = 'Tailscale';
+          } else if (!isRelayConn) {
+            routeTransport = 'LAN 直连';
+          } else {
+            routeTransport = 'P2P 直连';
+          }
+        }
+      } catch (_) {}
+
       telemetry = telemetry.copyWithRx(
         rxFps: roundedRxFps,
         decodeMs: roundedDecodeMs,
@@ -1428,6 +1548,8 @@ class WebRtcSessionService extends ChangeNotifier {
         freezes: freezes,
         rxW: rxW,
         rxH: rxH,
+        routeTransport: routeTransport,
+        jbBloated: _jbGuard.jbBloated,
       );
       notifyListeners();
 
@@ -1441,6 +1563,8 @@ class WebRtcSessionService extends ChangeNotifier {
         'jbTargetMs': jbTargetStatMs,
         'jbMinMs': jbMinMs,
         'jbSettingMs': jbSettingMs,
+        'jbBloated': _jbGuard.jbBloated,
+        'jbHealCount': _jbGuard.healCount,
         'dropped': dropped,
         'freezes': freezes,
         'w': rxW,
@@ -1591,15 +1715,23 @@ class WebRtcSessionService extends ChangeNotifier {
     required int maxBitrateKbps,
     String? contentHint,
   }) {
+    final safeHint = (contentHint == 'detail' || contentHint == 'text') ? contentHint : null;
     sendReliable({
       't': 'policy',
       'preset': preset,
       'resolution': resolution,
       'fps': fps,
       'maxBitrateKbps': maxBitrateKbps,
-      'contentHint': ?contentHint,
+      'contentHint': ?safeHint,
     });
   }
+
+  void setRemotePrivacyCurtain(bool enabled) {
+    sendReliable({'t': 'privacy:set', 'enabled': enabled});
+  }
+
+  Future<bool> sendClipboardImagePng(Uint8List pngBytes) =>
+      _fileTransfer.sendClipboardImagePng(pngBytes);
 
   void switchDisplay(String displayId) {
     activeDisplayId = displayId;
@@ -1650,10 +1782,12 @@ class WebRtcSessionService extends ChangeNotifier {
     _prevRxDropped = null;
     _prevRxFreezes = null;
     _lastPliSentAt = DateTime.fromMillisecondsSinceEpoch(0);
+    _jbGuard.reset();
     remoteCursorNorm.value = null;
     _remoteAudioTrack = null;
     hostInSecureDesktop = false;
     hostElevatedConnected = false;
+    privacyCurtain = const PrivacyCurtainState();
     telemetry = const TelemetrySnapshot();
     _pendingRemoteIce.clear();
     await _fileTransfer.cleanup();
@@ -1709,6 +1843,8 @@ class WebRtcSessionService extends ChangeNotifier {
       _ws = null;
     }
     await _cleanupRtc();
+    unawaited(NativeBridge.setNetworkFilterMode(dropTailscaleTunForTurn: false));
+    unawaited(NativeBridge.clearClipboardImageCache());
     if (!silent) {
       _setPhase(SessionPhase.idle, '已断开');
     }
