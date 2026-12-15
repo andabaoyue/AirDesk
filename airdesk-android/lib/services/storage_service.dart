@@ -55,6 +55,7 @@ class StorageService {
   static const _kShowShortcutBar = 'airdesk_show_shortcut_bar_v1';
   static const _kShortcutBarItems = 'airdesk_shortcut_bar_items_v1';
   static const _kStreamOrientation = 'airdesk_stream_orientation_v1';
+  static const _kAppThemeMode = 'app_theme_mode';
 
   Future<Map<String, String>> _getTokensMap() async {
     final prefs = await SharedPreferences.getInstance();
@@ -615,5 +616,20 @@ class StorageService {
       _kSavedHostProfiles,
       jsonEncode(current.map((e) => e.toJson()).toList()),
     );
+  }
+
+  Future<String> getAppThemeMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kAppThemeMode);
+    if (raw == 'light' || raw == 'dark' || raw == 'system') {
+      return raw;
+    }
+    return 'system';
+  }
+
+  Future<void> setAppThemeMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final normalized = (mode == 'light' || mode == 'dark') ? mode : 'system';
+    await prefs.setString(_kAppThemeMode, normalized);
   }
 }

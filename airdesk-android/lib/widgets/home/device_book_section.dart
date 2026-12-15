@@ -1,12 +1,15 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
+import '../../theme/airdesk_theme.dart';
 
 class DeviceBookSection extends StatelessWidget {
   final List<SavedHostProfile> profiles;
+  final List<SavedRemoteHost> remoteHosts;
   final List<AirDeskHostInfo> discoveredHosts;
   final Map<String, RelayHostProbeStatus> relayProbeStatus;
   final Map<String, bool> profileHasToken;
+  final Map<String, bool> remoteHasToken;
   final bool busy;
   final bool scanning;
   final VoidCallback onRefresh;
@@ -15,13 +18,18 @@ class DeviceBookSection extends StatelessWidget {
   final void Function(AirDeskHostInfo lanHost)? onQuickFile;
   final ValueChanged<SavedHostProfile>? onWakeOnLan;
   final ValueChanged<SavedHostProfile>? onEditMac;
+  final ValueChanged<SavedRemoteHost>? onConnectRemote;
+  final ValueChanged<SavedRemoteHost>? onQuickFileRemote;
+  final ValueChanged<SavedRemoteHost>? onDeleteRemote;
 
   const DeviceBookSection({
     super.key,
     required this.profiles,
+    this.remoteHosts = const [],
     required this.discoveredHosts,
     required this.relayProbeStatus,
     required this.profileHasToken,
+    this.remoteHasToken = const {},
     required this.busy,
     required this.scanning,
     required this.onRefresh,
@@ -30,6 +38,9 @@ class DeviceBookSection extends StatelessWidget {
     this.onQuickFile,
     this.onWakeOnLan,
     this.onEditMac,
+    this.onConnectRemote,
+    this.onQuickFileRemote,
+    this.onDeleteRemote,
   });
 
   AirDeskHostInfo? _findUsbHost(String hostId) {
@@ -46,73 +57,138 @@ class DeviceBookSection extends StatelessWidget {
     return null;
   }
 
-  Color _badgeColor(SmartRouteChannel channel, bool isBusy) {
+  Color _dotColor(AirDeskColors c, SmartRouteChannel channel, bool isBusy) {
     switch (channel) {
       case SmartRouteChannel.usb:
-        return const Color(0xFF10B981);
       case SmartRouteChannel.lan:
-        return const Color(0xFF34D399);
+        return c.ok;
       case SmartRouteChannel.relay:
-        return isBusy ? const Color(0xFFFBBF24) : const Color(0xFF60A5FA);
+        return isBusy ? c.warn : c.accent;
       case SmartRouteChannel.offline:
-        return const Color(0xFF64748B);
+        return c.textTertiary;
+    }
+  }
+
+  String _humanStatus(SavedHostProfile profile, ResolvedHostRoute route) {
+    switch (route.channel) {
+      case SmartRouteChannel.usb:
+        return 'USB 有线在线 · 点击直连';
+      case SmartRouteChannel.lan:
+        return '局域网在线 · 0 流量直连';
+      case SmartRouteChannel.relay:
+        return route.isBusy ? '公网在线 · 正在使用中' : '公网在线 · 点击连接';
+      case SmartRouteChannel.offline:
+        return profile.macAddress.isNotEmpty
+            ? '离线 · 点右侧菜单可远程开机'
+            : '离线';
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    if (profiles.isEmpty) return const SizedBox.shrink();
-    return Container(
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF101622),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF1E293B)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+    if (profiles.isEmpty && remoteHosts.isEmpty) return const SizedBox.shrink();
+    final c = context.adColors;
+    final rows = <Widget>[];
+
+    for (final profile in profiles) {
+      rows.add(_buildProfileRow(context, profile));
+    }
+    for (final remote in remoteHosts) {
+      rows.add(_buildRemoteHostRow(context, remote));
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 4),
+          child: Row(
             children: [
-              const Icon(Icons.devices_rounded, size: 16, color: Color(0xFF60A5FA)),
-              const SizedBox(width: 6),
-              const Expanded(
+              Expanded(
                 child: Text(
-                  '我的电脑设备簿 · 智能择优直连',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                  '我的电脑',
                   style: TextStyle(
-                    fontSize: 13.5,
+                    fontSize: 13,
                     fontWeight: FontWeight.w600,
-                    color: Color(0xFFE2E8F0),
+                    color: c.textSecondary,
                   ),
                 ),
               ),
               IconButton(
-                tooltip: '刷新设备在线状态',
-                constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
+                tooltip: '刷新状态',
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                 onPressed: scanning ? null : onRefresh,
                 icon: scanning
-                    ? const SizedBox(
-                        width: 15,
-                        height: 15,
-                        child: CircularProgressIndicator(strokeWidth: 2),
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: c.accent,
+                        ),
                       )
-                    : const Icon(Icons.refresh_rounded, size: 18),
+                    : Icon(Icons.refresh_rounded, size: 20, color: c.textSecondary),
               ),
             ],
           ),
-          const SizedBox(height: 4),
-          for (final profile in profiles) _buildProfileTile(profile),
+        ),
+        Container(
+          decoration: BoxDecoration(
+            color: c.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: c.divider, width: 1),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: [
+              for (var i = 0; i < rows.length; i++) ...[
+                rows[i],
+                if (i < rows.length - 1)
+                  Divider(height: 1, thickness: 1, indent: 64, color: c.divider),
+              ],
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildLeadingIcon(AirDeskColors c, Color dotColor, IconData icon) {
+    return SizedBox(
+      width: 40,
+      height: 40,
+      child: Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Container(
+            width: 40,
+            height: 40,
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, size: 20, color: c.textPrimary),
+          ),
+          Positioned(
+            right: -2,
+            bottom: -2,
+            child: Container(
+              width: 11,
+              height: 11,
+              decoration: BoxDecoration(
+                color: dotColor,
+                shape: BoxShape.circle,
+                border: Border.all(color: c.surface, width: 1.8),
+              ),
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _buildProfileTile(SavedHostProfile profile) {
+  Widget _buildProfileRow(BuildContext context, SavedHostProfile profile) {
+    final c = context.adColors;
     final usb = _findUsbHost(profile.hostId);
     final lan = _findLanHost(profile.hostId);
     final relay = relayProbeStatus[profile.hostId];
@@ -122,151 +198,358 @@ class DeviceBookSection extends StatelessWidget {
       discoveredLan: lan,
       relayStatus: relay,
     );
-    final badgeColor = _badgeColor(route.channel, route.isBusy);
-    final hasToken = profileHasToken[profile.hostId] == true;
+    final dotColor = _dotColor(c, route.channel, route.isBusy);
+    final title = profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId;
+    final subtitle = _humanStatus(profile, route);
     final quickFileTarget = usb ?? lan;
-    final endpointParts = <String>[];
-    if (lan != null) {
-      endpointParts.add('LAN ${lan.ip}:${lan.port}');
-    } else if (profile.lastLanIp.isNotEmpty) {
-      endpointParts.add('上次局域网 ${profile.lastLanIp}');
-    }
-    if (profile.relayUrl.isNotEmpty) {
-      endpointParts.add('Relay ${profile.relayUrl}');
-    }
-    if (profile.macAddress.isNotEmpty) {
-      endpointParts.add('MAC ${profile.macAddress}');
-    }
-    final canWol = profile.macAddress.isNotEmpty && (!route.isOnline || route.channel == SmartRouteChannel.relay);
+    final canWol = profile.macAddress.isNotEmpty &&
+        (!route.isOnline || route.channel == SmartRouteChannel.relay);
 
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFF090E16),
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(
-          color: route.isOnline ? const Color(0xFF1D4ED8) : const Color(0xFF1F2C3F),
-        ),
-      ),
-      child: Row(
-        children: [
-          Container(
-            width: 8,
-            height: 8,
-            margin: const EdgeInsets.only(right: 10),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: badgeColor,
-            ),
-          ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: busy ? null : () => onConnect(profile),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 68),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+            child: Row(
               children: [
-                Row(
-                  children: [
-                    Flexible(
-                      child: Text(
-                        profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId,
+                _buildLeadingIcon(c, dotColor, Icons.desktop_windows_rounded),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13.5),
-                      ),
-                    ),
-                    const SizedBox(width: 6),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF141E30),
-                        borderRadius: BorderRadius.circular(6),
-                        border: Border.all(color: badgeColor),
-                      ),
-                      child: Text(
-                        route.badgeText,
                         style: TextStyle(
-                          fontSize: 10,
+                          fontSize: 15,
                           fontWeight: FontWeight.w600,
-                          color: badgeColor,
+                          color: c.textPrimary,
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 3),
-                Text(
-                  'ID: ${profile.hostId}${endpointParts.isNotEmpty ? " · ${endpointParts.join(" · ")}" : ""}',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: Color(0xFF94A3B8),
-                    fontFamily: 'monospace',
+                      const SizedBox(height: 3),
+                      Text(
+                        subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13,
+                          color: route.isOnline ? c.textSecondary : c.textTertiary,
+                        ),
+                      ),
+                    ],
                   ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '更多操作',
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  onPressed: busy
+                      ? null
+                      : () => _showProfileActionsSheet(
+                            context,
+                            profile: profile,
+                            quickFileTarget: quickFileTarget,
+                            canWol: canWol,
+                          ),
+                  icon: Icon(Icons.more_horiz_rounded, color: c.textSecondary),
                 ),
               ],
             ),
           ),
-          if (canWol && onWakeOnLan != null)
-            IconButton(
-              tooltip: '局域网唤醒 (WoL)',
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              onPressed: busy ? null : () => onWakeOnLan!(profile),
-              icon: const Icon(Icons.power_settings_new_rounded, size: 18, color: Color(0xFFF59E0B)),
-            ),
-          if (onEditMac != null)
-            IconButton(
-              tooltip: profile.macAddress.isEmpty ? '录入 MAC（用于局域网唤醒）' : '编辑 MAC 地址',
-              constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              onPressed: busy ? null : () => onEditMac!(profile),
-              icon: Icon(
-                Icons.settings_ethernet_rounded,
-                size: 16,
-                color: profile.macAddress.isNotEmpty
-                    ? const Color(0xFF34D399)
-                    : const Color(0xFF64748B),
-              ),
-            ),
-          if (quickFileTarget != null && onQuickFile != null)
-            IconButton(
-              tooltip: '局域网快传',
-              constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              onPressed: busy ? null : () => onQuickFile!(quickFileTarget),
-              icon: const Icon(Icons.swap_horiz_rounded, size: 18, color: Color(0xFF60A5FA)),
-            ),
-          IconButton(
-            tooltip: '移出设备簿',
-            constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
-            padding: EdgeInsets.zero,
-            visualDensity: VisualDensity.compact,
-            onPressed: busy ? null : () => onDelete(profile),
-            icon: const Icon(Icons.delete_outline_rounded, size: 17, color: Color(0xFF94A3B8)),
-          ),
-          const SizedBox(width: 4),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: route.channel == SmartRouteChannel.usb || route.channel == SmartRouteChannel.lan
-                  ? const Color(0xFF059669)
-                  : (hasToken ? const Color(0xFF2563EB) : const Color(0xFF1E293B)),
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-              minimumSize: const Size(0, 34),
-            ),
-            onPressed: busy ? null : () => onConnect(profile),
-            child: Text(
-              route.channel == SmartRouteChannel.usb || route.channel == SmartRouteChannel.lan
-                  ? '局域网直连'
-                  : (hasToken ? '一键直连' : '连接'),
-              style: const TextStyle(fontSize: 12),
-            ),
-          ),
-        ],
+        ),
       ),
+    );
+  }
+
+  Widget _buildRemoteHostRow(BuildContext context, SavedRemoteHost remote) {
+    final c = context.adColors;
+    final hasTok = remoteHasToken['${remote.ip}:${remote.port}'] == true;
+    final title = remote.label.isNotEmpty ? remote.label : remote.ip;
+
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: (busy || onConnectRemote == null) ? null : () => onConnectRemote!(remote),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 68),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 12, 6, 12),
+            child: Row(
+              children: [
+                _buildLeadingIcon(c, hasTok ? c.accent : c.textTertiary, Icons.public_rounded),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        hasTok ? '异地收藏 · 已记住凭证，点击直连' : '异地收藏 · ${remote.ip}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 13, color: c.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: '更多操作',
+                  constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                  onPressed: busy ? null : () => _showRemoteActionsSheet(context, remote),
+                  icon: Icon(Icons.more_horiz_rounded, color: c.textSecondary),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showProfileActionsSheet(
+    BuildContext context, {
+    required SavedHostProfile profile,
+    required AirDeskHostInfo? quickFileTarget,
+    required bool canWol,
+  }) {
+    final c = context.adColors;
+    final title = profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) {
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                ListTile(
+                  minTileHeight: 52,
+                  leading: Icon(Icons.play_arrow_rounded, color: c.accentText),
+                  title: Text('连接这台电脑', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    onConnect(profile);
+                  },
+                ),
+                if (quickFileTarget != null && onQuickFile != null)
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.swap_horiz_rounded, color: c.textPrimary),
+                    title: Text('传文件', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onQuickFile!(quickFileTarget);
+                    },
+                  ),
+                if (canWol && onWakeOnLan != null)
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.power_settings_new_rounded, color: c.warn),
+                    title: Text('远程开机 (WoL)', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onWakeOnLan!(profile);
+                    },
+                  ),
+                if (onEditMac != null)
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.settings_ethernet_rounded, color: c.textSecondary),
+                    title: Text('设置唤醒 MAC 地址', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                    subtitle: Text(
+                      profile.macAddress.isEmpty ? '未设置' : profile.macAddress,
+                      style: TextStyle(color: c.textSecondary, fontSize: 12.5),
+                    ),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onEditMac!(profile);
+                    },
+                  ),
+                ListTile(
+                  minTileHeight: 52,
+                  leading: Icon(Icons.info_outline_rounded, color: c.textSecondary),
+                  title: Text('查看连接信息', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    _showConnectionInfoDialog(context, profile);
+                  },
+                ),
+                Divider(height: 1, color: c.divider),
+                ListTile(
+                  minTileHeight: 52,
+                  leading: Icon(Icons.delete_outline_rounded, color: c.danger),
+                  title: Text('移出我的电脑', style: TextStyle(color: c.danger, fontSize: 15)),
+                  onTap: () {
+                    Navigator.of(sheetCtx).pop();
+                    onDelete(profile);
+                  },
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showRemoteActionsSheet(BuildContext context, SavedRemoteHost remote) {
+    final c = context.adColors;
+    final title = remote.label.isNotEmpty ? remote.label : remote.ip;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetCtx) {
+        return SafeArea(
+          top: false,
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                ),
+                if (onConnectRemote != null)
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.play_arrow_rounded, color: c.accentText),
+                    title: Text('连接这台电脑', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onConnectRemote!(remote);
+                    },
+                  ),
+                if (onQuickFileRemote != null)
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.swap_horiz_rounded, color: c.textPrimary),
+                    title: Text('传文件', style: TextStyle(color: c.textPrimary, fontSize: 15)),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onQuickFileRemote!(remote);
+                    },
+                  ),
+                if (onDeleteRemote != null) ...[
+                  Divider(height: 1, color: c.divider),
+                  ListTile(
+                    minTileHeight: 52,
+                    leading: Icon(Icons.delete_outline_rounded, color: c.danger),
+                    title: Text('移出我的电脑', style: TextStyle(color: c.danger, fontSize: 15)),
+                    onTap: () {
+                      Navigator.of(sheetCtx).pop();
+                      onDeleteRemote!(remote);
+                    },
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  void _showConnectionInfoDialog(BuildContext context, SavedHostProfile profile) {
+    final c = context.adColors;
+    final hasTok = profileHasToken[profile.hostId] == true;
+    showDialog<void>(
+      context: context,
+      builder: (ctx) {
+        Widget row(String k, String v) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 5),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 84,
+                  child: Text(k, style: TextStyle(fontSize: 13, color: c.textSecondary)),
+                ),
+                Expanded(
+                  child: SelectableText(
+                    v.isEmpty ? '未记录' : v,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: c.textPrimary,
+                      fontFamily: 'monospace',
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          );
+        }
+
+        return AlertDialog(
+          title: Text(
+            profile.hostLabel.isNotEmpty ? profile.hostLabel : '连接信息',
+            style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: c.textPrimary),
+          ),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              row('主机 ID', profile.hostId),
+              row(
+                '局域网地址',
+                profile.lastLanIp.isNotEmpty ? '${profile.lastLanIp}:${profile.lastLanPort}' : '',
+              ),
+              row('公网中继', profile.relayUrl),
+              row('唤醒 MAC', profile.macAddress),
+              row('免密凭证', hasTok ? '已记住' : '未保存'),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('关闭'),
+            ),
+          ],
+        );
+      },
     );
   }
 }

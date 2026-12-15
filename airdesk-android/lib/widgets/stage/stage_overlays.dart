@@ -1,9 +1,11 @@
+import 'dart:ui' show FontFeature;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/display_mode_selector.dart';
 import '../../services/webrtc_session_service.dart';
+import '../../theme/airdesk_theme.dart';
 import 'stage_host_display_panel.dart';
 import 'stage_video_layer.dart';
 
@@ -509,6 +511,7 @@ class StageControlDrawer extends StatelessWidget {
   }
 
   Widget _buildResolutionAdapterSection(BuildContext context) {
+    final c = context.adColors;
     final mq = MediaQuery.of(context);
     final stageW = mq.size.width;
     final stageH = mq.size.height;
@@ -553,25 +556,25 @@ class StageControlDrawer extends StatelessWidget {
     Widget quickPresetBtn(String label, double ratio) {
       final selected = (fillRatio - ratio).abs() < 0.025;
       return Expanded(
-        child: InkWell(
-          borderRadius: BorderRadius.circular(8),
-          onTap: () => onCommitFillRatio(ratio),
-          child: Container(
-            padding: const EdgeInsets.symmetric(vertical: 5),
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: selected ? const Color(0xFF1D4ED8) : const Color(0xFF16202F),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(
-                color: selected ? const Color(0xFF60A5FA) : const Color(0xFF2B3A4E),
-              ),
-            ),
-            child: Text(
-              label,
-              style: TextStyle(
-                fontSize: 11,
-                fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                color: Colors.white,
+        child: Material(
+          color: selected ? c.accentSoft : c.surfaceSubtle,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(9),
+            side: BorderSide(color: selected ? c.accent : c.divider),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onCommitFillRatio(ratio),
+            child: Container(
+              height: 36,
+              alignment: Alignment.center,
+              child: Text(
+                label,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                  color: selected ? c.accent : c.textPrimary,
+                ),
               ),
             ),
           ),
@@ -582,36 +585,43 @@ class StageControlDrawer extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('屏幕与分辨率适配', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 5),
+        Text(
+          '画面显示',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
+        ),
+        const SizedBox(height: 6),
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
           decoration: BoxDecoration(
-            color: const Color(0x99070B11),
+            color: c.surfaceSubtle,
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: const Color(0xFF243041)),
+            border: Border.all(color: c.divider),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(
                 '手机 $physW×$physH ($phoneRatio9:9)  ·  电脑 $pcW×$pcH ($pcRatio9:9)',
-                style: const TextStyle(fontSize: 10.5, color: Color(0xFFCBD5E1)),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  color: c.textSecondary,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
               const SizedBox(height: 2),
               Text(
                 summaryText,
-                style: const TextStyle(
-                  fontSize: 11,
-                  color: Color(0xFF34D399),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.ok,
                   fontWeight: FontWeight.w500,
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         Row(
           children: ViewScaleMode.values.map((m) {
             final selected = scaleMode == m;
@@ -623,25 +633,25 @@ class StageControlDrawer extends StatelessWidget {
             return Expanded(
               child: Padding(
                 padding: EdgeInsets.only(right: m == ViewScaleMode.values.last ? 0 : 6),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => onChangeScaleMode(m),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 6),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: selected ? const Color(0xFF1E3A8A) : const Color(0xFF16202F),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: selected ? const Color(0xFF60A5FA) : const Color(0xFF2B3A4E),
-                      ),
-                    ),
-                    child: Text(
-                      shortLabel,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                        color: Colors.white,
+                child: Material(
+                  color: selected ? c.accentSoft : c.surfaceSubtle,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
+                    side: BorderSide(color: selected ? c.accent : c.divider),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => onChangeScaleMode(m),
+                    child: Container(
+                      height: 38,
+                      alignment: Alignment.center,
+                      child: Text(
+                        shortLabel,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                          color: selected ? c.accent : c.textPrimary,
+                        ),
                       ),
                     ),
                   ),
@@ -651,18 +661,18 @@ class StageControlDrawer extends StatelessWidget {
           }).toList(),
         ),
         if (scaleMode == ViewScaleMode.adaptiveFill) ...[
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
           Row(
             children: [
-              const Text('黑边填充度', style: TextStyle(fontSize: 11, color: Color(0xFFCBD5E1))),
+              Text('黑边填充度', style: TextStyle(fontSize: 12, color: c.textSecondary)),
               const Spacer(),
               Text(
                 '$pct%',
-                style: const TextStyle(
-                  fontSize: 11,
-                  fontFamily: 'monospace',
-                  color: Color(0xFF60A5FA),
+                style: TextStyle(
+                  fontSize: 12,
+                  color: c.accent,
                   fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
             ],
@@ -671,7 +681,7 @@ class StageControlDrawer extends StatelessWidget {
             data: SliderTheme.of(context).copyWith(
               trackHeight: 3,
               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 12),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
             ),
             child: Slider(
               value: fillRatio,
@@ -697,6 +707,7 @@ class StageControlDrawer extends StatelessWidget {
   }
 
   Widget _buildDrawerVideoTab(BuildContext context) {
+    final c = context.adColors;
     final presets = ScenePreset.values;
     final rows = <Widget>[];
     for (var i = 0; i < presets.length; i += 2) {
@@ -705,31 +716,43 @@ class StageControlDrawer extends StatelessWidget {
       Widget presetTile(ScenePreset p) {
         final selected = preset == p;
         return Expanded(
-          child: InkWell(
-            borderRadius: BorderRadius.circular(10),
-            onTap: () => onApplyPreset(p),
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              decoration: BoxDecoration(
-                color: selected ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: selected ? const Color(0xFF60A5FA) : const Color(0xFF263346),
+          child: Material(
+            color: selected ? c.accentSoft : c.surfaceSubtle,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(10),
+              side: BorderSide(color: selected ? c.accent : c.divider),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () => onApplyPreset(p),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 50),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Text(
+                        p.label,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: selected ? c.accent : c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _shortPresetSpec(p),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: c.textSecondary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    p.label,
-                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white),
-                  ),
-                  const SizedBox(height: 1),
-                  Text(
-                    _shortPresetSpec(p),
-                    style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
-                  ),
-                ],
               ),
             ),
           ),
@@ -810,68 +833,82 @@ class StageControlDrawer extends StatelessWidget {
           onRevert: (dev) => onRevertHostDisplayMode?.call(dev),
           onOpenManualList: (grouped) => onOpenManualDisplayModes?.call(grouped),
         ),
-        const SizedBox(height: 10),
-        const Text(
-          '推流画质与帧率（仅影响传输编码）',
-          style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0), fontWeight: FontWeight.w600),
+        const SizedBox(height: 14),
+        Text(
+          '画面清晰度',
+          style: TextStyle(fontSize: 13, color: c.textPrimary, fontWeight: FontWeight.w600),
         ),
         const SizedBox(height: 2),
-        const Text(
-          '调整传输码率与采集上限，不改变电脑桌面大小',
-          style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+        Text(
+          '调整传输清晰度与帧率，不改变电脑桌面大小',
+          style: TextStyle(fontSize: 11.5, color: c.textSecondary),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         ...rows,
-        const SizedBox(height: 6),
+        const SizedBox(height: 10),
         _buildResolutionAdapterSection(context),
         if (onChangeStreamOrientation != null) ...[
-          const SizedBox(height: 8),
-          const Text('屏幕方向', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-          const SizedBox(height: 5),
+          const SizedBox(height: 12),
+          Text('屏幕方向', style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+          const SizedBox(height: 6),
           Row(
             children: [
               Expanded(
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => onChangeStreamOrientation!('landscape'),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: streamOrientation != 'portrait'
-                          ? const Color(0xFF1E3A8A)
-                          : const Color(0xFF141D2B),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: streamOrientation != 'portrait'
-                            ? const Color(0xFF60A5FA)
-                            : const Color(0xFF263346),
+                child: Material(
+                  color: streamOrientation != 'portrait' ? c.accentSoft : c.surfaceSubtle,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: BorderSide(
+                      color: streamOrientation != 'portrait' ? c.accent : c.divider,
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => onChangeStreamOrientation!('landscape'),
+                    child: Container(
+                      height: 40,
+                      alignment: Alignment.center,
+                      child: Text(
+                        '横屏（默认）',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: streamOrientation != 'portrait'
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: streamOrientation != 'portrait' ? c.accent : c.textPrimary,
+                        ),
                       ),
                     ),
-                    child: const Text('横屏（默认）', style: TextStyle(fontSize: 11.5, color: Colors.white)),
                   ),
                 ),
               ),
-              const SizedBox(width: 6),
+              const SizedBox(width: 8),
               Expanded(
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => onChangeStreamOrientation!('portrait'),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: streamOrientation == 'portrait'
-                          ? const Color(0xFF1E3A8A)
-                          : const Color(0xFF141D2B),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: streamOrientation == 'portrait'
-                            ? const Color(0xFF60A5FA)
-                            : const Color(0xFF263346),
+                child: Material(
+                  color: streamOrientation == 'portrait' ? c.accentSoft : c.surfaceSubtle,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                    side: BorderSide(
+                      color: streamOrientation == 'portrait' ? c.accent : c.divider,
+                    ),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    onTap: () => onChangeStreamOrientation!('portrait'),
+                    child: Container(
+                      height: 40,
+                      alignment: Alignment.center,
+                      child: Text(
+                        '竖屏单手',
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: streamOrientation == 'portrait'
+                              ? FontWeight.w600
+                              : FontWeight.w400,
+                          color: streamOrientation == 'portrait' ? c.accent : c.textPrimary,
+                        ),
                       ),
                     ),
-                    child: const Text('竖屏单手', style: TextStyle(fontSize: 11.5, color: Colors.white)),
                   ),
                 ),
               ),
@@ -879,16 +916,16 @@ class StageControlDrawer extends StatelessWidget {
           ),
         ],
         if (session.displays.length > 1) ...[
-          const SizedBox(height: 8),
-          const Text('切换电脑显示器', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-          const SizedBox(height: 5),
+          const SizedBox(height: 12),
+          Text('切换电脑显示器', style: TextStyle(fontSize: 12.5, color: c.textSecondary)),
+          const SizedBox(height: 6),
           Wrap(
-            spacing: 6,
+            spacing: 8,
             runSpacing: 6,
             children: session.displays
                 .map(
                   (d) => ChoiceChip(
-                    label: Text(d.label, style: const TextStyle(fontSize: 11)),
+                    label: Text(d.label, style: const TextStyle(fontSize: 12)),
                     selected: session.activeDisplayId == d.id,
                     onSelected: (_) {
                       if (onSwitchDisplay != null) {
@@ -906,32 +943,45 @@ class StageControlDrawer extends StatelessWidget {
     );
   }
 
-  Widget _buildDrawerControlTab() {
+  Widget _buildDrawerControlTab(BuildContext context) {
+    final c = context.adColors;
+
     Widget modeCard(InputControlMode m, String desc) {
       final selected = inputMode == m;
       return Expanded(
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: () => onChangeInputMode(m),
-          child: Container(
-            padding: const EdgeInsets.all(9),
-            decoration: BoxDecoration(
-              color: selected ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: selected ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  m.label,
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: Colors.white),
+        child: Material(
+          color: selected ? c.accentSoft : c.surfaceSubtle,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: selected ? c.accent : c.divider),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () => onChangeInputMode(m),
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 58),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      m.label,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w600,
+                        color: selected ? c.accent : c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      desc,
+                      style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                    ),
+                  ],
                 ),
-                const SizedBox(height: 2),
-                Text(desc, style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8))),
-              ],
+              ),
             ),
           ),
         ),
@@ -940,323 +990,345 @@ class StageControlDrawer extends StatelessWidget {
 
     final hints = [('auto', '自动硬编'), ('detail', '锐利硬编'), ('text', '文字锐化')];
 
+    final commonSwitches = <Widget>[];
+    if (inputMode == InputControlMode.touchpad && onChangeTouchpadSplitLayout != null) {
+      commonSwitches.add(
+        SwitchListTile.adaptive(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          title: Text(
+            '分体触控板（拖拽锁 + 边缘滚轮）',
+            style: TextStyle(fontSize: 12.5, color: c.textPrimary),
+          ),
+          value: touchpadSplitLayout,
+          onChanged: onChangeTouchpadSplitLayout,
+        ),
+      );
+    }
+    if (inputMode == InputControlMode.touchpad &&
+        onChangeTouchpadLeftHanded != null &&
+        touchpadSplitLayout) {
+      commonSwitches.add(
+        SwitchListTile.adaptive(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          title: Text(
+            '左手镜像（按键移至右下 · 滚轮移至左侧）',
+            style: TextStyle(fontSize: 12, color: c.textSecondary),
+          ),
+          value: touchpadLeftHanded,
+          onChanged: onChangeTouchpadLeftHanded,
+        ),
+      );
+    }
+    if (onToggleShortcutBar != null) {
+      commonSwitches.add(
+        SwitchListTile.adaptive(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          title: Text(
+            '快捷组合键悬浮条',
+            style: TextStyle(fontSize: 12.5, color: c.textPrimary),
+          ),
+          value: showShortcutBar,
+          onChanged: onToggleShortcutBar,
+        ),
+      );
+    }
+    if (onTogglePrivacyCurtain != null) {
+      final pc = session.privacyCurtain;
+      final canToggle = pc.supported && pc.allowRemote && session.controlEnabled;
+      String subtitle;
+      if (!session.controlEnabled) {
+        subtitle = '当前为只读模式，无法切换隐私幕布';
+      } else if (!pc.supported) {
+        subtitle = pc.reason.isNotEmpty
+            ? pc.reason
+            : '电脑端不支持隐私幕布（需 Windows 10 2004+）';
+      } else if (!pc.allowRemote) {
+        subtitle = '需在电脑端开启“允许远端隐私幕布”';
+      } else {
+        subtitle = pc.active ? '电脑物理屏幕已黑屏防窥' : '隐藏电脑物理屏幕，仅手机可见';
+      }
+      commonSwitches.add(
+        SwitchListTile.adaptive(
+          dense: true,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+          title: Text(
+            '电脑防窥黑屏（隐私幕布）',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w500,
+              color: canToggle ? c.textPrimary : c.textTertiary,
+            ),
+          ),
+          subtitle: Text(
+            subtitle,
+            style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+          ),
+          value: pc.active,
+          onChanged: canToggle ? onTogglePrivacyCurtain : null,
+        ),
+      );
+    }
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('触控操作方式', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 6),
+        Text(
+          '触控方式',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
+        ),
+        const SizedBox(height: 8),
         Row(
           children: [
             modeCard(InputControlMode.direct, '指哪点哪 · 长按右键'),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             modeCard(InputControlMode.touchpad, '双指滚轮 · 相对移动'),
           ],
         ),
-        if (inputMode == InputControlMode.touchpad &&
-            (onChangeTouchpadSplitLayout != null || onChangeTouchpadLeftHanded != null)) ...[
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF141D2B),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF263346)),
+        if (commonSwitches.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Material(
+            color: c.surfaceSubtle,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(12),
+              side: BorderSide(color: c.divider),
             ),
+            clipBehavior: Clip.antiAlias,
             child: Column(
               children: [
-                if (onChangeTouchpadSplitLayout != null)
-                  Row(
-                    children: [
-                      const Expanded(
-                        child: Text(
-                          '分体触控板（拖拽锁 + 边缘滚轮）',
-                          style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
-                        ),
-                      ),
-                      Switch(
-                        value: touchpadSplitLayout,
-                        onChanged: onChangeTouchpadSplitLayout,
-                      ),
-                    ],
-                  ),
-                if (onChangeTouchpadLeftHanded != null && touchpadSplitLayout)
-                  Row(
-                    children: [
-                      const Expanded(
-                        child: Text(
-                          '左手镜像（按键移至右下 · 滚轮移至左侧）',
-                          style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
-                        ),
-                      ),
-                      Switch(
-                        value: touchpadLeftHanded,
-                        onChanged: onChangeTouchpadLeftHanded,
-                      ),
-                    ],
-                  ),
+                for (int i = 0; i < commonSwitches.length; i++) ...[
+                  if (i > 0) Divider(height: 1, thickness: 1, color: c.divider),
+                  commonSwitches[i],
+                ],
               ],
             ),
           ),
         ],
-        if (onToggleShortcutBar != null) ...[
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: const Color(0xFF141D2B),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF263346)),
-            ),
-            child: Row(
-              children: [
-                const Expanded(
-                  child: Text(
-                    '单行快捷组合键悬浮条',
-                    style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
-                  ),
-                ),
-                Switch(
-                  value: showShortcutBar,
-                  onChanged: onToggleShortcutBar,
-                ),
-              ],
-            ),
-          ),
-        ],
-        const SizedBox(height: 10),
-        const Text('PC 编码策略', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 6),
-        Row(
-          children: hints.map((pair) {
-            final selected = contentHint == pair.$1;
-            return Expanded(
-              child: Padding(
-                padding: EdgeInsets.only(right: pair == hints.last ? 0 : 6),
-                child: InkWell(
-                  borderRadius: BorderRadius.circular(8),
-                  onTap: () => onChangeContentHint(pair.$1),
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(vertical: 7),
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: selected ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-                      borderRadius: BorderRadius.circular(8),
-                      border: Border.all(
-                        color: selected ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-                      ),
-                    ),
-                    child: Text(
-                      pair.$2,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                        color: Colors.white,
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            );
-          }).toList(),
+        const SizedBox(height: 12),
+        Text(
+          '输入与剪贴板',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
         ),
-        const SizedBox(height: 10),
-        const Text('快捷输入与剪贴板', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         SizedBox(
           width: double.infinity,
+          height: 44,
           child: OutlinedButton.icon(
             onPressed: onToggleVkb,
-            icon: const Icon(Icons.keyboard_rounded, size: 16),
+            icon: const Icon(Icons.keyboard_rounded, size: 17),
             label: Text(showVkb ? '隐藏虚拟键盘' : '打开虚拟键盘 / 中文输入'),
           ),
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
-              child: OutlinedButton(
-                onPressed: onPullClipboard,
-                child: const Text('拉电脑剪贴板', style: TextStyle(fontSize: 11.5)),
+              child: SizedBox(
+                height: 44,
+                child: OutlinedButton(
+                  onPressed: onPullClipboard,
+                  child: const Text('拉电脑剪贴板', style: TextStyle(fontSize: 12.5)),
+                ),
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             Expanded(
-              child: OutlinedButton(
-                onPressed: onPushClipboard,
-                child: const Text('发手机剪贴板', style: TextStyle(fontSize: 11.5)),
+              child: SizedBox(
+                height: 44,
+                child: OutlinedButton(
+                  onPressed: onPushClipboard,
+                  child: const Text('发手机剪贴板', style: TextStyle(fontSize: 12.5)),
+                ),
               ),
             ),
           ],
         ),
         if (onPickAndSendClipboardImage != null) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           SizedBox(
             width: double.infinity,
+            height: 44,
             child: OutlinedButton.icon(
               onPressed: onPickAndSendClipboardImage,
-              icon: const Icon(Icons.image_outlined, size: 15),
-              label: const Text('选图粘贴到电脑剪贴板 (PNG)', style: TextStyle(fontSize: 11.5)),
+              icon: const Icon(Icons.image_outlined, size: 16),
+              label: const Text('选图粘贴到电脑剪贴板 (PNG)', style: TextStyle(fontSize: 12.5)),
             ),
           ),
         ],
-        if (onTogglePrivacyCurtain != null) ...[
-          const SizedBox(height: 10),
-          Builder(
-            builder: (_) {
-              final pc = session.privacyCurtain;
-              final canToggle = pc.supported && pc.allowRemote && session.controlEnabled;
-              String subtitle;
-              if (!session.controlEnabled) {
-                subtitle = '当前为只读模式，无法切换隐私幕布';
-              } else if (!pc.supported) {
-                subtitle = pc.reason.isNotEmpty
-                    ? pc.reason
-                    : '电脑端不支持隐私幕布（需 Windows 10 2004+）';
-              } else if (!pc.allowRemote) {
-                subtitle = '需在电脑端开启“允许远端隐私幕布”';
-              } else {
-                subtitle = pc.active ? '电脑物理屏幕已黑屏防窥' : '隐藏电脑物理屏幕，仅手机可见';
-              }
-              return Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF141D2B),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: pc.active ? const Color(0xFF34D399) : const Color(0xFF263346),
+        const SizedBox(height: 12),
+        Material(
+          color: c.surfaceSubtle,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: c.divider),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              initiallyExpanded: false,
+              tilePadding: const EdgeInsets.symmetric(horizontal: 12),
+              childrenPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+              title: Text(
+                '进阶操控与编码',
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+              subtitle: Text(
+                '外接鼠标捕获 · 自动剪贴板 · 编码与 HEVC',
+                style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+              ),
+              children: [
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    'PC 编码策略',
+                    style: TextStyle(fontSize: 12, color: c.textSecondary),
                   ),
                 ),
-                child: Row(
-                  children: [
-                    Icon(
-                      pc.active ? Icons.visibility_off_rounded : Icons.visibility_rounded,
-                      size: 16,
-                      color: canToggle
-                          ? (pc.active ? const Color(0xFF34D399) : const Color(0xFF93C5FD))
-                          : const Color(0xFF64748B),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '电脑防窥黑屏（隐私幕布）',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w600,
-                              color: canToggle ? Colors.white : const Color(0xFF64748B),
+                const SizedBox(height: 6),
+                Row(
+                  children: hints.map((pair) {
+                    final selected = contentHint == pair.$1;
+                    return Expanded(
+                      child: Padding(
+                        padding: EdgeInsets.only(right: pair == hints.last ? 0 : 6),
+                        child: Material(
+                          color: selected ? c.accentSoft : c.surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(color: selected ? c.accent : c.divider),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => onChangeContentHint(pair.$1),
+                            child: Container(
+                              height: 36,
+                              alignment: Alignment.center,
+                              child: Text(
+                                pair.$2,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                                  color: selected ? c.accent : c.textPrimary,
+                                ),
+                              ),
                             ),
                           ),
-                          Text(
-                            subtitle,
-                            style: const TextStyle(fontSize: 10.5, color: Color(0xFF94A3B8)),
+                        ),
+                      ),
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    '视频编码格式偏好（重连后生效）',
+                    style: TextStyle(fontSize: 12, color: c.textSecondary),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Material(
+                        color: !preferHevc ? c.accentSoft : c.surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: BorderSide(color: !preferHevc ? c.accent : c.divider),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => onChangePreferHevc(false),
+                          child: Container(
+                            height: 38,
+                            alignment: Alignment.center,
+                            child: Text(
+                              'H.264 通用硬解',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: !preferHevc ? FontWeight.w600 : FontWeight.w400,
+                                color: !preferHevc ? c.accent : c.textPrimary,
+                              ),
+                            ),
                           ),
-                        ],
+                        ),
                       ),
                     ),
-                    Switch(
-                      value: pc.active,
-                      onChanged: canToggle ? onTogglePrivacyCurtain : null,
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Material(
+                        color: preferHevc ? c.accentSoft : c.surface,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(8),
+                          side: BorderSide(color: preferHevc ? c.accent : c.divider),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () => onChangePreferHevc(true),
+                          child: Container(
+                            height: 38,
+                            alignment: Alignment.center,
+                            child: Text(
+                              'H.265 (HEVC)',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: preferHevc ? FontWeight.w600 : FontWeight.w400,
+                                color: preferHevc ? c.accent : c.textPrimary,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
                     ),
                   ],
                 ),
-              );
-            },
-          ),
-        ],
-        const SizedBox(height: 10),
-        const Text('视频编码格式偏好（重连后生效）', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 6),
-        Row(
-          children: [
-            Expanded(
-              child: InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => onChangePreferHevc(false),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 7),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: !preferHevc ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: !preferHevc ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-                    ),
+                const SizedBox(height: 6),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text(
+                    '外接鼠标无限边界捕获',
+                    style: TextStyle(fontSize: 12, color: c.textPrimary),
                   ),
-                  child: Text(
-                    'H.264 通用硬解',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: !preferHevc ? FontWeight.w600 : FontWeight.w400,
-                      color: Colors.white,
-                    ),
+                  subtitle: Text(
+                    '外接实体鼠标全屏零边界相对移动；打开抽屉或键盘时自动暂释',
+                    style: TextStyle(fontSize: 11, color: c.textSecondary),
                   ),
+                  value: pointerCaptureEnabled,
+                  onChanged: onChangePointerCapture,
                 ),
-              ),
-            ),
-            const SizedBox(width: 6),
-            Expanded(
-              child: InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => onChangePreferHevc(true),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(vertical: 7),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: preferHevc ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: preferHevc ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-                    ),
+                SwitchListTile.adaptive(
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  title: Text(
+                    '切回前台自动同步剪贴板',
+                    style: TextStyle(fontSize: 12, color: c.textPrimary),
                   ),
-                  child: Text(
-                    'H.265 (HEVC)',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: preferHevc ? FontWeight.w600 : FontWeight.w400,
-                      color: Colors.white,
-                    ),
+                  subtitle: Text(
+                    '切回 App 且允许操控时，自动把手机新复制的文本发往电脑',
+                    style: TextStyle(fontSize: 11, color: c.textSecondary),
                   ),
+                  value: autoSyncClipboard,
+                  onChanged: onChangeAutoClipboard,
                 ),
-              ),
+              ],
             ),
-          ],
-        ),
-        const SizedBox(height: 8),
-        SwitchListTile.adaptive(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          title: const Text(
-            '外接鼠标无限边界捕获 (Pointer Capture)',
-            style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
           ),
-          subtitle: const Text(
-            '外接实体鼠标全屏零边界相对移动；打开抽屉或键盘时自动暂释',
-            style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
-          ),
-          value: pointerCaptureEnabled,
-          onChanged: onChangePointerCapture,
-        ),
-        SwitchListTile.adaptive(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          title: const Text(
-            '切回前台自动同步剪贴板',
-            style: TextStyle(fontSize: 11.5, color: Color(0xFFE2E8F0)),
-          ),
-          subtitle: const Text(
-            '切回 App 且允许操控时，自动把手机新复制的文本发往电脑',
-            style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
-          ),
-          value: autoSyncClipboard,
-          onChanged: onChangeAutoClipboard,
         ),
       ],
     );
   }
 
-  Widget _buildDrawerToolsTab() {
+  Widget _buildDrawerToolsTab(BuildContext context) {
+    final c = context.adColors;
+
     Widget toolTile({
       required IconData icon,
       required String title,
@@ -1265,29 +1337,47 @@ class StageControlDrawer extends StatelessWidget {
       bool active = false,
     }) {
       return Expanded(
-        child: InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: onTap,
-          child: Container(
-            padding: const EdgeInsets.all(9),
-            decoration: BoxDecoration(
-              color: active ? const Color(0xFF172554) : const Color(0xFF141D2B),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(
-                color: active ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-              ),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(icon, size: 17, color: active ? const Color(0xFF60A5FA) : const Color(0xFFCBD5E1)),
-                const SizedBox(height: 4),
-                Text(
-                  title,
-                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
+        child: Material(
+          color: active ? c.accentSoft : c.surfaceSubtle,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(12),
+            side: BorderSide(color: active ? c.accent : c.divider),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 68),
+              child: Padding(
+                padding: const EdgeInsets.all(11),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      icon,
+                      size: 19,
+                      color: active ? c.accent : c.textSecondary,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      title,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 1),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: c.textSecondary),
+                    ),
+                  ],
                 ),
-                Text(subtitle, style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8))),
-              ],
+              ),
             ),
           ),
         ),
@@ -1296,8 +1386,8 @@ class StageControlDrawer extends StatelessWidget {
 
     final hasAudio = session.hostAudioEnabled;
     final audioLabel = !hasAudio
-        ? '点此一键开启'
-        : (session.audioMuted ? '已静音 · 点此恢复' : '同步中 · 点此关闭');
+        ? '点此开启'
+        : (session.audioMuted ? '已静音 · 恢复' : '同步中 · 关闭');
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1311,26 +1401,26 @@ class StageControlDrawer extends StatelessWidget {
               active: hasAudio && !session.audioMuted,
               onTap: onToggleAudio,
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             toolTile(
               icon: Icons.speed_rounded,
-              title: '诊断 HUD',
-              subtitle: showHud ? '已开启悬浮层' : '已隐藏',
+              title: '状态悬浮条',
+              subtitle: showHud ? '已开启' : '已隐藏',
               active: showHud,
               onTap: onToggleHud,
             ),
           ],
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         Row(
           children: [
             toolTile(
               icon: Icons.picture_in_picture_alt_rounded,
               title: '画中画小窗',
-              subtitle: '挂起悬浮看屏',
+              subtitle: '悬浮继续看屏',
               onTap: onEnterPip,
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             toolTile(
               icon: Icons.refresh_rounded,
               title: '重连会话',
@@ -1339,9 +1429,12 @@ class StageControlDrawer extends StatelessWidget {
             ),
           ],
         ),
-        const SizedBox(height: 10),
-        const Text('双向文件互传 (独立通道)', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 5),
+        const SizedBox(height: 12),
+        Text(
+          '双向文件互传',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
+        ),
+        const SizedBox(height: 6),
         ListenableBuilder(
           listenable: session,
           builder: (_, _) {
@@ -1350,33 +1443,38 @@ class StageControlDrawer extends StatelessWidget {
             final history = session.recentTransfers;
             return Container(
               width: double.infinity,
-              padding: const EdgeInsets.all(9),
+              padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: const Color(0x99070B11),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFF243041)),
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: c.divider),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SizedBox(
                     width: double.infinity,
+                    height: 44,
                     child: FilledButton.tonalIcon(
                       onPressed: (!ready || active != null) ? null : onPickAndSendFile,
-                      icon: const Icon(Icons.upload_file_rounded, size: 16),
+                      icon: const Icon(Icons.upload_file_rounded, size: 17),
                       label: Text(
                         ready ? '选择文件发送给电脑' : '文件通道等待就绪...',
-                        style: const TextStyle(fontSize: 12),
+                        style: const TextStyle(fontSize: 12.5),
                       ),
                     ),
                   ),
                   if (active != null) ...[
-                    const SizedBox(height: 7),
+                    const SizedBox(height: 8),
                     Text(
                       '${active.isOutgoing ? "↑ 发送" : "↓ 接收"} ${active.name} (${_formatFileBytes(active.transferredBytes)} / ${_formatFileBytes(active.totalBytes)})',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 10.5, color: Color(0xFF93C5FD)),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: c.accent,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
                     ),
                     const SizedBox(height: 4),
                     LinearProgressIndicator(
@@ -1387,26 +1485,24 @@ class StageControlDrawer extends StatelessWidget {
                     const SizedBox(height: 2),
                     Text(
                       active.message,
-                      style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+                      style: TextStyle(fontSize: 11, color: c.textSecondary),
                     ),
                   ] else if (history.isEmpty) ...[
-                    const SizedBox(height: 5),
-                    const Text(
+                    const SizedBox(height: 6),
+                    Text(
                       '电脑发来的文件将自动保存至 Download/AirDesk',
-                      style: TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+                      style: TextStyle(fontSize: 11.5, color: c.textSecondary),
                     ),
                   ],
                   for (final item in history.take(3)) ...[
-                    const SizedBox(height: 4),
+                    const SizedBox(height: 5),
                     Text(
                       '${item.state == FileTransferState.completed ? "✓" : "✕"} ${item.isOutgoing ? "发出" : "收到"} ${item.name}${item.savedPath != null ? " (${item.savedPath})" : ""}',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontSize: 10,
-                        color: item.state == FileTransferState.completed
-                            ? const Color(0xFF34D399)
-                            : const Color(0xFFF87171),
+                        fontSize: 11.5,
+                        color: item.state == FileTransferState.completed ? c.ok : c.danger,
                       ),
                     ),
                   ],
@@ -1415,9 +1511,12 @@ class StageControlDrawer extends StatelessWidget {
             );
           },
         ),
-        const SizedBox(height: 10),
-        const Text('实时链路状态', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-        const SizedBox(height: 5),
+        const SizedBox(height: 12),
+        Text(
+          '实时链路状态',
+          style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: c.textPrimary),
+        ),
+        const SizedBox(height: 6),
         ListenableBuilder(
           listenable: session,
           builder: (_, _) {
@@ -1427,23 +1526,31 @@ class StageControlDrawer extends StatelessWidget {
             final decHw = t.rxHw == null ? '' : (t.rxHw! ? '硬解' : '软解');
             return Container(
               width: double.infinity,
-              padding: const EdgeInsets.all(9),
+              padding: const EdgeInsets.all(11),
               decoration: BoxDecoration(
-                color: const Color(0x99070B11),
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: const Color(0xFF243041)),
+                color: c.surfaceSubtle,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: c.divider),
               ),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
                     '编码 ${t.txW ?? "--"}×${t.txH ?? "--"} @ ${t.txFps ?? "--"}fps · $encHw ${t.encodeMs ?? "--"}ms · RTT $rttStr',
-                    style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace', color: Color(0xFF34D399)),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: c.textPrimary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
-                  const SizedBox(height: 2),
+                  const SizedBox(height: 3),
                   Text(
                     '解码 ${t.rxFps ?? "--"}fps · $decHw ${t.decodeMs ?? "--"}ms · 缓冲 ${t.jbMs ?? "--"}ms · 掉帧 ${t.dropped ?? 0}',
-                    style: const TextStyle(fontSize: 10.5, fontFamily: 'monospace', color: Color(0xFF93C5FD)),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
                   ),
                 ],
               ),
@@ -1456,30 +1563,28 @@ class StageControlDrawer extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.adColors;
     final tabLabels = ['画面', '操控', '工具'];
     final ctrlEnabled = session.controlEnabled;
     final hasAudio = session.hostAudioEnabled && !session.audioMuted;
 
     return Container(
-      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
       decoration: BoxDecoration(
-        color: const Color(0xE20B111A),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: const Color(0xFF334155)),
-        boxShadow: const [BoxShadow(color: Colors.black87, blurRadius: 20)],
+        color: const Color(0xEB141519),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x1FFFFFFF)),
+        boxShadow: const [BoxShadow(color: Colors.black54, blurRadius: 20)],
       ),
       child: Column(
         children: [
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
                 decoration: BoxDecoration(
-                  color: ctrlEnabled ? const Color(0x2234D399) : const Color(0x22FBBF24),
+                  color: (ctrlEnabled ? c.ok : c.warn).withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(99),
-                  border: Border.all(
-                    color: ctrlEnabled ? const Color(0xFF34D399) : const Color(0xFFFBBF24),
-                  ),
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -1489,16 +1594,16 @@ class StageControlDrawer extends StatelessWidget {
                       height: 7,
                       decoration: BoxDecoration(
                         shape: BoxShape.circle,
-                        color: ctrlEnabled ? const Color(0xFF34D399) : const Color(0xFFFBBF24),
+                        color: ctrlEnabled ? c.ok : c.warn,
                       ),
                     ),
-                    const SizedBox(width: 5),
+                    const SizedBox(width: 6),
                     Text(
                       ctrlEnabled ? '允许操控' : '仅观看',
                       style: TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        color: ctrlEnabled ? const Color(0xFF34D399) : const Color(0xFFFBBF24),
+                        color: ctrlEnabled ? c.ok : c.warn,
                       ),
                     ),
                   ],
@@ -1511,35 +1616,45 @@ class StageControlDrawer extends StatelessWidget {
                 onPressed: onToggleAudio,
                 icon: Icon(
                   hasAudio ? Icons.volume_up_rounded : Icons.volume_off_rounded,
-                  size: 18,
-                  color: hasAudio ? const Color(0xFF60A5FA) : const Color(0xFF94A3B8),
+                  size: 19,
+                  color: hasAudio ? c.accent : c.textSecondary,
                 ),
               ),
               IconButton(
-                tooltip: '诊断 HUD',
+                tooltip: '状态悬浮条',
                 visualDensity: VisualDensity.compact,
                 onPressed: onToggleHud,
                 icon: Icon(
                   Icons.speed_rounded,
-                  size: 18,
-                  color: showHud ? const Color(0xFF34D399) : const Color(0xFF94A3B8),
+                  size: 19,
+                  color: showHud ? c.ok : c.textSecondary,
+                ),
+              ),
+              IconButton(
+                tooltip: '断开连接',
+                visualDensity: VisualDensity.compact,
+                onPressed: onExitStage,
+                icon: Icon(
+                  Icons.power_settings_new_rounded,
+                  size: 19,
+                  color: c.danger,
                 ),
               ),
               IconButton(
                 tooltip: '收起',
                 visualDensity: VisualDensity.compact,
                 onPressed: onCloseDrawer,
-                icon: const Icon(Icons.close_rounded, size: 18),
+                icon: Icon(Icons.close_rounded, size: 19, color: c.textSecondary),
               ),
             ],
           ),
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           Container(
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(
-              color: const Color(0xFF070B11),
+              color: const Color(0xFF0D0E10),
               borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF1E293B)),
+              border: Border.all(color: c.divider),
             ),
             child: Row(
               children: List.generate(tabLabels.length, (i) {
@@ -1548,18 +1663,19 @@ class StageControlDrawer extends StatelessWidget {
                   child: GestureDetector(
                     onTap: () => onTabChanged(i),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 5),
+                      height: 36,
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
-                        color: selected ? const Color(0xFF2563EB) : Colors.transparent,
-                        borderRadius: BorderRadius.circular(7),
+                        color: selected ? c.surfaceSubtle : Colors.transparent,
+                        borderRadius: BorderRadius.circular(8),
+                        border: selected ? Border.all(color: c.borderStrong) : null,
                       ),
                       child: Text(
                         tabLabels[i],
                         style: TextStyle(
-                          fontSize: 12,
+                          fontSize: 13,
                           fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
-                          color: selected ? Colors.white : const Color(0xFF94A3B8),
+                          color: selected ? c.textPrimary : c.textSecondary,
                         ),
                       ),
                     ),
@@ -1568,28 +1684,14 @@ class StageControlDrawer extends StatelessWidget {
               }),
             ),
           ),
-          const SizedBox(height: 8),
+          const SizedBox(height: 10),
           Expanded(
             child: SingleChildScrollView(
               child: switch (activeTab) {
                 0 => _buildDrawerVideoTab(context),
-                1 => _buildDrawerControlTab(),
-                _ => _buildDrawerToolsTab(),
+                1 => _buildDrawerControlTab(context),
+                _ => _buildDrawerToolsTab(context),
               },
-            ),
-          ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            height: 36,
-            child: FilledButton.icon(
-              style: FilledButton.styleFrom(
-                backgroundColor: const Color(0xFFDC2626),
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-              ),
-              onPressed: onExitStage,
-              icon: const Icon(Icons.power_settings_new_rounded, size: 16),
-              label: const Text('断开连接并返回', style: TextStyle(fontSize: 12.5)),
             ),
           ),
         ],

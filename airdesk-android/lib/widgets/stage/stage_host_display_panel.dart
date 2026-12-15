@@ -1,9 +1,11 @@
 import 'dart:math' as math;
+import 'dart:ui' show FontFeature;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 
 import '../../models/airdesk_models.dart';
 import '../../services/display_mode_selector.dart';
+import '../../theme/airdesk_theme.dart';
 
 class StageHostDisplayModePanel extends StatelessWidget {
   final bool controlEnabled;
@@ -37,6 +39,7 @@ class StageHostDisplayModePanel extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.adColors;
     final mq = MediaQuery.of(context);
     final phoneW = mq.size.width * mq.devicePixelRatio;
     final phoneH = mq.size.height * mq.devicePixelRatio;
@@ -82,65 +85,66 @@ class StageHostDisplayModePanel extends StatelessWidget {
       children: [
         Row(
           children: [
-            const Expanded(
-              child: Text(
-                '电脑屏幕分辨率（实际修改 PC 桌面）',
-                style: TextStyle(
-                  fontSize: 11.5,
-                  color: Color(0xFFE2E8F0),
-                  fontWeight: FontWeight.w600,
-                ),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '电脑桌面大小',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: c.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 1),
+                  Text(
+                    '直接改电脑分辨率，断开自动还原',
+                    style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                  ),
+                ],
               ),
             ),
-            InkWell(
-              borderRadius: BorderRadius.circular(6),
-              onTap: loading ? null : onRefresh,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (loading)
-                      const SizedBox(
-                        width: 12,
-                        height: 12,
-                        child: CircularProgressIndicator(strokeWidth: 1.6),
-                      )
-                    else
-                      const Icon(Icons.refresh_rounded, size: 14, color: Color(0xFF60A5FA)),
-                    const SizedBox(width: 3),
-                    Text(
-                      loading ? '加载中' : '刷新',
-                      style: const TextStyle(fontSize: 10.5, color: Color(0xFF60A5FA)),
-                    ),
-                  ],
-                ),
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                minimumSize: const Size(48, 36),
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                foregroundColor: c.accent,
+              ),
+              onPressed: loading ? null : onRefresh,
+              icon: loading
+                  ? SizedBox(
+                      width: 13,
+                      height: 13,
+                      child: CircularProgressIndicator(strokeWidth: 1.6, color: c.accent),
+                    )
+                  : const Icon(Icons.refresh_rounded, size: 15),
+              label: Text(
+                loading ? '加载中' : '刷新',
+                style: const TextStyle(fontSize: 12),
               ),
             ),
           ],
         ),
-        const SizedBox(height: 5),
+        const SizedBox(height: 6),
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           decoration: BoxDecoration(
-            color: const Color(0x99070B11),
+            color: c.surfaceSubtle,
             borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: modeState.hasModifiedMode
-                  ? const Color(0x9938BDF8)
-                  : const Color(0xFF243041),
-            ),
+            border: Border.all(color: c.divider),
           ),
           child: Row(
             children: [
               Expanded(
                 child: Text(
                   '$displayLabel · $currentModeText',
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Colors.white,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: c.textPrimary,
                     fontWeight: FontWeight.w500,
+                    fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -148,17 +152,16 @@ class StageHostDisplayModePanel extends StatelessWidget {
               if (modeState.hasModifiedMode) ...[
                 const SizedBox(width: 6),
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                   decoration: BoxDecoration(
-                    color: const Color(0x3338BDF8),
+                    color: c.accentSoft,
                     borderRadius: BorderRadius.circular(99),
-                    border: Border.all(color: const Color(0xFF38BDF8), width: 0.8),
                   ),
                   child: Text(
                     modifiedCount > 1 ? '已临时修改($modifiedCount屏)' : '已临时修改',
-                    style: const TextStyle(
-                      fontSize: 9.5,
-                      color: Color(0xFF7DD3FC),
+                    style: TextStyle(
+                      fontSize: 11,
+                      color: c.accent,
                       fontWeight: FontWeight.w600,
                     ),
                   ),
@@ -171,27 +174,27 @@ class StageHostDisplayModePanel extends StatelessWidget {
           const SizedBox(height: 6),
           Container(
             width: double.infinity,
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
-              color: const Color(0x26F59E0B),
-              borderRadius: BorderRadius.circular(8),
-              border: Border.all(color: const Color(0x88F59E0B)),
+              color: c.warn.withValues(alpha: 0.12),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: c.warn.withValues(alpha: 0.45)),
             ),
             child: Row(
               children: [
-                const Icon(Icons.lock_outline_rounded, size: 14, color: Color(0xFFFBBF24)),
+                Icon(Icons.lock_outline_rounded, size: 15, color: c.warn),
                 const SizedBox(width: 6),
                 Expanded(
                   child: Text(
                     blockedReason,
-                    style: const TextStyle(fontSize: 11, color: Color(0xFFFDE68A)),
+                    style: TextStyle(fontSize: 12, color: c.textPrimary),
                   ),
                 ),
               ],
             ),
           ),
         ],
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         Row(
           children: [
             Expanded(
@@ -206,7 +209,7 @@ class StageHostDisplayModePanel extends StatelessWidget {
                 onTap: touchMode == null ? null : () => onSelectMode(touchMode),
               ),
             ),
-            const SizedBox(width: 6),
+            const SizedBox(width: 8),
             Expanded(
               child: _QuickModeButton(
                 title: '匹配手机比例',
@@ -224,86 +227,86 @@ class StageHostDisplayModePanel extends StatelessWidget {
           ],
         ),
         if (aspectResult.honestNotice.isNotEmpty) ...[
-          const SizedBox(height: 5),
+          const SizedBox(height: 6),
           Text(
             aspectResult.honestNotice,
-            style: const TextStyle(
-              fontSize: 10.5,
-              color: Color(0xFF94A3B8),
-              height: 1.3,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: c.textSecondary,
+              height: 1.35,
             ),
           ),
         ],
-        const SizedBox(height: 6),
+        const SizedBox(height: 8),
         SizedBox(
           width: double.infinity,
+          height: 44,
           child: OutlinedButton(
             style: OutlinedButton.styleFrom(
-              visualDensity: VisualDensity.compact,
-              side: BorderSide(
-                color: canSwitch ? const Color(0xFF334155) : const Color(0xFF1E293B),
-              ),
-              backgroundColor: const Color(0xFF111927),
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+              side: BorderSide(color: canSwitch ? c.borderStrong : c.divider),
+              backgroundColor: c.surfaceSubtle,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
             ),
             onPressed: canSwitch ? () => onOpenManualList(grouped) : null,
             child: Row(
               children: [
                 Icon(
                   Icons.tune_rounded,
-                  size: 15,
-                  color: canSwitch ? const Color(0xFF93C5FD) : const Color(0xFF475569),
+                  size: 16,
+                  color: canSwitch ? c.accent : c.textTertiary,
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     '手动选择分辨率（共 ${modes.length} 档）',
                     style: TextStyle(
-                      fontSize: 11.5,
-                      color: canSwitch ? Colors.white : const Color(0xFF64748B),
+                      fontSize: 12.5,
+                      color: canSwitch ? c.textPrimary : c.textTertiary,
                     ),
                   ),
                 ),
                 Icon(
                   Icons.chevron_right_rounded,
-                  size: 16,
-                  color: canSwitch ? const Color(0xFF94A3B8) : const Color(0xFF475569),
+                  size: 18,
+                  color: canSwitch ? c.textSecondary : c.textTertiary,
                 ),
               ],
             ),
           ),
         ),
         if (modeState.hasModifiedMode) ...[
-          const SizedBox(height: 6),
+          const SizedBox(height: 8),
           if (modifiedCount > 1 && isCurrentModified && currentDevice.isNotEmpty)
             Row(
               children: [
                 Expanded(
-                  child: OutlinedButton(
-                    style: OutlinedButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      side: const BorderSide(color: Color(0xFFF59E0B)),
-                      foregroundColor: const Color(0xFFFDE68A),
-                      padding: const EdgeInsets.symmetric(vertical: 7),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                  child: SizedBox(
+                    height: 44,
+                    child: OutlinedButton(
+                      style: OutlinedButton.styleFrom(
+                        side: BorderSide(color: c.warn),
+                        foregroundColor: c.warn,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      onPressed: controlEnabled ? () => onRevert(currentDevice) : null,
+                      child: const Text('恢复当前屏', style: TextStyle(fontSize: 12.5)),
                     ),
-                    onPressed: controlEnabled ? () => onRevert(currentDevice) : null,
-                    child: const Text('恢复当前屏', style: TextStyle(fontSize: 11.5)),
                   ),
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 8),
                 Expanded(
-                  child: FilledButton(
-                    style: FilledButton.styleFrom(
-                      visualDensity: VisualDensity.compact,
-                      backgroundColor: const Color(0xFFD97706),
-                      foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 7),
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                  child: SizedBox(
+                    height: 44,
+                    child: FilledButton(
+                      style: FilledButton.styleFrom(
+                        backgroundColor: c.warn,
+                        foregroundColor: Colors.black,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                      ),
+                      onPressed: controlEnabled ? () => onRevert('') : null,
+                      child: const Text('恢复全部屏', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600)),
                     ),
-                    onPressed: controlEnabled ? () => onRevert('') : null,
-                    child: const Text('恢复全部屏', style: TextStyle(fontSize: 11.5)),
                   ),
                 ),
               ],
@@ -311,17 +314,16 @@ class StageHostDisplayModePanel extends StatelessWidget {
           else
             SizedBox(
               width: double.infinity,
+              height: 44,
               child: FilledButton.icon(
                 style: FilledButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                  backgroundColor: const Color(0xFFD97706),
-                  foregroundColor: Colors.white,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+                  backgroundColor: c.warn,
+                  foregroundColor: Colors.black,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
                 onPressed: controlEnabled ? () => onRevert('') : null,
-                icon: const Icon(Icons.restore_rounded, size: 15),
-                label: const Text('恢复原始分辨率', style: TextStyle(fontSize: 12)),
+                icon: const Icon(Icons.restore_rounded, size: 17),
+                label: const Text('恢复原始分辨率', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
               ),
             ),
         ],
@@ -349,67 +351,72 @@ class _QuickModeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final c = context.adColors;
     return Opacity(
       opacity: enabled ? 1.0 : 0.48,
-      child: InkWell(
-        borderRadius: BorderRadius.circular(10),
-        onTap: enabled ? onTap : null,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 8),
-          decoration: BoxDecoration(
-            color: active ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(
-              color: active ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-            ),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+      child: Material(
+        color: active ? c.accentSoft : c.surfaceSubtle,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(10),
+          side: BorderSide(color: active ? c.accent : c.divider),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: enabled ? onTap : null,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 54),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  Expanded(
-                    child: Text(
-                      title,
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.w600,
-                        color: Colors.white,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  if (badge != null) ...[
-                    const SizedBox(width: 4),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                      decoration: BoxDecoration(
-                        color: const Color(0x3334D399),
-                        borderRadius: BorderRadius.circular(99),
-                      ),
-                      child: Text(
-                        badge!,
-                        style: const TextStyle(
-                          fontSize: 9,
-                          color: Color(0xFF6EE7B7),
-                          fontWeight: FontWeight.w600,
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          title,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                            color: c.textPrimary,
+                          ),
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
+                      if (badge != null) ...[
+                        const SizedBox(width: 4),
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: c.ok.withValues(alpha: 0.16),
+                            borderRadius: BorderRadius.circular(99),
+                          ),
+                          child: Text(
+                            badge!,
+                            style: TextStyle(
+                              fontSize: 11,
+                              color: c.ok,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: c.textSecondary,
+                      fontFeatures: const [FontFeature.tabularFigures()],
                     ),
-                  ],
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ],
               ),
-              const SizedBox(height: 3),
-              Text(
-                subtitle,
-                style: const TextStyle(
-                  fontSize: 10,
-                  color: Color(0xFF94A3B8),
-                  fontFamily: 'monospace',
-                ),
-                overflow: TextOverflow.ellipsis,
-              ),
-            ],
+            ),
           ),
         ),
       ),
@@ -442,66 +449,75 @@ class StageManualDisplayModeList extends StatefulWidget {
 class _StageManualDisplayModeListState extends State<StageManualDisplayModeList> {
   bool _expandAll = false;
 
-  Widget _buildModeTile(HostDisplayMode m) {
+  Widget _buildModeRow(AirDeskColors c, HostDisplayMode m) {
     final isCurrent = m.sameMode(widget.currentMode);
     final isOriginal = m.sameMode(widget.originalMode);
     final isRec = m.sameMode(widget.recommendedMode);
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 5),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(9),
-        onTap: () => widget.onSelect(m),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: isCurrent ? const Color(0xFF1E3A8A) : const Color(0xFF111927),
-            borderRadius: BorderRadius.circular(9),
-            border: Border.all(
-              color: isCurrent ? const Color(0xFF60A5FA) : const Color(0xFF243041),
-            ),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  m.fullLabel,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Colors.white,
-                    fontFamily: 'monospace',
-                    fontWeight: FontWeight.w500,
-                  ),
+    return InkWell(
+      onTap: () => widget.onSelect(m),
+      child: Container(
+        color: isCurrent ? c.accentSoft : Colors.transparent,
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                m.fullLabel,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: c.textPrimary,
+                  fontWeight: isCurrent ? FontWeight.w600 : FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
                 ),
               ),
-              if (isCurrent) _tag('当前', const Color(0xFF38BDF8)),
-              if (isOriginal) _tag('原始默认', const Color(0xFFFBBF24)),
-              if (isRec && !isCurrent) _tag('推荐', const Color(0xFF34D399)),
-            ],
-          ),
+            ),
+            if (isCurrent) _tag('当前', c.accent),
+            if (isOriginal) _tag('原始默认', c.warn),
+            if (isRec && !isCurrent) _tag('推荐', c.ok),
+          ],
         ),
+      ),
+    );
+  }
+
+  Widget _buildModeGroup(AirDeskColors c, List<HostDisplayMode> items) {
+    return Material(
+      color: c.surfaceSubtle,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(12),
+        side: BorderSide(color: c.divider),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (int i = 0; i < items.length; i++) ...[
+            if (i > 0) Divider(height: 1, thickness: 1, color: c.divider),
+            _buildModeRow(c, items[i]),
+          ],
+        ],
       ),
     );
   }
 
   Widget _tag(String label, Color color) {
     return Container(
-      margin: const EdgeInsets.only(left: 5),
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      margin: const EdgeInsets.only(left: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.16),
         borderRadius: BorderRadius.circular(99),
-        border: Border.all(color: color.withValues(alpha: 0.7), width: 0.8),
       ),
       child: Text(
         label,
-        style: TextStyle(fontSize: 9.5, color: color, fontWeight: FontWeight.w600),
+        style: TextStyle(fontSize: 11, color: color, fontWeight: FontWeight.w600),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final c = context.adColors;
     final common = widget.grouped.commonModes;
     final all = widget.grouped.allModes;
     return Column(
@@ -511,74 +527,65 @@ class _StageManualDisplayModeListState extends State<StageManualDisplayModeList>
         if (widget.onBack != null) ...[
           Row(
             children: [
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: widget.onBack,
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 4, vertical: 4),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.arrow_back_rounded, size: 16, color: Color(0xFF93C5FD)),
-                      SizedBox(width: 4),
-                      Text(
-                        '返回画面设置',
-                        style: TextStyle(fontSize: 12, color: Color(0xFF93C5FD)),
-                      ),
-                    ],
-                  ),
+              TextButton.icon(
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 6),
+                  foregroundColor: c.accent,
                 ),
+                onPressed: widget.onBack,
+                icon: const Icon(Icons.arrow_back_rounded, size: 17),
+                label: const Text('返回画面设置', style: TextStyle(fontSize: 13)),
               ),
               const Spacer(),
               Text(
                 '共 ${all.length} 档',
-                style: const TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
               ),
             ],
           ),
           const SizedBox(height: 6),
         ],
-        const Text(
+        Text(
           '常用分辨率（优选 60Hz）',
-          style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8), fontWeight: FontWeight.w600),
+          style: TextStyle(fontSize: 12, color: c.textSecondary, fontWeight: FontWeight.w600),
         ),
-        const SizedBox(height: 5),
+        const SizedBox(height: 6),
         if (common.isEmpty)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 8),
-            child: Text('无常用分辨率', style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B))),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text('无常用分辨率', style: TextStyle(fontSize: 12.5, color: c.textTertiary)),
           )
         else
-          ...common.map(_buildModeTile),
-        const SizedBox(height: 6),
+          _buildModeGroup(c, common),
+        const SizedBox(height: 8),
         InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: () => setState(() => _expandAll = !_expandAll),
           child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 6),
+            padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 4),
             child: Row(
               children: [
                 Text(
                   '全部可用档位（${all.length} 档，含高刷）',
-                  style: const TextStyle(
-                    fontSize: 11,
-                    color: Color(0xFF93C5FD),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    color: c.accent,
                     fontWeight: FontWeight.w600,
                   ),
                 ),
                 const Spacer(),
                 Icon(
                   _expandAll ? Icons.expand_less_rounded : Icons.expand_more_rounded,
-                  size: 18,
-                  color: const Color(0xFF93C5FD),
+                  size: 19,
+                  color: c.accent,
                 ),
               ],
             ),
           ),
         ),
-        if (_expandAll) ...[
+        if (_expandAll && all.isNotEmpty) ...[
           const SizedBox(height: 4),
-          ...all.map(_buildModeTile),
+          _buildModeGroup(c, all),
         ],
       ],
     );
@@ -597,7 +604,7 @@ Future<HostDisplayMode?> showPortraitDisplayModeSheet({
   return showModalBottomSheet<HostDisplayMode>(
     context: context,
     isScrollControlled: true,
-    backgroundColor: const Color(0xFF0B1220),
+    backgroundColor: const Color(0xFF16171B),
     shape: const RoundedRectangleBorder(
       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
     ),
@@ -607,46 +614,48 @@ Future<HostDisplayMode?> showPortraitDisplayModeSheet({
           Navigator.of(ctx).pop();
         }
       });
-      return SafeArea(
-        top: false,
-        child: SizedBox(
-          height: maxH,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    const Text(
-                      '手动选择电脑分辨率',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: Colors.white,
+      return Theme(
+        data: buildAirDeskDarkTheme(),
+        child: SafeArea(
+          top: false,
+          child: SizedBox(
+            height: maxH,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      const Text(
+                        '手动选择电脑分辨率',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFFF3F4F6),
+                        ),
+                      ),
+                      const Spacer(),
+                      IconButton(
+                        onPressed: () => Navigator.of(ctx).pop(),
+                        icon: const Icon(Icons.close_rounded, color: Color(0xFF9CA3AF)),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      child: StageManualDisplayModeList(
+                        grouped: grouped,
+                        currentMode: currentMode,
+                        originalMode: originalMode,
+                        recommendedMode: recommendedMode,
+                        onSelect: (m) => Navigator.of(ctx).pop(m),
                       ),
                     ),
-                    const Spacer(),
-                    IconButton(
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => Navigator.of(ctx).pop(),
-                      icon: const Icon(Icons.close_rounded, color: Color(0xFF94A3B8)),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Expanded(
-                  child: SingleChildScrollView(
-                    child: StageManualDisplayModeList(
-                      grouped: grouped,
-                      currentMode: currentMode,
-                      originalMode: originalMode,
-                      recommendedMode: recommendedMode,
-                      onSelect: (m) => Navigator.of(ctx).pop(m),
-                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),

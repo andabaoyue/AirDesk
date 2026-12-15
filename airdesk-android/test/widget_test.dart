@@ -11,9 +11,25 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
   testWidgets('AirDeskApp renders home connect title', (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
     await tester.pumpWidget(const AirDeskApp());
     expect(find.text('AirDesk'), findsOneWidget);
-    expect(find.text('v0.20.0'), findsOneWidget);
+    expect(find.text('连接电脑'), findsOneWidget);
+  });
+
+  test('StorageService persists app theme mode with whitelist fallback', () async {
+    SharedPreferences.setMockInitialValues({});
+    final storage = StorageService();
+    expect(await storage.getAppThemeMode(), 'system');
+
+    await storage.setAppThemeMode('light');
+    expect(await storage.getAppThemeMode(), 'light');
+
+    await storage.setAppThemeMode('dark');
+    expect(await storage.getAppThemeMode(), 'dark');
+
+    await storage.setAppThemeMode('invalid_mode');
+    expect(await storage.getAppThemeMode(), 'system');
   });
 
   test('StorageService persists and clears relay hostId per endpoint', () async {

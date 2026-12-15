@@ -1,0 +1,459 @@
+// ignore: deprecated_member_use
+import 'package:flutter/material.dart';
+import '../../models/airdesk_models.dart';
+import '../../services/storage_service.dart';
+import '../../theme/airdesk_theme.dart';
+
+class HomeSettingsPage extends StatefulWidget {
+  final StorageService storage;
+  final ValueNotifier<ThemeMode>? themeModeNotifier;
+  final ScenePreset selectedPreset;
+  final bool preferHevc;
+  final bool allowOverlayTun;
+  final String? localTailscaleIp;
+  final List<String> overlayIps;
+  final String relayUrl;
+  final String customIceRaw;
+  final bool forceTurnRelay;
+  final bool batteryExempt;
+  final ValueChanged<ScenePreset> onSelectPreset;
+  final ValueChanged<bool> onToggleHevc;
+  final ValueChanged<bool> onToggleAllowOverlayTun;
+  final Future<({String? tailscaleIp, List<String> overlayIps})> Function() onRefreshOverlay;
+  final VoidCallback onAddRemoteHost;
+  final Future<void> Function({
+    required String relayUrl,
+    required String customIce,
+    required bool forceTurn,
+  }) onSaveRelayDefaults;
+  final Future<bool> Function() onRequestBatteryExempt;
+
+  const HomeSettingsPage({
+    super.key,
+    required this.storage,
+    this.themeModeNotifier,
+    required this.selectedPreset,
+    required this.preferHevc,
+    required this.allowOverlayTun,
+    required this.localTailscaleIp,
+    required this.overlayIps,
+    required this.relayUrl,
+    required this.customIceRaw,
+    required this.forceTurnRelay,
+    required this.batteryExempt,
+    required this.onSelectPreset,
+    required this.onToggleHevc,
+    required this.onToggleAllowOverlayTun,
+    required this.onRefreshOverlay,
+    required this.onAddRemoteHost,
+    required this.onSaveRelayDefaults,
+    required this.onRequestBatteryExempt,
+  });
+
+  @override
+  State<HomeSettingsPage> createState() => _HomeSettingsPageState();
+}
+
+class _HomeSettingsPageState extends State<HomeSettingsPage> {
+  late ThemeMode _themeMode;
+  late ScenePreset _preset;
+  late bool _preferHevc;
+  late bool _allowOverlayTun;
+  String? _tailscaleIp;
+  late List<String> _overlayIps;
+  late String _relayUrl;
+  late String _customIceRaw;
+  late bool _forceTurnRelay;
+  late bool _batteryExempt;
+  bool _refreshingOverlay = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _themeMode = widget.themeModeNotifier?.value ?? ThemeMode.system;
+    _preset = widget.selectedPreset;
+    _preferHevc = widget.preferHevc;
+    _allowOverlayTun = widget.allowOverlayTun;
+    _tailscaleIp = widget.localTailscaleIp;
+    _overlayIps = List<String>.from(widget.overlayIps);
+    _relayUrl = widget.relayUrl;
+    _customIceRaw = widget.customIceRaw;
+    _forceTurnRelay = widget.forceTurnRelay;
+    _batteryExempt = widget.batteryExempt;
+  }
+
+  Future<void> _setThemeMode(ThemeMode mode) async {
+    setState(() => _themeMode = mode);
+    widget.themeModeNotifier?.value = mode;
+    await widget.storage.setAppThemeMode(serializeAirDeskThemeMode(mode));
+  }
+
+  Widget _sectionLabel(String text) {
+    final c = context.adColors;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(4, 18, 4, 8),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w600,
+          color: c.textSecondary,
+        ),
+      ),
+    );
+  }
+
+  Widget _groupBox(List<Widget> children) {
+    final c = context.adColors;
+    return Container(
+      decoration: BoxDecoration(
+        color: c.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: c.divider, width: 1),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            children[i],
+            if (i < children.length - 1) Divider(height: 1, indent: 16, color: c.divider),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openRelayDefaultsDialog() async {
+    final urlCtrl = TextEditingController(text: _relayUrl);
+    final iceCtrl = TextEditingController(text: _customIceRaw);
+    var forceTurn = _forceTurnRelay;
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setDlg) {
+            return AlertDialog(
+              title: const Text('默认公网中继与网络'),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    TextField(
+                      controller: urlCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '默认中继服务地址',
+                        hintText: 'https://relay.example.com',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: iceCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '自定义 STUN/TURN（选填）',
+                        hintText: '多个地址用逗号分隔',
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('强制走中继兜底'),
+                      value: forceTurn,
+                      onChanged: (v) => setDlg(() => forceTurn = v),
+                    ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.of(ctx).pop(false),
+                  child: const Text('取消'),
+                ),
+                FilledButton(
+                  onPressed: () => Navigator.of(ctx).pop(true),
+                  child: const Text('保存'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    if (saved == true) {
+      final nextUrl = urlCtrl.text.trim();
+      final nextIce = iceCtrl.text.trim();
+      await widget.onSaveRelayDefaults(
+        relayUrl: nextUrl,
+        customIce: nextIce,
+        forceTurn: forceTurn,
+      );
+      if (mounted) {
+        setState(() {
+          _relayUrl = nextUrl;
+          _customIceRaw = nextIce;
+          _forceTurnRelay = forceTurn;
+        });
+      }
+    }
+    urlCtrl.dispose();
+    iceCtrl.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = context.adColors;
+    final overlayDesc = _tailscaleIp != null && _tailscaleIp!.isNotEmpty
+        ? '本机 Tailscale IP：$_tailscaleIp'
+        : (_overlayIps.isNotEmpty
+            ? '检测到异地组网 IP：${_overlayIps.join(", ")}'
+            : '未检测到本机异地组网连接');
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
+        children: [
+          _sectionLabel('外观'),
+          _groupBox([
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '主题外观',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Container(
+                    padding: const EdgeInsets.all(3),
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      children: [
+                        for (final item in const [
+                          (ThemeMode.system, '跟随系统'),
+                          (ThemeMode.light, '浅色'),
+                          (ThemeMode.dark, '深色'),
+                        ])
+                          Expanded(
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(9),
+                              onTap: () => _setThemeMode(item.$1),
+                              child: Container(
+                                constraints: const BoxConstraints(minHeight: 40),
+                                alignment: Alignment.center,
+                                padding: const EdgeInsets.symmetric(vertical: 8),
+                                decoration: BoxDecoration(
+                                  color: _themeMode == item.$1 ? c.surface : Colors.transparent,
+                                  borderRadius: BorderRadius.circular(9),
+                                  border: _themeMode == item.$1
+                                      ? Border.all(color: c.divider)
+                                      : null,
+                                ),
+                                child: Text(
+                                  item.$2,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: _themeMode == item.$1
+                                        ? FontWeight.w600
+                                        : FontWeight.w500,
+                                    color: _themeMode == item.$1
+                                        ? c.textPrimary
+                                        : c.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ]),
+          _sectionLabel('默认画面'),
+          _groupBox([
+            for (final p in ScenePreset.values)
+              ListTile(
+                minTileHeight: 56,
+                title: Text(
+                  p.label,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: _preset == p ? FontWeight.w600 : FontWeight.w500,
+                    color: c.textPrimary,
+                  ),
+                ),
+                subtitle: Text(
+                  p.subtitle,
+                  style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                ),
+                trailing: Icon(
+                  _preset == p ? Icons.check_circle_rounded : Icons.circle_outlined,
+                  color: _preset == p ? c.accent : c.textTertiary,
+                ),
+                onTap: () {
+                  setState(() => _preset = p);
+                  widget.onSelectPreset(p);
+                },
+              ),
+            SwitchListTile(
+              title: Text(
+                '优先使用 H.265 编码',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                '画质更清、省流量；不支持时自动回退 H.264',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              value: _preferHevc,
+              onChanged: (v) {
+                setState(() => _preferHevc = v);
+                widget.onToggleHevc(v);
+              },
+            ),
+          ]),
+          _sectionLabel('异地与网络'),
+          _groupBox([
+            ListTile(
+              minTileHeight: 58,
+              title: Text(
+                'Tailscale / 异地组网状态',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                overlayDesc,
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              trailing: IconButton(
+                tooltip: '刷新组网状态',
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: _refreshingOverlay
+                    ? null
+                    : () async {
+                        setState(() => _refreshingOverlay = true);
+                        final res = await widget.onRefreshOverlay();
+                        if (!mounted) return;
+                        setState(() {
+                          _tailscaleIp = res.tailscaleIp;
+                          _overlayIps = res.overlayIps;
+                          _refreshingOverlay = false;
+                        });
+                      },
+                icon: _refreshingOverlay
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: c.accent),
+                      )
+                    : Icon(Icons.refresh_rounded, color: c.textSecondary),
+              ),
+            ),
+            ListTile(
+              minTileHeight: 56,
+              title: Text(
+                '添加异地收藏主机',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                '手动收藏固定 IP 电脑到首页「我的电脑」',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              trailing: Icon(Icons.chevron_right_rounded, color: c.textTertiary),
+              onTap: widget.onAddRemoteHost,
+            ),
+            SwitchListTile(
+              title: Text(
+                '自定义私网兼容（ZeroTier / WireGuard）',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                '允许连接私有虚拟网卡网段',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              value: _allowOverlayTun,
+              onChanged: (v) {
+                setState(() => _allowOverlayTun = v);
+                widget.onToggleAllowOverlayTun(v);
+              },
+            ),
+            ListTile(
+              minTileHeight: 58,
+              title: Text(
+                '默认公网中继与网络设置',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                _relayUrl.isEmpty ? '未设置默认中继地址' : _relayUrl,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              trailing: Icon(Icons.chevron_right_rounded, color: c.textTertiary),
+              onTap: _openRelayDefaultsDialog,
+            ),
+          ]),
+          _sectionLabel('运行与关于'),
+          _groupBox([
+            ListTile(
+              minTileHeight: 58,
+              title: Text(
+                '后台防休眠（电池优化）',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                _batteryExempt ? '已允许后台保活，切应用不易断连' : '建议开启，防止锁屏或切屏中断连接',
+                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              ),
+              trailing: _batteryExempt
+                  ? Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                      decoration: BoxDecoration(
+                        color: c.okSoft,
+                        borderRadius: BorderRadius.circular(99),
+                      ),
+                      child: Text(
+                        '已就绪',
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                          color: c.ok,
+                        ),
+                      ),
+                    )
+                  : TextButton(
+                      onPressed: () async {
+                        final ok = await widget.onRequestBatteryExempt();
+                        if (mounted) setState(() => _batteryExempt = ok);
+                      },
+                      child: const Text('去开启'),
+                    ),
+            ),
+            ListTile(
+              minTileHeight: 54,
+              title: Text(
+                '关于 AirDesk',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              trailing: Text(
+                'v0.23.0',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  color: c.textSecondary,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ),
+          ]),
+        ],
+      ),
+    );
+  }
+}

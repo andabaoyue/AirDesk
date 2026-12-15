@@ -10,19 +10,24 @@ import '../services/native_bridge.dart';
 import '../services/relay_share_token.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
+import '../theme/airdesk_theme.dart';
+import '../widgets/home/connect_new_host_sheet.dart';
 import '../widgets/home/device_book_section.dart';
+import '../widgets/home/home_settings_sheet.dart';
 import 'remote_stage_page.dart';
 
 class HomeConnectPage extends StatefulWidget {
   final StorageService storage;
   final DiscoveryService discovery;
   final WebRtcSessionService session;
+  final ValueNotifier<ThemeMode>? themeModeNotifier;
 
   const HomeConnectPage({
     super.key,
     required this.storage,
     required this.discovery,
     required this.session,
+    this.themeModeNotifier,
   });
 
   @override
@@ -60,12 +65,10 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   bool _preferHevc = false;
   bool _relayHasToken = false;
   bool _relayUsePasswordAuth = false;
-  bool _showRelayIceAdvanced = false;
   bool _forceTurnRelay = false;
   String? _localTailscaleIp;
   List<String> _overlayIps = [];
   int _manualPort = DiscoveryService.defaultPort;
-  int _homeTab = 0; // 0: 局域网/热点, 1: Tailscale异地, 2: 公网中继
   ScenePreset _selectedPreset = ScenePreset.officeClear;
 
   @override
@@ -277,7 +280,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
           tok = await widget.storage.getTokenForRelay(rk, hostId: profile.hostId);
         }
         if (tok != null && tok.isNotEmpty) {
-          _showSnack('Smart Route: 命中 USB 有线直连 (${usbMatch.ip})');
+          _showSnack('已通过 USB 有线连接 (${usbMatch.ip})');
           await widget.session.connect(
             hostIp: usbMatch.ip,
             port: usbMatch.port,
@@ -309,7 +312,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
             tok = await widget.storage.getTokenForRelay(rk, hostId: profile.hostId);
           }
           if (tok != null && tok.isNotEmpty) {
-            _showSnack('Smart Route: 命中局域网 0 流量直连 (${probed.ip})');
+            _showSnack('已通过局域网连接 (${probed.ip})');
             await widget.session.connect(
               hostIp: probed.ip,
               port: probed.port,
@@ -336,7 +339,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       }
       final customIce = profile.customIceRaw.trim();
       if (tok != null && tok.isNotEmpty) {
-        _showSnack('Smart Route: 回落至公网中继直连');
+        _showSnack('已切换公网连接');
         await widget.session.connect(
           signalingUrl: profile.relayUrl,
           customIceRaw: customIce.isEmpty ? null : customIce,
@@ -346,7 +349,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         return;
       }
       setState(() {
-        _homeTab = 2;
         _relayUrlCtrl.text = profile.relayUrl;
         _relayHostIdCtrl.text = profile.hostId;
         if (customIce.isNotEmpty) _customIceCtrl.text = customIce;
@@ -359,21 +361,22 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       _showPinDialog(profile.lastLanIp, profile.lastLanPort);
       return;
     }
-    _showSnack('未检测到该主机的局域网或中继可用路径');
+    _showSnack('未检测到该主机的局域网或公网可用路径');
   }
 
   void _showSnack(String text) {
     if (!mounted) return;
+    final c = context.adColors;
     ScaffoldMessenger.of(context)
       ..clearSnackBars()
       ..showSnackBar(
         SnackBar(
-          content: Text(text, style: const TextStyle(color: Colors.white, fontSize: 12.5)),
-          backgroundColor: const Color(0xE60F172A),
+          content: Text(text, style: TextStyle(color: c.textPrimary, fontSize: 13)),
+          backgroundColor: c.surfaceSubtle,
           behavior: SnackBarBehavior.floating,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(12),
-            side: const BorderSide(color: Color(0xFF334155)),
+            side: BorderSide(color: c.borderStrong),
           ),
         ),
       );
@@ -403,22 +406,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     }
   }
 
-  Future<void> _pasteClipboardToManual() async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final txt = (data?.text ?? '').trim();
-    if (txt.isEmpty) {
-      _showSnack('剪贴板为空');
-      return;
-    }
-    if (_parseUrlAndFill(txt)) {
-      _showSnack('已识别连接地址：${_ipCtrl.text}:$_manualPort');
-    } else {
-      _ipCtrl.text = txt;
-      setState(() {});
-    }
-  }
-
-  Future<void> _pasteClipboardToRelay() async {
+  Future<bool> _pasteSmartFromClipboard() async {
     ClipboardData? data;
     try {
       data = await Clipboard.getData(Clipboard.kTextPlain);
@@ -428,16 +416,42 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     final txt = (data?.text ?? '').trim();
     if (txt.isEmpty) {
       setState(() => _showManualRelayTokenInput = true);
-      _showSnack('剪贴板为空或读取受限，请手动粘贴分享口令');
-      return;
+      _showSnack('剪贴板为空或读取受限，请手动粘贴连接口令');
+      return false;
     }
     if (txt.startsWith(relaySharePrefix)) {
-      await _applyRelayShareToken(txt);
-      return;
+      return _applyRelayShareToken(txt);
     }
-    _relayUrlCtrl.text = txt;
-    _parseRelayInput(txt);
-    _showSnack('已填充中继地址');
+    final uri = Uri.tryParse(txt.contains('://') ? txt : 'http://$txt');
+    final isPublicHttps = txt.startsWith('https://') ||
+        (uri != null &&
+            uri.host.isNotEmpty &&
+            !_isLocalOrPrivateHost(uri.host) &&
+            txt.startsWith('http'));
+    if (isPublicHttps) {
+      _relayUrlCtrl.text = txt;
+      _parseRelayInput(txt);
+      _showSnack('已识别公网中继地址');
+      return true;
+    }
+    if (_parseUrlAndFill(txt)) {
+      _showSnack('已识别连接地址：${_ipCtrl.text}:$_manualPort');
+      return true;
+    }
+    _ipCtrl.text = txt;
+    setState(() {});
+    _showSnack('已填充到地址栏');
+    return true;
+  }
+
+  bool _isLocalOrPrivateHost(String host) {
+    final h = host.trim();
+    return h == 'localhost' ||
+        h.startsWith('127.') ||
+        h.startsWith('192.168.') ||
+        h.startsWith('10.') ||
+        h.startsWith('100.') ||
+        RegExp(r'^172\.(1[6-9]|2\d|3[0-1])\.').hasMatch(h);
   }
 
   Future<bool> _applyRelayShareToken(String rawToken) async {
@@ -467,7 +481,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     }
     if (!mounted) return true;
     setState(() {
-      _homeTab = 2;
       _showManualRelayTokenInput = false;
       _manualRelayTokenCtrl.clear();
     });
@@ -492,20 +505,16 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         _showSnack('这是被控端专用口令，请在控制端使用控制端口令');
         return;
       }
+      final c = context.adColors;
       showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF111824),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(0xFF283548)),
-          ),
           title: const Text('导入公网中继口令', style: TextStyle(fontSize: 16)),
           content: Text(
             '中继地址：${decoded.url}'
             '${decoded.label.isNotEmpty ? "\n主机：${decoded.label}" : ""}'
             '${decoded.hostId.isNotEmpty ? "\nID：${decoded.hostId}" : ""}',
-            style: const TextStyle(fontSize: 12.5, color: Color(0xFFCBD5E1)),
+            style: TextStyle(fontSize: 13, color: c.textSecondary),
           ),
           actions: [
             TextButton(
@@ -580,11 +589,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       await showDialog<void>(
         context: context,
         builder: (ctx) => AlertDialog(
-          backgroundColor: const Color(0xFF111824),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(0xFF283548)),
-          ),
           title: Text(
             '配置 MAC 地址 · ${profile.hostLabel.isNotEmpty ? profile.hostLabel : profile.hostId}',
             style: const TextStyle(fontSize: 15),
@@ -656,11 +660,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF111824),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF283548)),
-        ),
         title: const Text('添加异地电脑（Tailscale / ZeroTier）', style: TextStyle(fontSize: 16)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
@@ -798,7 +797,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         await _initData();
         if (!mounted) return;
         setState(() {
-          _homeTab = 1;
           if (pin.isNotEmpty) _pinCtrl.text = pin;
         });
         _showSnack('已识别 Tailscale 主机：${uri.host}:$port');
@@ -810,7 +808,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         );
       } else if (isPrivateIp || uri.scheme == 'http') {
         setState(() {
-          _homeTab = 0;
           _ipCtrl.text = uri.host;
           _manualPort = port;
           if (pin.isNotEmpty) _pinCtrl.text = pin;
@@ -826,7 +823,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         final portPart = uri.hasPort ? ':${uri.port}' : '';
         final relayBase = '${uri.scheme}://${uri.host}$portPart';
         setState(() {
-          _homeTab = 2;
           _relayUrlCtrl.text = relayBase;
           if (pin.isNotEmpty) _relayPinCtrl.text = pin;
         });
@@ -839,119 +835,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     } catch (_) {
       _showSnack('二维码格式无法识别：$trimmed');
     }
-  }
-
-  void _showPresetSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: const Color(0xFF0E1520),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-        side: BorderSide(color: Color(0xFF283548)),
-      ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setSheetState) => Padding(
-          padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                children: [
-                  const Text(
-                    '选择默认清晰度与帧率预设',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
-                  ),
-                  const Spacer(),
-                  IconButton(
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => Navigator.of(ctx).pop(),
-                    icon: const Icon(Icons.close_rounded, size: 18),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              GridView.count(
-                crossAxisCount: 2,
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                mainAxisSpacing: 8,
-                crossAxisSpacing: 8,
-                childAspectRatio: 2.35,
-                children: ScenePreset.values.map((p) {
-                  final selected = p == _selectedPreset;
-                  return InkWell(
-                    borderRadius: BorderRadius.circular(12),
-                    onTap: () async {
-                      await widget.storage.setScenePreset(p);
-                      if (mounted) setState(() => _selectedPreset = p);
-                      if (ctx.mounted) Navigator.of(ctx).pop();
-                    },
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: selected ? const Color(0xFF1E3A8A) : const Color(0xFF141D2B),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: selected ? const Color(0xFF60A5FA) : const Color(0xFF263346),
-                        ),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Text(
-                            p.label,
-                            style: const TextStyle(
-                              fontSize: 13,
-                              fontWeight: FontWeight.w600,
-                              color: Colors.white,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            p.subtitle,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 10.5, color: Color(0xFF94A3B8)),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                }).toList(),
-              ),
-              const SizedBox(height: 10),
-              Container(
-                decoration: BoxDecoration(
-                  color: const Color(0xFF141D2B),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: const Color(0xFF263346)),
-                ),
-                child: SwitchListTile.adaptive(
-                  dense: true,
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-                  title: const Text(
-                    '优先尝试 H.265 / HEVC 硬解协商',
-                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
-                  ),
-                  subtitle: const Text(
-                    '独显电脑与新旗舰机可用更高画质更低码率；不支持时自动回退 H.264',
-                    style: TextStyle(fontSize: 10.5, color: Color(0xFF94A3B8)),
-                  ),
-                  value: _preferHevc,
-                  onChanged: (v) async {
-                    await widget.storage.setPreferHevc(v);
-                    setSheetState(() {});
-                    if (mounted) setState(() => _preferHevc = v);
-                  },
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 
   /// Resolve the stable hostId for an address we are about to connect to.
@@ -1040,11 +923,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDlgState) => AlertDialog(
-          backgroundColor: const Color(0xFF111824),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-            side: const BorderSide(color: Color(0xFF283548)),
-          ),
           title: Text('连接到 $ip', style: const TextStyle(fontSize: 16)),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1224,11 +1102,6 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        backgroundColor: const Color(0xFF111824),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: const BorderSide(color: Color(0xFF283548)),
-        ),
         title: const Text('输入远程电脑 6 位配对码', style: TextStyle(fontSize: 16)),
         content: TextField(
           controller: ctrl,
@@ -1285,13 +1158,9 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
-      backgroundColor: const Color(0xFF0E1520),
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-        side: BorderSide(color: Color(0xFF283548)),
-      ),
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setSheetState) {
+          final c = ctx.adColors;
           Future<void> refreshList() async {
             if (!ctx.mounted) return;
             setSheetState(() {
@@ -1417,34 +1286,36 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                 children: [
                   Row(
                     children: [
-                      const Icon(Icons.swap_horiz_rounded, size: 19, color: Color(0xFF60A5FA)),
+                      Icon(Icons.swap_horiz_rounded, size: 19, color: c.accent),
                       const SizedBox(width: 7),
                       Expanded(
                         child: Text(
                           '局域网免控屏快传 · $title',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                          style: TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
                         ),
                       ),
                       IconButton(
                         tooltip: '刷新文件列表',
-                        visualDensity: VisualDensity.compact,
                         onPressed: (loading || busy) ? null : refreshList,
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
+                        icon: const Icon(Icons.refresh_rounded, size: 20),
                       ),
                       IconButton(
-                        visualDensity: VisualDensity.compact,
                         onPressed: () => Navigator.of(ctx).pop(),
-                        icon: const Icon(Icons.close_rounded, size: 18),
+                        icon: const Icon(Icons.close_rounded, size: 20),
                       ),
                     ],
                   ),
                   Text(
                     statusText,
                     style: TextStyle(
-                      fontSize: 11.5,
-                      color: authRequired ? const Color(0xFFFBBF24) : const Color(0xFF94A3B8),
+                      fontSize: 12,
+                      color: authRequired ? c.warn : c.textSecondary,
                     ),
                   ),
                   if (progress != null) ...[
@@ -1483,7 +1354,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                   const SizedBox(height: 10),
                   SizedBox(
                     width: double.infinity,
-                    height: 40,
+                    height: 48,
                     child: FilledButton.icon(
                       onPressed: (busy || authRequired) ? null : pickAndUpload,
                       icon: const Icon(Icons.upload_file_rounded, size: 18),
@@ -1491,9 +1362,9 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  const Text(
+                  Text(
                     '电脑「下载/AirDesk」文件列表（点右侧下载到手机）',
-                    style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8)),
+                    style: TextStyle(fontSize: 12, color: c.textSecondary),
                   ),
                   const SizedBox(height: 6),
                   if (loading)
@@ -1502,59 +1373,69 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                       child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
                     )
                   else if (files.isEmpty)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 14),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 14),
                       child: Text(
                         '暂无可下载文件（电脑端收到或放入「下载/AirDesk」的文件会出现在这里）',
-                        style: TextStyle(fontSize: 11.5, color: Color(0xFF64748B)),
+                        style: TextStyle(fontSize: 12, color: c.textTertiary),
                       ),
                     )
                   else
                     Flexible(
-                      child: ListView.separated(
-                        shrinkWrap: true,
-                        itemCount: files.length,
-                        separatorBuilder: (_, _) => const SizedBox(height: 6),
-                        itemBuilder: (_, idx) {
-                          final item = files[idx];
-                          return Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF090E16),
-                              borderRadius: BorderRadius.circular(10),
-                              border: Border.all(color: const Color(0xFF1E293B)),
-                            ),
-                            child: Row(
-                              children: [
-                                const Icon(Icons.insert_drive_file_outlined, size: 17, color: Color(0xFF60A5FA)),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        item.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500),
-                                      ),
-                                      Text(
-                                        _formatFileBytes(item.size),
-                                        style: const TextStyle(fontSize: 10.5, color: Color(0xFF94A3B8)),
-                                      ),
-                                    ],
+                      child: Material(
+                        color: c.surfaceSubtle,
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(12),
+                          side: BorderSide(color: c.divider),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: ListView.separated(
+                          shrinkWrap: true,
+                          itemCount: files.length,
+                          separatorBuilder: (_, _) => Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: c.divider,
+                          ),
+                          itemBuilder: (_, idx) {
+                            final item = files[idx];
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.insert_drive_file_outlined, size: 18, color: c.accent),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          item.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w500,
+                                            color: c.textPrimary,
+                                          ),
+                                        ),
+                                        Text(
+                                          _formatFileBytes(item.size),
+                                          style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                                IconButton(
-                                  tooltip: '下载到手机',
-                                  visualDensity: VisualDensity.compact,
-                                  onPressed: busy ? null : () => downloadRemote(item),
-                                  icon: const Icon(Icons.download_rounded, size: 19, color: Color(0xFF34D399)),
-                                ),
-                              ],
-                            ),
-                          );
-                        },
+                                  IconButton(
+                                    tooltip: '下载到手机',
+                                    onPressed: busy ? null : () => downloadRemote(item),
+                                    icon: Icon(Icons.download_rounded, size: 20, color: c.ok),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
                       ),
                     ),
                 ],
@@ -1566,479 +1447,331 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     ).whenComplete(pinCtrl.dispose);
   }
 
-  Widget _buildHeaderBar() {
-    return Row(
-      children: [
-        Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            gradient: const LinearGradient(
-              colors: [Color(0xFF2563EB), Color(0xFF1D4ED8)],
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-            ),
-            borderRadius: BorderRadius.circular(11),
-            boxShadow: const [BoxShadow(color: Color(0x442563EB), blurRadius: 10)],
-          ),
-          child: const Icon(Icons.desktop_windows_rounded, color: Colors.white, size: 20),
+  void _connectManual() {
+    final parsed = _parseHostAndPort(_ipCtrl.text, _manualPort);
+    if (parsed.ip.isEmpty) {
+      _showSnack('请输入电脑 IP 地址');
+      return;
+    }
+    _manualPort = parsed.port;
+    _connectHost(parsed.ip, parsed.port, tryToken: true);
+  }
+
+  bool get _isSessionBusy {
+    final p = widget.session.phase;
+    return p == SessionPhase.connectingWs ||
+        p == SessionPhase.waitingApproval ||
+        p == SessionPhase.negotiatingRtc;
+  }
+
+  void _openConnectSheet({int initialMode = 0}) {
+    final busy = _isSessionBusy;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => ConnectNewHostSheet(
+        ipCtrl: _ipCtrl,
+        pinCtrl: _pinCtrl,
+        relayUrlCtrl: _relayUrlCtrl,
+        relayPinCtrl: _relayPinCtrl,
+        relayHostIdCtrl: _relayHostIdCtrl,
+        relayPasswordCtrl: _relayPasswordCtrl,
+        customIceCtrl: _customIceCtrl,
+        manualRelayTokenCtrl: _manualRelayTokenCtrl,
+        initialMode: initialMode,
+        relayHasToken: _relayHasToken,
+        relayUsePasswordAuth: _relayUsePasswordAuth,
+        forceTurnRelay: _forceTurnRelay,
+        showManualTokenInput: _showManualRelayTokenInput,
+        busy: busy,
+        onScanQr: _scanQrAndConnect,
+        onPasteSmart: _pasteSmartFromClipboard,
+        onApplyManualToken: _applyRelayShareToken,
+        onIpChanged: (v) {
+          final t = v.trim();
+          if (t.contains('://') || t.contains('?join=')) {
+            _parseUrlAndFill(t);
+          }
+        },
+        onConnectManual: _connectManual,
+        onUsbConnect: _tryUsbQuickConnect,
+        onLanFileTransfer: () {
+          final parsed = _parseHostAndPort(_ipCtrl.text, _manualPort);
+          if (parsed.ip.isEmpty) {
+            _showSnack('请先填写局域网电脑 IP');
+            return;
+          }
+          _showLanFileTransferSheet(parsed.ip, parsed.port, parsed.ip);
+        },
+        onAddRemoteHost: _showAddRemoteHostDialog,
+        onRelayUrlChanged: _parseRelayInput,
+        onRelayAuthModeChanged: (usePassword) {
+          setState(() => _relayUsePasswordAuth = usePassword);
+        },
+        onCustomIceChanged: (v) {
+          widget.storage.setCustomIceUrl(v.trim());
+        },
+        onForceTurnChanged: (v) async {
+          await widget.storage.setForceTurnRelay(v);
+          if (mounted) setState(() => _forceTurnRelay = v);
+        },
+        onConnectRelayToken: () => _connectRelay(tryToken: true),
+        onConnectRelayCredential: () => _connectRelay(tryToken: false),
+      ),
+    );
+  }
+
+  void _openSettingsPage() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HomeSettingsPage(
+          storage: widget.storage,
+          themeModeNotifier: widget.themeModeNotifier,
+          selectedPreset: _selectedPreset,
+          preferHevc: _preferHevc,
+          allowOverlayTun: _allowOverlayTun,
+          localTailscaleIp: _localTailscaleIp,
+          overlayIps: _overlayIps,
+          relayUrl: _relayUrlCtrl.text.trim(),
+          customIceRaw: _customIceCtrl.text.trim(),
+          forceTurnRelay: _forceTurnRelay,
+          batteryExempt: _batteryExempt,
+          onSelectPreset: (preset) async {
+            await widget.storage.setScenePreset(preset);
+            if (mounted) setState(() => _selectedPreset = preset);
+          },
+          onToggleHevc: (v) async {
+            await widget.storage.setPreferHevc(v);
+            if (mounted) setState(() => _preferHevc = v);
+          },
+          onToggleAllowOverlayTun: (v) async {
+            await widget.storage.setAllowOverlayTun(v);
+            await NativeBridge.setAllowOverlayTun(v);
+            if (mounted) setState(() => _allowOverlayTun = v);
+            await _refreshOverlayStatus();
+          },
+          onRefreshOverlay: () async {
+            await _refreshOverlayStatus();
+            return (tailscaleIp: _localTailscaleIp, overlayIps: _overlayIps);
+          },
+          onAddRemoteHost: _showAddRemoteHostDialog,
+          onSaveRelayDefaults: ({
+            required String relayUrl,
+            required String customIce,
+            required bool forceTurn,
+          }) async {
+            _relayUrlCtrl.text = relayUrl;
+            _customIceCtrl.text = customIce;
+            await widget.storage.setRemoteRelayUrl(relayUrl);
+            await widget.storage.setCustomIceUrl(customIce);
+            await widget.storage.setForceTurnRelay(forceTurn);
+            await _refreshRelayTokenFlag(relayUrl);
+            if (mounted) setState(() => _forceTurnRelay = forceTurn);
+          },
+          onRequestBatteryExempt: () async {
+            await NativeBridge.requestIgnoreBatteryOptimizations();
+            await Future<void>.delayed(const Duration(milliseconds: 500));
+            final exempt = await NativeBridge.isIgnoringBatteryOptimizations();
+            if (mounted) setState(() => _batteryExempt = exempt);
+            return exempt;
+          },
         ),
-        const SizedBox(width: 10),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      ),
+    );
+  }
+
+  Widget _buildStatusBanner(AirDeskColors c) {
+    final s = widget.session;
+    if (s.phase == SessionPhase.idle) return const SizedBox.shrink();
+    final isError = s.phase == SessionPhase.error;
+    final isConnecting = _isSessionBusy;
+    final accent = isError ? c.danger : c.accent;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: isError ? c.danger : c.borderStrong),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          child: Row(
             children: [
-              Row(
-                children: [
-                  const Text(
-                    'AirDesk',
-                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700, letterSpacing: 0.2),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
-                    decoration: BoxDecoration(
-                      color: const Color(0xFF172554),
-                      borderRadius: BorderRadius.circular(6),
-                      border: Border.all(color: const Color(0xFF2563EB)),
-                    ),
-                    child: const Text(
-                      'v0.20.0',
-                      style: TextStyle(fontSize: 10, color: Color(0xFF93C5FD), fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ],
+              if (isConnecting)
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+                )
+              else
+                Icon(
+                  isError ? Icons.error_outline_rounded : Icons.info_outline_rounded,
+                  size: 18,
+                  color: accent,
+                ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Text(
+                  s.statusMessage,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 13, color: c.textPrimary),
+                ),
               ),
-              const Text(
-                '低延迟无线串流 · 本地 / Tailscale / 公网',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
-              ),
+              if (isConnecting)
+                TextButton(
+                  onPressed: () => widget.session.disconnect(),
+                  child: const Text('取消'),
+                ),
             ],
           ),
         ),
-        const SizedBox(width: 8),
-        InkWell(
-          borderRadius: BorderRadius.circular(10),
-          onTap: _showPresetSheet,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-            decoration: BoxDecoration(
-              color: const Color(0xFF111824),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: const Color(0xFF263346)),
-            ),
+      ),
+    );
+  }
+
+  Widget _buildBatteryBanner(AirDeskColors c) {
+    if (_batteryExempt) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Material(
+        color: c.surface,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: c.divider),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () async {
+            await NativeBridge.requestIgnoreBatteryOptimizations();
+            await Future<void>.delayed(const Duration(milliseconds: 500));
+            final exempt = await NativeBridge.isIgnoringBatteryOptimizations();
+            if (mounted) setState(() => _batteryExempt = exempt);
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
             child: Row(
-              mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.tune_rounded, size: 14, color: Color(0xFF60A5FA)),
-                const SizedBox(width: 5),
-                Text(
-                  _selectedPreset.label,
-                  style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: Colors.white),
+                Icon(Icons.battery_saver_rounded, size: 18, color: c.warn),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '开启后台保活，切屏或锁屏时不断线',
+                    style: TextStyle(fontSize: 13, color: c.textPrimary),
+                  ),
                 ),
-                const SizedBox(width: 2),
-                const Icon(Icons.keyboard_arrow_down_rounded, size: 16, color: Color(0xFF94A3B8)),
+                const SizedBox(width: 8),
+                Text(
+                  '去开启',
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: c.accent,
+                  ),
+                ),
               ],
             ),
           ),
         ),
-      ],
-    );
-  }
-
-  Widget _buildStatusBanner(SessionPhase phase, bool busy) {
-    final isErr = phase == SessionPhase.error;
-    final borderColor = isErr
-        ? const Color(0xFFDC2626)
-        : (busy ? const Color(0xFF2563EB) : const Color(0xFF334155));
-    final textColor = isErr
-        ? const Color(0xFFF87171)
-        : (busy ? const Color(0xFF93C5FD) : const Color(0xFFFBBF24));
-
-    return Container(
-      margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0E1520),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: borderColor),
-      ),
-      child: Row(
-        children: [
-          if (busy)
-            const Padding(
-              padding: EdgeInsets.only(right: 8),
-              child: SizedBox(
-                width: 14,
-                height: 14,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-            )
-          else
-            Padding(
-              padding: const EdgeInsets.only(right: 8),
-              child: Icon(
-                isErr ? Icons.error_outline_rounded : Icons.info_outline_rounded,
-                size: 16,
-                color: textColor,
-              ),
-            ),
-          Expanded(
-            child: Text(
-              widget.session.statusMessage,
-              style: TextStyle(fontSize: 12, color: textColor),
-            ),
-          ),
-          if (busy)
-            TextButton(
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                minimumSize: const Size(0, 28),
-              ),
-              onPressed: () => widget.session.disconnect(),
-              child: const Text('取消', style: TextStyle(fontSize: 12, color: Color(0xFFF87171))),
-            ),
-        ],
       ),
     );
   }
 
-  Widget _buildSegmentedTabs() {
-    final tabs = [
-      (Icons.wifi_rounded, '局域网/热点'),
-      (Icons.hub_rounded, 'Tailscale'),
-      (Icons.public_rounded, '公网中继'),
-    ];
-    return Container(
-      padding: const EdgeInsets.all(4),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0C121B),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: const Color(0xFF1E293B)),
-      ),
-      child: Row(
-        children: List.generate(tabs.length, (i) {
-          final selected = _homeTab == i;
-          final (icon, label) = tabs[i];
-          return Expanded(
-            child: GestureDetector(
-              onTap: () => setState(() => _homeTab = i),
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 160),
-                padding: const EdgeInsets.symmetric(vertical: 8),
-                decoration: BoxDecoration(
-                  color: selected ? const Color(0xFF2563EB) : Colors.transparent,
-                  borderRadius: BorderRadius.circular(9),
-                ),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(
-                      icon,
-                      size: 15,
-                      color: selected ? Colors.white : const Color(0xFF94A3B8),
-                    ),
-                    const SizedBox(width: 5),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
-                          color: selected ? Colors.white : const Color(0xFF94A3B8),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          );
-        }),
-      ),
-    );
-  }
-
-  Widget _buildHostTile({
-    required String title,
-    required String subtitle,
-    required bool hasToken,
-    required bool busy,
-    required VoidCallback onConnect,
-    VoidCallback? onQuickFile,
-    VoidCallback? onDelete,
-  }) {
-    return Container(
-      margin: const EdgeInsets.only(top: 8),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFF090E16),
-        borderRadius: BorderRadius.circular(11),
-        border: Border.all(
-          color: hasToken ? const Color(0xFF059669) : const Color(0xFF1F2C3F),
-        ),
-      ),
-      child: Row(
+  Widget _buildEmptyState(AirDeskColors c) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 12),
+      child: Column(
         children: [
           Container(
-            width: 8,
-            height: 8,
-            margin: const EdgeInsets.only(right: 10),
+            width: 56,
+            height: 56,
             decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: hasToken ? const Color(0xFF34D399) : const Color(0xFF60A5FA),
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: c.divider),
+            ),
+            child: Icon(Icons.desktop_windows_rounded, size: 28, color: c.textSecondary),
+          ),
+          const SizedBox(height: 14),
+          Text(
+            '还没有保存的电脑',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w600,
+              color: c.textPrimary,
             ),
           ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 11.5,
-                    color: Color(0xFF94A3B8),
-                    fontFamily: 'monospace',
-                  ),
-                ),
-              ],
-            ),
+          const SizedBox(height: 6),
+          Text(
+            '在电脑端打开 AirDesk，扫一下二维码即可连接',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 13, color: c.textSecondary),
           ),
-          if (onQuickFile != null)
-            IconButton(
-              tooltip: '局域网快传',
-              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              onPressed: busy ? null : onQuickFile,
-              icon: const Icon(Icons.swap_horiz_rounded, size: 19, color: Color(0xFF60A5FA)),
-            ),
-          if (onDelete != null)
-            IconButton(
-              tooltip: '移除',
-              constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-              padding: EdgeInsets.zero,
-              visualDensity: VisualDensity.compact,
-              onPressed: busy ? null : onDelete,
-              icon: const Icon(Icons.delete_outline_rounded, size: 18, color: Color(0xFF94A3B8)),
-            ),
-          const SizedBox(width: 4),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: hasToken ? const Color(0xFF059669) : const Color(0xFF2563EB),
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
-              minimumSize: const Size(0, 34),
-            ),
-            onPressed: busy ? null : onConnect,
-            child: Text(hasToken ? '免密秒连' : '连接', style: const TextStyle(fontSize: 12.5)),
+          const SizedBox(height: 16),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: [
+              FilledButton.icon(
+                onPressed: _scanQrAndConnect,
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                label: const Text('扫码连接'),
+              ),
+              OutlinedButton.icon(
+                onPressed: () => _openConnectSheet(),
+                icon: const Icon(Icons.add_rounded, size: 18),
+                label: const Text('手动连接'),
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  Widget _buildLanTab(bool busy) {
+  Widget _buildNearbyLanSection(AirDeskColors c, bool busy) {
+    final savedIds = _hostProfiles.map((p) => p.hostId).where((id) => id.isNotEmpty).toSet();
+    final nearby = _discovered.where((h) {
+      if (h.hostId.isNotEmpty && savedIds.contains(h.hostId)) return false;
+      return true;
+    }).toList();
+    if (nearby.isEmpty) return const SizedBox.shrink();
+
     return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _buildCard(
-          title: '局域网 / 热点自动发现',
-          trailing: IconButton(
-            visualDensity: VisualDensity.compact,
-            onPressed: _scanning ? null : _scanLan,
-            icon: _scanning
-                ? const SizedBox(
-                    width: 16,
-                    height: 16,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.refresh_rounded, size: 19),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              if (_discovered.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  child: Text(
-                    _scanning
-                        ? '正在通过 UDP 广播检索同网段电脑...'
-                        : '暂未扫描到在线电脑（请确认电脑端已点“启动串流与配对”且同处热点/Wi-Fi）',
-                    style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-                  ),
-                ),
-              for (final h in _discovered)
-                _buildHostTile(
-                  title: h.hostname,
-                  subtitle: '${h.ip}:${h.port}${h.version.isNotEmpty ? " · v${h.version}" : ""}',
-                  hasToken: h.hasTrustedToken,
-                  busy: busy,
-                  onQuickFile: () => _showLanFileTransferSheet(h.ip, h.port, h.hostname),
-                  onConnect: () => _connectHost(h.ip, h.port, tryToken: true),
-                ),
-              if (_recent.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                const Text('最近连接', style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8))),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: _recent
-                      .map(
-                        (r) => ActionChip(
-                          visualDensity: VisualDensity.compact,
-                          avatar: const Icon(Icons.history_rounded, size: 15),
-                          label: Text('${r.hostname} (${r.ip})', style: const TextStyle(fontSize: 11.5)),
-                          onPressed: busy ? null : () => _connectHost(r.ip, r.port),
-                        ),
-                      )
-                      .toList(),
-                ),
-              ],
-            ],
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(
+            '附近局域网电脑',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: c.textSecondary,
+            ),
           ),
         ),
-        const SizedBox(height: 10),
-        _buildCard(
-          title: '手动连接',
+        Material(
+          color: c.surface,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(14),
+            side: BorderSide(color: c.divider),
+          ),
+          clipBehavior: Clip.antiAlias,
           child: Column(
             children: [
-              Row(
-                children: [
-                  Expanded(
-                    child: _buildQuickActionPill(
-                      icon: Icons.qr_code_scanner_rounded,
-                      label: '扫码连接',
-                      bgColor: const Color(0xFF172554),
-                      borderColor: const Color(0xFF2563EB),
-                      fgColor: const Color(0xFF93C5FD),
-                      onTap: busy ? null : _scanQrAndConnect,
-                    ),
+              for (int i = 0; i < nearby.length; i++) ...[
+                if (i > 0)
+                  Divider(
+                    height: 1,
+                    thickness: 1,
+                    indent: 64,
+                    color: c.divider,
                   ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _buildQuickActionPill(
-                      icon: Icons.usb_rounded,
-                      label: 'USB 直连',
-                      bgColor: const Color(0xFF06281E),
-                      borderColor: const Color(0xFF059669),
-                      fgColor: const Color(0xFF34D399),
-                      onTap: busy ? null : _tryUsbQuickConnect,
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: _buildQuickActionPill(
-                      icon: Icons.content_paste_go_rounded,
-                      label: '粘贴链接',
-                      bgColor: const Color(0xFF111824),
-                      borderColor: const Color(0xFF263346),
-                      fgColor: const Color(0xFFCBD5E1),
-                      onTap: _pasteClipboardToManual,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 12),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: TextField(
-                      controller: _ipCtrl,
-                      decoration: const InputDecoration(
-                        labelText: '电脑 IP / IP:端口',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 2,
-                    child: TextField(
-                      controller: _pinCtrl,
-                      keyboardType: TextInputType.number,
-                      maxLength: 6,
-                      decoration: const InputDecoration(
-                        labelText: '6 位配对码',
-                        counterText: '',
-                        border: OutlineInputBorder(),
-                        isDense: true,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              Row(
-                children: [
-                  Expanded(
-                    flex: 3,
-                    child: SizedBox(
-                      height: 42,
-                      child: FilledButton.icon(
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                        ),
-                        onPressed: busy
-                            ? null
-                            : () {
-                                final parsed = _parseHostAndPort(_ipCtrl.text, _manualPort);
-                                _connectHost(parsed.ip, parsed.port);
-                              },
-                        icon: const Icon(Icons.bolt_rounded, size: 17),
-                        label: const Text(
-                          '直连电脑',
-                          maxLines: 1,
-                          softWrap: false,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    flex: 2,
-                    child: SizedBox(
-                      height: 42,
-                      child: OutlinedButton.icon(
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 10),
-                        ),
-                        onPressed: busy
-                            ? null
-                            : () {
-                                final parsed = _parseHostAndPort(_ipCtrl.text, _manualPort);
-                                if (parsed.ip.isEmpty) {
-                                  _showSnack('请先填写或扫描电脑 IP');
-                                  return;
-                                }
-                                _showLanFileTransferSheet(parsed.ip, parsed.port, parsed.ip);
-                              },
-                        icon: const Icon(Icons.swap_horiz_rounded, size: 17),
-                        label: const Text(
-                          '文件快传',
-                          maxLines: 1,
-                          softWrap: false,
-                          style: TextStyle(fontSize: 12.5),
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
+                _buildNearbyRow(c, nearby[i], busy),
+              ],
             ],
           ),
         ),
@@ -2046,488 +1779,235 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     );
   }
 
-  Widget _buildTailscaleTab(bool busy) {
-    final hasNet = _localTailscaleIp != null || _overlayIps.isNotEmpty;
-    return Column(
-      children: [
-        _buildCard(
-          title: 'Tailscale / 异地主机',
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+  Widget _buildNearbyRow(AirDeskColors c, AirDeskHostInfo host, bool busy) {
+    final title = host.hostname.isNotEmpty ? host.hostname : host.ip;
+    final subtitle = host.isUsb
+        ? 'USB 有线直连 · ${host.ip}'
+        : '局域网已发现 · ${host.ip}';
+    return InkWell(
+      onTap: busy
+          ? null
+          : () => _connectHost(
+                host.ip,
+                host.port,
+                tryToken: true,
+                hostId: host.hostId.isNotEmpty ? host.hostId : null,
+              ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(minHeight: 68),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
             children: [
-              IconButton(
-                tooltip: '扫码连接',
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
-                onPressed: busy ? null : _scanQrAndConnect,
-                icon: const Icon(Icons.qr_code_scanner_rounded, size: 18, color: Color(0xFF60A5FA)),
-              ),
-              IconButton(
-                tooltip: '刷新网卡',
-                constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                padding: EdgeInsets.zero,
-                visualDensity: VisualDensity.compact,
-                onPressed: _refreshOverlayStatus,
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-              ),
-              const SizedBox(width: 2),
-              FilledButton.tonalIcon(
-                style: FilledButton.styleFrom(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  minimumSize: const Size(0, 32),
-                ),
-                onPressed: _showAddRemoteHostDialog,
-                icon: const Icon(Icons.add_rounded, size: 16),
-                label: const Text('添加主机', style: TextStyle(fontSize: 12)),
-              ),
-            ],
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: const Color(0xFF090E16),
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(
-                    color: hasNet ? const Color(0xFF059669) : const Color(0xFF1F2C3F),
-                  ),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      hasNet ? Icons.verified_user_rounded : Icons.wifi_tethering_off_rounded,
-                      size: 16,
-                      color: hasNet ? const Color(0xFF34D399) : const Color(0xFF94A3B8),
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(10),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        _localTailscaleIp != null
-                            ? '本机 Tailscale 已就绪：$_localTailscaleIp（已隔离代理 TUN）'
-                            : (_overlayIps.isNotEmpty
-                                ? '本机异地网卡：${_overlayIps.join(", ")}'
-                                : '未检测到 Tailscale / ZeroTier（开启后点刷新）'),
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          color: hasNet ? const Color(0xFF34D399) : const Color(0xFF94A3B8),
-                        ),
+                    child: Icon(
+                      host.isUsb ? Icons.usb_rounded : Icons.wifi_rounded,
+                      size: 20,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  Positioned(
+                    right: -2,
+                    bottom: -2,
+                    child: Container(
+                      width: 11,
+                      height: 11,
+                      decoration: BoxDecoration(
+                        color: c.ok,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: c.surface, width: 2),
                       ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12.5, color: c.textSecondary),
                     ),
                   ],
                 ),
               ),
-              if (_remoteHosts.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.only(top: 10, bottom: 4),
-                  child: Text(
-                    '暂无收藏的异地电脑。点右上角「添加主机」填入电脑 100.x.x.x 地址，5G 外出也能一键直连。',
-                    style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
-                  ),
-                ),
-              for (final r in _remoteHosts)
-                _buildHostTile(
-                  title: r.label,
-                  subtitle: '${r.ip}:${r.port}',
-                  hasToken: _remoteHasToken['${r.ip}:${r.port}'] ?? false,
-                  busy: busy,
-                  onDelete: () async {
-                    await widget.storage.removeRemoteHost(r.ip, r.port);
-                    await _initData();
-                  },
-                  onConnect: () => _connectHost(r.ip, r.port, tryToken: true),
-                ),
+              IconButton(
+                tooltip: '传文件',
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: busy
+                    ? null
+                    : () => _showLanFileTransferSheet(host.ip, host.port, title),
+                icon: Icon(Icons.folder_shared_outlined, size: 20, color: c.textSecondary),
+              ),
             ],
           ),
         ),
-        const SizedBox(height: 10),
-        _buildCard(
-          title: '高级兼容选项',
-          child: SwitchListTile.adaptive(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text(
-              '兼容非 100.x 自定义 TUN 网段（ZeroTier / WireGuard）',
-              style: TextStyle(fontSize: 12.5, color: Color(0xFFCBD5E1)),
-            ),
-            subtitle: const Text(
-              'Tailscale 默认已精确放行；仅自定义私网 IP 段需要开启此项',
-              style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
-            ),
-            value: _allowOverlayTun,
-            onChanged: (v) async {
-              await widget.storage.setAllowOverlayTun(v);
-              await NativeBridge.setAllowOverlayTun(v);
-              if (mounted) setState(() => _allowOverlayTun = v);
-            },
-          ),
-        ),
-      ],
+      ),
     );
   }
 
-  Widget _buildRelayTab(bool busy) {
-    return _buildCard(
-      title: '公网中继连接',
-      trailing: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          IconButton(
-            tooltip: '扫码连接',
-            constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-            padding: EdgeInsets.zero,
-            visualDensity: VisualDensity.compact,
-            onPressed: busy ? null : _scanQrAndConnect,
-            icon: const Icon(Icons.qr_code_scanner_rounded, size: 18, color: Color(0xFF60A5FA)),
+  Widget _buildRecentSection(AirDeskColors c, bool busy) {
+    if (_recent.isEmpty) return const SizedBox.shrink();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(left: 4, bottom: 8),
+          child: Text(
+            '最近连接',
+            style: TextStyle(
+              fontSize: 13,
+              fontWeight: FontWeight.w600,
+              color: c.textSecondary,
+            ),
           ),
-          TextButton(
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              minimumSize: const Size(0, 30),
-            ),
-            onPressed: _pasteClipboardToRelay,
-            child: const Text('粘贴口令', style: TextStyle(fontSize: 12)),
-          ),
-          TextButton(
-            style: TextButton.styleFrom(
-              padding: const EdgeInsets.symmetric(horizontal: 6),
-              minimumSize: const Size(0, 30),
-            ),
-            onPressed: () => setState(() => _showRelayIceAdvanced = !_showRelayIceAdvanced),
-            child: Text(_showRelayIceAdvanced ? '收起 ICE' : 'ICE', style: const TextStyle(fontSize: 12)),
-          ),
-        ],
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text(
-            '不依赖 Tailscale，通过自建 airDesk 信令与 STUN/TURN 端到端加密穿透。',
-            style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8)),
-          ),
-          if (_showManualRelayTokenInput) ...[
-            const SizedBox(height: 10),
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _manualRelayTokenCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '手动粘贴分享口令 (airdesk-relay://v1/...)',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                FilledButton(
-                  onPressed: busy
-                      ? null
-                      : () => _applyRelayShareToken(_manualRelayTokenCtrl.text),
-                  child: const Text('导入', style: TextStyle(fontSize: 12)),
-                ),
-              ],
-            ),
-          ],
-          const SizedBox(height: 10),
-          TextField(
-            controller: _relayUrlCtrl,
-            decoration: const InputDecoration(
-              labelText: '公网信令地址（https://...）',
-              border: OutlineInputBorder(),
-              isDense: true,
-            ),
-            onChanged: _parseRelayInput,
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              ChoiceChip(
-                label: const Text('6 位临时配对码', style: TextStyle(fontSize: 11.5)),
-                selected: !_relayUsePasswordAuth,
-                onSelected: busy ? null : (_) => setState(() => _relayUsePasswordAuth = false),
+        ),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: _recent.take(6).map((entry) {
+            final label = entry.hostname.isNotEmpty ? entry.hostname : entry.ip;
+            return ActionChip(
+              avatar: Icon(Icons.history_rounded, size: 16, color: c.textSecondary),
+              label: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('主机 ID + 固定密码', style: TextStyle(fontSize: 11.5)),
-                selected: _relayUsePasswordAuth,
-                onSelected: busy ? null : (_) => setState(() => _relayUsePasswordAuth = true),
-              ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          if (!_relayUsePasswordAuth)
-            TextField(
-              controller: _relayPinCtrl,
-              keyboardType: TextInputType.number,
-              maxLength: 6,
-              decoration: const InputDecoration(
-                labelText: '6 位配对码',
-                counterText: '',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-            )
-          else
-            Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _relayHostIdCtrl,
-                    decoration: const InputDecoration(
-                      labelText: '电脑主机 ID',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                    onChanged: (_) => _refreshRelayTokenFlag(_relayUrlCtrl.text),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: TextField(
-                    controller: _relayPasswordCtrl,
-                    obscureText: true,
-                    decoration: const InputDecoration(
-                      labelText: '无人值守访问密码',
-                      border: OutlineInputBorder(),
-                      isDense: true,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          if (_showRelayIceAdvanced) ...[
-            const SizedBox(height: 10),
-            TextField(
-              controller: _customIceCtrl,
-              decoration: const InputDecoration(
-                labelText: '可选 STUN/TURN（支持 turn:user:pass@ip:3478）',
-                border: OutlineInputBorder(),
-                isDense: true,
-              ),
-            ),
-            const SizedBox(height: 6),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              dense: true,
-              title: const Text(
-                '强制走 TURN 中继兜底',
-                style: TextStyle(fontSize: 12.5, color: Color(0xFFE2E8F0)),
-              ),
-              subtitle: const Text(
-                '对称 NAT / 企业防火墙下直连超时时启用（需已配置 turn:/turns:）',
-                style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
-              ),
-              value: _forceTurnRelay,
-              onChanged: busy
-                  ? null
-                  : (v) async {
-                      setState(() => _forceTurnRelay = v);
-                      await widget.storage.setForceTurnRelay(v);
-                    },
-            ),
-          ],
-          const SizedBox(height: 12),
-          if (_relayHasToken) ...[
-            SizedBox(
-              width: double.infinity,
-              height: 44,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF059669),
-                ),
-                onPressed: busy ? null : () => _connectRelay(tryToken: true),
-                icon: const Icon(Icons.public_rounded, size: 18),
-                label: const Text('公网中继免密秒连'),
-              ),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              height: 40,
-              child: OutlinedButton.icon(
-                onPressed: busy ? null : () => _connectRelay(tryToken: false),
-                icon: Icon(_relayUsePasswordAuth ? Icons.key_rounded : Icons.pin_rounded, size: 17),
-                label: Text(_relayUsePasswordAuth ? '改用主机 ID + 密码验证连接' : '改用 6 位配对码连接'),
-              ),
-            ),
-          ] else
-            SizedBox(
-              width: double.infinity,
-              height: 44,
-              child: FilledButton.icon(
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF2563EB),
-                ),
-                onPressed: busy ? null : () => _connectRelay(tryToken: false),
-                icon: Icon(_relayUsePasswordAuth ? Icons.key_rounded : Icons.public_rounded, size: 18),
-                label: Text(_relayUsePasswordAuth ? '通过主机 ID + 密码连接' : '通过公网中继连接'),
-              ),
-            ),
-        ],
-      ),
+              onPressed: busy ? null : () => _connectHost(entry.ip, entry.port, tryToken: true),
+            );
+          }).toList(),
+        ),
+      ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final phase = widget.session.phase;
-    final busy = phase == SessionPhase.connectingWs ||
-        phase == SessionPhase.waitingApproval ||
-        phase == SessionPhase.negotiatingRtc;
+    final c = context.adColors;
+    final busy = _isSessionBusy;
+    final hasAnyDevice =
+        _hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty || _discovered.isNotEmpty;
 
     return Scaffold(
-      backgroundColor: const Color(0xFF05070A),
-      body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: _refreshAll,
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
-            children: [
-              _buildHeaderBar(),
-              if (!_batteryExempt)
-                Container(
-                  margin: const EdgeInsets.only(top: 10),
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF1C1917),
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(color: const Color(0xFFB45309)),
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.bolt_rounded, color: Color(0xFFFBBF24), size: 17),
-                      const SizedBox(width: 8),
-                      const Expanded(
-                        child: Text(
-                          '建议关闭电池优化，防止 Wi-Fi 休眠引发卡顿',
-                          style: TextStyle(fontSize: 12, color: Color(0xFFFDE68A)),
-                        ),
-                      ),
-                      TextButton(
-                        style: TextButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 8),
-                          minimumSize: const Size(0, 28),
-                        ),
-                        onPressed: () async {
-                          await NativeBridge.requestIgnoreBatteryOptimizations();
-                          await Future.delayed(const Duration(seconds: 1));
-                          final ok = await NativeBridge.isIgnoringBatteryOptimizations();
-                          if (mounted) setState(() => _batteryExempt = ok);
-                        },
-                        child: const Text('去授权', style: TextStyle(fontSize: 12)),
-                      ),
-                    ],
-                  ),
-                ),
-              if (widget.session.statusMessage.isNotEmpty && phase != SessionPhase.idle)
-                _buildStatusBanner(phase, busy),
-              const SizedBox(height: 12),
-              if (_hostProfiles.isNotEmpty)
-                DeviceBookSection(
-                  profiles: _hostProfiles,
-                  discoveredHosts: _discovered,
-                  relayProbeStatus: _relayProbeStatus,
-                  profileHasToken: _profileHasToken,
-                  busy: busy,
-                  scanning: _scanning || _probingRelay,
-                  onRefresh: _refreshAll,
-                  onConnect: _smartConnectProfile,
-                  onWakeOnLan: _triggerWakeOnLan,
-                  onEditMac: _showEditMacDialog,
-                  onQuickFile: (h) => _showLanFileTransferSheet(h.ip, h.port, h.hostname),
-                  onDelete: (p) async {
-                    await widget.storage.removeHostProfile(p.hostId);
-                    await _initData();
-                  },
-                ),
-              _buildSegmentedTabs(),
-              const SizedBox(height: 12),
-              switch (_homeTab) {
-                0 => _buildLanTab(busy),
-                1 => _buildTailscaleTab(busy),
-                _ => _buildRelayTab(busy),
-              },
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildQuickActionPill({
-    required IconData icon,
-    required String label,
-    required Color bgColor,
-    required Color borderColor,
-    required Color fgColor,
-    required VoidCallback? onTap,
-  }) {
-    return InkWell(
-      borderRadius: BorderRadius.circular(9),
-      onTap: onTap,
-      child: Container(
-        height: 36,
-        padding: const EdgeInsets.symmetric(horizontal: 8),
-        decoration: BoxDecoration(
-          color: bgColor,
-          borderRadius: BorderRadius.circular(9),
-          border: Border.all(color: borderColor),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+      appBar: AppBar(
+        titleSpacing: 16,
+        title: Row(
           children: [
-            Icon(icon, size: 15, color: fgColor),
-            const SizedBox(width: 5),
-            Flexible(
-              child: Text(
-                label,
-                maxLines: 1,
-                softWrap: false,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w600,
-                  color: fgColor,
-                ),
+            Container(
+              width: 30,
+              height: 30,
+              decoration: BoxDecoration(
+                color: c.accentSoft,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: c.divider),
+              ),
+              child: Icon(Icons.desktop_windows_rounded, size: 17, color: c.accent),
+            ),
+            const SizedBox(width: 10),
+            Text(
+              'AirDesk',
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.w700,
+                color: c.textPrimary,
+                letterSpacing: 0.1,
               ),
             ),
           ],
         ),
-      ),
-    );
-  }
-
-  Widget _buildCard({required String title, Widget? trailing, required Widget child}) {
-    return Container(
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: const Color(0xFF101622),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(color: const Color(0xFF1E293B)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: Color(0xFFE2E8F0)),
-                ),
-              ),
-              ?trailing,
-            ],
+        actions: [
+          IconButton(
+            tooltip: '扫码连接',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            onPressed: busy ? null : _scanQrAndConnect,
+            icon: const Icon(Icons.qr_code_scanner_rounded, size: 22),
           ),
-          const SizedBox(height: 6),
-          child,
+          IconButton(
+            tooltip: '设置',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+            onPressed: _openSettingsPage,
+            icon: const Icon(Icons.settings_outlined, size: 22),
+          ),
+          const SizedBox(width: 4),
         ],
+      ),
+      body: RefreshIndicator(
+        onRefresh: _refreshAll,
+        child: ListView(
+          physics: const AlwaysScrollableScrollPhysics(),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
+          children: [
+            _buildStatusBanner(c),
+            _buildBatteryBanner(c),
+            if (_hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty) ...[
+              DeviceBookSection(
+                profiles: _hostProfiles,
+                remoteHosts: _remoteHosts,
+                discoveredHosts: _discovered,
+                relayProbeStatus: _relayProbeStatus,
+                profileHasToken: _profileHasToken,
+                remoteHasToken: _remoteHasToken,
+                busy: busy,
+                scanning: _scanning || _probingRelay,
+                onRefresh: _refreshAll,
+                onConnect: _smartConnectProfile,
+                onDelete: (p) async {
+                  await widget.storage.removeHostProfile(p.hostId);
+                  await _initData();
+                },
+                onQuickFile: (lanHost) => _showLanFileTransferSheet(
+                  lanHost.ip,
+                  lanHost.port,
+                  lanHost.hostname.isNotEmpty ? lanHost.hostname : lanHost.ip,
+                ),
+                onWakeOnLan: _triggerWakeOnLan,
+                onEditMac: _showEditMacDialog,
+                onConnectRemote: (r) => _connectHost(r.ip, r.port, tryToken: true),
+                onQuickFileRemote: (r) => _showLanFileTransferSheet(r.ip, r.port, r.label),
+                onDeleteRemote: (r) async {
+                  await widget.storage.removeRemoteHost(r.ip, r.port);
+                  await _initData();
+                },
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (!hasAnyDevice) _buildEmptyState(c),
+            _buildNearbyLanSection(c, busy),
+            if (_discovered.isNotEmpty && _recent.isNotEmpty) const SizedBox(height: 16),
+            _buildRecentSection(c, busy),
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton.extended(
+        onPressed: busy ? null : () => _openConnectSheet(),
+        icon: const Icon(Icons.add_rounded),
+        label: const Text('连接电脑'),
       ),
     );
   }

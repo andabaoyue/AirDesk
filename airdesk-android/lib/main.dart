@@ -5,6 +5,7 @@ import 'pages/home_connect_page.dart';
 import 'services/discovery_service.dart';
 import 'services/storage_service.dart';
 import 'services/webrtc_session_service.dart';
+import 'theme/airdesk_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -30,6 +31,7 @@ class _AirDeskAppState extends State<AirDeskApp> {
   late final StorageService _storage;
   late final DiscoveryService _discovery;
   late final WebRtcSessionService _session;
+  final ValueNotifier<ThemeMode> _themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
 
   @override
   void initState() {
@@ -37,34 +39,41 @@ class _AirDeskAppState extends State<AirDeskApp> {
     _storage = StorageService();
     _discovery = DiscoveryService(_storage);
     _session = WebRtcSessionService(_storage);
+    _loadThemeMode();
+  }
+
+  Future<void> _loadThemeMode() async {
+    final raw = await _storage.getAppThemeMode();
+    if (!mounted) return;
+    _themeMode.value = parseAirDeskThemeMode(raw);
   }
 
   @override
   void dispose() {
+    _themeMode.dispose();
     _session.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'AirDesk',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        scaffoldBackgroundColor: const Color(0xFF05070A),
-        colorScheme: const ColorScheme.dark(
-          primary: Color(0xFF2563EB),
-          secondary: Color(0xFF34D399),
-          surface: Color(0xFF131922),
-        ),
-        useMaterial3: true,
-      ),
-      home: HomeConnectPage(
-        storage: _storage,
-        discovery: _discovery,
-        session: _session,
-      ),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: _themeMode,
+      builder: (_, mode, _) {
+        return MaterialApp(
+          title: 'AirDesk',
+          debugShowCheckedModeBanner: false,
+          theme: buildAirDeskLightTheme(),
+          darkTheme: buildAirDeskDarkTheme(),
+          themeMode: mode,
+          home: HomeConnectPage(
+            storage: _storage,
+            discovery: _discovery,
+            session: _session,
+            themeModeNotifier: _themeMode,
+          ),
+        );
+      },
     );
   }
 }

@@ -9,6 +9,7 @@ import '../services/double_tap_snap.dart';
 import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
+import '../theme/airdesk_theme.dart';
 import '../widgets/stage/stage_display_confirm_banner.dart';
 import '../widgets/stage/stage_host_display_panel.dart';
 import '../widgets/stage/stage_overlays.dart';
@@ -845,7 +846,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final kbHeight = MediaQuery.viewInsetsOf(context).bottom;
     final bottomSafePad = MediaQuery.paddingOf(context).bottom;
 
-    return PopScope(
+    return Theme(
+      data: buildAirDeskDarkTheme(),
+      child: PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
         if (didPop) return;
@@ -1176,12 +1179,12 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                         width: 44,
                         height: 44,
                         decoration: BoxDecoration(
-                          color: const Color(0xFF0F172A),
+                          color: const Color(0xCC16171B),
                           shape: BoxShape.circle,
                           border: Border.all(
                             color: widget.session.controlEnabled
-                                ? const Color(0xFF34D399)
-                                : const Color(0xFF60A5FA),
+                                ? const Color(0xFF22C55E)
+                                : const Color(0xFF2F6FEB),
                             width: 1.5,
                           ),
                           boxShadow: const [
@@ -1377,6 +1380,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
           },
         ),
       ),
+    ),
     );
   }
 }
