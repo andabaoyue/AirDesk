@@ -147,6 +147,8 @@ const vHudAudioMuteBtn = el('vHudAudioMuteBtn');
 const vBtnProbeSavedHosts = el('vBtnProbeSavedHosts');
 const vHudPrivacyBtn = el('vHudPrivacyBtn');
 const vHudPinBtn = el('vHudPinBtn');
+const vHudMoreBtn = el('vHudMoreBtn');
+const vHudMorePopover = el('vHudMorePopover');
 const vHudCollapseBtn = el('vHudCollapseBtn');
 const viewerHudBar = el('viewerHudBar');
 const vHudPeekHandle = el('vHudPeekHandle');
@@ -216,6 +218,7 @@ let remoteAudioTrack = null;
 let qualityPopoverOpen = false;
 let keysPopoverOpen = false;
 let audioPopoverOpen = false;
+let morePopoverOpen = false;
 let powerConfirmOpen = false;
 let pendingPowerAction = '';
 let remotePowerState = null;
@@ -397,27 +400,27 @@ function updateHudUi() {
       vHudPrivacyBtn.style.display = '';
       if (st.active) {
         vHudPrivacyBtn.disabled = false;
-        vHudPrivacyBtn.className = 'danger sm';
-        vHudPrivacyBtn.textContent = '幕布已开';
-        vHudPrivacyBtn.title = '点击立即关闭被控端隐私幕布';
+        vHudPrivacyBtn.className = 'danger sm hud-more-item';
+        vHudPrivacyBtn.textContent = '关闭黑屏';
+        vHudPrivacyBtn.title = '点击立即关闭被控端防窥黑屏';
       } else if (st.allowRemote && controlEnabled && !isEphemeral) {
         vHudPrivacyBtn.disabled = false;
-        vHudPrivacyBtn.className = 'secondary sm';
-        vHudPrivacyBtn.textContent = '幕布';
+        vHudPrivacyBtn.className = 'secondary sm hud-more-item';
+        vHudPrivacyBtn.textContent = '电脑黑屏';
         vHudPrivacyBtn.title = '隐藏被控端物理显示器画面（动被控端鼠标秒撤）';
       } else {
         vHudPrivacyBtn.disabled = true;
-        vHudPrivacyBtn.className = 'secondary sm';
-        vHudPrivacyBtn.textContent = !st.allowRemote ? '幕布(未授权)' : '幕布';
+        vHudPrivacyBtn.className = 'secondary sm hud-more-item';
+        vHudPrivacyBtn.textContent = !st.allowRemote ? '电脑黑屏 (未授权)' : '电脑黑屏';
         vHudPrivacyBtn.title = !st.allowRemote
-          ? '需在被控端勾选「允许远端开启隐私幕布」后才可远程开启'
+          ? '需在被控端勾选「允许远端开启防窥黑屏」后才可远程开启'
           : '仅非临时会话的音视频操控模式下可用';
       }
     }
   }
   if (vHudPointerLockBtn) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
-    vHudPointerLockBtn.textContent = locked ? '已归一(ESC)' : '归一';
+    vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (ESC)' : '锁定鼠标';
     vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
   }
   if (vHudStats) {
@@ -450,7 +453,7 @@ function updateHudUi() {
   }
   if (vHudPinBtn) {
     vHudPinBtn.classList.toggle('hud-btn-active', hudPinned);
-    vHudPinBtn.textContent = hudPinned ? '已固定' : '固定';
+    vHudPinBtn.textContent = hudPinned ? '取消固定' : '固定顶栏';
   }
 }
 
@@ -536,6 +539,7 @@ function setAudioPopoverOpen(open, { restoreStageFocus = false } = {}) {
   if (audioPopoverOpen) {
     if (qualityPopoverOpen) setQualityPopoverOpen(false);
     if (keysPopoverOpen) setKeysPopoverOpen(false);
+    if (morePopoverOpen) setMorePopoverOpen(false);
   }
   if (vHudAudioPopover) {
     vHudAudioPopover.classList.toggle('open', audioPopoverOpen);
@@ -544,6 +548,29 @@ function setAudioPopoverOpen(open, { restoreStageFocus = false } = {}) {
     vHudAudioBtn.classList.toggle('hud-btn-active', audioPopoverOpen);
   }
   if (!audioPopoverOpen) {
+    if (restoreStageFocus && pc && viewerStage) {
+      viewerStage.focus();
+    }
+    if (isHudAutoHideActive()) {
+      scheduleFloatingHudHide();
+    }
+  }
+}
+
+function setMorePopoverOpen(open, { restoreStageFocus = false } = {}) {
+  morePopoverOpen = Boolean(open);
+  if (morePopoverOpen) {
+    if (qualityPopoverOpen) setQualityPopoverOpen(false);
+    if (keysPopoverOpen) setKeysPopoverOpen(false);
+    if (audioPopoverOpen) setAudioPopoverOpen(false);
+  }
+  if (vHudMorePopover) {
+    vHudMorePopover.classList.toggle('open', morePopoverOpen);
+  }
+  if (vHudMoreBtn) {
+    vHudMoreBtn.classList.toggle('hud-btn-active', morePopoverOpen);
+  }
+  if (!morePopoverOpen) {
     if (restoreStageFocus && pc && viewerStage) {
       viewerStage.focus();
     }
@@ -660,6 +687,9 @@ function setKeysPopoverOpen(open, { restoreStageFocus = false } = {}) {
   if (keysPopoverOpen && audioPopoverOpen) {
     setAudioPopoverOpen(false);
   }
+  if (keysPopoverOpen && morePopoverOpen) {
+    setMorePopoverOpen(false);
+  }
   if (keysPopoverOpen) {
     renderRemotePowerUi();
   }
@@ -686,6 +716,9 @@ function setQualityPopoverOpen(open, { restoreStageFocus = false } = {}) {
   }
   if (qualityPopoverOpen && audioPopoverOpen) {
     setAudioPopoverOpen(false);
+  }
+  if (qualityPopoverOpen && morePopoverOpen) {
+    setMorePopoverOpen(false);
   }
   if (vHudQualityPopover) {
     vHudQualityPopover.classList.toggle('open', qualityPopoverOpen);
@@ -739,6 +772,9 @@ function hideFloatingHud() {
   if (audioPopoverOpen) {
     setAudioPopoverOpen(false);
   }
+  if (morePopoverOpen) {
+    setMorePopoverOpen(false);
+  }
   if (viewerHudBar) viewerHudBar.classList.add('hud-hidden');
   if (vHudPeekHandle) vHudPeekHandle.classList.remove('peek-hidden');
 }
@@ -780,7 +816,7 @@ function scheduleFloatingHudHide() {
   }
   hudHideTimer = setTimeout(() => {
     hudHideTimer = null;
-    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
+    if (!pc || !isHudAutoHideActive() || hudPinned || qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     const activeTag = document.activeElement && document.activeElement.tagName;
     if (activeTag === 'SELECT' || activeTag === 'INPUT') return;
     if (viewerHudBar && viewerHudBar.matches(':hover')) return;
@@ -1728,6 +1764,7 @@ async function cleanupRtc() {
   setQualityPopoverOpen(false);
   showFloatingHud();
   setAudioPopoverOpen(false);
+  setMorePopoverOpen(false);
   closePowerConfirmModal(false);
   remotePowerState = null;
   activeSessionEphemeral = false;
@@ -3266,7 +3303,7 @@ function wireStageInputHandlers() {
       return;
     }
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
+    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     if (!pressedCodes.has(e.code) || (e.repeat && !isModifierKeyCode(e.code))) {
@@ -3277,7 +3314,7 @@ function wireStageInputHandlers() {
 
   viewerStage.addEventListener('keyup', (e) => {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) return;
+    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
     pressedCodes.delete(e.code);
@@ -3948,17 +3985,36 @@ async function initViewer() {
     document.addEventListener(
       'keydown',
       (e) => {
-        if ((qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || powerConfirmOpen) && e.key === 'Escape') {
+        if ((qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
           setQualityPopoverOpen(false, { restoreStageFocus: true });
           setKeysPopoverOpen(false, { restoreStageFocus: true });
           setAudioPopoverOpen(false, { restoreStageFocus: true });
+          setMorePopoverOpen(false, { restoreStageFocus: true });
           closePowerConfirmModal(true);
         }
       },
       { capture: true }
     );
+  }
+  if (vHudMoreBtn && vHudMorePopover) {
+    vHudMoreBtn.onclick = (e) => {
+      e.stopPropagation();
+      setMorePopoverOpen(!morePopoverOpen, { restoreStageFocus: morePopoverOpen });
+    };
+    vHudMorePopover.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const clickedBtn = e.target && e.target.closest ? e.target.closest('button') : null;
+      if (clickedBtn && !clickedBtn.disabled) {
+        setMorePopoverOpen(false, { restoreStageFocus: true });
+      }
+    });
+    document.addEventListener('click', (e) => {
+      if (!morePopoverOpen) return;
+      if (vHudMorePopover.contains(e.target) || vHudMoreBtn.contains(e.target)) return;
+      setMorePopoverOpen(false, { restoreStageFocus: true });
+    });
   }
   if (vHudKeysBtn && vHudKeysPopover) {
     vHudKeysBtn.onclick = (e) => {
@@ -4187,6 +4243,7 @@ async function initViewer() {
         !qualityPopoverOpen &&
         !keysPopoverOpen &&
         !audioPopoverOpen &&
+        !morePopoverOpen &&
         !powerConfirmOpen &&
         viewerHudBar &&
         !viewerHudBar.classList.contains('hud-hidden')

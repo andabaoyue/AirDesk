@@ -9092,6 +9092,44 @@ async function runV0210PhaseD2Tests() {
 
 await runV0210PhaseD2Tests();
 
+// 29. v0.23.0 Desktop UI Redesign static visual & HUD regression tests
+function runV023DesktopUiRedesignTests() {
+  const themeCss = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  const indexHtml = fs.readFileSync(path.join(rootDir, 'renderer', 'index.html'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+
+  // 1. Neutral Obsidian / Clean Paper palette + prefers-reduced-motion in theme.css
+  assert.ok(themeCss.includes('#0D0E10'), 'theme.css must use Neutral Obsidian canvas #0D0E10');
+  assert.ok(themeCss.includes('#F5F5F7'), 'theme.css must use Clean Paper canvas #F5F5F7');
+  assert.ok(
+    /@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(themeCss),
+    'theme.css must include @media (prefers-reduced-motion: reduce)'
+  );
+  assert.ok(themeCss.includes('.setting-row'), 'theme.css must define .setting-row');
+  assert.ok(themeCss.includes('.hud-more-popover'), 'theme.css must define .hud-more-popover');
+
+  // 2. main.cjs titlebar overlay colors synchronized to #0D0E10 / #F5F5F7
+  assert.ok(mainSrc.includes('#0D0E10'), 'main.cjs must sync dark titlebar/window color to #0D0E10');
+  assert.ok(mainSrc.includes('#F5F5F7'), 'main.cjs must sync light titlebar color to #F5F5F7');
+
+  // 3. index.html HUD declutter, SVG icons (no emoji chars), no stale v0.18.1
+  assert.ok(indexHtml.includes('id="vHudMoreBtn"'), 'index.html must include #vHudMoreBtn');
+  assert.ok(indexHtml.includes('id="vHudMorePopover"'), 'index.html must include #vHudMorePopover');
+  assert.ok(indexHtml.includes('id="telemetryCard"'), 'index.html must include #telemetryCard');
+  assert.ok(!indexHtml.includes('v0.18.1'), 'index.html must not contain stale v0.18.1');
+  for (const ch of ['⚙', '⌨', '🔒', '🌙', '↻', '▾', '▴']) {
+    assert.ok(!indexHtml.includes(ch), `index.html must not contain legacy icon character "${ch}"`);
+  }
+
+  // 4. host.js & viewer.js wiring
+  assert.ok(hostSrc.includes('telemetry-idle'), 'host.js must toggle telemetry-idle on #telemetryCard');
+  assert.ok(viewerSrc.includes('setMorePopoverOpen'), 'viewer.js must wire setMorePopoverOpen for #vHudMorePopover');
+}
+
+runV023DesktopUiRedesignTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign.`
 );

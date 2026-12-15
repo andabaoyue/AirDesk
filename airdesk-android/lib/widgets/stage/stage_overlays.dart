@@ -304,7 +304,7 @@ class StageVirtualKeyboard extends StatelessWidget {
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
           decoration: BoxDecoration(
-            color: isModActive ? const Color(0xFF2563EB) : const Color(0xFF1E293B),
+            color: isModActive ? const Color(0xFF2F6FEB) : const Color(0xFF1E2026),
             borderRadius: BorderRadius.circular(7),
             border: Border.all(color: const Color(0xFF475569)),
           ),

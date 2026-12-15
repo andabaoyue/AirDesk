@@ -6,7 +6,7 @@
     http-equiv="Content-Security-Policy"
     content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss: http: https:; img-src 'self' data:;"
   />
-  <title>AirDesk Desktop v0.18.1</title>
+  <title>AirDesk Desktop</title>
   <link rel="stylesheet" href="./theme.css" />
   <style>
     /* Critical popout & fullscreen layout rules (zero-FOUC & contract-locked) */
@@ -23,6 +23,7 @@
       width: 100vw; height: 100vh;
     }
     body.viewer-popout-mode #tab-viewer > .card:not(#viewerStageCard) { display: none !important; }
+    body.viewer-popout-mode #tab-viewer > details { display: none !important; }
     body.viewer-popout-mode #vIceDiagBanner {
       position: fixed; top: 52px; left: 50%; transform: translateX(-50%);
       z-index: 950; width: min(560px, calc(100vw - 32px)); margin: 0 !important;
@@ -69,14 +70,13 @@
         <div class="brand-meta">
           <div class="brand-title">
             <span>AirDesk</span>
-            <span id="appVersionBadge" class="badge-ver">v0.18.1</span>
+            <span id="appVersionBadge" class="badge-ver">v0.23.0</span>
           </div>
-          <div class="brand-sub">精密远程桌面工作台</div>
         </div>
       </div>
 
       <nav class="tabs" aria-label="功能分区">
-        <button type="button" class="tab-btn active" data-tab="overview" title="本机共享与监控">
+        <button type="button" class="tab-btn active" data-tab="overview" title="本机共享">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M5 12.55a11 11 0 0 1 14.08 0"></path>
             <path d="M1.42 9a16 16 0 0 1 21.16 0"></path>
@@ -85,14 +85,14 @@
           </svg>
           <span class="tab-label">本机共享</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="viewer" title="控制其他电脑">
+        <button type="button" class="tab-btn" data-tab="viewer" title="连接电脑">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2" y="4" width="20" height="14" rx="2"></rect>
             <path d="M8 21h8"></path>
             <path d="M12 18v3"></path>
             <path d="M9 11l2 2 4-4"></path>
           </svg>
-          <span class="tab-label">控制其他电脑</span>
+          <span class="tab-label">连接电脑</span>
         </button>
         <button type="button" class="tab-btn" data-tab="settings" title="画质与网络">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -108,11 +108,11 @@
           </svg>
           <span class="tab-label">画质与网络</span>
         </button>
-        <button type="button" class="tab-btn" data-tab="devices" title="设备与安全">
+        <button type="button" class="tab-btn" data-tab="devices" title="安全与高级">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
           </svg>
-          <span class="tab-label">设备与安全</span>
+          <span class="tab-label">安全与高级</span>
         </button>
       </nav>
 
@@ -228,13 +228,14 @@
       <section id="tab-overview" class="tab-panel active">
         <div class="card hero-grid">
           <div>
-            <div class="card-title">当前 6 位配对码（30 分钟有效 · 已批准设备支持长期免密秒连）</div>
+            <div class="card-title">连接配对码</div>
+            <div class="helper-text" style="margin-bottom:6px;">30 分钟内有效，已信任设备可免密直连</div>
             <div class="code-row">
               <div id="pairCode" class="code">------</div>
               <button id="btnCopyCode" type="button" class="secondary sm">复制配对码</button>
             </div>
             <div id="hostIdRow" class="row" style="margin-top:0; margin-bottom:6px;">
-              <span class="helper-text">本机持久化主机 ID：</span>
+              <span class="helper-text">本机 ID：</span>
               <span id="hostIdText" class="hk-key">------------</span>
               <button id="btnCopyHostId" type="button" class="secondary sm">复制主机 ID</button>
             </div>
@@ -249,21 +250,18 @@
               <button id="btnCopyDualLanCode" type="button" class="secondary sm">复制本地码</button>
             </div>
             <div class="quick-toggles">
-              <label class="toggle-chip" title="Windows 上同步采集桌面音频至手机端；手机端也可在连接后远程一键开关">
+              <label class="toggle-chip" title="同步采集电脑桌面声音至远端；开启时本机默认同步出声，如需仅远端出声可配合虚拟声卡（如 VB-Cable）或调低本机音量">
                 <input id="enableAudio" type="checkbox" />
-                <span>同步电脑声音 (Windows)</span>
+                <span>同步电脑声音</span>
               </label>
               <label id="virtualAudioToggleWrap" class="toggle-chip" style="display:none;" title="检测到 VB-Cable 等虚拟声卡时，串流声音期间自动将 Windows 默认输出切换至虚拟声卡以静音本机，停止声音或断开会话时自动恢复原输出设备">
                 <input id="muteHostVirtualAudio" type="checkbox" />
-                <span id="virtualAudioToggleLabel">串流音频时自动切换至虚拟声卡静音本机</span>
+                <span id="virtualAudioToggleLabel">通过虚拟声卡静音本机</span>
               </label>
               <label class="toggle-chip" title="开启后放行 Tailscale / ZeroTier 100.64.0.0/10 虚拟组网候选，仅拦截 Clash/Mihomo 198.18.0.0/15">
                 <input id="allowVirtualNet" type="checkbox" />
-                <span>允许 Tailscale / ZeroTier 异地组网</span>
+                <span>允许异地组网 (Tailscale / ZeroTier)</span>
               </label>
-            </div>
-            <div class="helper-text" style="margin-top:6px;">
-              提示：开启声音时电脑本机默认会同步出声；若需电脑静音、仅手机出声，可配合虚拟声卡（如 VB-Cable）或调低外接音箱。
             </div>
             <details class="adv-drawer" style="margin-top:10px;">
               <summary>
@@ -284,17 +282,17 @@
           </div>
           <div id="qrBox">
             <img id="qrImg" alt="配对二维码" />
-            <span id="qrPlaceholder" style="color:#64748B;font-size:12px;text-align:center;">启动串流后<br/>生成扫码直连二维码</span>
+            <span id="qrPlaceholder" style="color:var(--text-muted);font-size:12px;text-align:center;">启动串流后<br/>生成扫码直连二维码</span>
           </div>
         </div>
 
         <div id="unattendedPwCard" class="card card-accent">
           <div class="card-head">
-            <div class="card-title">无人值守固定访问密码（本地加密校验 · 长期远程必备）</div>
+            <div class="card-title">固定访问密码</div>
             <span id="unattendedPwBadge" class="pill"><span class="pill-dot"></span><span>未启用</span></span>
           </div>
           <div class="helper-text" style="margin-bottom:8px;">
-            配合上方「本机持久化主机 ID」即可随时直连/中继接入，无需等待现场点同意；连续 5 次输错自动锁定 5 分钟。
+            开启后无需现场点同意，凭本机 ID 与密码随时连接（连错 5 次锁定 5 分钟）
           </div>
           <div class="row" style="margin-top:0;">
             <div class="pw-input-group">
@@ -306,9 +304,9 @@
           </div>
         </div>
 
-        <div class="card">
+        <div id="telemetryCard" class="card telemetry-idle">
           <div class="card-head">
-            <div class="card-title">实时串流遥测与链路状态</div>
+            <div class="card-title">实时连接状态</div>
             <span id="status" class="helper-text">未启动</span>
           </div>
           <div class="kpi-grid" aria-label="实时关键指标">
@@ -336,7 +334,7 @@
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title">双向文件互传（独立 file-transfer 通道 · 不阻塞键鼠）</div>
+            <div class="card-title">传文件</div>
             <div class="row" style="margin-top:0;">
               <button id="btnSendFiles" type="button" class="secondary sm">选择文件发往手机</button>
               <button id="btnOpenDownloads" type="button" class="secondary sm">打开接收目录</button>
@@ -349,7 +347,7 @@
               <polyline points="17 8 12 3 7 8"></polyline>
               <line x1="12" y1="3" x2="12" y2="15"></line>
             </svg>
-            <span>将文件拖入此处，或点击「选择文件发往手机」（手机发来的文件自动保存至「下载/AirDesk」）</span>
+            <span>拖入文件发送给手机，收到的文件保存在「下载/AirDesk」</span>
           </div>
           <div id="fileTransferStatus" class="helper-text" style="margin-top:8px;">等待建立 WebRTC 连接后可互传文件（单文件上限 500MB）</div>
           <div id="fileProgressWrap" class="file-progress-track" style="display:none;">
@@ -390,18 +388,18 @@
               <summary><span>高级编码与省电选项</span></summary>
               <div class="adv-drawer-body">
                 <div class="field">
-                  <label for="contentHintSelect">编码器策略 (contentHint)</label>
+                  <label for="contentHintSelect">画面压缩偏好</label>
                   <select id="contentHintSelect" title="自动：优先启用显卡硬编(detail)并避免切换至易触发软件回退的 motion 策略">
-                    <option value="auto" selected>自动硬编探测（推荐）</option>
-                    <option value="detail">强制锐利硬编 (detail)</option>
-                    <option value="motion">强制软编低延迟 (motion，会强制 OpenH264 软编)</option>
+                    <option value="auto" selected>自动（推荐）</option>
+                    <option value="detail">文字更清晰</option>
+                    <option value="motion">低延迟兼容</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="codecSelect">视频编码格式偏好</label>
+                  <label for="codecSelect">视频编码</label>
                   <select id="codecSelect" title="默认优先 H.264 通用硬编；支持 HEVC 硬编的独显与支持 HEVC 硬解的手机可尝试 H.265/HEVC">
-                    <option value="h264" selected>H.264 低延迟通用（推荐，全设备硬解）</option>
-                    <option value="hevc">H.265 / HEVC 高清低码（支持硬编硬解时优先，否则自动回退 H.264）</option>
+                    <option value="h264" selected>H.264 通用（推荐）</option>
+                    <option value="hevc">H.265 高清省流</option>
                   </select>
                 </div>
                 <div class="quick-toggles" style="margin-top:8px;">
@@ -424,7 +422,7 @@
 
           <div class="card">
             <div class="card-head">
-              <div class="card-title">信令模式与开机自启</div>
+              <div class="card-title">连接方式与启动项</div>
             </div>
             <div class="field">
               <label for="signalingMode">信令服务模式</label>
@@ -455,26 +453,26 @@
               <label for="relayAccessKey">中继访问密钥（可选 · RELAY_ACCESS_KEY）</label>
               <input id="relayAccessKey" type="text" placeholder="若公网中继设置了 RELAY_ACCESS_KEY 请填入" />
             </div>
-            <div class="quick-toggles">
-              <label class="toggle-chip" title="随系统登录后自动启动 AirDesk Host">
+            <div class="setting-list" style="margin-top:8px;">
+              <label class="setting-row" title="随系统登录后自动启动 AirDesk Host">
+                <div class="setting-row-meta"><span>开机自动启动</span></div>
                 <input id="enableAutoStart" type="checkbox" />
-                <span>开机自动启动</span>
               </label>
-              <label class="toggle-chip" title="启动后自动恢复上次选中的局域网/公网共享模式并隐藏窗口到托盘">
+              <label class="setting-row" title="启动后自动恢复上次选中的局域网/公网共享模式并隐藏窗口到托盘">
+                <div class="setting-row-meta"><span>启动后自动开启共享并缩至托盘</span></div>
                 <input id="enableAutoHostOnStart" type="checkbox" />
-                <span>启动后自动开启上次共享模式并最小化到托盘</span>
               </label>
-              <label class="toggle-chip" title="允许已授权的非临时远端主控端一键开启本机隐私幕布（默认关闭；远端随时可关闭幕布，动本机鼠标秒撤）">
+              <label class="setting-row" title="允许已授权的非临时远端主控端一键开启本机防窥黑屏（默认关闭；远端随时可关闭，动本机鼠标秒撤）">
+                <div class="setting-row-meta"><span>允许远端开启防窥黑屏</span></div>
                 <input id="allowRemotePrivacyCurtain" type="checkbox" />
-                <span>允许远端开启隐私幕布（默认关闭）</span>
               </label>
-              <label class="toggle-chip" title="允许受信任的非临时远端主控端锁定本机屏幕（默认开启；仅锁定桌面不中断连接）">
+              <label class="setting-row" title="允许受信任的非临时远端主控端锁定本机屏幕（默认开启；仅锁定桌面不中断连接）">
+                <div class="setting-row-meta"><span>允许受信任设备远程锁屏</span></div>
                 <input id="allowRemoteLock" type="checkbox" checked />
-                <span>允许受信任设备远程锁屏（默认开启）</span>
               </label>
-              <label class="toggle-chip" title="允许受信任的非临时远端主控端执行本机睡眠或重启（默认关闭；临时协助模式始终禁止）">
+              <label class="setting-row" title="允许受信任的非临时远端主控端执行本机睡眠或重启（默认关闭；临时协助模式始终禁止）">
+                <div class="setting-row-meta"><span>允许受信任设备远程睡眠或重启</span></div>
                 <input id="allowRemotePower" type="checkbox" />
-                <span>允许受信任设备远程睡眠 / 重启（默认关闭）</span>
               </label>
             </div>
             <details class="adv-drawer">
@@ -502,7 +500,7 @@
         <details id="proxyTunDetails" class="adv-drawer" style="margin-top:0;">
           <summary>
             <span style="display:inline-flex; align-items:center; gap:8px;">
-              <span>代理软件 TUN 共存与绕行助手（Clash / Mihomo / Sing-box）</span>
+              <span>代理冲突修复（Clash / Sing-box）</span>
               <span id="proxyTunBadge" class="pill"><span class="pill-dot"></span><span>未检测到 TUN</span></span>
             </span>
           </summary>
@@ -557,7 +555,10 @@
         <div class="section-group-label">安全接入与 AI 代理</div>
         <div class="card">
           <div class="card-head">
-            <div class="card-title">已信任免密设备管理（物理急停 Ctrl+Alt+Esc 自动清空）</div>
+            <div>
+              <div class="card-title">已信任设备</div>
+              <div class="helper-text" style="margin-top:2px;">按 Ctrl+Alt+Esc 急停时自动清空</div>
+            </div>
             <div class="row" style="margin-top:0;">
               <select id="trustTtlSelect" style="width:auto; height:28px; padding:0 8px; font-size:12px;" title="配置已批准设备的免密有效期">
                 <option value="7d" selected>免密有效期：7 天</option>
@@ -573,7 +574,7 @@
 
         <div id="agentBridgeCard" class="card">
           <div class="card-head">
-            <div class="card-title">AI 远程代理通道（MCP · 默认关闭）</div>
+            <div class="card-title">AI 远程代理 (MCP)</div>
             <div class="row" style="margin-top:0;">
               <span id="agentStatusBadge" class="pill"><span class="pill-dot"></span><span>已关闭</span></span>
               <select id="agentBridgeModeSelect" style="width:auto; height:28px; padding:0 8px; font-size:12px;" title="控制远端已信任设备是否可通过结构化 AI 通道操作本机">
@@ -613,7 +614,7 @@
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title">全局快捷键（关闭窗口最小化到托盘后依然可用）</div>
+            <div class="card-title">全局快捷键</div>
           </div>
           <div id="hotkeyList" class="hk-grid"></div>
         </div>
@@ -622,7 +623,7 @@
         <details id="managedRelayDetails" class="adv-drawer" style="margin-top:0;">
           <summary>
             <span style="display:inline-flex; align-items:center; gap:8px;">
-              <span>本机中继托管与 Tailscale Funnel 端口隔离（可选 · 47821 独立端口）</span>
+              <span>自建公网中继托管（47821 端口）</span>
               <span id="managedRelayBadge" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
             </span>
           </summary>
@@ -660,7 +661,7 @@
         <details class="adv-drawer" style="margin-top:0;">
           <summary>
             <span style="display:inline-flex; align-items:center; gap:8px;">
-              <span>Windows 后台提权服务（可选 · 管理员窗口 / UAC / 锁屏输入）</span>
+              <span>Windows 后台提权服务（管理员窗口 / UAC）</span>
               <span id="serviceStatusBadge" class="pill"><span class="pill-dot"></span><span>普通绿色模式</span></span>
             </span>
           </summary>
@@ -678,10 +679,10 @@
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title">故障排查与脱敏诊断包</div>
+            <div class="card-title">故障诊断包</div>
           </div>
           <div class="helper-text">
-            一键汇总脱敏后的配置白名单、网卡类型摘要、托管中继与 Tailscale 状态、最近 20 条 AI 审计流水及最近 100 行主进程错误/卡顿日志（自动清除所有密钥、Token、密码哈希与公网 IPv6 后缀），便于提交 Issue 排障。
+            一键导出自动脱敏的配置、网络状态、AI 审计与最近日志，方便排障或提交反馈。
           </div>
           <div class="row" style="margin-top: 10px; align-items: center;">
             <button id="btnExportDiagBundle" type="button" class="secondary sm">导出脱敏诊断包</button>
@@ -696,9 +697,9 @@
   <section id="tab-viewer" class="tab-panel">
     <div class="card">
       <div class="card-head">
-        <div class="card-title">远程控制其他电脑（笔记本连台式机 · Electron 硬解直通）</div>
+        <div class="card-title">连接其他电脑</div>
         <div class="mode-switch" role="group" aria-label="连接模式">
-          <button id="vModeDirectBtn" type="button" class="mode-btn active">局域网 / Tailscale 直连</button>
+          <button id="vModeDirectBtn" type="button" class="mode-btn active">局域网 / 异地直连</button>
           <button id="vModeRelayBtn" type="button" class="mode-btn">公网中继</button>
         </div>
       </div>
@@ -747,14 +748,16 @@
         </div>
         <div class="field">
           <label>操作</label>
-          <div class="row" style="margin-top:0;">
+          <div class="row" style="margin-top:0; gap:8px; flex-wrap:wrap;">
             <button id="vBtnConnect" type="button">连接远程桌面</button>
             <button id="vBtnUpgradeAv" type="button" class="secondary" style="display:none;">开启画面</button>
             <button id="vBtnDisconnect" type="button" class="danger" disabled>断开连接</button>
             <button id="vBtnScanLan" type="button" class="secondary">扫描局域网</button>
+          </div>
+          <div class="row" style="margin-top:8px; gap:8px; flex-wrap:wrap;">
             <label class="toggle-chip" title="仅建立加密数据通道，不推视频/音频流（极省流、适合纯 AI 远程开发，随时可点击开启画面）">
               <input id="vDataOnlyCheck" type="checkbox" />
-              <span>无画面纯数据 (AI)</span>
+              <span>仅传数据 (AI)</span>
             </label>
             <label class="toggle-chip" title="连接时自动弹出独立远程桌面窗口（纯画面 + 顶部自动隐藏控制栏）">
               <input id="vPopoutModeCheck" type="checkbox" checked />
@@ -790,27 +793,33 @@
       </div>
     </div>
 
-    <div class="card">
-      <div class="card-head">
-        <div class="card-title">本地 AI 代理服务（MCP · 仅 127.0.0.1 环回）</div>
-        <div class="row" style="margin-top:0;">
+    <details class="adv-drawer" style="margin-top:0; margin-bottom:14px;">
+      <summary>
+        <span style="display:inline-flex; align-items:center; gap:8px;">
+          <span>本地 AI 代理服务 (MCP)</span>
           <span id="vMcpStatusBadge" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
+        </span>
+      </summary>
+      <div class="adv-drawer-body">
+        <div class="row" style="margin-top:0; flex-wrap:wrap; gap:6px;">
           <button id="vBtnMcpToggle" type="button" class="secondary sm">启动本地 MCP</button>
           <button id="vBtnMcpRotate" type="button" class="secondary sm" disabled>轮换 Token</button>
           <button id="vBtnCopyMcpHttp" type="button" class="secondary sm" disabled>复制 HTTP 配置</button>
           <button id="vBtnCopyMcpStdio" type="button" class="secondary sm" disabled>复制 stdio 配置</button>
         </div>
+        <div id="vMcpInfoLine" class="helper-text" style="margin-top:8px;">
+          启动后本机 Cursor / Claude / Codex 等 AI 客户端可通过 MCP 直连当前已连接的远程台式机（仅 127.0.0.1 环回，默认开启 Bearer Token 与 DNS Rebinding 防护）。
+        </div>
       </div>
-      <div id="vMcpInfoLine" class="helper-text" style="margin-top:6px;">
-        启动后本机 Cursor / Claude / Codex 等 AI 客户端可通过 MCP 直连当前已连接的远程台式机（默认开启 Bearer Token 与 DNS Rebinding 防护）。
-      </div>
-    </div>
+    </details>
 
     <div id="viewerStageCard" class="card viewer-stage-card" style="display:none;">
       <div id="viewerStage" class="viewer-stage" tabindex="0">
         <div id="vHudPeekHandle" class="peek-hidden" role="button" tabindex="0" title="点击展开工具栏 · 可左右拖动调整位置">
           <span id="vHudPeekDot" class="peek-dot"></span>
-          <span>▾</span>
+          <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="6 9 12 15 18 9"></polyline>
+          </svg>
         </div>
         <div id="viewerHudBar" class="viewer-hud">
           <div class="hud-group">
@@ -823,7 +832,20 @@
           <div class="hud-group">
             <select id="vHudDisplaySelect" style="display:none; width:auto; height:26px; padding:0 8px; font-size:11.5px;"></select>
             <div class="hud-quality-wrap">
-              <button id="vHudQualityBtn" type="button" class="secondary sm" title="画质预设、画面比例与延迟微调">⚙ 画质</button>
+              <button id="vHudQualityBtn" type="button" class="secondary sm" title="画质预设、画面比例与延迟微调">
+                <svg class="hud-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="4" y1="21" x2="4" y2="14"></line>
+                  <line x1="4" y1="10" x2="4" y2="3"></line>
+                  <line x1="12" y1="21" x2="12" y2="12"></line>
+                  <line x1="12" y1="8" x2="12" y2="3"></line>
+                  <line x1="20" y1="21" x2="20" y2="16"></line>
+                  <line x1="20" y1="12" x2="20" y2="3"></line>
+                  <line x1="2" y1="14" x2="6" y2="14"></line>
+                  <line x1="10" y1="8" x2="14" y2="8"></line>
+                  <line x1="18" y1="16" x2="22" y2="16"></line>
+                </svg>
+                <span>画面</span>
+              </button>
               <div id="vHudQualityPopover" class="hud-quality-popover" role="dialog" aria-label="画质与画面设置">
                 <div class="hud-quality-header">
                   <span>画质与画面设置</span>
@@ -899,7 +921,12 @@
                     <select id="vHudHostModeSelect" title="无驱动切换被控端显示器原生分辨率（断连自动还原）">
                       <option value="">点击刷新枚举…</option>
                     </select>
-                    <button id="vHudHostModeRefreshBtn" type="button" class="secondary sm" style="padding:0 7px; height:26px;" title="重新枚举被控端合法原生分辨率">↻</button>
+                    <button id="vHudHostModeRefreshBtn" type="button" class="secondary sm" style="padding:0 7px; height:26px;" title="重新枚举被控端合法原生分辨率">
+                      <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="23 4 23 10 17 10"></polyline>
+                        <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                      </svg>
+                    </button>
                   </div>
                 </div>
                 <div class="hud-quality-row" style="justify-content:flex-end; gap:6px;">
@@ -915,7 +942,20 @@
               </div>
             </div>
             <div class="hud-quality-wrap">
-              <button id="vHudKeysBtn" type="button" class="secondary sm" title="发送系统组合键、远程电源与全屏系统键捕获开关">⌨ 按键</button>
+              <button id="vHudKeysBtn" type="button" class="secondary sm" title="发送系统组合键、远程电源与全屏系统键捕获开关">
+                <svg class="hud-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="2" y="4" width="20" height="16" rx="2"></rect>
+                  <path d="M6 8h.01"></path>
+                  <path d="M10 8h.01"></path>
+                  <path d="M14 8h.01"></path>
+                  <path d="M18 8h.01"></path>
+                  <path d="M8 12h.01"></path>
+                  <path d="M12 12h.01"></path>
+                  <path d="M16 12h.01"></path>
+                  <path d="M7 16h10"></path>
+                </svg>
+                <span>按键</span>
+              </button>
               <div id="vHudKeysPopover" class="hud-quality-popover hud-keys-popover" role="dialog" aria-label="快捷系统组合键与远程电源">
                 <div class="hud-quality-header">
                   <span>快捷组合键</span>
@@ -937,18 +977,31 @@
                   <span>远程电源</span>
                 </div>
                 <div class="hud-power-grid">
-                  <button id="vHudPowerLockBtn" type="button" class="secondary sm" data-power-action="lock">🔒 锁屏</button>
-                  <button id="vHudPowerSleepBtn" type="button" class="secondary sm" data-power-action="sleep">🌙 睡眠</button>
-                  <button id="vHudPowerRestartBtn" type="button" class="danger sm" data-power-action="restart">↻ 重启</button>
+                  <button id="vHudPowerLockBtn" type="button" class="secondary sm" data-power-action="lock">
+                    <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="11" width="18" height="11" rx="2"></rect>
+                      <path d="M7 11V7a5 5 0 0 1 10 0v4"></path>
+                    </svg>
+                    <span>锁屏</span>
+                  </button>
+                  <button id="vHudPowerSleepBtn" type="button" class="secondary sm" data-power-action="sleep">
+                    <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+                    </svg>
+                    <span>睡眠</span>
+                  </button>
+                  <button id="vHudPowerRestartBtn" type="button" class="danger sm" data-power-action="restart">
+                    <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <polyline points="23 4 23 10 17 10"></polyline>
+                      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+                    </svg>
+                    <span>重启</span>
+                  </button>
                 </div>
                 <div id="vHudPowerNote" class="hud-quality-note">等待被控端回报电源策略…</div>
                 <div class="hud-quality-note">全屏逃生键：Ctrl+Alt+Shift+F · 切屏：Ctrl+Alt+Shift+1~9 / 0</div>
               </div>
             </div>
-            <span class="hud-divider" aria-hidden="true"></span>
-            <button id="vHudClipPushBtn" type="button" class="secondary sm" title="发送本机剪贴板（文字/图片）到远端">推送</button>
-            <button id="vHudClipPullBtn" type="button" class="secondary sm" title="拉取远端剪贴板（文字/图片）到本机">拉取</button>
-            <button id="vHudPointerLockBtn" type="button" class="secondary sm" title="将本机鼠标指针锁定归入远端桌面（按 ESC 退出）">归一</button>
             <div class="hud-quality-wrap">
               <button id="vHudAudioBtn" type="button" class="secondary sm hud-audio-on" title="远端声音已开启（点击调节音量或静音）">声音</button>
               <div id="vHudAudioPopover" class="hud-quality-popover hud-audio-popover" role="dialog" aria-label="远端监听音量">
@@ -964,12 +1017,34 @@
                 </div>
               </div>
             </div>
-            <button id="vHudPrivacyBtn" type="button" class="secondary sm" style="display:none;" title="隐藏被控端物理显示器画面（动被控端鼠标秒撤）">幕布</button>
-            <button id="vHudPinBtn" type="button" class="secondary sm" title="固定顶栏（关闭自动隐藏）">固定</button>
-            <button id="vHudPopoutBtn" type="button" class="secondary sm" title="在独立大窗口中打开远程画面">独立窗口</button>
+            <div class="hud-quality-wrap">
+              <button id="vHudMoreBtn" type="button" class="secondary sm" title="剪贴板、鼠标锁定、防窥黑屏与窗口选项" aria-label="更多操作">
+                <svg class="hud-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="1"></circle>
+                  <circle cx="19" cy="12" r="1"></circle>
+                  <circle cx="5" cy="12" r="1"></circle>
+                </svg>
+                <span>更多</span>
+              </button>
+              <div id="vHudMorePopover" class="hud-quality-popover hud-more-popover" role="menu" aria-label="更多远程操作">
+                <button id="vHudClipPushBtn" type="button" class="secondary sm hud-more-item" title="发送本机剪贴板（文字/图片）到远端">发剪贴板</button>
+                <button id="vHudClipPullBtn" type="button" class="secondary sm hud-more-item" title="拉取远端剪贴板（文字/图片）到本机">取剪贴板</button>
+                <div class="hud-more-sep"></div>
+                <button id="vHudPointerLockBtn" type="button" class="secondary sm hud-more-item" title="将本机鼠标指针锁定归入远端桌面（按 ESC 退出）">锁定鼠标</button>
+                <button id="vHudPrivacyBtn" type="button" class="secondary sm hud-more-item" style="display:none;" title="隐藏被控端物理显示器画面（动被控端鼠标秒撤）">电脑黑屏</button>
+                <div class="hud-more-sep"></div>
+                <button id="vHudPinBtn" type="button" class="secondary sm hud-more-item" title="固定顶栏（关闭自动隐藏）">固定顶栏</button>
+                <button id="vHudPopoutBtn" type="button" class="secondary sm hud-more-item" title="在独立大窗口中打开远程画面">独立窗口</button>
+              </div>
+            </div>
+            <span class="hud-divider" aria-hidden="true"></span>
             <button id="vHudFullscreenBtn" type="button" class="secondary sm" title="全屏下透传 Alt+Tab/Win，按 Ctrl+Alt+Shift+F 安全退出">全屏</button>
             <button id="vHudDisconnectBtn" type="button" class="danger sm">断开</button>
-            <button id="vHudCollapseBtn" type="button" class="secondary sm" style="padding:0 7px;" title="收起顶部工具栏">▴</button>
+            <button id="vHudCollapseBtn" type="button" class="secondary sm" style="padding:0 7px;" title="收起顶部工具栏" aria-label="收起顶部工具栏">
+              <svg class="hud-icon-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="18 15 12 9 6 15"></polyline>
+              </svg>
+            </button>
           </div>
         </div>
         <div id="vHudTransferBar" class="mono hud-transfer-bar" style="display:none;"></div>

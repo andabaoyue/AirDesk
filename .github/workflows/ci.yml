@@ -16,6 +16,7 @@ jobs:
         with:
           node-version: 22
       - run: node protocol/verify-contracts.mjs
+      - run: node protocol/lint-ui.mjs
 
   relay-test:
     name: Relay Server Smoke Tests

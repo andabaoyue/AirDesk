@@ -873,13 +873,13 @@ function createWindow(startHidden = false) {
     minWidth: 920,
     minHeight: 640,
     show: !startHidden,
-    backgroundColor: '#0B0E14',
+    backgroundColor: '#0D0E10',
     ...(process.platform === 'win32'
       ? {
           titleBarStyle: 'hidden',
           titleBarOverlay: {
-            color: '#0B0E14',
-            symbolColor: '#94A3B8',
+            color: '#0D0E10',
+            symbolColor: '#9A9DA6',
             height: 34,
           },
         }
@@ -1684,7 +1684,7 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
 ipcMain.handle('airdesk:set-titlebar-theme', (event, theme) => {
   validateIpcSender(event, 'host');
   const normalized = theme === 'light' ? 'light' : 'dark';
-  const bgColor = normalized === 'light' ? '#F4F6F9' : '#0B0E14';
+  const bgColor = normalized === 'light' ? '#F5F5F7' : '#0D0E10';
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (typeof mainWindow.setBackgroundColor === 'function') {
       try {
@@ -1695,8 +1695,8 @@ ipcMain.handle('airdesk:set-titlebar-theme', (event, theme) => {
       try {
         mainWindow.setTitleBarOverlay(
           normalized === 'light'
-            ? { color: '#F4F6F9', symbolColor: '#475569', height: 34 }
-            : { color: '#0B0E14', symbolColor: '#94A3B8', height: 34 }
+            ? { color: '#F5F5F7', symbolColor: '#5E626E', height: 34 }
+            : { color: '#0D0E10', symbolColor: '#9A9DA6', height: 34 }
         );
       } catch {
         // Non-fatal on platforms or window modes without titleBarOverlay support

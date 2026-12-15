@@ -5235,6 +5235,15 @@ function initProxyTunHelper() {
 function updateTelemetryKpis(metrics) {
   const data = metrics && typeof metrics === 'object' ? metrics : {};
   const tone = data.tone || '';
+  const hasLiveData = Boolean(
+    (data.fps && data.fps !== '--') ||
+      (data.rtt && data.rtt !== '--') ||
+      (data.bitrate && data.bitrate !== '--')
+  );
+  const telemetryCard = document.getElementById('telemetryCard');
+  if (telemetryCard) {
+    telemetryCard.classList.toggle('telemetry-idle', !hasLiveData);
+  }
   const pairs = [
     ['kpiFps', data.fps || '--'],
     ['kpiEncoder', data.encoder || '--'],

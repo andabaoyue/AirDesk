@@ -223,8 +223,8 @@
 
 | 批次 | 范围 | 详细执行文档 | 预计验收方式 |
 | :--- | :--- | :--- | :--- |
-| **Batch 1（手机端 App UI 升级 · 优先）** | `airdesk-android/lib/theme/` + `home_connect_page.dart` + `device_book_section.dart` + `connect_new_host_sheet.dart` + `home_settings_sheet.dart` + `stage_*.dart` + Widget 测试 | `docs/plan-v0.23.0-android-ui.md` | CI 跑通 `flutter analyze && flutter test` + 出 APK 真机深/浅主题与 1.3× 字体实测 |
-| **Batch 2（桌面端 UI 升级 · 随后）** | `airdesk-desktop-host/renderer/` + `main.cjs` + `protocol/lint-ui.mjs` + `test/run-tests.mjs` | 待 Batch 1 验收后细化 `docs/plan-v0.23.0-desktop-ui.md` | 本地跑通全套 Node 测试 + 契约门禁 + 实跑 Electron 深/浅/窄窗/Popout 截图复核 |
+| **Batch 1（手机端 App UI 升级 · 已完成）** | `airdesk-android/lib/theme/` + `home_connect_page.dart` + `device_book_section.dart` + `connect_new_host_sheet.dart` + `home_settings_sheet.dart` + `stage_*.dart` + Widget 测试 | `docs/plan-v0.23.0-android-ui.md` | CI 4/4 全绿（`flutter analyze` 0 issues、`flutter test` 70/70）+ 真机深/浅主题与 1.3× 字体实测 |
+| **Batch 2（桌面端 UI 升级 · 下一批）** | `airdesk-desktop-host/renderer/` + `main.cjs` + `protocol/lint-ui.mjs` + `test/run-tests.mjs` | `docs/plan-v0.23.0-desktop-ui.md` | 本地跑通全套 Node 测试 + 契约/UI 门禁 + 实跑 Electron 深/浅/窄窗/Popout 截图复核 |
 
 ---
 
