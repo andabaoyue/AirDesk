@@ -2,6 +2,28 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.23.0] - 2026-12-15
+
+### 双端 UI 全面去 AI 味重构（Neutral Obsidian / Clean Paper 双主题 + 跨端静态门禁）
+- **Android 端 UI 重构（Batch 1）**：
+  - 新建 `lib/theme/airdesk_theme.dart`，引入中性深黑（Neutral Obsidian `#0D0E10`）与纯白浅色（Clean Paper `#F5F5F7`）双主题及跟随系统切换，支持持久化（`StorageService.getAppThemeMode` / `setAppThemeMode`）；
+  - 拆分重构首页为 `DeviceBookSection`、`ConnectNewHostSheet` 与 `HomeSettingsSheet`，首屏聚焦已保存电脑卡片列表，移除旧冷蓝灰渐变与冗余说明；
+  - 统一远控舞台浮层（`StageTelemetryHud`、`StageDisplayConfirmBanner`、`StageHostDisplayPanel`、`StageSecureDesktopBanner`、`StageOverlays`）为中性炭黑磨砂材质，补全 `test/android_ui_redesign_test.dart`（70/70 单测全绿，Flutter 3.50 `flutter analyze` 零告警）。
+- **Windows / Electron 桌面端 UI 重构（Batch 2）**：
+  - `main.cjs` 与 `theme.css` 同步升级至 Neutral Obsidian（`#0D0E10`）与 Clean Paper（`#F5F5F7`）融合标题栏色盘，去 Ghost Card、静默化顶部能力状态带、空闲态弱化遥测 KPI、新增 `.setting-row` 与 `@media (prefers-reduced-motion: reduce)`；
+  - 精简四大页面文案与布局，本地 MCP 卡片降权为默认折叠抽屉，独立远程弹窗隐藏全部非画布抽屉；
+  - Viewer 悬浮 HUD 清除全部 Emoji/Unicode 字符图标改用统一线性 `<svg>`，横向按钮精简为 6 组并新增 `#vHudMoreBtn` / `#vHudMorePopover`（4 路弹层互斥 + `Escape` 关闭 + 激活/黑屏警示态高亮）。
+- **跨端静态品质门禁与发版链路加固**：
+  - 新建零依赖 `protocol/lint-ui.mjs` 并接入 `.github/workflows/ci.yml`，永久守卫桌面端线性 SVG/色盘/版本号、Android 端无旧 Slate 蓝灰回潮与 Flutter 3.50 `material.dart` import 护栏；
+  - 修复 `.github/workflows/release.yml` 在桌面端 `npm test` 前自动安装 `airdesk-relay-server` 依赖；
+  - 双端版本号统一升级至 **`v0.23.0`**（Desktop `0.23.0` / Android `0.23.0+2300`）。
+
+## [v0.22.0] - 2026-12-15
+
+### Android 无驱动动态分辨率匹配与多屏加固
+- **Android 远控屏幕与物理分辨率面板**：新增 `display_mode_selector.dart`、`StageHostDisplayPanel` 与 `StageDisplayConfirmBanner`，支持手机端一键枚举并无驱动切换被控端物理分辨率、15 秒倒计时自动回滚与比例匹配提示；
+- **Host 多屏与弱网码率加固**：修复 ABR / `degradationPreference` 240p 模糊死锁与 Android `rxFps` 微秒时间戳换算问题。
+
 ## [v0.21.0] - 2026-12-15
 
 ### 电脑控电脑专版（全屏系统键、无驱动动态分辨率、多屏热键/侧键与远程电源闭环）
