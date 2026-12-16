@@ -1,5 +1,6 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import '../models/airdesk_models.dart';
 
 @immutable
 class AirDeskColors extends ThemeExtension<AirDeskColors> {
@@ -79,6 +80,50 @@ class AirDeskColors extends ThemeExtension<AirDeskColors> {
     accent: Color(0xFF1F60D6),
     accentSoft: Color(0x1A1F60D6),
     accentText: Color(0xFF1F60D6),
+    ok: Color(0xFF15803D),
+    okSoft: Color(0x1615803D),
+    warn: Color(0xFFB45309),
+    warnSoft: Color(0x16B45309),
+    danger: Color(0xFFDC2626),
+    dangerSoft: Color(0x14DC2626),
+  );
+
+  /// Mach Mode Dark (Aviation Amber Orange #F97316, strictly distinct from warn #EAB308)
+  static const AirDeskColors darkMach = AirDeskColors(
+    canvas: Color(0xFF0D0E10),
+    surface: Color(0xFF16171B),
+    surfaceSubtle: Color(0xFF1E2026),
+    surfaceHover: Color(0xFF262932),
+    divider: Color(0x14FFFFFF),
+    borderStrong: Color(0x26FFFFFF),
+    textPrimary: Color(0xFFF4F4F6),
+    textSecondary: Color(0xFF9A9DA6),
+    textTertiary: Color(0xFF686B75),
+    accent: Color(0xFFF97316),
+    accentSoft: Color(0x29F97316),
+    accentText: Color(0xFFFDBA74),
+    ok: Color(0xFF22C55E),
+    okSoft: Color(0x1F22C55E),
+    warn: Color(0xFFEAB308),
+    warnSoft: Color(0x1FEAB308),
+    danger: Color(0xFFEF4444),
+    dangerSoft: Color(0x1FEF4444),
+  );
+
+  /// Mach Mode Light (Deep Burnt Orange #C2410C, strictly distinct from warn #B45309)
+  static const AirDeskColors lightMach = AirDeskColors(
+    canvas: Color(0xFFF5F5F7),
+    surface: Color(0xFFFFFFFF),
+    surfaceSubtle: Color(0xFFEFEFF2),
+    surfaceHover: Color(0xFFE5E6EB),
+    divider: Color(0x14000000),
+    borderStrong: Color(0x24000000),
+    textPrimary: Color(0xFF111215),
+    textSecondary: Color(0xFF5E626E),
+    textTertiary: Color(0xFF8C909C),
+    accent: Color(0xFFC2410C),
+    accentSoft: Color(0x1AC2410C),
+    accentText: Color(0xFFC2410C),
     ok: Color(0xFF15803D),
     okSoft: Color(0x1615803D),
     warn: Color(0xFFB45309),
@@ -324,8 +369,14 @@ ThemeData _buildAirDeskTheme(Brightness brightness, AirDeskColors c) {
   );
 }
 
-ThemeData buildAirDeskLightTheme() =>
-    _buildAirDeskTheme(Brightness.light, AirDeskColors.light);
+ThemeData buildAirDeskLightTheme({EngineMode engineMode = EngineMode.cruise}) =>
+    _buildAirDeskTheme(
+      Brightness.light,
+      engineMode == EngineMode.mach ? AirDeskColors.lightMach : AirDeskColors.light,
+    );
 
-ThemeData buildAirDeskDarkTheme() =>
-    _buildAirDeskTheme(Brightness.dark, AirDeskColors.dark);
+ThemeData buildAirDeskDarkTheme({EngineMode engineMode = EngineMode.cruise}) =>
+    _buildAirDeskTheme(
+      Brightness.dark,
+      engineMode == EngineMode.mach ? AirDeskColors.darkMach : AirDeskColors.dark,
+    );

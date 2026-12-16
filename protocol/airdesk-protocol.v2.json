@@ -10,7 +10,7 @@
       "host:created": {
         "direction": "server->host",
         "requiredFields": ["code", "expiresAt"],
-        "optionalFields": ["hostId", "protoVersion", "iceServers", "resumedActiveClient"]
+        "optionalFields": ["hostId", "protoVersion", "iceServers", "resumedActiveClient", "relayMaxBitrateKbps"]
       },
       "host:update_config": {
         "direction": "host->server",
@@ -18,12 +18,13 @@
       },
       "host:approval_request": {
         "direction": "server->host",
-        "requiredFields": ["client"]
+        "requiredFields": ["client"],
+        "optionalFields": ["engineMode"]
       },
       "host:approval_decision": {
         "direction": "host->server",
         "requiredFields": ["approved"],
-        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress"]
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps"]
       },
       "host:code_rotated": {
         "direction": "server->host",
@@ -39,12 +40,12 @@
       "host:client_reconnected": {
         "direction": "server->host",
         "requiredFields": ["mode"],
-        "optionalFields": ["isOverlayPeer", "deviceLabel"]
+        "optionalFields": ["isOverlayPeer", "deviceLabel", "engineMode"]
       },
       "host:client_reattached": {
         "direction": "server->host",
         "requiredFields": ["mode"],
-        "optionalFields": ["isOverlayPeer"]
+        "optionalFields": ["isOverlayPeer", "engineMode"]
       },
       "host:pending_cancelled": {
         "direction": "server->host",
@@ -52,7 +53,7 @@
       },
       "client:join": {
         "direction": "client->server",
-        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "mediaMode", "deviceLabel", "platformHint", "attachExisting", "clientCapabilities", "protoVersion"]
+        "optionalFields": ["code", "sessionToken", "hostId", "authMode", "sessionKind", "mediaMode", "deviceLabel", "platformHint", "attachExisting", "clientCapabilities", "protoVersion", "engineMode"]
       },
       "client:waiting_approval": {
         "direction": "server->client",
@@ -61,7 +62,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -110,6 +111,16 @@
         "direction": "server->client",
         "requiredFields": ["controlEnabled"],
         "optionalFields": ["reason"]
+      },
+      "session:engine_switch": {
+        "direction": "client->host",
+        "requiredFields": ["engineMode"],
+        "optionalFields": ["machConfig", "force", "reason"]
+      },
+      "session:engine_ready": {
+        "direction": "host->client",
+        "requiredFields": ["engineMode"],
+        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp"]
       },
       "ws:ping": {
         "direction": "bidirectional"
@@ -237,7 +248,8 @@
       "relayProbe": "na",
       "dataOnly": "supported",
       "agentBridge": "supported",
-      "dynamicDisplayMode": "supported"
+      "dynamicDisplayMode": "supported",
+      "dualEngineMach": "supported"
     },
     "desktopViewer": {
       "ephemeral": "supported",
@@ -246,7 +258,8 @@
       "relayProbe": "supported",
       "dataOnly": "supported",
       "agentBridge": "supported",
-      "dynamicDisplayMode": "supported"
+      "dynamicDisplayMode": "supported",
+      "dualEngineMach": "supported"
     },
     "android": {
       "ephemeral": "planned",
@@ -255,7 +268,8 @@
       "relayProbe": "supported",
       "dataOnly": "na",
       "agentBridge": "na",
-      "dynamicDisplayMode": "supported"
+      "dynamicDisplayMode": "supported",
+      "dualEngineMach": "supported"
     },
     "webPwa": {
       "ephemeral": "planned",
@@ -264,7 +278,8 @@
       "relayProbe": "na",
       "dataOnly": "na",
       "agentBridge": "na",
-      "dynamicDisplayMode": "planned"
+      "dynamicDisplayMode": "planned",
+      "dualEngineMach": "na"
     }
   }
 }

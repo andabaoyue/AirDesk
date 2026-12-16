@@ -6,6 +6,9 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../models/airdesk_models.dart';
 import 'display_mode_selector.dart';
+import 'engines/cruise_engine.dart';
+import 'engines/mach_engine.dart';
+import 'engines/stream_engine.dart';
 import 'file_transfer_manager.dart';
 import 'jitter_buffer_guard.dart';
 import 'native_bridge.dart';
@@ -79,7 +82,182 @@ class WebRtcSessionService extends ChangeNotifier {
   int? _prevRxFreezes;
   DateTime _lastPliSentAt = DateTime.fromMillisecondsSinceEpoch(0);
   final JitterBufferGuard _jbGuard = JitterBufferGuard();
+  static const CruiseStreamEngine _cruiseEngine = CruiseStreamEngine();
+  static const MachStreamEngine _machEngine = MachStreamEngine();
+  EngineMode engineMode = EngineMode.cruise;
+  MachConfig machConfig = const MachConfig();
+  VideoDecoderCapabilities decoderCaps = const VideoDecoderCapabilities();
+  int hostDisplayRefreshHz = 60;
+  int? relayMaxBitrateKbps;
+  bool engineSwitching = false;
+  bool engineSwitchBusyMcp = false;
+  EngineMode? pendingEngineSwitchTarget;
+  String? machFallbackNotice;
+  MachTrafficGuardPrompt? machTrafficGuardPrompt;
+  bool _machTrafficGuardDismissed = false;
+  bool _decoderCapsLoaded = false;
+  bool _forceTurnRelay = false;
+  List<Map<String, dynamic>> _lastResolvedIceServers = const [];
   bool _hasTurnServer = false;
+
+  @visibleForTesting
+  static Map<String, dynamic> buildEngineSwitchPayload({
+    required EngineMode targetMode,
+    bool force = false,
+    MachConfig? machConfig,
+  }) {
+    return {
+      'type': 'session:engine_switch',
+      'engineMode': serializeEngineMode(targetMode),
+      if (force) 'force': true,
+      if (targetMode == EngineMode.mach && machConfig != null)
+        'machConfig': machConfig.toJson(),
+    };
+  }
+
+  AndroidStreamEngine get activeEngine =>
+      engineMode == EngineMode.mach ? _machEngine : _cruiseEngine;
+
+  MachEffectiveCaps? get currentMachCaps => activeEngine.resolveEffectiveCaps(
+        machConfig: machConfig,
+        decoderCaps: decoderCaps,
+        hostRefreshRateHz: hostDisplayRefreshHz,
+        relayMaxBitrateKbps: relayMaxBitrateKbps,
+      );
+
+  Future<void> refreshEnginePreferences({bool probeHardware = true}) async {
+    engineMode = await storage.getEngineMode();
+    machConfig = await storage.getMachConfig();
+    if (probeHardware && !_decoderCapsLoaded) {
+      decoderCaps = await NativeBridge.getVideoDecoderCapabilities();
+      _decoderCapsLoaded = true;
+    }
+    machFallbackNotice = currentMachCaps?.fallbackReason;
+    notifyListeners();
+  }
+
+  Future<void> setLocalEngineMode(EngineMode target) async {
+    if (engineMode == target) return;
+    engineMode = target;
+    await storage.setEngineMode(target);
+    machFallbackNotice = currentMachCaps?.fallbackReason;
+    notifyListeners();
+  }
+
+  Future<void> switchEngineMode(EngineMode target, {bool force = false}) async {
+    final wsOpen = _ws != null &&
+        _ws!.readyState == WebSocket.open &&
+        phase != SessionPhase.idle &&
+        phase != SessionPhase.disconnected;
+    if (!wsOpen) {
+      pendingEngineSwitchTarget = null;
+      await setLocalEngineMode(target);
+      return;
+    }
+    pendingEngineSwitchTarget = target;
+    engineSwitching = true;
+    engineSwitchBusyMcp = false;
+    notifyListeners();
+    _sendWs(
+      buildEngineSwitchPayload(
+        targetMode: target,
+        force: force,
+        machConfig: target == EngineMode.mach ? machConfig : null,
+      ),
+    );
+  }
+
+  Future<void> updateMachConfig(
+    MachConfig next, {
+    bool rebuildIfCodecChanged = true,
+  }) async {
+    final prevCodec = machConfig.codecPreference;
+    machConfig = next;
+    await storage.setMachConfig(next);
+    machFallbackNotice = currentMachCaps?.fallbackReason;
+    final wsOpen = _ws != null && _ws!.readyState == WebSocket.open;
+    if (engineMode == EngineMode.mach &&
+        phase == SessionPhase.connected &&
+        wsOpen) {
+      if (rebuildIfCodecChanged && prevCodec != next.codecPreference) {
+        await switchEngineMode(EngineMode.mach, force: false);
+        return;
+      }
+      await sendActiveEnginePolicy();
+    }
+    notifyListeners();
+  }
+
+  Future<void> sendActiveEnginePolicy() async {
+    if (engineMode == EngineMode.mach) {
+      final caps = currentMachCaps;
+      machFallbackNotice = caps?.fallbackReason;
+      sendReliable(
+        activeEngine.buildPolicyPayload(
+          cruisePreset: ScenePreset.officeClear,
+          machConfig: machConfig,
+          decoderCaps: decoderCaps,
+          hostRefreshRateHz: hostDisplayRefreshHz,
+          relayMaxBitrateKbps: relayMaxBitrateKbps,
+        ),
+      );
+      if (caps?.fallbackReason != null && caps!.fallbackReason!.isNotEmpty) {
+        _emitToast(caps.fallbackReason!);
+      }
+      notifyListeners();
+      return;
+    }
+    final preset = await storage.getScenePreset();
+    sendReliable(
+      activeEngine.buildPolicyPayload(
+        cruisePreset: preset,
+        machConfig: machConfig,
+        decoderCaps: decoderCaps,
+        hostRefreshRateHz: hostDisplayRefreshHz,
+        relayMaxBitrateKbps: relayMaxBitrateKbps,
+      ),
+    );
+  }
+
+  Future<void> _evaluateMachTrafficGuard({bool routeIsRelay = false}) async {
+    if (engineMode != EngineMode.mach ||
+        _machTrafficGuardDismissed ||
+        machTrafficGuardPrompt != null) {
+      return;
+    }
+    final guardEnabled = await storage.getMachTrafficGuardEnabled();
+    if (!guardEnabled) return;
+    final isCellular = await NativeBridge.isOnCellularNetwork();
+    if (!isCellular && !routeIsRelay) return;
+    final kbps = currentMachCaps?.maxBitrateKbps ?? machConfig.maxBitrateKbps;
+    final estMbPerMin = ((kbps * 60) / 8000).round().clamp(30, 999);
+    final reasonLabel = isCellular && routeIsRelay
+        ? '移动蜂窝网络 + TURN 中继'
+        : (isCellular ? '移动蜂窝网络 (4G/5G)' : '公网 TURN 中继');
+    machTrafficGuardPrompt = MachTrafficGuardPrompt(
+      estimatedMbPerMin: estMbPerMin,
+      reasonLabel: reasonLabel,
+      isCellular: isCellular,
+      isRelay: routeIsRelay,
+    );
+    notifyListeners();
+  }
+
+  void dismissMachTrafficGuard({bool suppressForSession = true}) {
+    machTrafficGuardPrompt = null;
+    if (suppressForSession) {
+      _machTrafficGuardDismissed = true;
+    }
+    notifyListeners();
+  }
+
+  Future<void> applyMachRelayCap20M() async {
+    dismissMachTrafficGuard(suppressForSession: true);
+    await updateMachConfig(
+      machConfig.copyWith(maxBitrateKbps: 20000),
+      rebuildIfCodecChanged: false,
+    );
+  }
   bool _allowOverlayTun = false;
   final List<RTCIceCandidate> _pendingRemoteIce = [];
   MediaStream? _fallbackRemoteStream;
@@ -313,12 +491,17 @@ class WebRtcSessionService extends ChangeNotifier {
     String? hostId,
     String? authMode,
     bool attachExisting = false,
+    EngineMode engineMode = EngineMode.cruise,
+    Map<String, dynamic>? clientCapabilities,
   }) {
     final payload = <String, dynamic>{
       'type': 'client:join',
       'protoVersion': 2,
       'deviceLabel': deviceLabel,
       'platformHint': platformHint,
+      'engineMode': serializeEngineMode(engineMode),
+      if (clientCapabilities != null && clientCapabilities.isNotEmpty)
+        'clientCapabilities': clientCapabilities,
     };
     final cleanToken = sessionToken?.trim() ?? '';
     final cleanHostId = hostId?.trim() ?? '';
@@ -553,6 +736,8 @@ class WebRtcSessionService extends ChangeNotifier {
             sessionToken: token,
             hostId: hostId,
             attachExisting: true,
+            engineMode: engineMode,
+            clientCapabilities: decoderCaps.toClientCapabilitiesMap(),
           ),
         );
       } catch (_) {
@@ -674,12 +859,16 @@ class WebRtcSessionService extends ChangeNotifier {
       hadToken: sessionToken != null,
     );
 
+    await refreshEnginePreferences();
+    if (_manualDisconnect || _wsGen != myWsGen) return;
     final joinPayload = buildClientJoinPayload(
       deviceLabel: deviceLabel,
       pinCode: pinCode,
       sessionToken: usePasswordAuth ? null : sessionToken,
       hostId: hostId,
       authMode: usePasswordAuth ? 'password' : null,
+      engineMode: engineMode,
+      clientCapabilities: decoderCaps.toClientCapabilitiesMap(),
     );
     _sendWs(joinPayload);
   }
@@ -947,13 +1136,60 @@ class WebRtcSessionService extends ChangeNotifier {
         }
         return;
       }
+      if (msg['engineMode'] != null) {
+        engineMode = parseEngineMode(msg['engineMode']?.toString());
+      }
+      final rawRelayCap = (msg['relayMaxBitrateKbps'] as num?)?.toInt();
+      relayMaxBitrateKbps = (rawRelayCap != null && rawRelayCap > 0) ? rawRelayCap : null;
+      final rawHostHz = (msg['hostDisplayFrequency'] as num?)?.toInt();
+      if (rawHostHz != null && rawHostHz > 0) {
+        hostDisplayRefreshHz = rawHostHz;
+      }
+      machFallbackNotice = currentMachCaps?.fallbackReason;
       final iceServers = _resolveIceServers(
         isRelayMode: isRelayMode,
         iceStunUrls: iceStunUrls,
         serverIceRaw: msg['iceServers'],
         customIceRaw: customIceRaw,
       );
+      _lastResolvedIceServers = iceServers;
       await _startRtc(iceServers);
+    } else if (type == 'session:engine_ready') {
+      final ok = msg['ok'] != false;
+      final busyMcp = msg['busyMcp'] == true || msg['reason'] == 'busy_mcp';
+      if (!ok) {
+        engineSwitching = false;
+        engineSwitchBusyMcp = busyMcp;
+        if (!busyMcp) {
+          pendingEngineSwitchTarget = null;
+        }
+        _emitToast(
+          busyMcp
+              ? 'AI 代理正在操作桌面，可在确认后强制切换模式'
+              : (msg['reason'] ?? '模式切换失败').toString(),
+        );
+        notifyListeners();
+        return;
+      }
+      engineSwitchBusyMcp = false;
+      pendingEngineSwitchTarget = null;
+      final nextMode = parseEngineMode(
+        (msg['engineMode'] ?? msg['targetMode'])?.toString(),
+      );
+      engineMode = nextMode;
+      await storage.setEngineMode(nextMode);
+      final rawHz = (msg['hostDisplayFrequency'] as num?)?.toInt();
+      if (rawHz != null && rawHz > 0) {
+        hostDisplayRefreshHz = rawHz;
+      }
+      final rawCap = (msg['relayMaxBitrateKbps'] as num?)?.toInt();
+      if (rawCap != null && rawCap > 0) {
+        relayMaxBitrateKbps = rawCap;
+      }
+      machFallbackNotice = currentMachCaps?.fallbackReason;
+      await _startRtc(_lastResolvedIceServers);
+      engineSwitching = false;
+      notifyListeners();
     } else if (type == 'session:signaling_resumed') {
       _hostOfflineRetryCount = 0;
       _hostOfflineRetryTimer?.cancel();
@@ -1018,6 +1254,7 @@ class WebRtcSessionService extends ChangeNotifier {
       if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
       final forceTurn = await storage.getForceTurnRelay();
+      _forceTurnRelay = forceTurn;
       _allowOverlayTun = await storage.getAllowOverlayTun();
       if (_manualDisconnect || _rtcGen != myRtcGen) return;
 
@@ -1195,24 +1432,22 @@ class WebRtcSessionService extends ChangeNotifier {
     reliableDc.onDataChannelState = (state) async {
       if (isStale()) return;
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
-        // Push saved preset/policy immediately when DataChannel opens
-        final preset = await storage.getScenePreset();
+        await sendActiveEnginePolicy();
         if (isStale()) return;
-        sendPolicy(
-          preset: preset.id,
-          resolution: preset.resolution,
-          fps: preset.fps,
-          maxBitrateKbps: preset.bitrateKbps,
-          contentHint: preset.contentHint,
-        );
         final isRelay = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
         final isOverlay = _activeHostIp != null && isOverlayHost(_activeHostIp!);
-        if ((isRelay || isOverlay) && preset.bitrateKbps >= 18000) {
-          _emitToast(
-            isRelay
-                ? '当前为公网远程连接，如网络波动可在悬浮球切换「异地省流」'
-                : '当前为异地直连，如移动网络波动可在悬浮球切换「异地省流」',
-          );
+        if (engineMode == EngineMode.mach) {
+          unawaited(_evaluateMachTrafficGuard(routeIsRelay: _forceTurnRelay));
+        } else {
+          final preset = await storage.getScenePreset();
+          if (isStale()) return;
+          if ((isRelay || isOverlay) && preset.bitrateKbps >= 18000) {
+            _emitToast(
+              isRelay
+                  ? '当前为公网远程连接，如网络波动可在悬浮球切换「异地省流」'
+                  : '当前为异地直连，如移动网络波动可在悬浮球切换「异地省流」',
+            );
+          }
         }
         _collectAndSendRxDiag();
       }
@@ -1232,7 +1467,15 @@ class WebRtcSessionService extends ChangeNotifier {
     if (isStale()) return;
     final offer = await pc.createOffer();
     if (isStale()) return;
-    final preferredSdp = SdpHelper.prioritizeVideoCodecs(offer.sdp ?? '', preferHevc: preferHevc);
+    final preferredSdp = activeEngine.patchOfferSdp(
+      offer.sdp ?? '',
+      cruisePreferHevc: preferHevc,
+      machConfig: machConfig,
+      decoderCaps: decoderCaps,
+      hostRefreshRateHz: hostDisplayRefreshHz,
+      relayMaxBitrateKbps: relayMaxBitrateKbps,
+    );
+    machFallbackNotice = currentMachCaps?.fallbackReason;
     final finalOffer = RTCSessionDescription(preferredSdp, offer.type);
     await pc.setLocalDescription(finalOffer);
     if (isStale()) return;
@@ -1292,7 +1535,14 @@ class WebRtcSessionService extends ChangeNotifier {
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return;
       final offer = await targetPc.createOffer({'iceRestart': true});
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return;
-      final preferredSdp = SdpHelper.prioritizeVideoCodecs(offer.sdp ?? '', preferHevc: preferHevc);
+      final preferredSdp = activeEngine.patchOfferSdp(
+        offer.sdp ?? '',
+        cruisePreferHevc: preferHevc,
+        machConfig: machConfig,
+        decoderCaps: decoderCaps,
+        hostRefreshRateHz: hostDisplayRefreshHz,
+        relayMaxBitrateKbps: relayMaxBitrateKbps,
+      );
       final finalOffer = RTCSessionDescription(preferredSdp, offer.type);
       await targetPc.setLocalDescription(finalOffer);
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return;
@@ -1358,11 +1608,21 @@ class WebRtcSessionService extends ChangeNotifier {
           .map(RemoteDisplayInfo.fromJson)
           .toList();
       activeDisplayId = (d['activeDisplayId'] ?? '').toString();
+      final activeDisp = displays.where((item) => item.id == activeDisplayId).firstOrNull ??
+          (displays.isNotEmpty ? displays.first : null);
+      final nextHz = (activeDisp != null && activeDisp.refreshRateHz > 0)
+          ? activeDisp.refreshRateHz
+          : 60;
+      final hzChanged = nextHz != hostDisplayRefreshHz;
+      hostDisplayRefreshHz = nextHz;
       if (prevDisplayId.isNotEmpty && activeDisplayId != prevDisplayId) {
         _displayModesTimeoutTimer?.cancel();
         _displayModesTimeoutTimer = null;
         hostDisplayModes = null;
         hostDisplayModesLoading = false;
+      }
+      if (hzChanged && engineMode == EngineMode.mach && phase == SessionPhase.connected) {
+        unawaited(sendActiveEnginePolicy());
       }
       notifyListeners();
     } else if (t == 'display:modes') {
@@ -1532,6 +1792,7 @@ class WebRtcSessionService extends ChangeNotifier {
         jbMs: jbMs,
         jbTargetMs: jbTargetStatMs,
         jbMinMs: jbMinMs,
+        profileOverride: activeEngine.jitterProfile(isWan: isWanPath),
       );
       if (jbDecision != null) {
         if (jbDecision.sendPli) {
@@ -1595,6 +1856,9 @@ class WebRtcSessionService extends ChangeNotifier {
         }
       } catch (_) {}
 
+      if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
+        unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
+      }
       telemetry = telemetry.copyWithRx(
         rxFps: roundedRxFps,
         decodeMs: roundedDecodeMs,
@@ -1958,6 +2222,11 @@ class WebRtcSessionService extends ChangeNotifier {
 
   Future<void> disconnect({bool silent = false, bool resetOfflineRetry = true}) async {
     _manualDisconnect = true;
+    engineSwitching = false;
+    engineSwitchBusyMcp = false;
+    pendingEngineSwitchTarget = null;
+    machTrafficGuardPrompt = null;
+    _machTrafficGuardDismissed = false;
     _pendingAuthPassword = null;
     _activeSessionToken = null;
     _wsSilentReconnecting = false;

@@ -1,4 +1,12 @@
 export const JITTER_BUFFER_PROFILES = Object.freeze({
+  mach: Object.freeze({
+    baseTargetMs: 0,
+    softMs: 90,
+    hardMs: 190,
+    healthyMs: 50,
+    softCooldownMs: 4000,
+    hardCooldownMs: 10000,
+  }),
   ultra_low: Object.freeze({
     baseTargetMs: 0,
     softMs: 200,
@@ -79,6 +87,10 @@ export function createJitterBufferGuard() {
     }
 
     const profile = getJitterBufferProfile(latencyMode);
+    const softCooldownMs =
+      typeof profile.softCooldownMs === 'number' ? profile.softCooldownMs : SOFT_COOLDOWN_MS;
+    const hardCooldownMs =
+      typeof profile.hardCooldownMs === 'number' ? profile.hardCooldownMs : HARD_COOLDOWN_MS;
     const observedMs = Math.max(
       typeof jbMs === 'number' && Number.isFinite(jbMs) ? jbMs : 0,
       typeof jbTargetMs === 'number' && Number.isFinite(jbTargetMs) ? jbTargetMs : 0
@@ -91,7 +103,7 @@ export function createJitterBufferGuard() {
 
       if (
         state.hardStreak >= HARD_STREAK_REQUIRED &&
-        (state.lastHardHealAtMs === 0 || nowMs - state.lastHardHealAtMs >= HARD_COOLDOWN_MS)
+        (state.lastHardHealAtMs === 0 || nowMs - state.lastHardHealAtMs >= hardCooldownMs)
       ) {
         state.lastHardHealAtMs = nowMs;
         state.lastSoftHealAtMs = nowMs;
@@ -148,7 +160,7 @@ export function createJitterBufferGuard() {
 
     if (
       state.softStreak >= SOFT_STREAK_REQUIRED &&
-      (state.lastSoftHealAtMs === 0 || nowMs - state.lastSoftHealAtMs >= SOFT_COOLDOWN_MS)
+      (state.lastSoftHealAtMs === 0 || nowMs - state.lastSoftHealAtMs >= softCooldownMs)
     ) {
       state.lastSoftHealAtMs = nowMs;
       state.softStreak = 0;

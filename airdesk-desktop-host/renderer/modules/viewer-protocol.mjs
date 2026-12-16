@@ -121,6 +121,8 @@ export function buildViewerJoinPayload({
   sessionKind = '',
   mediaMode = '',
   attachExisting = false,
+  engineMode = '',
+  clientCapabilities = null,
 } = {}) {
   const payload = {
     type: 'client:join',
@@ -130,6 +132,12 @@ export function buildViewerJoinPayload({
   };
   if (mediaMode === 'data_only') {
     payload.mediaMode = 'data_only';
+  }
+  if (engineMode === 'mach' || engineMode === 'cruise') {
+    payload.engineMode = engineMode;
+  }
+  if (clientCapabilities && typeof clientCapabilities === 'object') {
+    payload.clientCapabilities = clientCapabilities;
   }
   const cleanToken = String(sessionToken || '').trim();
   const cleanHostId = String(hostId || '').trim();
@@ -328,26 +336,66 @@ export function buildViewerPolicyPayload({
   fps = 0,
   maxBitrateKbps = 0,
   latencyMode = 'balanced',
+  engineMode = '',
+  startBitrateKbps = 0,
+  minBitrateKbps = 0,
+  lockNativeResolution = undefined,
+  codecPreference = '',
 } = {}) {
+  const isMach = engineMode === 'mach';
+  const finalLockNative = isMach ? lockNativeResolution !== false : Boolean(lockNativeResolution);
   const base = VIEWER_SCENE_PRESETS[preset] || VIEWER_SCENE_PRESETS.office;
-  const lat = VIEWER_LATENCY_MODES[latencyMode] || VIEWER_LATENCY_MODES.balanced;
-  const finalRes = normalizeResolution(resolution, base.resolution);
+  const lat = isMach
+    ? VIEWER_LATENCY_MODES.ultra_low
+    : VIEWER_LATENCY_MODES[latencyMode] || VIEWER_LATENCY_MODES.balanced;
+  const finalRes = isMach && finalLockNative ? 'native' : normalizeResolution(resolution, base.resolution);
   const parsedFps = Number(fps);
-  const finalFps = parsedFps === 60 || parsedFps === 30 ? parsedFps : base.fps;
+  const finalFps = isMach
+    ? parsedFps === 120 || parsedFps === 90 || parsedFps === 60
+      ? parsedFps
+      : 60
+    : parsedFps === 60 || parsedFps === 30
+      ? parsedFps
+      : base.fps;
   const parsedBitrate = Number(maxBitrateKbps);
+  const maxAllowedBitrate = isMach ? 120000 : 35000;
   const finalBitrate =
-    Number.isFinite(parsedBitrate) && parsedBitrate >= 1000 && parsedBitrate <= 35000
+    Number.isFinite(parsedBitrate) && parsedBitrate >= 1000 && parsedBitrate <= maxAllowedBitrate
       ? Math.round(parsedBitrate)
-      : base.maxBitrateKbps;
+      : isMach
+        ? 60000
+        : base.maxBitrateKbps;
 
   const payload = {
     t: 'policy',
-    preset: base.id,
+    preset: isMach ? 'lan_ultra' : base.id,
     resolution: finalRes,
     fps: finalFps,
     maxBitrateKbps: finalBitrate,
     playoutDelayHintSec: lat.playoutDelayHintSec,
   };
+  if (isMach) {
+    payload.engineMode = 'mach';
+    if (Number.isFinite(Number(startBitrateKbps)) && Number(startBitrateKbps) >= 1000) {
+      payload.startBitrateKbps = Math.round(Number(startBitrateKbps));
+    }
+    if (Number.isFinite(Number(minBitrateKbps)) && Number(minBitrateKbps) >= 500) {
+      payload.minBitrateKbps = Math.round(Number(minBitrateKbps));
+    }
+    if (finalLockNative) {
+      payload.lockNativeResolution = true;
+    }
+    if (
+      codecPreference === 'auto' ||
+      codecPreference === 'hevc' ||
+      codecPreference === 'h264' ||
+      codecPreference === 'av1'
+    ) {
+      payload.codecPreference = codecPreference;
+    }
+  } else if (engineMode === 'cruise') {
+    payload.engineMode = 'cruise';
+  }
   if (lat.contentHint) {
     payload.contentHint = lat.contentHint;
   }

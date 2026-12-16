@@ -3,10 +3,16 @@ import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/storage_service.dart';
 import '../../theme/airdesk_theme.dart';
+import 'engine_mode_slash_circle.dart';
 
 class HomeSettingsPage extends StatefulWidget {
   final StorageService storage;
   final ValueNotifier<ThemeMode>? themeModeNotifier;
+  final ValueNotifier<EngineMode>? engineModeNotifier;
+  final EngineMode initialEngineMode;
+  final MachConfig machConfig;
+  final bool machTrafficGuardEnabled;
+  final VideoDecoderCapabilities decoderCaps;
   final ScenePreset selectedPreset;
   final bool preferHevc;
   final bool allowOverlayTun;
@@ -16,6 +22,9 @@ class HomeSettingsPage extends StatefulWidget {
   final String customIceRaw;
   final bool forceTurnRelay;
   final bool batteryExempt;
+  final ValueChanged<EngineMode>? onSelectEngineMode;
+  final ValueChanged<MachConfig>? onUpdateMachConfig;
+  final ValueChanged<bool>? onToggleMachTrafficGuard;
   final ValueChanged<ScenePreset> onSelectPreset;
   final ValueChanged<bool> onToggleHevc;
   final ValueChanged<bool> onToggleAllowOverlayTun;
@@ -32,6 +41,11 @@ class HomeSettingsPage extends StatefulWidget {
     super.key,
     required this.storage,
     this.themeModeNotifier,
+    this.engineModeNotifier,
+    this.initialEngineMode = EngineMode.cruise,
+    this.machConfig = const MachConfig(),
+    this.machTrafficGuardEnabled = true,
+    this.decoderCaps = const VideoDecoderCapabilities(),
     required this.selectedPreset,
     required this.preferHevc,
     required this.allowOverlayTun,
@@ -41,6 +55,9 @@ class HomeSettingsPage extends StatefulWidget {
     required this.customIceRaw,
     required this.forceTurnRelay,
     required this.batteryExempt,
+    this.onSelectEngineMode,
+    this.onUpdateMachConfig,
+    this.onToggleMachTrafficGuard,
     required this.onSelectPreset,
     required this.onToggleHevc,
     required this.onToggleAllowOverlayTun,
@@ -56,6 +73,9 @@ class HomeSettingsPage extends StatefulWidget {
 
 class _HomeSettingsPageState extends State<HomeSettingsPage> {
   late ThemeMode _themeMode;
+  late EngineMode _engineMode;
+  late MachConfig _machConfig;
+  late bool _machTrafficGuardEnabled;
   late ScenePreset _preset;
   late bool _preferHevc;
   late bool _allowOverlayTun;
@@ -71,6 +91,9 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   void initState() {
     super.initState();
     _themeMode = widget.themeModeNotifier?.value ?? ThemeMode.system;
+    _engineMode = widget.engineModeNotifier?.value ?? widget.initialEngineMode;
+    _machConfig = widget.machConfig;
+    _machTrafficGuardEnabled = widget.machTrafficGuardEnabled;
     _preset = widget.selectedPreset;
     _preferHevc = widget.preferHevc;
     _allowOverlayTun = widget.allowOverlayTun;
@@ -80,6 +103,19 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     _customIceRaw = widget.customIceRaw;
     _forceTurnRelay = widget.forceTurnRelay;
     _batteryExempt = widget.batteryExempt;
+  }
+
+  Future<void> _setEngineMode(EngineMode mode) async {
+    setState(() => _engineMode = mode);
+    widget.engineModeNotifier?.value = mode;
+    await widget.storage.setEngineMode(mode);
+    widget.onSelectEngineMode?.call(mode);
+  }
+
+  Future<void> _updateMachConfig(MachConfig next) async {
+    setState(() => _machConfig = next);
+    await widget.storage.setMachConfig(next);
+    widget.onUpdateMachConfig?.call(next);
   }
 
   Future<void> _setThemeMode(ThemeMode mode) async {
@@ -212,6 +248,28 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
+          _sectionLabel('运行模式'),
+          _groupBox([
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 16, 14, 14),
+              child: Column(
+                children: [
+                  EngineModeSlashCircle(
+                    mode: _engineMode,
+                    onSelectMode: _setEngineMode,
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    _engineMode == EngineMode.mach
+                        ? '音爆 · Mach：满码率、1:1 原生分辨率、无降帧，适合局域网 / 高速直连'
+                        : '巡航 · Cruise：省流量、抗弱网自适应，适合公网中继与移动网络',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(fontSize: 12.5, color: c.textSecondary, height: 1.4),
+                  ),
+                ],
+              ),
+            ),
+          ]),
           _sectionLabel('外观'),
           _groupBox([
             Padding(
@@ -278,48 +336,186 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               ),
             ),
           ]),
-          _sectionLabel('默认画面'),
-          _groupBox([
-            for (final p in ScenePreset.values)
-              ListTile(
-                minTileHeight: 56,
-                title: Text(
-                  p.label,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: _preset == p ? FontWeight.w600 : FontWeight.w500,
-                    color: c.textPrimary,
+          if (_engineMode == EngineMode.cruise) ...[
+            _sectionLabel('巡航 · 默认画面'),
+            _groupBox([
+              for (final p in ScenePreset.values)
+                ListTile(
+                  minTileHeight: 56,
+                  title: Text(
+                    p.label,
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: _preset == p ? FontWeight.w600 : FontWeight.w500,
+                      color: c.textPrimary,
+                    ),
                   ),
+                  subtitle: Text(
+                    p.subtitle,
+                    style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                  ),
+                  trailing: Icon(
+                    _preset == p ? Icons.check_circle_rounded : Icons.circle_outlined,
+                    color: _preset == p ? c.accent : c.textTertiary,
+                  ),
+                  onTap: () {
+                    setState(() => _preset = p);
+                    widget.onSelectPreset(p);
+                  },
+                ),
+              SwitchListTile(
+                title: Text(
+                  '优先使用 H.265 编码',
+                  style: TextStyle(fontSize: 15, color: c.textPrimary),
                 ),
                 subtitle: Text(
-                  p.subtitle,
+                  '画质更清、省流量；不支持时自动回退 H.264',
                   style: TextStyle(fontSize: 12.5, color: c.textSecondary),
                 ),
-                trailing: Icon(
-                  _preset == p ? Icons.check_circle_rounded : Icons.circle_outlined,
-                  color: _preset == p ? c.accent : c.textTertiary,
-                ),
-                onTap: () {
-                  setState(() => _preset = p);
-                  widget.onSelectPreset(p);
+                value: _preferHevc,
+                onChanged: (v) {
+                  setState(() => _preferHevc = v);
+                  widget.onToggleHevc(v);
                 },
               ),
-            SwitchListTile(
-              title: Text(
-                '优先使用 H.265 编码',
-                style: TextStyle(fontSize: 15, color: c.textPrimary),
+            ]),
+          ] else ...[
+            _sectionLabel('音爆 · 满码参数'),
+            _groupBox([
+              ListTile(
+                minTileHeight: 54,
+                title: Text(
+                  '分辨率锁定：1:1 原生输出',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: c.textPrimary),
+                ),
+                subtitle: Text(
+                  '本机硬件解码：${widget.decoderCaps.summaryLabel}（最高 ${widget.decoderCaps.maxFps}fps）',
+                  style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                ),
+                trailing: Icon(Icons.lock_rounded, size: 18, color: c.accent),
               ),
-              subtitle: Text(
-                '画质更清、省流量；不支持时自动回退 H.264',
-                style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '目标帧率上限',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        for (final fps in const [60, 90, 120]) ...[
+                          if (fps != 60) const SizedBox(width: 8),
+                          Expanded(
+                            child: ChoiceChip(
+                              label: Center(child: Text('${fps}fps')),
+                              selected: _machConfig.targetFps == fps,
+                              onSelected: (_) => _updateMachConfig(
+                                _machConfig.copyWith(targetFps: fps),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ],
+                ),
               ),
-              value: _preferHevc,
-              onChanged: (v) {
-                setState(() => _preferHevc = v);
-                widget.onToggleHevc(v);
-              },
-            ),
-          ]),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          '满码率上限',
+                          style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.textPrimary),
+                        ),
+                        Text(
+                          '${(_machConfig.maxBitrateKbps / 1000).round()} Mbps',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.accent,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: (_machConfig.maxBitrateKbps / 1000).clamp(20, 80).toDouble(),
+                      min: 20,
+                      max: 80,
+                      divisions: 12,
+                      label: '${(_machConfig.maxBitrateKbps / 1000).round()} Mbps',
+                      onChanged: (v) {
+                        setState(() {
+                          _machConfig = _machConfig.copyWith(maxBitrateKbps: (v.round() * 1000));
+                        });
+                      },
+                      onChangeEnd: (v) {
+                        _updateMachConfig(
+                          _machConfig.copyWith(maxBitrateKbps: (v.round() * 1000)),
+                        );
+                      },
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '首选视频编码',
+                      style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: c.textPrimary),
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final item in const [
+                          ('auto', '自动 (HEVC优先)'),
+                          ('hevc', 'H.265 / HEVC'),
+                          ('h264', 'H.264'),
+                          ('av1', 'AV1'),
+                        ])
+                          ChoiceChip(
+                            label: Text(item.$2),
+                            selected: _machConfig.codecPreference == item.$1,
+                            onSelected: (_) => _updateMachConfig(
+                              _machConfig.copyWith(codecPreference: item.$1),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              SwitchListTile(
+                title: Text(
+                  '蜂窝 / 中继高流量保护提醒',
+                  style: TextStyle(fontSize: 15, color: c.textPrimary),
+                ),
+                subtitle: Text(
+                  '在 4G/5G 或公网 TURN 中继下提示预计每分钟耗流，支持一键切回巡航或限速 20M',
+                  style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                ),
+                value: _machTrafficGuardEnabled,
+                onChanged: (v) async {
+                  setState(() => _machTrafficGuardEnabled = v);
+                  await widget.storage.setMachTrafficGuardEnabled(v);
+                  widget.onToggleMachTrafficGuard?.call(v);
+                },
+              ),
+            ]),
+          ],
           _sectionLabel('异地与网络'),
           _groupBox([
             ListTile(

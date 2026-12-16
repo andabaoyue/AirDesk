@@ -78,6 +78,13 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   HostDisplayModesSnapshot? _lastUiHostDisplayModes;
   HostDisplayModeState _lastUiHostDisplayModeState = const HostDisplayModeState();
   bool _lastUiHostDisplayModesLoading = false;
+  EngineMode _lastUiEngineMode = EngineMode.cruise;
+  bool _lastUiEngineSwitching = false;
+  MachConfig _lastUiMachConfig = const MachConfig();
+  int _lastUiHostRefreshHz = 60;
+  String? _lastUiMachFallbackNotice;
+  bool _machGuardDialogOpen = false;
+  bool _busyMcpDialogOpen = false;
 
   // Floating orb position
   double _orbX = 16;
@@ -357,6 +364,20 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.phase != _lastUiPhase) {
       _showToast(s.statusMessage);
     }
+    if (s.machTrafficGuardPrompt != null && !_machGuardDialogOpen) {
+      _machGuardDialogOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _showMachTrafficGuardSheet(s.machTrafficGuardPrompt!);
+      });
+    }
+    if (s.engineSwitchBusyMcp && !_busyMcpDialogOpen) {
+      _busyMcpDialogOpen = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        _showBusyMcpSwitchDialog();
+      });
+    }
     final displayChanged = s.activeDisplayId != _lastUiActiveDisplayId;
     final controlRevoked = _lastUiControlEnabled && !s.controlEnabled;
     final uiChanged = s.phase != _lastUiPhase ||
@@ -371,6 +392,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         !identical(s.hostDisplayModes, _lastUiHostDisplayModes) ||
         !identical(s.hostDisplayModeState, _lastUiHostDisplayModeState) ||
         s.hostDisplayModesLoading != _lastUiHostDisplayModesLoading ||
+        s.engineMode != _lastUiEngineMode ||
+        s.engineSwitching != _lastUiEngineSwitching ||
+        s.machConfig != _lastUiMachConfig ||
+        s.hostDisplayRefreshHz != _lastUiHostRefreshHz ||
+        s.machFallbackNotice != _lastUiMachFallbackNotice ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
     _lastUiPhase = s.phase;
@@ -394,11 +420,132 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _lastUiHostDisplayModes = s.hostDisplayModes;
     _lastUiHostDisplayModeState = s.hostDisplayModeState;
     _lastUiHostDisplayModesLoading = s.hostDisplayModesLoading;
+    _lastUiEngineMode = s.engineMode;
+    _lastUiEngineSwitching = s.engineSwitching;
+    _lastUiMachConfig = s.machConfig;
+    _lastUiHostRefreshHz = s.hostDisplayRefreshHz;
+    _lastUiMachFallbackNotice = s.machFallbackNotice;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
     setState(() {});
     if (displayChanged && _drawerOpen && _drawerTab == 0) {
       _requestHostDisplayModes(force: true);
+    }
+  }
+
+  Future<void> _showMachTrafficGuardSheet(MachTrafficGuardPrompt prompt) async {
+    final c = AirDeskColors.darkMach;
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: c.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Icon(Icons.warning_amber_rounded, color: c.warn, size: 22),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        '音爆满码 · 高流量提醒',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '检测到当前处于 ${prompt.reasonLabel}，音爆模式预计每分钟消耗约 ${prompt.estimatedMbPerMin} MB 流量。',
+                  style: TextStyle(fontSize: 13.5, color: c.textSecondary, height: 1.45),
+                ),
+                const SizedBox(height: 16),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton(
+                    onPressed: () {
+                      Navigator.of(ctx).pop();
+                      widget.session.dismissMachTrafficGuard(suppressForSession: true);
+                      unawaited(widget.session.switchEngineMode(EngineMode.cruise));
+                    },
+                    child: const Text('切回巡航省流'),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          unawaited(widget.session.applyMachRelayCap20M());
+                        },
+                        child: const Text('限速 20Mbps 继续'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextButton(
+                        onPressed: () {
+                          Navigator.of(ctx).pop();
+                          widget.session.dismissMachTrafficGuard(suppressForSession: true);
+                        },
+                        child: const Text('保持满码继续'),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    _machGuardDialogOpen = false;
+    if (widget.session.machTrafficGuardPrompt != null) {
+      widget.session.dismissMachTrafficGuard(suppressForSession: true);
+    }
+  }
+
+  Future<void> _showBusyMcpSwitchDialog() async {
+    final force = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('AI 代理正在操作桌面'),
+        content: const Text('当前电脑端 AI 代理正在执行桌面操作，强制切换引擎会重建视频通道约 1 秒。确定继续吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('强制切换'),
+          ),
+        ],
+      ),
+    );
+    _busyMcpDialogOpen = false;
+    widget.session.engineSwitchBusyMcp = false;
+    if (force == true && mounted) {
+      final target = widget.session.pendingEngineSwitchTarget ??
+          (widget.session.engineMode == EngineMode.mach
+              ? EngineMode.cruise
+              : EngineMode.mach);
+      unawaited(widget.session.switchEngineMode(target, force: true));
+    } else {
+      widget.session.pendingEngineSwitchTarget = null;
     }
   }
 
@@ -855,7 +1002,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final bottomSafePad = MediaQuery.paddingOf(context).bottom;
 
     return Theme(
-      data: buildAirDeskDarkTheme(),
+      data: buildAirDeskDarkTheme(engineMode: widget.session.engineMode),
       child: PopScope(
       canPop: false,
       onPopInvokedWithResult: (didPop, _) {
@@ -983,7 +1130,29 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                   ),
                 ),
 
-                if (widget.session.phase != SessionPhase.connected)
+                if (widget.session.engineSwitching)
+                  Positioned.fill(
+                    child: Container(
+                      color: const Color(0xCC0D0E10),
+                      alignment: Alignment.center,
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const CircularProgressIndicator(),
+                          const SizedBox(height: 14),
+                          Text(
+                            widget.session.engineMode == EngineMode.mach
+                                ? '正在切换串流引擎，约 1 秒恢复画面...'
+                                : '正在切换至音爆满码引擎，约 1 秒恢复画面...',
+                            style: const TextStyle(color: Colors.white, fontSize: 14),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+
+                if (widget.session.phase != SessionPhase.connected &&
+                    !widget.session.engineSwitching)
                   Positioned.fill(
                     child: Container(
                       color: const Color(0xB805070A),

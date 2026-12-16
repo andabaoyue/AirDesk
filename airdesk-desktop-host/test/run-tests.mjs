@@ -9130,6 +9130,212 @@ function runV023DesktopUiRedesignTests() {
 
 runV023DesktopUiRedesignTests();
 
+// 30. v0.24.0 Dual-Mode (Cruise / Mach) Engine, Protocol & UI Contract Tests (Batch 1 Phase D4)
+async function runV024DualModeDesktopTests() {
+  const {
+    ENGINE_MODES,
+    normalizeEngineMode,
+    clampRefreshFps,
+    isEncodeBottlenecked,
+    createStreamEngine,
+    MACH_PRESETS,
+  } = await import('../renderer/engines/engine-contract.mjs');
+  const { injectVideoBitrateFmtp, sortPreferredVideoCodecs } = await import('../renderer/modules/sdp-codec.mjs');
+  const { createJitterBufferGuard, JITTER_BUFFER_PROFILES } = await import(
+    '../renderer/modules/jitter-buffer-guard.mjs'
+  );
+  const { buildViewerJoinPayload, buildViewerPolicyPayload } = await import(
+    '../renderer/modules/viewer-protocol.mjs'
+  );
+  const { isPointInSlashDeadZone } = await import('../renderer/modules/mode-switcher-ui.mjs');
+
+  // 1. engine-contract.mjs
+  assert.equal(normalizeEngineMode('mach'), ENGINE_MODES.MACH);
+  assert.equal(normalizeEngineMode('MACH'), ENGINE_MODES.CRUISE);
+  assert.equal(normalizeEngineMode('cruise'), ENGINE_MODES.CRUISE);
+  assert.equal(normalizeEngineMode('unknown'), ENGINE_MODES.CRUISE);
+  assert.equal(normalizeEngineMode(null), ENGINE_MODES.CRUISE);
+
+  const clampedZeroHz = clampRefreshFps(120, 0);
+  assert.equal(clampedZeroHz.effectiveFps, 60, 'displayRefreshRateHz <= 0 must fall back to 60fps');
+  assert.equal(clampedZeroHz.capped, true);
+  const clamped144Hz = clampRefreshFps(120, 144);
+  assert.equal(clamped144Hz.effectiveFps, 120);
+  assert.equal(clamped144Hz.capped, false);
+
+  assert.equal(isEncodeBottlenecked(7.5, 120), true, '7.5ms > (1000/120)*0.85 must trigger bottleneck');
+  assert.equal(isEncodeBottlenecked(5.0, 120), false, '5.0ms <= (1000/120)*0.85 must not trigger bottleneck');
+  assert.equal(isEncodeBottlenecked(15.0, 60), true, '15.0ms > (1000/60)*0.85 must trigger bottleneck');
+
+  // 2. mach-engine.mjs
+  assert.ok(MACH_PRESETS.mach_native_60 && MACH_PRESETS.mach_relay_capped);
+  const machEngine = createStreamEngine('mach');
+  assert.equal(machEngine.mode, 'mach');
+  assert.equal(machEngine.allowIdleThrottle(), false, 'Mach engine must disable idle fps throttle');
+  assert.equal(machEngine.getJitterProfileKind('balanced'), 'mach');
+  const senderParams = machEngine.resolveSenderParams({ targetKbps: 80000, targetFps: 120 });
+  assert.equal(senderParams.scaleResolutionDownBy, 1.0, 'Mach must lock scaleResolutionDownBy = 1.0');
+  assert.equal(
+    senderParams.degradationPreference,
+    'maintain-resolution',
+    'Mach must lock degradationPreference = maintain-resolution'
+  );
+  const uncappedEnv = machEngine.resolveBitrateEnvelope({ requestedMaxKbps: 80000 });
+  assert.equal(uncappedEnv.maxKbps, 80000);
+  assert.ok(
+    uncappedEnv.minKbps > 0 && uncappedEnv.minKbps <= uncappedEnv.maxKbps * 0.6,
+    'Mach minKbps must keep burst headroom <= 60% of maxKbps'
+  );
+  assert.equal(uncappedEnv.capReason, null);
+  const relayCappedEnv = machEngine.resolveBitrateEnvelope({
+    requestedMaxKbps: 80000,
+    relayMaxBitrateKbps: 20000,
+  });
+  assert.equal(relayCappedEnv.maxKbps, 20000, 'Mach must strictly respect relayMaxBitrateKbps cap');
+  assert.equal(relayCappedEnv.capReason, 'relay_cap');
+  assert.ok(relayCappedEnv.minKbps <= relayCappedEnv.maxKbps * 0.6);
+
+  const cruiseEngine = createStreamEngine('cruise');
+  assert.equal(cruiseEngine.mode, 'cruise');
+  assert.equal(cruiseEngine.allowIdleThrottle(), true);
+  assert.equal(cruiseEngine.getJitterProfileKind('ultra_low'), 'ultra_low');
+  machEngine.dispose();
+  cruiseEngine.dispose();
+
+  // 3. sdp-codec.mjs: injectVideoBitrateFmtp idempotent injection
+  const sampleSdp = [
+    'v=0',
+    'm=video 9 UDP/TLS/RTP/SAVPF 96 98',
+    'a=rtpmap:96 H265/90000',
+    'a=fmtp:96 profile-id=1;tier-flag=0',
+    'a=rtpmap:98 H264/90000',
+    'a=fmtp:98 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f',
+    'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=rtpmap:111 opus/48000/2',
+  ].join('\r\n');
+  const patched1 = injectVideoBitrateFmtp(sampleSdp, { startKbps: 20000, minKbps: 8000, maxKbps: 60000 });
+  assert.ok(patched1.includes('profile-id=1'), 'injectVideoBitrateFmtp must preserve existing fmtp params');
+  assert.ok(patched1.includes('profile-level-id=42e01f'), 'injectVideoBitrateFmtp must preserve H264 profile-level-id');
+  assert.ok(patched1.includes('x-google-start-bitrate=20000'));
+  assert.ok(patched1.includes('x-google-min-bitrate=8000'));
+  assert.ok(patched1.includes('x-google-max-bitrate=60000'));
+  const patched2 = injectVideoBitrateFmtp(patched1, { startKbps: 25000, minKbps: 10000, maxKbps: 80000 });
+  assert.ok(patched2.includes('x-google-max-bitrate=80000'));
+  assert.ok(!patched2.includes('x-google-max-bitrate=60000'), 'injectVideoBitrateFmtp must replace existing bitrate keys idempotently');
+
+  // 4. jitter-buffer-guard.mjs: mach profile softMs: 90 without polluting legacy profiles
+  assert.equal(JITTER_BUFFER_PROFILES.mach.softMs, 90);
+  assert.equal(JITTER_BUFFER_PROFILES.mach.hardMs, 190);
+  assert.equal(JITTER_BUFFER_PROFILES.ultra_low.baseTargetMs, 0);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 30);
+  const machJbGuard = createJitterBufferGuard();
+  const s1 = machJbGuard.evaluate({ latencyMode: 'mach', jbMs: 95, rxFps: 60, nowMs: 10000 });
+  assert.equal(s1, null, 'single sample must not immediately drain');
+  const s2 = machJbGuard.evaluate({ latencyMode: 'mach', jbMs: 105, rxFps: 60, nowMs: 12000 });
+  assert.ok(s2 && s2.action === 'soft_reclamp' && s2.applyTargetMs === 0, 'mach profile must trigger soft_reclamp above 90ms');
+
+  // 5. viewer-protocol.mjs: engineMode optional join + Mach policy
+  const legacyJoin = buildViewerJoinPayload({ deviceLabel: 'LegacyPC', pinCode: '123456' });
+  assert.equal('engineMode' in legacyJoin, false, 'omitting engineMode must keep legacy join payload unchanged');
+  const machJoin = buildViewerJoinPayload({
+    deviceLabel: 'MachPC',
+    pinCode: '123456',
+    engineMode: 'mach',
+    clientCapabilities: { dualEngineMach: true, videoDecoders: ['hevc', 'h264'] },
+  });
+  assert.equal(machJoin.engineMode, 'mach');
+  assert.equal(machJoin.clientCapabilities.dualEngineMach, true);
+
+  const machPolicy = buildViewerPolicyPayload({
+    engineMode: 'mach',
+    fps: 120,
+    maxBitrateKbps: 80000,
+    startBitrateKbps: 25000,
+    minBitrateKbps: 10000,
+    codecPreference: 'hevc',
+  });
+  assert.equal(machPolicy.engineMode, 'mach');
+  assert.equal(machPolicy.resolution, 'native');
+  assert.equal(machPolicy.fps, 120);
+  assert.equal(machPolicy.maxBitrateKbps, 80000);
+  assert.equal(machPolicy.lockNativeResolution, true);
+
+  // 6. NVENC red line: NO contentHint = 'motion' in executable code of mach-engine.mjs or host.js
+  const stripJsComments = (src) =>
+    src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/[^\n]*/g, '');
+  const machEngineSrc = stripJsComments(
+    fs.readFileSync(path.join(rootDir, 'renderer', 'engines', 'mach', 'mach-engine.mjs'), 'utf8')
+  );
+  const hostSrc = stripJsComments(fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8'));
+  assert.ok(
+    !/contentHint\s*=\s*['"]motion['"]/.test(machEngineSrc),
+    'mach-engine.mjs must NEVER assign contentHint = "motion" (NVENC red line)'
+  );
+  assert.ok(
+    !/contentHint\s*=\s*['"]motion['"]/.test(hostSrc),
+    'host.js must NEVER assign contentHint = "motion" (NVENC red line)'
+  );
+
+  // 7. Static UI contract assertions (index.html & theme.css)
+  const indexHtml = fs.readFileSync(path.join(rootDir, 'renderer', 'index.html'), 'utf8');
+  const themeCss = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  for (const id of [
+    'engineModeHubCard',
+    'btnModeCruise',
+    'btnModeMach',
+    'hostRemoteMachBanner',
+    'vMachTrafficGuardBanner',
+    'vMachHudTelemetry',
+    'vMachControlStrip',
+  ]) {
+    assert.ok(indexHtml.includes(`id="${id}"`), `index.html must include #${id}`);
+  }
+  assert.ok(themeCss.includes('[data-engine-mode="mach"]'), 'theme.css must define [data-engine-mode="mach"]');
+  assert.ok(themeCss.includes('#F97316'), 'theme.css must use Mach Dark accent #F97316');
+  assert.ok(themeCss.includes('#C2410C'), 'theme.css must use Mach Light accent #C2410C');
+  // Ensure --warn tokens remain untouched
+  assert.ok(themeCss.includes('--warn: #EAB308') || themeCss.includes('--warn: #eab308'));
+
+  // 8. mode-switcher-ui diagonal slash dead-zone check
+  assert.equal(isPointInSlashDeadZone(116, 116, 232, 6), true, 'center point lies on diagonal seam');
+  assert.equal(isPointInSlashDeadZone(50, 50, 232, 6), false, 'upper-left Cruise sector is outside seam');
+  assert.equal(isPointInSlashDeadZone(180, 180, 232, 6), false, 'lower-right Mach sector is outside seam');
+
+  // 9. Batch 1 audit fixes: multi-codec sortPreferredVideoCodecs + Mach high-Hz capture + no Cruise DOM mutation
+  const sampleCodecs = [
+    { mimeType: 'video/VP8' },
+    { mimeType: 'video/H264', sdpFmtpLine: 'profile-level-id=42e01f' },
+    { mimeType: 'video/H265' },
+    { mimeType: 'video/AV1' },
+    { mimeType: 'video/rtx' },
+  ];
+  assert.equal(sortPreferredVideoCodecs(sampleCodecs, 'av1')[0].mimeType, 'video/AV1');
+  assert.equal(sortPreferredVideoCodecs(sampleCodecs, 'hevc')[0].mimeType, 'video/H265');
+  assert.equal(sortPreferredVideoCodecs(sampleCodecs, 'h264')[0].mimeType, 'video/H264');
+  assert.equal(sortPreferredVideoCodecs(sampleCodecs, true)[0].mimeType, 'video/H265');
+  assert.equal(sortPreferredVideoCodecs(sampleCodecs, false)[0].mimeType, 'video/H264');
+
+  assert.ok(
+    hostSrc.includes('function getEffectiveCaptureMaxFps()') &&
+      hostSrc.includes('getCaptureMaxFps: getEffectiveCaptureMaxFps'),
+    'host.js must wire mode-aware getEffectiveCaptureMaxFps into mediaCapture for 90/120fps Mach capture'
+  );
+  assert.ok(
+    !hostSrc.includes("resolutionSelect.value = 'native'"),
+    'host.js Mach policy must NOT mutate host Cruise resolutionSelect DOM value'
+  );
+  const viewerSrcV24 = stripJsComments(
+    fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8')
+  );
+  assert.ok(
+    viewerSrcV24.includes('sortPreferredVideoCodecs(caps.codecs, resolveViewerCodecPreference())') &&
+      viewerSrcV24.includes('requestSessionEngineSwitch(ENGINE_MODES.MACH, true)'),
+    'viewer.js must negotiate Mach codecPreference via resolveViewerCodecPreference and rebuild on change'
+  );
+}
+
+await runV024DualModeDesktopTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1.`
 );

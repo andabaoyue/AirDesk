@@ -293,6 +293,12 @@ function createManagedRelay({
       if (typeof options.cloudflareTurnEndpoint === 'string' && options.cloudflareTurnEndpoint.trim()) {
         relayOpts.cloudflareTurnEndpoint = options.cloudflareTurnEndpoint.trim();
       }
+      if (options.relayMaxBitrateKbps !== undefined && options.relayMaxBitrateKbps !== null && options.relayMaxBitrateKbps !== '') {
+        const cap = Number(options.relayMaxBitrateKbps);
+        if (Number.isInteger(cap) && cap >= 1000 && cap <= 200000) {
+          relayOpts.relayMaxBitrateKbps = cap;
+        }
+      }
 
       const relay = mod.createRelayServer(relayOpts);
       try {

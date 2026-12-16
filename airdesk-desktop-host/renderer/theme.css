@@ -143,6 +143,201 @@
 }
 
 /* ==========================================================================
+   AirDesk v0.24.0 — Dual-Mode (Cruise / Mach) Theme Overrides & Slash Hub
+   ========================================================================== */
+[data-theme="dark"][data-engine-mode="mach"],
+[data-theme="dark"] [data-engine-mode="mach"] {
+  --accent: #F97316;
+  --accent-hover: #FB923C;
+  --accent-soft: rgba(249, 115, 22, 0.16);
+  --accent-border: rgba(249, 115, 22, 0.42);
+  --accent-text: #FDBA74;
+  --border-focus: #F97316;
+  --blue: var(--accent);
+  --blue-soft: var(--accent-text);
+}
+
+[data-theme="light"][data-engine-mode="mach"],
+[data-theme="light"] [data-engine-mode="mach"] {
+  --accent: #C2410C;
+  --accent-hover: #9A3412;
+  --accent-soft: rgba(194, 65, 12, 0.10);
+  --accent-border: rgba(194, 65, 12, 0.34);
+  --accent-text: #C2410C;
+  --border-focus: #C2410C;
+  --blue: var(--accent);
+  --blue-soft: var(--accent-text);
+}
+
+body[data-engine-mode="cruise"] .mode-mach-only {
+  display: none !important;
+}
+
+body[data-engine-mode="mach"] .mode-cruise-only {
+  display: none !important;
+}
+
+.mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border: 1px solid var(--accent-border);
+  vertical-align: middle;
+}
+
+.engine-slash-hub {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 0 4px;
+}
+
+.engine-slash-svg {
+  width: 232px;
+  height: 232px;
+  overflow: visible;
+  user-select: none;
+  display: block;
+}
+
+.slash-sector {
+  cursor: pointer;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease;
+  outline: none;
+}
+
+.slash-sector .slash-bg {
+  fill: var(--surface-inset);
+  stroke: var(--border-default);
+  stroke-width: 1.25;
+  transition: fill 0.2s ease, stroke 0.2s ease;
+}
+
+.slash-sector .slash-content {
+  opacity: 0.58;
+  transition: opacity 0.2s ease;
+  color: var(--text-primary);
+}
+
+.slash-sector:hover .slash-content,
+.slash-sector:focus-visible .slash-content {
+  opacity: 0.85;
+}
+
+.slash-sector.is-active .slash-bg {
+  fill: var(--surface-1);
+  stroke: var(--accent-border);
+  stroke-width: 1.5;
+}
+
+.slash-sector.is-active .slash-content {
+  opacity: 1;
+}
+
+.slash-sector.is-active[data-sector="cruise"] {
+  transform: translate(-3px, -3px);
+}
+
+.slash-sector.is-active[data-sector="mach"] {
+  transform: translate(3px, 3px);
+}
+
+.slash-sector:focus-visible .slash-bg {
+  stroke: var(--border-focus);
+  stroke-width: 2;
+}
+
+.slash-seam-glow {
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.mach-remote-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  background: rgba(249, 115, 22, 0.14);
+  border: 1px solid rgba(249, 115, 22, 0.42);
+  color: #FDBA74;
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+[data-theme="light"] .mach-remote-banner {
+  background: rgba(194, 65, 12, 0.08);
+  border-color: rgba(194, 65, 12, 0.34);
+  color: #C2410C;
+}
+
+.mach-traffic-guard {
+  position: absolute;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 960;
+  width: min(520px, calc(100% - 28px));
+  padding: 12px 14px;
+  border-radius: var(--radius-lg);
+  background: var(--surface-1);
+  border: 1px solid var(--accent-border);
+  box-shadow: var(--shadow-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mach-hud-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 9px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  font-size: 11.5px;
+  color: var(--accent-text);
+  font-variant-numeric: tabular-nums;
+}
+
+.mach-encode-warn.is-bottleneck {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.mach-cap-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  font-size: 11px;
+  background: var(--accent-soft);
+  border: 1px solid var(--accent-border);
+  color: var(--accent-text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .slash-sector,
+  .slash-sector .slash-bg,
+  .slash-sector .slash-content {
+    transition: none !important;
+  }
+}
+
+/* ==========================================================================
    Base & Craft Floor
    ========================================================================== */
 

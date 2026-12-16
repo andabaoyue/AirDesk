@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
+import '../../models/airdesk_models.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 
@@ -59,9 +60,20 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
           final abrTag = t.abrState == 'throttled' ? ' · ABR' : '';
           final pathTag = t.routeTransport.isNotEmpty ? ' · ${t.routeTransport}' : '';
           final jbTag = t.jbBloated ? ' · JB自愈' : '';
+          final isMach = widget.session.engineMode == EngineMode.mach;
+          final encodeHot = t.isEncodeBottlenecked;
+          final effectiveCapReason = t.txCapReason.isNotEmpty
+              ? t.txCapReason
+              : (widget.session.currentMachCaps?.capReason ?? '');
+          final String? capBadge = switch (effectiveCapReason) {
+            'relay_cap' => '中继限速',
+            'codec_fallback' => '已回退 H.264',
+            'display_hz_cap' => '受限刷新率',
+            _ => null,
+          };
 
           final line1 =
-              'PC: $codecStr [${t.encoder}$txHw ${t.encodeMs ?? "--"}ms] '
+              'PC: $codecStr [${t.encoder}$txHw ${t.encodeMs ?? "--"}ms${encodeHot ? " 过载" : ""}] '
               '${t.txW ?? "--"}×${t.txH ?? "--"} @ ${t.txFps ?? "--"}fps · $rateFull$abrTag$pathTag · RTT:$rttStr';
           final line2 =
               '手机: ${t.rxFps ?? "--"}fps [${t.decoder}$rxHw ${t.decodeMs ?? "--"}ms] · '
@@ -72,78 +84,145 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
             constraints: BoxConstraints(maxWidth: maxHudWidth),
             child: Material(
               color: const Color(0xCC16171B),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(_expanded ? 12 : 999),
-              side: const BorderSide(color: Color(0x24FFFFFF)),
-            ),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () => setState(() => _expanded = !_expanded),
-              child: Padding(
-                padding: _expanded
-                    ? const EdgeInsets.symmetric(horizontal: 12, vertical: 8)
-                    : const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                child: _expanded
-                    ? DefaultTextStyle(
-                        style: const TextStyle(
-                          fontSize: 11.5,
-                          color: Color(0xFFF3F4F6),
-                          height: 1.4,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: dotColor,
-                                    shape: BoxShape.circle,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(_expanded ? 12 : 999),
+                side: BorderSide(
+                  color: isMach
+                      ? c.accent.withValues(alpha: 0.45)
+                      : const Color(0x24FFFFFF),
+                ),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                onTap: () => setState(() => _expanded = !_expanded),
+                child: Padding(
+                  padding: _expanded
+                      ? const EdgeInsets.symmetric(horizontal: 12, vertical: 8)
+                      : const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: _expanded
+                      ? DefaultTextStyle(
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: Color(0xFFF3F4F6),
+                            height: 1.4,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Container(
+                                    width: 7,
+                                    height: 7,
+                                    decoration: BoxDecoration(
+                                      color: encodeHot ? c.danger : dotColor,
+                                      shape: BoxShape.circle,
+                                    ),
                                   ),
+                                  const SizedBox(width: 6),
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                    decoration: BoxDecoration(
+                                      color: c.accentSoft,
+                                      borderRadius: BorderRadius.circular(4),
+                                    ),
+                                    child: Text(
+                                      isMach ? '音爆' : '巡航',
+                                      style: TextStyle(
+                                        fontSize: 10,
+                                        fontWeight: FontWeight.w700,
+                                        color: c.accentText,
+                                      ),
+                                    ),
+                                  ),
+                                  if (capBadge != null) ...[
+                                    const SizedBox(width: 5),
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                      decoration: BoxDecoration(
+                                        color: c.warn.withValues(alpha: 0.24),
+                                        borderRadius: BorderRadius.circular(4),
+                                      ),
+                                      child: Text(
+                                        capBadge,
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.w600,
+                                          color: c.warn,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      line1,
+                                      style: TextStyle(
+                                        color: encodeHot ? c.danger : const Color(0xFFF3F4F6),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                line2,
+                                style: const TextStyle(color: Color(0xFF9CA3AF)),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Container(
+                              width: 7,
+                              height: 7,
+                              decoration: BoxDecoration(
+                                color: encodeHot ? c.danger : dotColor,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            if (isMach) ...[
+                              const SizedBox(width: 5),
+                              Text(
+                                '音爆',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w700,
+                                  color: c.accentText,
                                 ),
-                                const SizedBox(width: 6),
-                                Flexible(child: Text(line1)),
-                              ],
-                            ),
-                            const SizedBox(height: 2),
+                              ),
+                            ],
+                            const SizedBox(width: 6),
                             Text(
-                              line2,
-                              style: const TextStyle(color: Color(0xFF9CA3AF)),
+                              '$fpsStr · $rttStr · $rateCompact',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w500,
+                                color: Color(0xFFF3F4F6),
+                                fontFeatures: [FontFeature.tabularFigures()],
+                              ),
                             ),
+                            if (capBadge != null) ...[
+                              const SizedBox(width: 5),
+                              Text(
+                                '· $capBadge',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: c.warn,
+                                ),
+                              ),
+                            ],
                           ],
                         ),
-                      )
-                    : Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Container(
-                            width: 7,
-                            height: 7,
-                            decoration: BoxDecoration(
-                              color: dotColor,
-                              shape: BoxShape.circle,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Text(
-                            '$fpsStr · $rttStr · $rateCompact',
-                            style: const TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w500,
-                              color: Color(0xFFF3F4F6),
-                              fontFeatures: [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ],
-                      ),
+                ),
               ),
             ),
-          ),
           );
         },
       ),

@@ -75,6 +75,17 @@ export function sanitizeOptionalMac(raw) {
   return upper;
 }
 
+export function normalizeEngineMode(raw) {
+  return raw === 'mach' ? 'mach' : 'cruise';
+}
+
+export function parseOptionalRelayMaxBitrateKbps(raw) {
+  if (raw === undefined || raw === null || raw === '') return null;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1000 || n > 200000) return null;
+  return n;
+}
+
 export function expandIceServersWithResolvedIps(iceServers, resolvedIpMap = {}) {
   if (!Array.isArray(iceServers) || iceServers.length === 0) return [];
   const ipMap = resolvedIpMap && typeof resolvedIpMap === 'object' ? resolvedIpMap : {};
@@ -322,6 +333,11 @@ export function createRelayServer(options = {}) {
     options.trustProxy !== undefined
       ? options.trustProxy
       : (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true')
+  );
+  const relayMaxBitrateKbps = parseOptionalRelayMaxBitrateKbps(
+    options.relayMaxBitrateKbps !== undefined
+      ? options.relayMaxBitrateKbps
+      : process.env.RELAY_MAX_BITRATE_KBPS
   );
   const iceConfig = {
     stunUrls: options.stunUrls !== undefined ? options.stunUrls : (process.env.STUN_URLS || ''),
@@ -942,6 +958,7 @@ export function createRelayServer(options = {}) {
                 hostId,
                 protoVersion: existing.protoVersion,
                 resumedActiveClient: true,
+                ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
               });
               return;
             }
@@ -1010,6 +1027,7 @@ export function createRelayServer(options = {}) {
           code,
           expiresAt: room.expiresAt,
           iceServers,
+          ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
         };
         if (hostId) {
           createdReply.hostId = hostId;
@@ -1025,6 +1043,7 @@ export function createRelayServer(options = {}) {
           return;
         }
         const targetHostId = typeof msg.hostId === 'string' ? msg.hostId.trim() : '';
+        const requestedEngineMode = normalizeEngineMode(msg.engineMode);
         if (msg.authMode === 'password') {
           if (!targetHostId || !HOST_ID_RE.test(targetHostId)) {
             checkAndRecordIpFailure(maskedIp);
@@ -1064,6 +1083,7 @@ export function createRelayServer(options = {}) {
             deviceLabel: String(msg.deviceLabel || '远程移动设备').slice(0, 64),
             platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
             ipMasked: maskedIp,
+            engineMode: requestedEngineMode,
           };
           room.pendingChallenges.set(challengeId, {
             ws,
@@ -1071,6 +1091,7 @@ export function createRelayServer(options = {}) {
             platformHint: clientMeta.platformHint,
             ipMasked: maskedIp,
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+            engineMode: requestedEngineMode,
             createdAt: Date.now(),
             nonceIssued: false,
             responseSent: false,
@@ -1117,12 +1138,14 @@ export function createRelayServer(options = {}) {
             deviceLabel: String(msg.deviceLabel || '远程移动设备').slice(0, 64),
             platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
             ipMasked: maskedIp,
+            engineMode: requestedEngineMode,
           };
           room.pendingVerifies.set(verifyId, {
             ws,
             sessionToken: msg.sessionToken,
             attachExisting,
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+            engineMode: requestedEngineMode,
             deviceLabel: clientMeta.deviceLabel,
             platformHint: clientMeta.platformHint,
             ipMasked: maskedIp,
@@ -1193,6 +1216,8 @@ export function createRelayServer(options = {}) {
             ephemeral: false,
             capabilities: reconnectedCaps,
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+            engineMode: requestedEngineMode,
+            ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
             sessionToken: msg.sessionToken,
@@ -1204,6 +1229,7 @@ export function createRelayServer(options = {}) {
             mode: tokenRecord.mode,
             deviceLabel: tokenRecord.deviceLabel,
             ipMasked: maskedIp,
+            engineMode: requestedEngineMode,
           });
           return;
         }
@@ -1237,11 +1263,13 @@ export function createRelayServer(options = {}) {
           ipMasked: maskedIp,
           sessionKind: requestedSessionKind,
           mediaMode: requestedMediaMode,
+          engineMode: requestedEngineMode,
         };
         socketRoom.set(ws, { room, role: 'client' });
         sendWs(ws, { type: 'client:waiting_approval', hostLabel: room.hostLabel });
         sendWs(room.hostWs, {
           type: 'host:approval_request',
+          engineMode: requestedEngineMode,
           client: {
             clientId: crypto.randomUUID(),
             deviceLabel: room.pendingClientMeta.deviceLabel,
@@ -1249,6 +1277,7 @@ export function createRelayServer(options = {}) {
             ipMasked: maskedIp,
             sessionKind: requestedSessionKind,
             mediaMode: requestedMediaMode,
+            engineMode: requestedEngineMode,
             requestedAt: Date.now(),
           },
         });
@@ -1281,6 +1310,7 @@ export function createRelayServer(options = {}) {
             deviceLabel: pending.deviceLabel,
             platformHint: pending.platformHint,
             ipMasked: pending.ipMasked,
+            engineMode: pending.engineMode || 'cruise',
           },
         });
         return;
@@ -1391,6 +1421,7 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
         room.activeSessionCapabilities = capabilities;
+        const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
           protoVersion: 2,
@@ -1398,6 +1429,8 @@ export function createRelayServer(options = {}) {
           ephemeral: false,
           capabilities,
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
+          engineMode: approvedEngineMode,
+          ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
@@ -1413,6 +1446,7 @@ export function createRelayServer(options = {}) {
           mode: approvedMode,
           deviceLabel: pending.deviceLabel,
           ipMasked: pending.ipMasked,
+          engineMode: approvedEngineMode,
         });
         return;
       }
@@ -1459,6 +1493,7 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
         room.activeSessionCapabilities = capabilities;
+        const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
           protoVersion: 2,
@@ -1466,6 +1501,8 @@ export function createRelayServer(options = {}) {
           ephemeral: false,
           capabilities,
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
+          engineMode: approvedEngineMode,
+          ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
@@ -1483,6 +1520,7 @@ export function createRelayServer(options = {}) {
           mode: approvedMode,
           deviceLabel: pending.deviceLabel,
           ipMasked: pending.ipMasked,
+          engineMode: approvedEngineMode,
         });
         return;
       }
@@ -1504,6 +1542,11 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode || 'view_only';
         const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
         const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
+        const approvedEngineMode = normalizeEngineMode(pendingMeta.engineMode);
+        const approvedHostHz =
+          Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
+            ? Math.round(Number(msg.hostDisplayFrequency))
+            : null;
         const capabilities = normalizeSessionCapabilities(msg.capabilities, isEphemeral);
         room.activeSessionCapabilities = capabilities;
         if (isEphemeral) {
@@ -1517,6 +1560,9 @@ export function createRelayServer(options = {}) {
             ephemeral: true,
             capabilities,
             mediaMode: approvedMediaMode,
+            engineMode: approvedEngineMode,
+            ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
+            ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
             iceServers: await getIceServersAsync(),
@@ -1552,6 +1598,9 @@ export function createRelayServer(options = {}) {
           ephemeral: false,
           capabilities,
           mediaMode: approvedMediaMode,
+          ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
+          engineMode: approvedEngineMode,
+          ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
@@ -1587,6 +1636,50 @@ export function createRelayServer(options = {}) {
       if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
         const peer = role === 'host' ? room.activeClientWs : room.hostWs;
         if (peer) sendWs(peer, msg);
+        return;
+      }
+
+      if (msg.type === 'session:engine_switch') {
+        const isApprovedClient =
+          Boolean(room.hostWs && room.activeClientWs) &&
+          role === 'client' &&
+          ws === room.activeClientWs;
+        if (!isApprovedClient) {
+          sendWs(ws, { type: 'error', message: 'Forbidden: session:engine_switch requires an active paired client' });
+          return;
+        }
+        const nextMode = normalizeEngineMode(msg.engineMode);
+        sendWs(room.hostWs, {
+          type: 'session:engine_switch',
+          engineMode: nextMode,
+          ...(msg.machConfig && typeof msg.machConfig === 'object' && !Array.isArray(msg.machConfig) ? { machConfig: msg.machConfig } : {}),
+          ...(msg.force === true ? { force: true } : {}),
+          ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 128) } : {}),
+        });
+        return;
+      }
+
+      if (msg.type === 'session:engine_ready') {
+        const isApprovedHost =
+          Boolean(room.hostWs && room.activeClientWs) &&
+          role === 'host' &&
+          ws === room.hostWs;
+        if (!isApprovedHost) {
+          sendWs(ws, { type: 'error', message: 'Forbidden: session:engine_ready requires an active paired host' });
+          return;
+        }
+        const nextMode = normalizeEngineMode(msg.engineMode);
+        sendWs(room.activeClientWs, {
+          type: 'session:engine_ready',
+          engineMode: nextMode,
+          ok: msg.ok !== false,
+          ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+          ...(Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
+            ? { hostDisplayFrequency: Math.round(Number(msg.hostDisplayFrequency)) }
+            : {}),
+          ...(msg.busyMcp === true ? { busyMcp: true } : {}),
+          ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
+        });
         return;
       }
 

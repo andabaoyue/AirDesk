@@ -705,6 +705,169 @@ class StageControlDrawer extends StatelessWidget {
     );
   }
 
+  Widget _buildMachQualityPanel(BuildContext context) {
+    final c = context.adColors;
+    final cfg = session.machConfig;
+    final caps = session.currentMachCaps;
+    final maxHz = session.hostDisplayRefreshHz > 0 ? session.hostDisplayRefreshHz : 60;
+    final effectiveMbps = ((caps?.maxBitrateKbps ?? cfg.maxBitrateKbps) / 1000).round();
+    final relayCapped = session.relayMaxBitrateKbps != null &&
+        session.relayMaxBitrateKbps! > 0 &&
+        cfg.maxBitrateKbps > session.relayMaxBitrateKbps!;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: c.surfaceSubtle,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: c.accent.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.bolt_rounded, size: 16, color: c.accent),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  '音爆 · 满码控制台',
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: c.textPrimary),
+                ),
+              ),
+              TextButton(
+                onPressed: session.engineSwitching
+                    ? null
+                    : () => session.switchEngineMode(EngineMode.cruise),
+                style: TextButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                child: const Text('切回巡航', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                decoration: BoxDecoration(
+                  color: c.accentSoft,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  '1:1 原生已锁定 · 屏幕 ${maxHz}Hz',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.accentText),
+                ),
+              ),
+              if (relayCapped) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: c.warn.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    '中继限速 ${effectiveMbps}M',
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: c.warn),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (session.machFallbackNotice != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              session.machFallbackNotice!,
+              style: TextStyle(fontSize: 11.5, color: c.warn),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Text('目标帧率', style: TextStyle(fontSize: 12, color: c.textSecondary)),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              for (final fps in const [60, 90, 120]) ...[
+                if (fps != 60) const SizedBox(width: 6),
+                Expanded(
+                  child: ChoiceChip(
+                    label: Center(
+                      child: Text(
+                        '${fps}fps',
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                    selected: cfg.targetFps == fps,
+                    onSelected: fps <= maxHz
+                        ? (_) => session.updateMachConfig(
+                              cfg.copyWith(targetFps: fps),
+                              rebuildIfCodecChanged: false,
+                            )
+                        : null,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 10),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              Text('满码率上限', style: TextStyle(fontSize: 12, color: c.textSecondary)),
+              Text(
+                '${(cfg.maxBitrateKbps / 1000).round()} Mbps',
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                  color: c.accent,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ],
+          ),
+          Slider(
+            value: (cfg.maxBitrateKbps / 1000).clamp(20, 80).toDouble(),
+            min: 20,
+            max: 80,
+            divisions: 12,
+            onChanged: (v) {
+              session.updateMachConfig(
+                cfg.copyWith(maxBitrateKbps: v.round() * 1000),
+                rebuildIfCodecChanged: false,
+              );
+            },
+          ),
+          const SizedBox(height: 4),
+          Text('编码偏好（切换约 1 秒重建通道）', style: TextStyle(fontSize: 12, color: c.textSecondary)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final item in const [
+                ('auto', '自动'),
+                ('hevc', 'HEVC'),
+                ('h264', 'H.264'),
+                ('av1', 'AV1'),
+              ])
+                ChoiceChip(
+                  label: Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                  selected: cfg.codecPreference == item.$1,
+                  onSelected: (_) => session.updateMachConfig(
+                    cfg.copyWith(codecPreference: item.$1),
+                    rebuildIfCodecChanged: true,
+                  ),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildDrawerVideoTab(BuildContext context) {
     final c = context.adColors;
     final presets = ScenePreset.values;
@@ -833,17 +996,39 @@ class StageControlDrawer extends StatelessWidget {
           onOpenManualList: (grouped) => onOpenManualDisplayModes?.call(grouped),
         ),
         const SizedBox(height: 14),
-        Text(
-          '画面清晰度',
-          style: TextStyle(fontSize: 13, color: c.textPrimary, fontWeight: FontWeight.w600),
-        ),
-        const SizedBox(height: 2),
-        Text(
-          '调整传输清晰度与帧率，不改变电脑桌面大小',
-          style: TextStyle(fontSize: 11.5, color: c.textSecondary),
-        ),
-        const SizedBox(height: 8),
-        ...rows,
+        if (session.engineMode == EngineMode.mach) ...[
+          _buildMachQualityPanel(context),
+        ] else ...[
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '巡航 · 画面清晰度',
+                      style: TextStyle(fontSize: 13, color: c.textPrimary, fontWeight: FontWeight.w600),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '调整传输清晰度与帧率，不改变电脑桌面大小',
+                      style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              TextButton.icon(
+                onPressed: session.engineSwitching
+                    ? null
+                    : () => session.switchEngineMode(EngineMode.mach),
+                icon: const Icon(Icons.bolt_rounded, size: 15),
+                label: const Text('切至音爆', style: TextStyle(fontSize: 12)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ...rows,
+        ],
         const SizedBox(height: 10),
         _buildResolutionAdapterSection(context),
         if (onChangeStreamOrientation != null) ...[

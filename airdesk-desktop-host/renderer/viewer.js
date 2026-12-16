@@ -3,10 +3,24 @@ import {
   enhanceAudioOpusSdp,
   ensurePlayoutDelayExtInSdp,
   hasTurnServerInIceList,
+  injectVideoBitrateFmtp,
   parseIceServerInput,
   shouldDropIceCandidate,
   sortPreferredVideoCodecs,
 } from './modules/sdp-codec.mjs';
+import {
+  ENGINE_MODES,
+  clampRefreshFps,
+  isEncodeBottlenecked,
+  normalizeEngineMode,
+} from './engines/engine-contract.mjs';
+import {
+  applyEngineModeToDocument,
+  initEngineModeSwitcher,
+  readMachTrafficGuardEnabled,
+  readStoredEngineMode,
+  writeStoredEngineMode,
+} from './modules/mode-switcher-ui.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
@@ -156,6 +170,229 @@ const vHudPeekDot = el('vHudPeekDot');
 const vHudPopoutBtn = el('vHudPopoutBtn');
 const vHudFullscreenBtn = el('vHudFullscreenBtn');
 const vHudDisconnectBtn = el('vHudDisconnectBtn');
+
+// Dual-mode Mach UI elements
+const vMachTrafficGuardBanner = el('vMachTrafficGuardBanner');
+const vMachGuardEstimateText = el('vMachGuardEstimateText');
+const vMachGuardContinueBtn = el('vMachGuardContinueBtn');
+const vMachGuardCap20Btn = el('vMachGuardCap20Btn');
+const vMachGuardCruiseBtn = el('vMachGuardCruiseBtn');
+const vMachHudBitrate = el('vMachHudBitrate');
+const vMachHudFps = el('vMachHudFps');
+const vMachHudEncodeMs = el('vMachHudEncodeMs');
+const vMachHudRtt = el('vMachHudRtt');
+const vMachHudDrops = el('vMachHudDrops');
+const vMachFpsSelect = el('vMachFpsSelect');
+const vMachBitrateSelect = el('vMachBitrateSelect');
+const vMachCodecSelect = el('vMachCodecSelect');
+const vMachCapBadge = el('vMachCapBadge');
+
+const STORAGE_MACH_PREFS_KEY = 'airdesk.machPrefs';
+let activeEngineMode = readStoredEngineMode();
+let hostDisplayRefreshHz = 60;
+let activeRelayMaxBitrateKbps = null;
+let machTrafficGuardDismissed = false;
+let latestDrops = 0;
+let lastApprovedIceServers = [];
+let lastApprovedStartRtcOpts = null;
+let pendingEngineSwitchTarget = null;
+let engineModeSwitcherCtrl = null;
+
+function loadMachPrefs() {
+  const defaults = { fps: 60, maxBitrateKbps: 60000, codecPreference: 'hevc' };
+  try {
+    const raw = localStorage.getItem(STORAGE_MACH_PREFS_KEY);
+    if (!raw) return defaults;
+    const parsed = JSON.parse(raw);
+    const fps = [60, 90, 120].includes(Number(parsed.fps)) ? Number(parsed.fps) : 60;
+    const maxBitrateKbps = [20000, 40000, 60000, 80000, 100000].includes(Number(parsed.maxBitrateKbps))
+      ? Number(parsed.maxBitrateKbps)
+      : 60000;
+    const codecPreference = ['hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
+      ? String(parsed.codecPreference)
+      : 'hevc';
+    return { fps, maxBitrateKbps, codecPreference };
+  } catch {
+    return defaults;
+  }
+}
+
+let machPrefs = loadMachPrefs();
+
+function saveMachPrefs() {
+  try {
+    localStorage.setItem(STORAGE_MACH_PREFS_KEY, JSON.stringify(machPrefs));
+  } catch {}
+}
+
+function detectSupportedVideoDecoders() {
+  const out = [];
+  try {
+    if (typeof RTCRtpReceiver !== 'undefined' && typeof RTCRtpReceiver.getCapabilities === 'function') {
+      const caps = RTCRtpReceiver.getCapabilities('video');
+      const codecs = (caps && Array.isArray(caps.codecs) ? caps.codecs : []).map((c) =>
+        String(c.mimeType || '').toLowerCase()
+      );
+      if (codecs.some((m) => m.includes('h265') || m.includes('hevc'))) out.push('hevc');
+      if (codecs.some((m) => m.includes('av1'))) out.push('av1');
+      if (codecs.some((m) => m.includes('h264'))) out.push('h264');
+    }
+  } catch {}
+  return out.length ? out : ['h264'];
+}
+
+function resolveViewerCodecPreference() {
+  if (activeEngineMode === ENGINE_MODES.MACH) {
+    const pref = machPrefs.codecPreference || 'hevc';
+    if (pref === 'hevc' || pref === 'av1') {
+      const supported = detectSupportedVideoDecoders();
+      if (!supported.includes(pref)) {
+        updateMachCapBadge('codec_fallback', 'H.264');
+        return 'h264';
+      }
+    }
+    return pref;
+  }
+  return Boolean(viewerPrefs.preferHevc);
+}
+
+function resolveMachBitrateEnvelopeForViewer() {
+  const requested = Math.max(10000, Math.min(120000, Number(machPrefs.maxBitrateKbps) || 60000));
+  let maxKbps = requested;
+  let capReason = null;
+  if (Number.isFinite(activeRelayMaxBitrateKbps) && activeRelayMaxBitrateKbps > 0 && maxKbps > activeRelayMaxBitrateKbps) {
+    maxKbps = activeRelayMaxBitrateKbps;
+    capReason = 'relay_cap';
+  }
+  const startKbps = Math.min(maxKbps, Math.max(8000, Math.round(maxKbps * 0.35)));
+  const minKbps = Math.min(Math.round(maxKbps * 0.6), Math.max(6000, Math.round(maxKbps * 0.16)));
+  return { maxKbps, startKbps, minKbps, capReason };
+}
+
+function updateMachCapBadge(capReason = null, codecNote = '') {
+  if (!vMachCapBadge) return;
+  let text = '';
+  if (capReason === 'relay_cap' && activeRelayMaxBitrateKbps) {
+    text = `中继封顶 ${Math.round(activeRelayMaxBitrateKbps / 1000)}M`;
+  } else if (capReason === 'display_hz_cap') {
+    text = `受屏幕 ${hostDisplayRefreshHz}Hz 限制`;
+  } else if (capReason === 'codec_fallback') {
+    text = codecNote ? `编码回退 ${codecNote}` : '编码器回退 H.264';
+  }
+  if (text) {
+    vMachCapBadge.textContent = text;
+    vMachCapBadge.style.display = 'inline-flex';
+  } else {
+    vMachCapBadge.textContent = '';
+    vMachCapBadge.style.display = 'none';
+  }
+}
+
+function syncMachControlsUi() {
+  const hz = Number.isFinite(hostDisplayRefreshHz) && hostDisplayRefreshHz > 0 ? Math.round(hostDisplayRefreshHz) : 60;
+  if (vMachFpsSelect) {
+    for (const opt of Array.from(vMachFpsSelect.options)) {
+      const val = Number(opt.value);
+      opt.disabled = Number.isFinite(val) && val > hz;
+    }
+    const clamped = clampRefreshFps(machPrefs.fps, hz);
+    vMachFpsSelect.value = String(clamped.effectiveFps);
+  }
+  if (vMachBitrateSelect) {
+    vMachBitrateSelect.value = String(machPrefs.maxBitrateKbps);
+  }
+  if (vMachCodecSelect) {
+    vMachCodecSelect.value = machPrefs.codecPreference;
+  }
+  const env = resolveMachBitrateEnvelopeForViewer();
+  const fpsClamp = clampRefreshFps(machPrefs.fps, hz);
+  updateMachCapBadge(env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null));
+}
+
+function updateMachHudTelemetry(diag) {
+  if (!diag || typeof diag !== 'object') return;
+  const mbps =
+    typeof diag.txMbps === 'number'
+      ? diag.txMbps.toFixed(1)
+      : typeof diag.txKbps === 'number'
+        ? (diag.txKbps / 1000).toFixed(1)
+        : null;
+  if (vMachHudBitrate && mbps !== null) {
+    vMachHudBitrate.textContent = `${mbps} Mbps`;
+  }
+  if (vMachHudFps && typeof diag.txFps === 'number') {
+    vMachHudFps.textContent = `${Math.round(diag.txFps)} fps`;
+  }
+  if (vMachHudEncodeMs && typeof diag.encodeMs === 'number') {
+    const targetFps = Number(diag.targetFps) > 0 ? Number(diag.targetFps) : machPrefs.fps;
+    const bottlenecked = isEncodeBottlenecked(diag.encodeMs, targetFps);
+    vMachHudEncodeMs.textContent = `编码 ${diag.encodeMs.toFixed(1)} ms`;
+    vMachHudEncodeMs.classList.toggle('is-bottleneck', bottlenecked);
+    vMachHudEncodeMs.title = bottlenecked
+      ? '主机显卡编码耗时逼近帧间隔，建议适当降低帧率或码率'
+      : '主机视频编码耗时';
+  }
+  if (vMachHudRtt && typeof diag.rttMs === 'number') {
+    vMachHudRtt.textContent = `RTT ${Math.round(diag.rttMs)} ms`;
+  }
+  if (vMachHudDrops && typeof latestDrops === 'number') {
+    vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
+  }
+  if (diag.capReason) {
+    updateMachCapBadge(diag.capReason, diag.codec || '');
+  }
+}
+
+function hideMachTrafficGuard() {
+  if (vMachTrafficGuardBanner) {
+    vMachTrafficGuardBanner.style.display = 'none';
+  }
+}
+
+function maybeShowMachTrafficGuard(pathLabel) {
+  if (!vMachTrafficGuardBanner) return;
+  if (
+    activeEngineMode !== ENGINE_MODES.MACH ||
+    machTrafficGuardDismissed ||
+    !readMachTrafficGuardEnabled() ||
+    pathLabel !== 'TURN 中继'
+  ) {
+    return;
+  }
+  const env = resolveMachBitrateEnvelopeForViewer();
+  const estMbPerMin = Math.max(1, Math.round((env.maxKbps * 60) / 8 / 1024));
+  if (vMachGuardEstimateText) {
+    vMachGuardEstimateText.textContent = `当前经由 TURN 中继以 音爆 · Mach 运行（预计约 ${estMbPerMin} MB/分钟）`;
+  }
+  vMachTrafficGuardBanner.style.display = 'flex';
+}
+
+function requestSessionEngineSwitch(nextMode, force = false) {
+  const normalized = normalizeEngineMode(nextMode);
+  if (!ws || ws.readyState !== WebSocket.OPEN || !pc) {
+    activeEngineMode = normalized;
+    writeStoredEngineMode(normalized);
+    applyEngineModeToDocument(normalized);
+    syncMachControlsUi();
+    hideMachTrafficGuard();
+    return true;
+  }
+  if (!force) {
+    const label = normalized === ENGINE_MODES.MACH ? '音爆 · Mach' : '巡航 · Cruise';
+    const ok = window.confirm(
+      `切换至「${label}」将短暂重启媒体通道（约 1 秒），键鼠与认证会话保持不断开。是否继续？`
+    );
+    if (!ok) return false;
+  }
+  pendingEngineSwitchTarget = normalized;
+  sendWs({
+    type: 'session:engine_switch',
+    engineMode: normalized,
+    force: Boolean(force),
+  });
+  setViewerStatus(`正在切换引擎至 ${normalized === ENGINE_MODES.MACH ? '音爆 · Mach' : '巡航 · Cruise'}...`);
+  return true;
+}
 
 const IS_POPOUT_WINDOW =
   typeof window !== 'undefined' &&
@@ -922,9 +1159,24 @@ function applyReceiverLatencyHint(opts = {}) {
 }
 
 function sendCurrentPolicy() {
-  const payload = buildViewerPolicyPayload(viewerPrefs);
   jbGuard.reset();
   applyReceiverLatencyHint();
+  if (activeEngineMode === ENGINE_MODES.MACH) {
+    const fpsClamp = clampRefreshFps(machPrefs.fps, hostDisplayRefreshHz);
+    const env = resolveMachBitrateEnvelopeForViewer();
+    const payload = buildViewerPolicyPayload({
+      engineMode: ENGINE_MODES.MACH,
+      fps: fpsClamp.effectiveFps,
+      maxBitrateKbps: env.maxKbps,
+      startBitrateKbps: env.startKbps,
+      minBitrateKbps: env.minKbps,
+      lockNativeResolution: true,
+      codecPreference: machPrefs.codecPreference,
+    });
+    sendReliable(payload);
+    return;
+  }
+  const payload = buildViewerPolicyPayload(viewerPrefs);
   sendReliable({
     t: payload.t,
     preset: payload.preset,
@@ -1826,6 +2078,14 @@ function prioritizeOfferSdp(sdp) {
   if (viewerPrefs.preferHevc) {
     // Keep existing SDP structure and boost audio + playout-delay
   }
+  if (activeEngineMode === ENGINE_MODES.MACH) {
+    const env = resolveMachBitrateEnvelopeForViewer();
+    out = injectVideoBitrateFmtp(out, {
+      startKbps: env.startKbps,
+      minKbps: env.minKbps,
+      maxKbps: env.maxKbps,
+    });
+  }
   out = enhanceAudioOpusSdp(out);
   // ensurePlayoutDelayExtInSdp returns { sdp, extId }, not a string. Returning
   // the wrapper here feeds an object straight into setLocalDescription(), which
@@ -1850,7 +2110,7 @@ async function upgradeDataOnlyToAv() {
       ) {
         const caps = RTCRtpReceiver.getCapabilities('video');
         if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
-          const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
+          const sorted = sortPreferredVideoCodecs(caps.codecs, resolveViewerCodecPreference());
           if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
         }
       }
@@ -2020,7 +2280,7 @@ async function startRtc(
       ) {
         const caps = RTCRtpReceiver.getCapabilities('video');
         if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
-          const sorted = sortPreferredVideoCodecs(caps.codecs, Boolean(viewerPrefs.preferHevc));
+          const sorted = sortPreferredVideoCodecs(caps.codecs, resolveViewerCodecPreference());
           if (sorted.length > 0) videoTransceiver.setCodecPreferences(sorted);
         }
       }
@@ -2224,7 +2484,17 @@ async function startRtc(
         updateHudUi();
       } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
         remoteDisplays = msg.displays;
+        const activeDisp =
+          msg.displays.find((d) => String(d.id) === String(msg.activeDisplayId)) ||
+          msg.displays.find((d) => d.isPrimary) ||
+          msg.displays[0];
+        if (activeDisp && Number.isFinite(Number(activeDisp.refreshRateHz)) && Number(activeDisp.refreshRateHz) > 0) {
+          hostDisplayRefreshHz = Math.round(Number(activeDisp.refreshRateHz));
+          syncMachControlsUi();
+        }
         renderRemoteDisplays();
+      } else if (msg.t === 'diag:tx') {
+        updateMachHudTelemetry(msg);
       } else if (msg.t === 'display:modes') {
         renderHostDisplayModes(msg);
       } else if (msg.t === 'display:mode_state') {
@@ -2303,7 +2573,10 @@ async function startRtc(
           localCands.get(chosenPair.localCandidateId),
           remoteCands.get(chosenPair.remoteCandidateId)
         );
-        if (pathLabel) latestIcePathLabel = pathLabel;
+        if (pathLabel) {
+          latestIcePathLabel = pathLabel;
+          maybeShowMachTrafficGuard(pathLabel);
+        }
       }
       if (!inStat) return;
 
@@ -2366,9 +2639,13 @@ async function startRtc(
       if (decodeMs !== null) latestDecodeMs = decodeMs;
       if (jbMs !== null) latestJbMs = jbMs;
       if (jbTargetMs !== null) latestJbTargetMs = jbTargetMs;
+      if (typeof inStat.framesDropped === 'number') {
+        latestDrops = inStat.framesDropped;
+        if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
+      }
 
       const jbAction = jbGuard.evaluate({
-        latencyMode: viewerPrefs.latencyMode,
+        latencyMode: activeEngineMode === ENGINE_MODES.MACH ? 'mach' : viewerPrefs.latencyMode,
         jbMs,
         jbTargetMs,
         jbMinMs,
@@ -2469,6 +2746,11 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       sessionKind: ep.sessionKind || '',
       mediaMode: ep.mediaMode || '',
       attachExisting,
+      engineMode: activeEngineMode,
+      clientCapabilities: {
+        dualEngineMach: true,
+        videoDecoders: detectSupportedVideoDecoders(),
+      },
     });
     sock.send(JSON.stringify(joinPayload));
   };
@@ -2577,6 +2859,15 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       const iceServers = Array.isArray(msg.iceServers)
         ? msg.iceServers
         : parseIceServerInput('');
+      if (Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0) {
+        hostDisplayRefreshHz = Math.round(Number(msg.hostDisplayFrequency));
+      }
+      const parsedCap = Number(msg.relayMaxBitrateKbps);
+      activeRelayMaxBitrateKbps =
+        Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
+      machTrafficGuardDismissed = false;
+      hideMachTrafficGuard();
+      syncMachControlsUi();
       const resolvedMediaMode =
         msg.mediaMode === 'data_only' || ep.mediaMode === 'data_only' ? 'data_only' : 'av';
       const resolvedAgentBridge = normalizeAgentBridgeMode(
@@ -2587,12 +2878,63 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         !isEphemeral &&
         resolvedAgentBridge !== 'off' &&
         Boolean(msg.capabilities && msg.capabilities.agentWssFallback);
+      lastApprovedIceServers = iceServers;
+      lastApprovedStartRtcOpts = {
+        initialControlEnabled: msg.mode === 'full_control',
+        mediaMode: resolvedMediaMode,
+        agentBridge: resolvedAgentBridge,
+        agentWssFallback: resolvedAgentWssFallback,
+      };
       await startRtc(iceServers, {
         initialControlEnabled: msg.mode === 'full_control',
         mediaMode: resolvedMediaMode,
         agentBridge: resolvedAgentBridge,
         agentWssFallback: resolvedAgentWssFallback,
       });
+    } else if (msg.type === 'session:engine_ready') {
+      if (msg.ok === false && msg.busyMcp === true) {
+        const forceOk = window.confirm(
+          '被控端当前有正在执行的 AI / MCP 任务。是否中断在途任务并强制切换引擎模式？'
+        );
+        if (forceOk && pendingEngineSwitchTarget) {
+          sendWs({
+            type: 'session:engine_switch',
+            engineMode: pendingEngineSwitchTarget,
+            force: true,
+          });
+        } else {
+          pendingEngineSwitchTarget = null;
+          if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+          setViewerStatus('已取消引擎模式切换');
+        }
+        return;
+      }
+      if (msg.ok) {
+        const nextMode = normalizeEngineMode(msg.engineMode || pendingEngineSwitchTarget);
+        pendingEngineSwitchTarget = null;
+        activeEngineMode = nextMode;
+        writeStoredEngineMode(nextMode);
+        applyEngineModeToDocument(nextMode);
+        if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(nextMode);
+        if (Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0) {
+          hostDisplayRefreshHz = Math.round(Number(msg.hostDisplayFrequency));
+        }
+        const parsedCap = Number(msg.relayMaxBitrateKbps);
+        activeRelayMaxBitrateKbps =
+          Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
+        machTrafficGuardDismissed = false;
+        hideMachTrafficGuard();
+        syncMachControlsUi();
+        await cleanupRtc();
+        if (lastApprovedStartRtcOpts) {
+          await startRtc(lastApprovedIceServers, lastApprovedStartRtcOpts);
+        }
+        setViewerStatus(
+          nextMode === ENGINE_MODES.MACH
+            ? '已切换至 音爆 · Mach 模式，媒体通道已重建'
+            : '已切换至 巡航 · Cruise 模式，媒体通道已重建'
+        );
+      }
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
       if (msg.renegotiate === true || pendingMediaUpgrade) {
@@ -4500,6 +4842,78 @@ async function initViewer() {
       if (!latestMcpInfo || !latestMcpInfo.stdioConfigJson) return;
       await window.airdeskAPI.viewerWriteClipboard(latestMcpInfo.stdioConfigJson);
       setViewerStatus('已复制 stdio MCP 配置 JSON（适用于 Claude Desktop / 通用 stdio 客户端）');
+    };
+  }
+
+  // Dual-mode engine switcher & Mach controls wiring
+  engineModeSwitcherCtrl = initEngineModeSwitcher({
+    onRequestSwitch: (targetMode) => requestSessionEngineSwitch(targetMode, false),
+  });
+  syncMachControlsUi();
+  if (vMachFpsSelect) {
+    vMachFpsSelect.onchange = () => {
+      const nextFps = Number(vMachFpsSelect.value);
+      if ([60, 90, 120].includes(nextFps)) {
+        machPrefs.fps = nextFps;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
+          sendCurrentPolicy();
+        }
+      }
+    };
+  }
+  if (vMachBitrateSelect) {
+    vMachBitrateSelect.onchange = () => {
+      const nextKbps = Number(vMachBitrateSelect.value);
+      if ([20000, 40000, 60000, 80000, 100000].includes(nextKbps)) {
+        machPrefs.maxBitrateKbps = nextKbps;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
+          sendCurrentPolicy();
+        }
+      }
+    };
+  }
+  if (vMachCodecSelect) {
+    vMachCodecSelect.onchange = () => {
+      const nextCodec = String(vMachCodecSelect.value || 'hevc');
+      if (['hevc', 'h264', 'av1'].includes(nextCodec)) {
+        machPrefs.codecPreference = nextCodec;
+        saveMachPrefs();
+        syncMachControlsUi();
+        resolveViewerCodecPreference();
+        if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
+          requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachGuardContinueBtn) {
+    vMachGuardContinueBtn.onclick = () => {
+      machTrafficGuardDismissed = true;
+      hideMachTrafficGuard();
+    };
+  }
+  if (vMachGuardCap20Btn) {
+    vMachGuardCap20Btn.onclick = () => {
+      machTrafficGuardDismissed = true;
+      machPrefs.maxBitrateKbps = 20000;
+      saveMachPrefs();
+      syncMachControlsUi();
+      hideMachTrafficGuard();
+      if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
+        sendCurrentPolicy();
+      }
+      setViewerStatus('已切换至 音爆 · Mach 限流档（20 Mbps）');
+    };
+  }
+  if (vMachGuardCruiseBtn) {
+    vMachGuardCruiseBtn.onclick = () => {
+      machTrafficGuardDismissed = true;
+      hideMachTrafficGuard();
+      requestSessionEngineSwitch(ENGINE_MODES.CRUISE, true);
     };
   }
 

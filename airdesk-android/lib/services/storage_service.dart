@@ -56,6 +56,9 @@ class StorageService {
   static const _kShortcutBarItems = 'airdesk_shortcut_bar_items_v1';
   static const _kStreamOrientation = 'airdesk_stream_orientation_v1';
   static const _kAppThemeMode = 'app_theme_mode';
+  static const _kEngineMode = 'engine_mode';
+  static const _kMachConfigJson = 'mach_config_json';
+  static const _kMachTrafficGuardEnabled = 'mach_traffic_guard_enabled';
 
   Future<Map<String, String>> _getTokensMap() async {
     final prefs = await SharedPreferences.getInstance();
@@ -631,5 +634,46 @@ class StorageService {
     final prefs = await SharedPreferences.getInstance();
     final normalized = (mode == 'light' || mode == 'dark') ? mode : 'system';
     await prefs.setString(_kAppThemeMode, normalized);
+  }
+
+  Future<EngineMode> getEngineMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    return parseEngineMode(prefs.getString(_kEngineMode));
+  }
+
+  Future<void> setEngineMode(EngineMode mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kEngineMode, serializeEngineMode(mode));
+  }
+
+  Future<MachConfig> getMachConfig() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kMachConfigJson);
+    if (raw == null || raw.isEmpty) return const MachConfig();
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map<String, dynamic>) {
+        return MachConfig.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return MachConfig.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return const MachConfig();
+  }
+
+  Future<void> setMachConfig(MachConfig config) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kMachConfigJson, jsonEncode(config.toJson()));
+  }
+
+  Future<bool> getMachTrafficGuardEnabled() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kMachTrafficGuardEnabled) ?? true;
+  }
+
+  Future<void> setMachTrafficGuardEnabled(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kMachTrafficGuardEnabled, enabled);
   }
 }

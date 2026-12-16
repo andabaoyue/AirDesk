@@ -88,6 +88,10 @@ function createInputRouter({
       bounds: d.bounds,
       scaleFactor: d.scaleFactor,
       isPrimary: String(d.id) === primaryId,
+      refreshRateHz:
+        Number.isFinite(d.displayFrequency) && d.displayFrequency > 0
+          ? Math.round(d.displayFrequency)
+          : 60,
     }));
   }
 

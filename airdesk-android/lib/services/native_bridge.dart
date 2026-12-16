@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:flutter/services.dart';
+import '../models/airdesk_models.dart';
 
 class NativeInputEvent {
   final String kind; // 'k:down' | 'k:up' | 'm:btn' | 'm:rel' | 'm:whl'
@@ -173,6 +174,25 @@ class NativeBridge {
         'dropTailscaleTunForTurn': dropTailscaleTunForTurn,
       });
     } catch (_) {}
+  }
+
+  static Future<VideoDecoderCapabilities> getVideoDecoderCapabilities() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('getVideoDecoderCapabilities');
+      if (raw is Map) {
+        return VideoDecoderCapabilities.fromMap(raw);
+      }
+    } catch (_) {}
+    return const VideoDecoderCapabilities();
+  }
+
+  static Future<bool> isOnCellularNetwork() async {
+    try {
+      final res = await _method.invokeMethod<bool>('isOnCellularNetwork');
+      return res == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   static Future<({bool ok, String reason, String error, List<String> targets})> sendWakeOnLan(

@@ -2,6 +2,24 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.24.0] - 2026-12-16
+
+### 巡航（Cruise）/ 音爆（Mach）双引擎独立架构与斜线分割大圆交互
+- **协议 v2 扩展与双端底座（Batch 0）**：
+  - `protocol/airdesk-protocol.v2.json` 新增 `session:engine_switch` / `session:engine_ready` 双向信令与 `engineMode`、`clientCapabilities`、`relayMaxBitrateKbps`、`hostDisplayFrequency`、`refreshRateHz` 字段；
+  - `airdesk-relay-server` 与桌面端内置 `lan-server.cjs` / `managed-relay.cjs` 实现音爆模式协商、中继码率上限透传（`RELAY_MAX_BITRATE_KBPS`）及 `busyMcp` 保护（Relay 冒烟测试增至 18/18 项）；
+  - `input-router.cjs` 与 `main.cjs` 透传显示器原生物理刷新率 `refreshRateHz`（默认兜底 `60Hz`）。
+- **Windows / Electron 桌面端双引擎、斜线大圆与双视图 HUD（Batch 1）**：
+  - 新建物理隔离引擎 `renderer/engines/{engine-contract.mjs, cruise/cruise-engine.mjs, mach/mach-engine.mjs}` 与斜线大圆组件 `renderer/modules/mode-switcher-ui.mjs`；
+  - 音爆引擎锁定 1:1 原生分辨率（不降采样、`degradationPreference: 'maintain-resolution'`），支持按显示器物理刷新率动态提升采集帧率至 60 / 90 / 120fps、桌面端 20–100 Mbps 满码率与 `x-google-start/min/max-bitrate` SDP fmtp 注入、独立 90/190/50ms JitterBuffer 门限与多编码器（`auto` / `hevc` / `h264` / `av1`）显式回退提示；
+  - 设置页顶部落地 `/` 斜线分割大圆（巡航 `#2F6FEB` / `#1F60D6` vs 音爆 `#F97316` / `#C2410C`），全局主题强调色、主界面面板、Viewer HUD 遥测与 TURN 流量保护护栏按模式联动隔离，且零污染既有巡航配置。
+- **Android 原生端 Flutter + Kotlin 双引擎、斜线大圆与双视图舞台（Batch 2）**：
+  - `MainActivity.kt` 新增 `MediaCodecList` 硬件解码探测（严格排除 `c2.android.*` / `OMX.google.*` 与软件解码器）及纯蜂窝网络识别；
+  - 新建 `lib/services/engines/{stream_engine.dart, cruise_engine.dart, mach_engine.dart}` 与 `JitterBufferProfile.mach`，完整接入 `WebRtcSessionService` 会话保活 1 秒切引擎（含 `busyMcp` 二次确认与真实 TURN/蜂窝三选一流量警卫）；
+  - 新建 `EngineModeSlashCircle`（`CustomClipper<Path>` 5dp 缝隙 + 6dp 斜线死区 + 3dp 外扩动效），升级设置页、首页「音爆发射台」状态条、远控舞台音爆满码抽屉与编码过载/限速 HUD 徽章，新增 `test/dual_mode_engine_test.dart`（82/82 全绿）。
+- **版本与门禁收口（Batch 3）**：
+  - 双端版本号统一升级至 **`v0.24.0`**（Desktop `0.24.0` / Android `0.24.0+2400`），5/5 跨端自动化门禁全绿通过。
+
 ## [v0.23.0] - 2026-12-15
 
 ### 双端 UI 全面去 AI 味重构（Neutral Obsidian / Clean Paper 双主题 + 跨端静态门禁）

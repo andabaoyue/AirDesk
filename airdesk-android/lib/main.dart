@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
+import 'models/airdesk_models.dart';
 import 'pages/home_connect_page.dart';
 import 'services/discovery_service.dart';
 import 'services/storage_service.dart';
@@ -32,6 +33,7 @@ class _AirDeskAppState extends State<AirDeskApp> {
   late final DiscoveryService _discovery;
   late final WebRtcSessionService _session;
   final ValueNotifier<ThemeMode> _themeMode = ValueNotifier<ThemeMode>(ThemeMode.system);
+  final ValueNotifier<EngineMode> _engineMode = ValueNotifier<EngineMode>(EngineMode.cruise);
 
   @override
   void initState() {
@@ -39,18 +41,30 @@ class _AirDeskAppState extends State<AirDeskApp> {
     _storage = StorageService();
     _discovery = DiscoveryService(_storage);
     _session = WebRtcSessionService(_storage);
-    _loadThemeMode();
+    _session.addListener(_syncEngineModeFromSession);
+    _loadInitialPreferences();
   }
 
-  Future<void> _loadThemeMode() async {
+  void _syncEngineModeFromSession() {
+    if (_engineMode.value != _session.engineMode) {
+      _engineMode.value = _session.engineMode;
+    }
+  }
+
+  Future<void> _loadInitialPreferences() async {
     final raw = await _storage.getAppThemeMode();
+    final savedEngine = await _storage.getEngineMode();
+    await _session.refreshEnginePreferences();
     if (!mounted) return;
     _themeMode.value = parseAirDeskThemeMode(raw);
+    _engineMode.value = savedEngine;
   }
 
   @override
   void dispose() {
+    _session.removeListener(_syncEngineModeFromSession);
     _themeMode.dispose();
+    _engineMode.dispose();
     _session.dispose();
     super.dispose();
   }
@@ -60,18 +74,24 @@ class _AirDeskAppState extends State<AirDeskApp> {
     return ValueListenableBuilder<ThemeMode>(
       valueListenable: _themeMode,
       builder: (_, mode, _) {
-        return MaterialApp(
-          title: 'AirDesk',
-          debugShowCheckedModeBanner: false,
-          theme: buildAirDeskLightTheme(),
-          darkTheme: buildAirDeskDarkTheme(),
-          themeMode: mode,
-          home: HomeConnectPage(
-            storage: _storage,
-            discovery: _discovery,
-            session: _session,
-            themeModeNotifier: _themeMode,
-          ),
+        return ValueListenableBuilder<EngineMode>(
+          valueListenable: _engineMode,
+          builder: (_, engineMode, _) {
+            return MaterialApp(
+              title: 'AirDesk',
+              debugShowCheckedModeBanner: false,
+              theme: buildAirDeskLightTheme(engineMode: engineMode),
+              darkTheme: buildAirDeskDarkTheme(engineMode: engineMode),
+              themeMode: mode,
+              home: HomeConnectPage(
+                storage: _storage,
+                discovery: _discovery,
+                session: _session,
+                themeModeNotifier: _themeMode,
+                engineModeNotifier: _engineMode,
+              ),
+            );
+          },
         );
       },
     );

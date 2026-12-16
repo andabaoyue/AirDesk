@@ -384,6 +384,10 @@ function createLanServerManager({
         room.detachedSessionToken = null;
       }
 
+      function normalizeEngineMode(raw) {
+        return raw === 'mach' ? 'mach' : 'cruise';
+      }
+
       function bindClientToRoom(
         room,
         ws,
@@ -391,7 +395,7 @@ function createLanServerManager({
         tokenRecord,
         maskedIp,
         isOverlayPeer,
-        { attachExisting = false, mediaMode = 'av' } = {}
+        { attachExisting = false, mediaMode = 'av', engineMode = 'cruise' } = {}
       ) {
         const canReattach = Boolean(
           attachExisting &&
@@ -410,6 +414,7 @@ function createLanServerManager({
         room.activeClientWs = ws;
         room.activeSessionToken = sessionToken;
         const requestedMediaMode = mediaMode === 'data_only' ? 'data_only' : 'av';
+        const requestedEngineMode = normalizeEngineMode(engineMode);
         const hostSettings = trustStore.getHostSettings();
         const hostAgentBridge =
           hostSettings &&
@@ -437,6 +442,7 @@ function createLanServerManager({
           protoVersion: 2,
           mode: tokenRecord.mode,
           mediaMode: requestedMediaMode,
+          engineMode: requestedEngineMode,
           capabilities: room.activeSessionCapabilities,
           hostId: getPublicHostId(),
           hostLabel: room.hostLabel,
@@ -452,6 +458,7 @@ function createLanServerManager({
           deviceLabel: tokenRecord.deviceLabel,
           ipMasked: maskedIp,
           isOverlayPeer,
+          engineMode: requestedEngineMode,
         });
       }
 
@@ -549,7 +556,12 @@ function createLanServerManager({
             waiter.msg.sessionToken,
             touched.record,
             waiter.maskedIp,
-            waiter.isOverlayPeer
+            waiter.isOverlayPeer,
+            {
+              attachExisting: waiter.msg.attachExisting === true,
+              mediaMode: waiter.msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+              engineMode: normalizeEngineMode(waiter.msg.engineMode),
+            }
           );
           bound = true;
         }
@@ -1115,7 +1127,11 @@ function createLanServerManager({
                 verifyRes.sessionToken,
                 tokenRecord,
                 entry.maskedIp,
-                entry.isOverlayPeer
+                entry.isOverlayPeer,
+                {
+                  mediaMode: entry.mediaMode === 'data_only' ? 'data_only' : 'av',
+                  engineMode: normalizeEngineMode(entry.engineMode),
+                }
               );
               return;
             }
@@ -1125,6 +1141,8 @@ function createLanServerManager({
                 sessionToken: verifyRes.sessionToken,
                 deviceLabel: entry.deviceLabel,
                 platformHint: entry.platformHint,
+                mediaMode: entry.mediaMode === 'data_only' ? 'data_only' : 'av',
+                engineMode: normalizeEngineMode(entry.engineMode),
               },
               tokenRecord,
               entry.maskedIp,
@@ -1138,6 +1156,7 @@ function createLanServerManager({
               return;
             }
             const isOverlayPeer = isOverlayIp(maskedIp);
+            const requestedEngineMode = normalizeEngineMode(msg.engineMode);
             if (msg.authMode === 'password') {
               const chal = trustStore.createPasswordChallenge({});
               if (!chal || !chal.ok) {
@@ -1156,6 +1175,8 @@ function createLanServerManager({
                 platformHint: String(msg.platformHint || 'Mobile').slice(0, 32),
                 maskedIp,
                 isOverlayPeer,
+                mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+                engineMode: requestedEngineMode,
               });
               sendWs(ws, {
                 type: 'client:password_challenge',
@@ -1201,6 +1222,7 @@ function createLanServerManager({
                   bindClientToRoom(liveRoom, ws, msg.sessionToken, touched.record, maskedIp, isOverlayPeer, {
                     attachExisting: msg.attachExisting === true,
                     mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
+                    engineMode: requestedEngineMode,
                   });
                   return;
                 }
@@ -1242,11 +1264,13 @@ function createLanServerManager({
               isOverlayPeer,
               sessionKind: requestedSessionKind,
               mediaMode: requestedMediaMode,
+              engineMode: requestedEngineMode,
             };
             socketRoom.set(ws, { room, role: 'client' });
             sendWs(ws, { type: 'client:waiting_approval', hostLabel: room.hostLabel });
             sendWs(room.hostWs, {
               type: 'host:approval_request',
+              engineMode: requestedEngineMode,
               client: {
                 clientId: crypto.randomUUID(),
                 deviceLabel: room.pendingClientMeta.deviceLabel,
@@ -1255,6 +1279,7 @@ function createLanServerManager({
                 isOverlayPeer,
                 sessionKind: requestedSessionKind,
                 mediaMode: requestedMediaMode,
+                engineMode: requestedEngineMode,
                 requestedAt: Date.now(),
               },
             });
@@ -1310,6 +1335,7 @@ function createLanServerManager({
             const approvedMode = msg.mode || 'view_only';
             const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
             const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
+            const approvedEngineMode = normalizeEngineMode(pendingMeta.engineMode);
             const rawAgentBridge = msg.capabilities && msg.capabilities.agentBridge;
             const agentBridge =
               !isEphemeral &&
@@ -1338,6 +1364,10 @@ function createLanServerManager({
               room.activeSessionToken = null;
               room.activeSessionEphemeral = true;
               rotateCode(room, 'ephemeral_consumed');
+              const approvedHostHz =
+                Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
+                  ? Math.round(Number(msg.hostDisplayFrequency))
+                  : null;
               sendWs(pending, {
                 type: 'client:approved',
                 protoVersion: 2,
@@ -1345,6 +1375,8 @@ function createLanServerManager({
                 ephemeral: true,
                 capabilities,
                 mediaMode: approvedMediaMode,
+                engineMode: approvedEngineMode,
+                ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
                 hostId: getPublicHostId(),
                 hostLabel: room.hostLabel,
                 audioEnabled: Boolean(room.audioEnabled),
@@ -1365,6 +1397,10 @@ function createLanServerManager({
               (pending && pending._socket && typeof pending._socket.localAddress === 'string' && pending._socket.localAddress) ||
               getPreferredLanIp();
             const approvedMac = pickPrimaryPhysicalMac(os.networkInterfaces(), approvedPreferredIp);
+            const approvedHostHzTrusted =
+              Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
+                ? Math.round(Number(msg.hostDisplayFrequency))
+                : null;
             sendWs(pending, {
               type: 'client:approved',
               protoVersion: 2,
@@ -1372,6 +1408,8 @@ function createLanServerManager({
               ephemeral: false,
               capabilities,
               mediaMode: approvedMediaMode,
+              engineMode: approvedEngineMode,
+              ...(approvedHostHzTrusted !== null ? { hostDisplayFrequency: approvedHostHzTrusted } : {}),
               hostId: getPublicHostId(),
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),
@@ -1403,6 +1441,47 @@ function createLanServerManager({
           if (msg.type === 'rtc:offer' || msg.type === 'rtc:answer' || msg.type === 'rtc:ice') {
             const peer = role === 'host' ? room.activeClientWs : room.hostWs;
             if (peer) sendWs(peer, msg);
+            return;
+          }
+          if (msg.type === 'session:engine_switch') {
+            const isApprovedClient =
+              Boolean(room.hostWs && room.activeClientWs) &&
+              role === 'client' &&
+              ws === room.activeClientWs;
+            if (!isApprovedClient) {
+              sendWs(ws, { type: 'error', message: 'Forbidden: session:engine_switch requires an active paired client' });
+              return;
+            }
+            const nextMode = normalizeEngineMode(msg.engineMode);
+            sendWs(room.hostWs, {
+              type: 'session:engine_switch',
+              engineMode: nextMode,
+              ...(msg.machConfig && typeof msg.machConfig === 'object' && !Array.isArray(msg.machConfig) ? { machConfig: msg.machConfig } : {}),
+              ...(msg.force === true ? { force: true } : {}),
+              ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 128) } : {}),
+            });
+            return;
+          }
+          if (msg.type === 'session:engine_ready') {
+            const isApprovedHost =
+              Boolean(room.hostWs && room.activeClientWs) &&
+              role === 'host' &&
+              ws === room.hostWs;
+            if (!isApprovedHost) {
+              sendWs(ws, { type: 'error', message: 'Forbidden: session:engine_ready requires an active paired host' });
+              return;
+            }
+            const nextMode = normalizeEngineMode(msg.engineMode);
+            sendWs(room.activeClientWs, {
+              type: 'session:engine_ready',
+              engineMode: nextMode,
+              ok: msg.ok !== false,
+              ...(Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
+                ? { hostDisplayFrequency: Math.round(Number(msg.hostDisplayFrequency)) }
+                : {}),
+              ...(msg.busyMcp === true ? { busyMcp: true } : {}),
+              ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
+            });
             return;
           }
           if (msg.type === 'agent:e2ee_init' || msg.type === 'agent:e2ee_frame') {

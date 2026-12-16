@@ -11,6 +11,8 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -201,6 +203,80 @@ class MainActivity : FlutterActivity() {
             Log.w("AirDeskNet", "enumerateOsNetworkInterfaces failed: ${e.message}")
         }
         return list
+    }
+
+    private fun isSoftwareDecoder(info: MediaCodecInfo): Boolean {
+        val nameLower = info.name.lowercase()
+        if (nameLower.startsWith("c2.android.") || nameLower.startsWith("omx.google.")) {
+            return true
+        }
+        if (nameLower.contains(".sw.") || nameLower.contains("ffmpeg") || nameLower.contains("avcodec")) {
+            return true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (info.isSoftwareOnly) return true
+        }
+        return false
+    }
+
+    private fun queryVideoDecoderCapabilities(): Map<String, Any> {
+        var hevcHw = false
+        var av1Hw = false
+        var h264Hw = false
+        var maxFps = 60
+        var maxBitrateKbps = 60000
+        try {
+            val codecList = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            for (info in codecList.codecInfos) {
+                if (info.isEncoder) continue
+                if (isSoftwareDecoder(info)) continue
+                for (mime in info.supportedTypes) {
+                    val m = mime.lowercase()
+                    val isTarget =
+                        m == "video/hevc" || m == "video/av01" || m == "video/avc"
+                    if (!isTarget) continue
+                    if (m == "video/hevc") hevcHw = true
+                    if (m == "video/av01") av1Hw = true
+                    if (m == "video/avc") h264Hw = true
+                    try {
+                        val caps = info.getCapabilitiesForType(mime)?.videoCapabilities
+                        if (caps != null) {
+                            val upperFps = caps.supportedFrameRates.upper
+                            if (upperFps > maxFps) maxFps = upperFps.coerceAtMost(120)
+                            val upperBps = caps.bitrateRange.upper
+                            val kbps = (upperBps / 1000).coerceIn(20000, 120000)
+                            if (kbps > maxBitrateKbps) maxBitrateKbps = kbps
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w("AirDesk", "queryVideoDecoderCapabilities failed: ${e.message}")
+        }
+        return mapOf(
+            "hevcHw" to hevcHw,
+            "av1Hw" to av1Hw,
+            "h264Hw" to h264Hw,
+            "maxFps" to maxFps,
+            "maxBitrateKbps" to maxBitrateKbps
+        )
+    }
+
+    private fun queryIsOnCellularNetwork(): Boolean {
+        return try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return false
+            val activeNet = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(activeNet) ?: return false
+            val hasCell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            val hasWifiOrEth =
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+            hasCell && !hasWifiOrEth
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun queryOverlayNetworkInfo(): Map<String, Any?> {
@@ -454,6 +530,12 @@ class MainActivity : FlutterActivity() {
                     }
                     "getOverlayNetworkInfo" -> {
                         result.success(queryOverlayNetworkInfo())
+                    }
+                    "getVideoDecoderCapabilities" -> {
+                        result.success(queryVideoDecoderCapabilities())
+                    }
+                    "isOnCellularNetwork" -> {
+                        result.success(queryIsOnCellularNetwork())
                     }
                     "pickFileForTransfer" -> {
                         if (pendingFilePickResult != null) {

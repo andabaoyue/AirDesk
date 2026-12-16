@@ -7,15 +7,26 @@ class JitterBufferProfile {
   final int softMs;
   final int hardMs;
   final int healthyMs;
+  final int softCooldownMs;
+  final int hardCooldownMs;
 
   const JitterBufferProfile({
     required this.softMs,
     required this.hardMs,
     required this.healthyMs,
+    this.softCooldownMs = 8000,
+    this.hardCooldownMs = 20000,
   });
 
   static const lan = JitterBufferProfile(softMs: 200, hardMs: 380, healthyMs: 120);
   static const wan = JitterBufferProfile(softMs: 260, hardMs: 440, healthyMs: 160);
+  static const mach = JitterBufferProfile(
+    softMs: 90,
+    hardMs: 190,
+    healthyMs: 50,
+    softCooldownMs: 4000,
+    hardCooldownMs: 10000,
+  );
 }
 
 class JitterBufferDecision {
@@ -73,6 +84,7 @@ class JitterBufferGuard {
     int? jbTargetMs,
     int? jbMinMs,
     int? nowMs,
+    JitterBufferProfile? profileOverride,
   }) {
     if (rxFps == null || rxFps <= 0) return null;
     final hasAny =
@@ -82,7 +94,9 @@ class JitterBufferGuard {
     if (!hasAny) return null;
 
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
-    final profile = isWan ? JitterBufferProfile.wan : JitterBufferProfile.lan;
+    final profile = profileOverride ?? (isWan ? JitterBufferProfile.wan : JitterBufferProfile.lan);
+    final softCooldown = profile.softCooldownMs > 0 ? profile.softCooldownMs : _softCooldownMs;
+    final hardCooldown = profile.hardCooldownMs > 0 ? profile.hardCooldownMs : _hardCooldownMs;
     final observedMs = (jbMs ?? 0) > (jbTargetMs ?? 0) ? (jbMs ?? 0) : (jbTargetMs ?? 0);
 
     if (observedMs > profile.hardMs) {
@@ -91,7 +105,7 @@ class JitterBufferGuard {
       _hardStreak += 1;
 
       if (_hardStreak >= _hardStreakRequired &&
-          (_lastHardHealAtMs == 0 || ts - _lastHardHealAtMs >= _hardCooldownMs)) {
+          (_lastHardHealAtMs == 0 || ts - _lastHardHealAtMs >= hardCooldown)) {
         _lastHardHealAtMs = ts;
         _lastSoftHealAtMs = ts;
         _hardStreak = 0;
@@ -131,7 +145,7 @@ class JitterBufferGuard {
     }
 
     if (_softStreak >= _softStreakRequired &&
-        (_lastSoftHealAtMs == 0 || ts - _lastSoftHealAtMs >= _softCooldownMs)) {
+        (_lastSoftHealAtMs == 0 || ts - _lastSoftHealAtMs >= softCooldown)) {
       _lastSoftHealAtMs = ts;
       _softStreak = 0;
       _healCount += 1;

@@ -71,7 +71,11 @@ class SdpHelper {
   /// Reorders the m=video SDP payload types so H.265/HEVC (when [preferHevc] is enabled)
   /// or H.264 (preferring hardware-friendly 640c / 42001f / 4d001f / 6400 over 42e01f) is listed first,
   /// ensuring desktop NVENC/MediaFoundation and Android MediaCodec hardware codecs engage consistently.
-  static String prioritizeVideoCodecs(String sdp, {bool preferHevc = false}) {
+  static String prioritizeVideoCodecs(
+    String sdp, {
+    bool preferHevc = false,
+    String codecPreference = '',
+  }) {
     if (sdp.isEmpty) return sdp;
     final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
     final lines = sdp.split(RegExp(r'\r?\n'));
@@ -112,22 +116,28 @@ class SdpHelper {
     final header = parts.take(3).toList();
     final pts = parts.skip(3).toList();
 
+    final prefLow = codecPreference.trim().toLowerCase();
+    final wantAv1 = prefLow == 'av1';
+    final wantHevc = prefLow == 'hevc' || prefLow == 'h265' || (prefLow.isEmpty && preferHevc);
+
     final hevcPts = <String>[];
+    final av1Pts = <String>[];
     final h264Pts = <String>[];
     final otherPts = <String>[];
-    final associatedRtx = <String>{};
 
     for (final pt in pts) {
       final codec = rtpmap[pt] ?? '';
       if (codec.startsWith('h265/') || codec.startsWith('hevc/')) {
         hevcPts.add(pt);
-        if (rtxApt.containsKey(pt)) associatedRtx.add(rtxApt[pt]!);
+      } else if (codec.startsWith('av1/')) {
+        av1Pts.add(pt);
       } else if (codec.startsWith('h264/')) {
         h264Pts.add(pt);
-        if (rtxApt.containsKey(pt)) associatedRtx.add(rtxApt[pt]!);
       }
     }
-    if (h264Pts.isEmpty && (!preferHevc || hevcPts.isEmpty)) return sdp;
+    if (h264Pts.isEmpty && (!wantHevc || hevcPts.isEmpty) && (!wantAv1 || av1Pts.isEmpty)) {
+      return sdp;
+    }
 
     int scorePt(String pt) {
       final f = fmtp[pt] ?? '';
@@ -143,37 +153,118 @@ class SdpHelper {
 
     h264Pts.sort((a, b) => scorePt(a).compareTo(scorePt(b)));
 
-    final orderedHevcWithRtx = <String>[];
-    if (preferHevc) {
-      for (final pt in hevcPts) {
-        orderedHevcWithRtx.add(pt);
-        if (rtxApt.containsKey(pt)) orderedHevcWithRtx.add(rtxApt[pt]!);
+    List<String> withRtx(List<String> list) {
+      final out = <String>[];
+      for (final pt in list) {
+        out.add(pt);
+        if (rtxApt.containsKey(pt)) out.add(rtxApt[pt]!);
       }
+      return out;
     }
 
-    final orderedH264WithRtx = <String>[];
-    for (final pt in h264Pts) {
-      orderedH264WithRtx.add(pt);
-      if (rtxApt.containsKey(pt)) orderedH264WithRtx.add(rtxApt[pt]!);
+    final prioritized = <String>[];
+    if (wantAv1) {
+      prioritized.addAll(withRtx(av1Pts));
+      prioritized.addAll(withRtx(hevcPts));
+      prioritized.addAll(withRtx(h264Pts));
+    } else if (wantHevc) {
+      prioritized.addAll(withRtx(hevcPts));
+      prioritized.addAll(withRtx(h264Pts));
+      prioritized.addAll(withRtx(av1Pts));
+    } else {
+      prioritized.addAll(withRtx(h264Pts));
     }
 
+    final included = prioritized.toSet();
     for (final pt in pts) {
-      final isIncludedHevc = preferHevc && hevcPts.contains(pt);
-      final isIncludedH264 = h264Pts.contains(pt);
-      final isIncludedRtx = associatedRtx.contains(pt) &&
-          (preferHevc || !hevcPts.any((hp) => rtxApt[hp] == pt));
-      if (!isIncludedHevc && !isIncludedH264 && !isIncludedRtx) {
+      if (!included.contains(pt)) {
         otherPts.add(pt);
       }
     }
 
-    lines[mLineIdx] = [
-      ...header,
-      ...orderedHevcWithRtx,
-      ...orderedH264WithRtx,
-      ...otherPts,
-    ].join(' ');
+    lines[mLineIdx] = [...header, ...prioritized, ...otherPts].join(' ');
     return ensurePlayoutDelayExt(lines.join(eol));
+  }
+
+  static String injectBitrateFmtp(
+    String sdp, {
+    required int startKbps,
+    required int minKbps,
+    required int maxKbps,
+  }) {
+    if (sdp.isEmpty) return sdp;
+    final eol = sdp.contains('\r\n') ? '\r\n' : '\n';
+    final lines = sdp.split(RegExp(r'\r?\n'));
+    var inVideo = false;
+    final targetPts = <String>{};
+    final fmtpLineByPt = <String, int>{};
+    final rtpmapLineByPt = <String, int>{};
+
+    for (var i = 0; i < lines.length; i++) {
+      final line = lines[i];
+      if (line.startsWith('m=')) {
+        inVideo = line.startsWith('m=video ');
+        continue;
+      }
+      if (!inVideo) continue;
+      final rm = RegExp(r'^a=rtpmap:(\d+)\s+([^\s]+)').firstMatch(line);
+      if (rm != null) {
+        final pt = rm.group(1)!;
+        final codec = rm.group(2)!.toLowerCase();
+        if (codec.startsWith('h265/') ||
+            codec.startsWith('hevc/') ||
+            codec.startsWith('h264/') ||
+            codec.startsWith('av1/')) {
+          targetPts.add(pt);
+          rtpmapLineByPt[pt] = i;
+        }
+        continue;
+      }
+      final fm = RegExp(r'^a=fmtp:(\d+)\s+(.+)$').firstMatch(line);
+      if (fm != null) {
+        fmtpLineByPt[fm.group(1)!] = i;
+      }
+    }
+
+    if (targetPts.isEmpty) return sdp;
+    final extraEntries = <String, String>{
+      'x-google-start-bitrate': startKbps.toString(),
+      'x-google-min-bitrate': minKbps.toString(),
+      'x-google-max-bitrate': maxKbps.toString(),
+    };
+
+    final insertions = <MapEntry<int, String>>[];
+    for (final pt in targetPts) {
+      if (fmtpLineByPt.containsKey(pt)) {
+        final idx = fmtpLineByPt[pt]!;
+        final raw = lines[idx];
+        final spaceIdx = raw.indexOf(' ');
+        final prefix = spaceIdx >= 0 ? raw.substring(0, spaceIdx) : 'a=fmtp:$pt';
+        final paramsRaw = spaceIdx >= 0 ? raw.substring(spaceIdx + 1) : '';
+        final kept = paramsRaw
+            .split(';')
+            .map((p) => p.trim())
+            .where((p) => p.isNotEmpty)
+            .where((p) {
+              final k = p.split('=').first.trim().toLowerCase();
+              return !extraEntries.containsKey(k);
+            })
+            .toList();
+        for (final entry in extraEntries.entries) {
+          kept.add('${entry.key}=${entry.value}');
+        }
+        lines[idx] = '$prefix ${kept.join(';')}';
+      } else if (rtpmapLineByPt.containsKey(pt)) {
+        final joined = extraEntries.entries.map((e) => '${e.key}=${e.value}').join(';');
+        insertions.add(MapEntry(rtpmapLineByPt[pt]! + 1, 'a=fmtp:$pt $joined'));
+      }
+    }
+
+    insertions.sort((a, b) => b.key.compareTo(a.key));
+    for (final ins in insertions) {
+      lines.insert(ins.key, ins.value);
+    }
+    return lines.join(eol);
   }
 
   static String ensurePlayoutDelayExt(String sdp) {

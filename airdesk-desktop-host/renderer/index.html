@@ -70,7 +70,8 @@
         <div class="brand-meta">
           <div class="brand-title">
             <span>AirDesk</span>
-            <span id="appVersionBadge" class="badge-ver">v0.23.0</span>
+            <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
+            <span id="appVersionBadge" class="badge-ver">v0.24.0</span>
           </div>
         </div>
       </div>
@@ -226,6 +227,19 @@
 
       <!-- Tab 0: Overview (Pairing + Audio/Overlay Quick Switches + Live Telemetry) -->
       <section id="tab-overview" class="tab-panel active">
+        <div id="hostRemoteMachBanner" class="mach-remote-banner" style="display:none;" role="status">
+          <span id="hostRemoteMachBannerText">当前由远端设备以 音爆 · Mach 运行</span>
+          <span class="mode-badge">音爆 · Mach</span>
+        </div>
+        <div id="machOverviewHeroCard" class="card mode-mach-only" style="margin-bottom:14px;">
+          <div class="card-head" style="margin-bottom:8px;">
+            <div class="card-title">音爆 · Mach 发射台就绪</div>
+            <span id="machOverviewHzBadge" class="mach-cap-badge">60 Hz · 1:1 原生锁</span>
+          </div>
+          <div id="machOverviewSummary" class="helper-text">
+            满码原画引擎已激活：默认锁定原生 1:1 分辨率、关闭空闲降帧、高起跳码率与 0ms 激进排空。
+          </div>
+        </div>
         <div class="card hero-grid">
           <div>
             <div class="card-title">连接配对码</div>
@@ -359,6 +373,57 @@
 
       <!-- Tab 1: Video & Network Settings -->
       <section id="tab-settings" class="tab-panel">
+        <div id="engineModeHubCard" class="card" style="margin-bottom:14px;">
+          <div class="card-head">
+            <div class="card-title">运行模式（巡航 · Cruise / 音爆 · Mach）</div>
+            <span class="helper-text">点选半区切换独立引擎与全局视图</span>
+          </div>
+          <div class="engine-slash-hub">
+            <svg id="engineSlashSvg" class="engine-slash-svg" viewBox="0 0 232 232" role="group" aria-label="双模式切换器">
+              <defs>
+                <clipPath id="slashClipCruise">
+                  <path d="M 0,0 L 228,0 L 0,228 Z"></path>
+                </clipPath>
+                <clipPath id="slashClipMach">
+                  <path d="M 232,4 L 232,232 L 4,232 Z"></path>
+                </clipPath>
+              </defs>
+              <g id="btnModeCruise" class="slash-sector is-active" data-sector="cruise" role="button" tabindex="0" aria-pressed="true" aria-label="巡航模式 Cruise 省流稳连">
+                <circle class="slash-bg" cx="116" cy="116" r="108" clip-path="url(#slashClipCruise)"></circle>
+                <g class="slash-content" transform="translate(80, 74)">
+                  <svg x="-10" y="-26" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M22 2L11 13"></path>
+                    <path d="M22 2L15 22L11 13L2 9L22 2Z"></path>
+                  </svg>
+                  <text x="0" y="10" text-anchor="middle" fill="currentColor" font-size="16" font-weight="700">巡航</text>
+                  <text x="0" y="26" text-anchor="middle" fill="currentColor" font-size="11" font-weight="500" opacity="0.82">Cruise</text>
+                  <text x="0" y="42" text-anchor="middle" fill="currentColor" font-size="11" opacity="0.72">省流稳连</text>
+                </g>
+              </g>
+              <g id="btnModeMach" class="slash-sector" data-sector="mach" role="button" tabindex="0" aria-pressed="false" aria-label="音爆模式 Mach 满码原画">
+                <circle class="slash-bg" cx="116" cy="116" r="108" clip-path="url(#slashClipMach)"></circle>
+                <g class="slash-content" transform="translate(152, 148)">
+                  <svg x="-10" y="-26" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
+                  </svg>
+                  <text x="0" y="10" text-anchor="middle" fill="currentColor" font-size="16" font-weight="700">音爆</text>
+                  <text x="0" y="26" text-anchor="middle" fill="currentColor" font-size="11" font-weight="500" opacity="0.82">Mach</text>
+                  <text x="0" y="42" text-anchor="middle" fill="currentColor" font-size="11" opacity="0.72">满码原画</text>
+                </g>
+              </g>
+              <line class="slash-seam-glow" x1="192" y1="40" x2="40" y2="192"></line>
+            </svg>
+          </div>
+          <div class="setting-row" style="margin-top:8px;">
+            <label class="toggle-chip" title="在公网 TURN 中继等高耗流链路下弹出音爆流量护栏提醒">
+              <input id="chkMachTrafficGuard" type="checkbox" checked />
+              <span>在中继 / 高耗流链路下总是弹出音爆流量护栏提醒</span>
+            </label>
+          </div>
+          <div id="engineModeStatusLine" class="helper-text" style="margin-top:6px;">
+            当前处于 巡航 · Cruise 模式：省流稳连、支持弱网自适应降采样与空闲节能。
+          </div>
+        </div>
         <div class="grid-2col">
           <div class="card">
             <div class="card-head">
@@ -821,12 +886,28 @@
             <polyline points="6 9 12 15 18 9"></polyline>
           </svg>
         </div>
+        <div id="vMachTrafficGuardBanner" class="mach-traffic-guard" style="display:none;" role="alertdialog" aria-label="音爆高耗流提醒">
+          <div id="vMachTrafficGuardTitle" style="font-weight:600; color:var(--accent-text);">检测到高耗流中继链路 · 音爆模式流量护栏</div>
+          <div id="vMachTrafficGuardDesc" class="helper-text">当前走 TURN 中继，预计耗流约 450 MB/分钟，请选择本次运行方式：</div>
+          <div class="row" style="margin-top:2px; gap:6px; flex-wrap:wrap;">
+            <button id="vMachGuardContinueBtn" type="button" class="primary sm">继续满血音爆</button>
+            <button id="vMachGuardCap20Btn" type="button" class="secondary sm">音爆限流档 (20M)</button>
+            <button id="vMachGuardCruiseBtn" type="button" class="secondary sm">一键切回巡航</button>
+          </div>
+        </div>
         <div id="viewerHudBar" class="viewer-hud">
           <div class="hud-group">
             <span id="vHudModeBadge" class="pill waiting">只读观看</span>
             <span class="hud-stats-pill">
               <span id="vHudHealthDot" class="hud-health-dot" title="链路健康指示灯"></span>
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
+            </span>
+            <span id="vMachHudTelemetry" class="mach-hud-bar mode-mach-only" title="音爆实时遥测仪表">
+              <span id="vMachHudBitrate">-- Mbps</span>
+              <span id="vMachHudFps">-- fps</span>
+              <span id="vMachHudEncodeMs" class="mach-encode-warn">编码 --ms</span>
+              <span id="vMachHudRtt">RTT --ms</span>
+              <span id="vMachHudDrops">丢帧 0</span>
             </span>
           </div>
           <div class="hud-group">
@@ -850,6 +931,41 @@
                 <div class="hud-quality-header">
                   <span>画质与画面设置</span>
                   <button id="vHudQualityCloseBtn" type="button" class="secondary sm" style="padding:0 7px; font-size:11px; height:24px;">完成</button>
+                </div>
+                <div id="vMachControlStrip" class="mode-mach-only" style="margin-bottom:8px;">
+                  <div class="hud-quality-row">
+                    <span>音爆原画锁</span>
+                    <span class="mach-cap-badge">1:1 原生锁</span>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vMachFpsSelect">音爆帧率</label>
+                    <select id="vMachFpsSelect" title="受被控端物理刷新率上限约束">
+                      <option value="60" selected>60 fps</option>
+                      <option value="90">90 fps</option>
+                      <option value="120">120 fps</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vMachBitrateSelect">音爆码率</label>
+                    <select id="vMachBitrateSelect" title="音爆模式高码率上限">
+                      <option value="20000">20 Mbps（限流档）</option>
+                      <option value="40000">40 Mbps</option>
+                      <option value="60000" selected>60 Mbps（推荐）</option>
+                      <option value="80000">80 Mbps</option>
+                      <option value="100000">100 Mbps（满血）</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vMachCodecSelect">编码偏好</label>
+                    <select id="vMachCodecSelect" title="音爆模式视频编码偏好">
+                      <option value="auto" selected>自动（硬件优先）</option>
+                      <option value="hevc">H.265 / HEVC</option>
+                      <option value="h264">H.264 High</option>
+                      <option value="av1">AV1</option>
+                    </select>
+                  </div>
+                  <div id="vMachCapBadge" class="mach-cap-badge" style="display:none; margin-top:4px;"></div>
+                  <div class="hud-quality-section-sep"></div>
                 </div>
                 <div class="hud-quality-row">
                   <label for="vHudPresetSelect">场景预设</label>

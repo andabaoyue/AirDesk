@@ -186,10 +186,20 @@ export function scoreH264Fmtp(sdpFmtpLine) {
   return 7;
 }
 
-export function sortPreferredVideoCodecs(codecs, preferHevc = false) {
+export function sortPreferredVideoCodecs(codecs, preferHevcOrCodec = false) {
   const list = Array.isArray(codecs) ? codecs : [];
+  let pref = 'h264';
+  if (typeof preferHevcOrCodec === 'boolean') {
+    pref = preferHevcOrCodec ? 'hevc' : 'h264';
+  } else if (typeof preferHevcOrCodec === 'string') {
+    const low = preferHevcOrCodec.trim().toLowerCase();
+    if (low === 'hevc' || low === 'h265') pref = 'hevc';
+    else if (low === 'av1') pref = 'av1';
+    else pref = 'h264';
+  }
   const h264 = [];
   const hevc = [];
+  const av1 = [];
   const rest = [];
   for (const c of list) {
     if (!c || !c.mimeType) continue;
@@ -198,15 +208,19 @@ export function sortPreferredVideoCodecs(codecs, preferHevc = false) {
       h264.push(c);
     } else if (mt === 'video/hevc' || mt === 'video/h265') {
       hevc.push(c);
+    } else if (mt === 'video/av1') {
+      av1.push(c);
     } else {
-      // Preserve fallback codecs (VP9/VP8/AV1) and auxiliary payloads
+      // Preserve fallback codecs (VP9/VP8) and auxiliary payloads
       // (video/rtx, video/red, video/ulpfec) at the tail so setCodecPreferences
       // enforces priority order without breaking negotiation or RTX retransmission.
       rest.push(c);
     }
   }
   h264.sort((a, b) => scoreH264Fmtp(a.sdpFmtpLine) - scoreH264Fmtp(b.sdpFmtpLine));
-  return preferHevc ? [...hevc, ...h264, ...rest] : [...h264, ...hevc, ...rest];
+  if (pref === 'hevc') return [...hevc, ...h264, ...av1, ...rest];
+  if (pref === 'av1') return [...av1, ...hevc, ...h264, ...rest];
+  return [...h264, ...hevc, ...av1, ...rest];
 }
 
 export function parseIceServerInput(raw) {
@@ -334,6 +348,16 @@ export function boostVideoSdpBitrate(sdp, minKbps = 1500, startKbps = 6000, maxK
   }
 
   return out.join(eol);
+}
+
+export function injectVideoBitrateFmtp(
+  sdp,
+  { startKbps = 20000, minKbps = 8000, maxKbps = 60000 } = {}
+) {
+  const safeMax = Math.max(1000, Math.round(Number(maxKbps) || 60000));
+  const safeMin = Math.max(500, Math.min(safeMax, Math.round(Number(minKbps) || 8000)));
+  const safeStart = Math.max(safeMin, Math.min(safeMax, Math.round(Number(startKbps) || 20000)));
+  return boostVideoSdpBitrate(sdp, safeMin, safeStart, safeMax);
 }
 
 export function enhanceAudioOpusSdp(sdp) {

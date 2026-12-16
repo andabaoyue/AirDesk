@@ -1882,7 +1882,138 @@ async function run() {
       macHostWs.close();
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_17_CHECKS_PASSED');
+    // 18. v0.24.0 Batch 0: relayMaxBitrateKbps, engineMode propagation, and session:engine_switch / engine_ready
+    {
+      const cappedRelay = createRelayServer({
+        accessKey: 'dual-mode-key',
+        relayMaxBitrateKbps: 20000,
+      });
+      try {
+        await new Promise((resolve) => cappedRelay.server.listen(0, '127.0.0.1', resolve));
+        const cappedPort = cappedRelay.server.address().port;
+        const cappedWs = `ws://127.0.0.1:${cappedPort}/ws/signaling`;
+
+        const hWs = await openWs(cappedWs);
+        const hCreatedP = nextMsg(hWs, (m) => m.type === 'host:created');
+        hWs.send(
+          JSON.stringify({
+            type: 'host:create',
+            accessKey: 'dual-mode-key',
+            hostLabel: 'MachTestHost',
+            hostId: 'machhost01',
+            hostSecret: 'mach-secret-0123456789',
+            protoVersion: 2,
+          })
+        );
+        const hCreated = await hCreatedP;
+        assert.equal(hCreated.relayMaxBitrateKbps, 20000, 'host:created should carry relayMaxBitrateKbps');
+
+        // 18a. Client joins with engineMode: 'mach'
+        const cMach = await openWs(cappedWs);
+        const reqP = nextMsg(hWs, (m) => m.type === 'host:approval_request');
+        cMach.send(
+          JSON.stringify({
+            type: 'client:join',
+            code: hCreated.code,
+            deviceLabel: 'MachViewer',
+            engineMode: 'mach',
+            protoVersion: 2,
+          })
+        );
+        const req = await reqP;
+        assert.equal(req.engineMode, 'mach');
+        assert.equal(req.client.engineMode, 'mach');
+
+        const appP = nextMsg(cMach, (m) => m.type === 'client:approved');
+        hWs.send(
+          JSON.stringify({
+            type: 'host:approval_decision',
+            approved: true,
+            mode: 'full_control',
+            sessionToken: crypto.randomBytes(16).toString('hex'),
+          })
+        );
+        const app = await appP;
+        assert.equal(app.engineMode, 'mach');
+        assert.equal(app.relayMaxBitrateKbps, 20000);
+
+        // 18b. Active paired client <-> host engine_switch / engine_ready forwarding
+        const switchP = nextMsg(hWs, (m) => m.type === 'session:engine_switch');
+        cMach.send(
+          JSON.stringify({
+            type: 'session:engine_switch',
+            engineMode: 'cruise',
+            reason: 'user_toggle',
+          })
+        );
+        const switchMsg = await switchP;
+        assert.equal(switchMsg.engineMode, 'cruise');
+        assert.equal(switchMsg.reason, 'user_toggle');
+
+        const readyP = nextMsg(cMach, (m) => m.type === 'session:engine_ready');
+        hWs.send(
+          JSON.stringify({
+            type: 'session:engine_ready',
+            engineMode: 'cruise',
+            ok: true,
+            hostDisplayFrequency: 144,
+          })
+        );
+        const readyMsg = await readyP;
+        assert.equal(readyMsg.engineMode, 'cruise');
+        assert.equal(readyMsg.ok, true);
+        assert.equal(readyMsg.hostDisplayFrequency, 144);
+        assert.equal(readyMsg.relayMaxBitrateKbps, 20000);
+
+        // 18c. Unauthorized / wrong-direction engine_switch is rejected
+        const wrongDirErrP = nextMsg(hWs, (m) => m.type === 'error');
+        hWs.send(JSON.stringify({ type: 'session:engine_switch', engineMode: 'mach' }));
+        const wrongDirErr = await wrongDirErrP;
+        assert.match(wrongDirErr.message, /Forbidden/i);
+
+        // 18d. Legacy client omitting engineMode defaults to 'cruise'
+        cMach.close();
+        await new Promise((r) => setTimeout(r, 80));
+        const hWs2 = await openWs(cappedWs);
+        const h2CreatedP = nextMsg(hWs2, (m) => m.type === 'host:created');
+        hWs2.send(
+          JSON.stringify({
+            type: 'host:create',
+            accessKey: 'dual-mode-key',
+            hostLabel: 'LegacyDefaultHost',
+            protoVersion: 2,
+          })
+        );
+        const h2Created = await h2CreatedP;
+        const cLegacy = await openWs(cappedWs);
+        const legacyReqP = nextMsg(hWs2, (m) => m.type === 'host:approval_request');
+        cLegacy.send(
+          JSON.stringify({
+            type: 'client:join',
+            code: h2Created.code,
+            deviceLabel: 'LegacyClient',
+            protoVersion: 2,
+          })
+        );
+        const legacyReq = await legacyReqP;
+        assert.equal(legacyReq.engineMode, 'cruise');
+        assert.equal(legacyReq.client.engineMode, 'cruise');
+
+        const legacyAppP = nextMsg(cLegacy, (m) => m.type === 'client:approved');
+        hWs2.send(JSON.stringify({ type: 'host:approval_decision', approved: true, mode: 'view_only' }));
+        const legacyApp = await legacyAppP;
+        assert.equal(legacyApp.engineMode, 'cruise');
+        assert.equal(legacyApp.relayMaxBitrateKbps, 20000);
+
+        cLegacy.close();
+        hWs2.close();
+        hWs.close();
+      } finally {
+        await cappedRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_18_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

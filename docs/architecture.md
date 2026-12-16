@@ -37,3 +37,10 @@ AirDesk 由三个独立子工程协作构成，媒体与键鼠控制通道全部
 - 三个子工程保持独立构建边界（不跨目录运行时引用 `../protocol/`），确保 `docker compose up -d --build` 与 `electron-builder` 零额外耦合。
 - 新增或修改任何 WebSocket 信令 `type` 或 DataChannel `t` 字段时，需同步登记至 `protocol/airdesk-protocol.v2.json` 并通过 `node protocol/verify-contracts.mjs`（已接入 GitHub CI `protocol-contract` 任务）。
 
+## 5. 巡航（Cruise）/ 音爆（Mach）双引擎架构（`v0.24.0+`）
+
+AirDesk 采用「一套共享连接底座 + 两套物理隔离串流引擎」设计，用户在设置页斜线分割大圆切换模式后，主界面强调色、参数面板、HUD 遥测与底层 WebRTC 编码/缓冲策略整体联动切换：
+- **巡航 · Cruise（省流稳连）**：承接原有弱网打磨引擎，启用 ABR 动态降码/降采样与宽松 JitterBuffer 门限，适合 4G/5G、公网中继与日常续航办公。
+- **音爆 · Mach（满码原画）**：独立高带宽低延迟引擎，锁定 `1:1` 原生分辨率、按宿主机物理刷新率支持 60 / 90 / 120fps、20–80 Mbps 满码率（SDP 注入 `x-google-start/min/max-bitrate`）与更激进的 90/190/50ms JitterBuffer 门限；无 HEVC/AV1 硬解时显式回退 H.264 并在 HUD 标示，受中继限速或蜂窝/TURN 链路触发时自动弹出三选一流量警卫；串流中可通过 `session:engine_switch` / `session:engine_ready` 保持信令与鉴权不中断、约 1 秒重建视频通道完成模式切换。
+
+

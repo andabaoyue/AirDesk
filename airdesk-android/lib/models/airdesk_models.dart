@@ -353,6 +353,162 @@ enum InputControlMode {
   }
 }
 
+enum EngineMode { cruise, mach }
+
+extension EngineModeDisplay on EngineMode {
+  String get badgeLabel => this == EngineMode.mach ? '音爆 · Mach' : '巡航 · Cruise';
+  String get fullTitle => this == EngineMode.mach ? '音爆 · Mach' : '巡航 · Cruise';
+}
+
+EngineMode parseEngineMode(String? raw) {
+  return raw?.trim().toLowerCase() == 'mach' ? EngineMode.mach : EngineMode.cruise;
+}
+
+String serializeEngineMode(EngineMode mode) {
+  return mode == EngineMode.mach ? 'mach' : 'cruise';
+}
+
+class MachConfig {
+  final int targetFps;
+  final int maxBitrateKbps;
+  final int startBitrateKbps;
+  final int minBitrateKbps;
+  final String codecPreference;
+
+  const MachConfig({
+    this.targetFps = 60,
+    this.maxBitrateKbps = 40000,
+    this.startBitrateKbps = 15000,
+    this.minBitrateKbps = 8000,
+    this.codecPreference = 'auto',
+  });
+
+  MachConfig copyWith({
+    int? targetFps,
+    int? maxBitrateKbps,
+    int? startBitrateKbps,
+    int? minBitrateKbps,
+    String? codecPreference,
+  }) {
+    final nextMax = (maxBitrateKbps ?? this.maxBitrateKbps).clamp(20000, 80000);
+    final nextFpsRaw = targetFps ?? this.targetFps;
+    final nextFps = (nextFpsRaw == 120 || nextFpsRaw == 90 || nextFpsRaw == 60) ? nextFpsRaw : 60;
+    final nextStart = (startBitrateKbps ?? this.startBitrateKbps).clamp(8000, nextMax);
+    final maxMinAllowed = (nextMax * 0.6).round();
+    final nextMin = (minBitrateKbps ?? this.minBitrateKbps).clamp(4000, maxMinAllowed);
+    final rawCodec = (codecPreference ?? this.codecPreference).trim().toLowerCase();
+    final nextCodec = (rawCodec == 'hevc' || rawCodec == 'h264' || rawCodec == 'av1' || rawCodec == 'auto')
+        ? rawCodec
+        : 'auto';
+    return MachConfig(
+      targetFps: nextFps,
+      maxBitrateKbps: nextMax,
+      startBitrateKbps: nextStart,
+      minBitrateKbps: nextMin,
+      codecPreference: nextCodec,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'targetFps': targetFps,
+        'maxBitrateKbps': maxBitrateKbps,
+        'startBitrateKbps': startBitrateKbps,
+        'minBitrateKbps': minBitrateKbps,
+        'codecPreference': codecPreference,
+      };
+
+  factory MachConfig.fromJson(Map<String, dynamic>? json) {
+    if (json == null) return const MachConfig();
+    return const MachConfig().copyWith(
+      targetFps: (json['targetFps'] as num?)?.toInt(),
+      maxBitrateKbps: (json['maxBitrateKbps'] as num?)?.toInt(),
+      startBitrateKbps: (json['startBitrateKbps'] as num?)?.toInt(),
+      minBitrateKbps: (json['minBitrateKbps'] as num?)?.toInt(),
+      codecPreference: json['codecPreference']?.toString(),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is MachConfig &&
+          runtimeType == other.runtimeType &&
+          targetFps == other.targetFps &&
+          maxBitrateKbps == other.maxBitrateKbps &&
+          startBitrateKbps == other.startBitrateKbps &&
+          minBitrateKbps == other.minBitrateKbps &&
+          codecPreference == other.codecPreference;
+
+  @override
+  int get hashCode => Object.hash(
+        targetFps,
+        maxBitrateKbps,
+        startBitrateKbps,
+        minBitrateKbps,
+        codecPreference,
+      );
+}
+
+class VideoDecoderCapabilities {
+  final bool hevcHw;
+  final bool av1Hw;
+  final bool h264Hw;
+  final int maxFps;
+  final int maxBitrateKbps;
+
+  const VideoDecoderCapabilities({
+    this.hevcHw = false,
+    this.av1Hw = false,
+    this.h264Hw = true,
+    this.maxFps = 60,
+    this.maxBitrateKbps = 60000,
+  });
+
+  factory VideoDecoderCapabilities.fromMap(Map<dynamic, dynamic>? raw) {
+    if (raw == null) return const VideoDecoderCapabilities();
+    final rawFps = (raw['maxFps'] as num?)?.toInt() ?? 60;
+    final rawBitrate = (raw['maxBitrateKbps'] as num?)?.toInt() ?? 60000;
+    return VideoDecoderCapabilities(
+      hevcHw: raw['hevcHw'] == true,
+      av1Hw: raw['av1Hw'] == true,
+      h264Hw: raw['h264Hw'] != false,
+      maxFps: rawFps > 0 ? rawFps : 60,
+      maxBitrateKbps: rawBitrate > 0 ? rawBitrate : 60000,
+    );
+  }
+
+  Map<String, dynamic> toClientCapabilitiesMap() => {
+        'dualEngineMach': true,
+        'hevcHw': hevcHw,
+        'av1Hw': av1Hw,
+        'h264Hw': h264Hw,
+        'maxFps': maxFps,
+        'maxBitrateKbps': maxBitrateKbps,
+      };
+
+  String get summaryLabel {
+    final parts = <String>[];
+    if (hevcHw) parts.add('HEVC');
+    if (av1Hw) parts.add('AV1');
+    if (h264Hw) parts.add('H.264');
+    return parts.isEmpty ? 'H.264' : '${parts.join(' / ')} 硬解';
+  }
+}
+
+class MachTrafficGuardPrompt {
+  final int estimatedMbPerMin;
+  final String reasonLabel;
+  final bool isCellular;
+  final bool isRelay;
+
+  const MachTrafficGuardPrompt({
+    required this.estimatedMbPerMin,
+    required this.reasonLabel,
+    this.isCellular = false,
+    this.isRelay = false,
+  });
+}
+
 class RemoteDisplayInfo {
   final String id;
   final String label;
@@ -360,6 +516,7 @@ class RemoteDisplayInfo {
   final int height;
   final double scaleFactor;
   final bool isPrimary;
+  final int refreshRateHz;
 
   const RemoteDisplayInfo({
     required this.id,
@@ -368,9 +525,11 @@ class RemoteDisplayInfo {
     required this.height,
     required this.scaleFactor,
     required this.isPrimary,
+    this.refreshRateHz = 60,
   });
 
   factory RemoteDisplayInfo.fromJson(Map<String, dynamic> json) {
+    final rawHz = (json['refreshRateHz'] as num?)?.toInt() ?? 60;
     return RemoteDisplayInfo(
       id: (json['id'] ?? '').toString(),
       label: (json['label'] ?? '显示器').toString(),
@@ -378,6 +537,7 @@ class RemoteDisplayInfo {
       height: (json['height'] as num?)?.toInt() ?? 1080,
       scaleFactor: (json['scaleFactor'] as num?)?.toDouble() ?? 1.0,
       isPrimary: json['isPrimary'] == true,
+      refreshRateHz: rawHz > 0 ? rawHz : 60,
     );
   }
 }
@@ -399,6 +559,9 @@ class TelemetrySnapshot {
   final String limitReason;
   final int? rttMs;
   final String contentHint;
+  final int? txTargetFps;
+  final int? txEffectiveBitrateKbps;
+  final String txCapReason;
 
   // Phone RX (inbound-rtp)
   final num? rxFps;
@@ -432,6 +595,9 @@ class TelemetrySnapshot {
     this.limitReason = 'none',
     this.rttMs,
     this.contentHint = '',
+    this.txTargetFps,
+    this.txEffectiveBitrateKbps,
+    this.txCapReason = '',
     this.rxFps,
     this.decodeMs,
     this.decoder = '',
@@ -447,6 +613,13 @@ class TelemetrySnapshot {
     this.routeTransport = '',
     this.jbBloated = false,
   });
+
+  bool get isEncodeBottlenecked {
+    final enc = encodeMs?.toDouble();
+    if (enc == null || enc <= 0) return false;
+    final fps = (txTargetFps != null && txTargetFps! > 0) ? txTargetFps! : 60;
+    return enc > (1000.0 / fps) * 0.85;
+  }
 
   TelemetrySnapshot copyWithTx(Map<String, dynamic> d) {
     return TelemetrySnapshot(
@@ -465,6 +638,9 @@ class TelemetrySnapshot {
       limitReason: (d['limit'] ?? 'none').toString(),
       rttMs: (d['rttMs'] as num?)?.toInt() ?? rttMs,
       contentHint: (d['contentHint'] ?? '').toString(),
+      txTargetFps: (d['targetFps'] as num?)?.toInt() ?? txTargetFps,
+      txEffectiveBitrateKbps: (d['effectiveBitrateKbps'] as num?)?.toInt() ?? txEffectiveBitrateKbps,
+      txCapReason: (d['capReason'] ?? '').toString(),
       rxFps: rxFps,
       decodeMs: decodeMs,
       decoder: decoder,
@@ -515,6 +691,9 @@ class TelemetrySnapshot {
       limitReason: limitReason,
       rttMs: rttMs ?? this.rttMs,
       contentHint: contentHint,
+      txTargetFps: txTargetFps,
+      txEffectiveBitrateKbps: txEffectiveBitrateKbps,
+      txCapReason: txCapReason,
       rxFps: rxFps ?? this.rxFps,
       decodeMs: decodeMs ?? this.decodeMs,
       decoder: decoder ?? this.decoder,

@@ -21,6 +21,7 @@ class HomeConnectPage extends StatefulWidget {
   final DiscoveryService discovery;
   final WebRtcSessionService session;
   final ValueNotifier<ThemeMode>? themeModeNotifier;
+  final ValueNotifier<EngineMode>? engineModeNotifier;
 
   const HomeConnectPage({
     super.key,
@@ -28,6 +29,7 @@ class HomeConnectPage extends StatefulWidget {
     required this.discovery,
     required this.session,
     this.themeModeNotifier,
+    this.engineModeNotifier,
   });
 
   @override
@@ -70,6 +72,10 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
   List<String> _overlayIps = [];
   int _manualPort = DiscoveryService.defaultPort;
   ScenePreset _selectedPreset = ScenePreset.officeClear;
+  EngineMode _engineMode = EngineMode.cruise;
+  MachConfig _machConfig = const MachConfig();
+  bool _machTrafficGuardEnabled = true;
+  VideoDecoderCapabilities _decoderCaps = const VideoDecoderCapabilities();
 
   @override
   void initState() {
@@ -107,6 +113,10 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     final overlayInfo = await NativeBridge.getOverlayNetworkInfo();
     final preset = await widget.storage.getScenePreset();
     final preferHevc = await widget.storage.getPreferHevc();
+    final engineMode = await widget.storage.getEngineMode();
+    final machConfig = await widget.storage.getMachConfig();
+    final machGuard = await widget.storage.getMachTrafficGuardEnabled();
+    final decoderCaps = await NativeBridge.getVideoDecoderCapabilities();
     final exempt = await NativeBridge.isIgnoringBatteryOptimizations();
     final savedRelay = await widget.storage.getRemoteRelayUrl();
     final savedCustomIce = await widget.storage.getCustomIceUrl();
@@ -154,6 +164,10 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       _overlayIps = overlayInfo.overlayIps;
       _selectedPreset = preset;
       _preferHevc = preferHevc;
+      _engineMode = engineMode;
+      _machConfig = machConfig;
+      _machTrafficGuardEnabled = machGuard;
+      _decoderCaps = decoderCaps;
       _batteryExempt = exempt;
       _relayHasToken = relayTok;
       _forceTurnRelay = forceTurnRelay;
@@ -1527,6 +1541,11 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
         builder: (_) => HomeSettingsPage(
           storage: widget.storage,
           themeModeNotifier: widget.themeModeNotifier,
+          engineModeNotifier: widget.engineModeNotifier,
+          initialEngineMode: _engineMode,
+          machConfig: _machConfig,
+          machTrafficGuardEnabled: _machTrafficGuardEnabled,
+          decoderCaps: _decoderCaps,
           selectedPreset: _selectedPreset,
           preferHevc: _preferHevc,
           allowOverlayTun: _allowOverlayTun,
@@ -1536,6 +1555,17 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
           customIceRaw: _customIceCtrl.text.trim(),
           forceTurnRelay: _forceTurnRelay,
           batteryExempt: _batteryExempt,
+          onSelectEngineMode: (mode) async {
+            await widget.session.setLocalEngineMode(mode);
+            if (mounted) setState(() => _engineMode = mode);
+          },
+          onUpdateMachConfig: (cfg) async {
+            await widget.session.updateMachConfig(cfg, rebuildIfCodecChanged: false);
+            if (mounted) setState(() => _machConfig = cfg);
+          },
+          onToggleMachTrafficGuard: (enabled) {
+            if (mounted) setState(() => _machTrafficGuardEnabled = enabled);
+          },
           onSelectPreset: (preset) async {
             await widget.storage.setScenePreset(preset);
             if (mounted) setState(() => _selectedPreset = preset);
@@ -1939,6 +1969,31 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                 letterSpacing: 0.1,
               ),
             ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: InkWell(
+                borderRadius: BorderRadius.circular(999),
+                onTap: _openSettingsPage,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+                  decoration: BoxDecoration(
+                    color: c.accentSoft,
+                    borderRadius: BorderRadius.circular(999),
+                    border: Border.all(color: c.accent.withValues(alpha: 0.35)),
+                  ),
+                  child: Text(
+                    _engineMode == EngineMode.mach ? '音爆' : '巡航',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: c.accentText,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ],
         ),
         actions: [
@@ -1965,6 +2020,59 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
           children: [
             _buildStatusBanner(c),
             _buildBatteryBanner(c),
+            if (_engineMode == EngineMode.mach) ...[
+              Container(
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                decoration: BoxDecoration(
+                  color: c.surface,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: c.accent.withValues(alpha: 0.4)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 34,
+                      height: 34,
+                      decoration: BoxDecoration(
+                        color: c.accentSoft,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Icon(Icons.bolt_rounded, size: 19, color: c.accent),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '音爆发射台 · Mach 就绪',
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '1:1 原生 · ${_machConfig.targetFps}fps · ${(_machConfig.maxBitrateKbps / 1000).round()}M · ${_decoderCaps.summaryLabel}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: c.textSecondary,
+                              fontFeatures: const [FontFeature.tabularFigures()],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    TextButton(
+                      onPressed: _openSettingsPage,
+                      child: const Text('调参'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
             if (_hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty) ...[
               DeviceBookSection(
                 profiles: _hostProfiles,

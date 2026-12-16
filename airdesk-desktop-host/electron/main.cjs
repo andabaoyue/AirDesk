@@ -113,6 +113,8 @@ process.on('unhandledRejection', (reason) => {
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
 // Unlock AMD MediaFoundation hardware H.264 encoder when blocklisted by Chromium
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
+// Prevent Chromium WebRTC CPU overuse detector from throttling high-fps Mach streams
+app.commandLine.appendSwitch('webrtc-max-cpu-consumption-percentage', '100');
 // Force zero playout delay + aggressive queue drain so sudden window openings never stall.
 // Keep Chromium's default smooth video pacer (no 10x burst) so WAN/Tailscale MTU-1280 links avoid NACK spikes.
 app.commandLine.appendSwitch(
@@ -1356,6 +1358,10 @@ ipcMain.handle('airdesk:get-screen-sources', async (event) => {
       displayId: matched ? String(matched.id) : String(s.display_id || s.id),
       bounds: matched && matched.bounds ? matched.bounds : null,
       scaleFactor: matched && Number.isFinite(matched.scaleFactor) ? matched.scaleFactor : 1,
+      refreshRateHz:
+        matched && Number.isFinite(matched.displayFrequency) && matched.displayFrequency > 0
+          ? Math.round(matched.displayFrequency)
+          : 60,
     };
   });
 });
