@@ -16,7 +16,7 @@ void main() {
       expect(await storage.getTouchpadSplitLayout(), isTrue);
       expect(await storage.getTouchpadLeftHanded(), isFalse);
       expect(await storage.getShowShortcutBar(), isTrue);
-      expect(await storage.getStreamOrientation(), 'landscape');
+      expect(await storage.getStreamOrientation(), 'auto');
 
       await storage.setTouchpadSplitLayout(false);
       await storage.setTouchpadLeftHanded(true);
@@ -28,13 +28,46 @@ void main() {
       expect(await storage.getShowShortcutBar(), isFalse);
       expect(await storage.getStreamOrientation(), 'portrait');
 
-      // Invalid orientation falls back safely to landscape
-      await storage.setStreamOrientation('upside_down');
+      await storage.setStreamOrientation('landscape');
       expect(await storage.getStreamOrientation(), 'landscape');
+
+      // Invalid orientation falls back safely to auto (respects system rotation lock)
+      await storage.setStreamOrientation('upside_down');
+      expect(await storage.getStreamOrientation(), 'auto');
     });
   });
 
   group('A2.2 StageShortcutBar serialization', () {
+    test('buildCustomShortcutItem supports standalone Win modifier without forcing KeyA', () {
+      final winOnly = buildCustomShortcutItem(
+        modifiers: {'MetaLeft'},
+        primaryKey: '',
+        customLabel: '',
+        id: 'custom_win',
+      );
+      expect(winOnly, isNotNull);
+      expect(winOnly!.label, 'Win');
+      expect(winOnly.codes, ['MetaLeft']);
+
+      final empty = buildCustomShortcutItem(
+        modifiers: {},
+        primaryKey: '',
+        customLabel: 'Win',
+        id: 'custom_empty',
+      );
+      expect(empty, isNull);
+
+      final combo = buildCustomShortcutItem(
+        modifiers: {'ControlLeft', 'ShiftLeft'},
+        primaryKey: 'Escape',
+        customLabel: '任务管理器',
+        id: 'custom_tm',
+      );
+      expect(combo, isNotNull);
+      expect(combo!.label, '任务管理器');
+      expect(combo.codes, ['ControlLeft', 'ShiftLeft', 'Escape']);
+      expect(formatShortcutCodes(combo.codes), 'Ctrl+Shift+Esc');
+    });
     test('defaults to 9 built-in shortcuts and round-trips custom combos cleanly', () {
       expect(defaultShortcutBarItems.length, 9);
       expect(decodeShortcutItemsJson(null), equals(defaultShortcutBarItems));

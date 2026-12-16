@@ -256,6 +256,7 @@ const List<(String, String)> _shortcutModifiers = [
 ];
 
 const List<(String, String)> _shortcutPrimaryKeys = [
+  ('', '无（仅修饰键）'),
   ('KeyA', 'A'),
   ('KeyC', 'C'),
   ('KeyD', 'D'),
@@ -287,13 +288,62 @@ const List<(String, String)> _shortcutPrimaryKeys = [
   ('ArrowRight', '→'),
 ];
 
+String formatShortcutCodes(List<String> codes) {
+  final parts = <String>[];
+  for (final code in codes) {
+    final mod = _shortcutModifiers.where((e) => e.$1 == code);
+    if (mod.isNotEmpty) {
+      parts.add(mod.first.$2);
+      continue;
+    }
+    final key = _shortcutPrimaryKeys.where((e) => e.$1 == code && e.$1.isNotEmpty);
+    if (key.isNotEmpty) {
+      parts.add(key.first.$2);
+      continue;
+    }
+    parts.add(code);
+  }
+  return parts.join('+');
+}
+
+ShortcutBarItem? buildCustomShortcutItem({
+  required Set<String> modifiers,
+  required String primaryKey,
+  required String customLabel,
+  required String id,
+}) {
+  final codes = <String>[];
+  for (final m in _shortcutModifiers) {
+    if (modifiers.contains(m.$1)) {
+      codes.add(m.$1);
+    }
+  }
+  if (codes.length > 2) {
+    codes.removeRange(2, codes.length);
+  }
+  final cleanKey = primaryKey.trim();
+  if (cleanKey.isNotEmpty) {
+    codes.add(cleanKey);
+  }
+  if (codes.isEmpty) return null;
+
+  final autoLabel = formatShortcutCodes(codes);
+  final trimmedLabel = customLabel.trim();
+  return ShortcutBarItem(
+    id: id,
+    label: trimmedLabel.isNotEmpty ? trimmedLabel : autoLabel,
+    codes: codes,
+    visible: true,
+  );
+}
+
 Future<List<ShortcutBarItem>?> showShortcutBarEditorDialog(
   BuildContext context,
   List<ShortcutBarItem> initialItems,
 ) async {
   var working = List<ShortcutBarItem>.from(initialItems);
-  final selectedMods = <String>{'ControlLeft'};
-  var selectedKey = 'KeyA';
+  final selectedMods = <String>{};
+  var selectedKey = '';
   final labelCtrl = TextEditingController();
 
   try {
@@ -301,31 +351,27 @@ Future<List<ShortcutBarItem>?> showShortcutBarEditorDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) {
-          void addCustom() {
-            final codes = <String>[];
-            final labelParts = <String>[];
-            for (final m in _shortcutModifiers) {
-              if (selectedMods.contains(m.$1)) {
-                codes.add(m.$1);
-                labelParts.add(m.$2);
-              }
-            }
-            if (codes.length > 2) {
-              // Cap at 3 keys total (2 modifiers + 1 primary key)
-              codes.removeRange(2, codes.length);
-              labelParts.removeRange(2, labelParts.length);
-            }
-            codes.add(selectedKey);
-            final keyDisplay = _shortcutPrimaryKeys
-                .firstWhere((e) => e.$1 == selectedKey, orElse: () => (selectedKey, selectedKey))
-                .$2;
-            labelParts.add(keyDisplay);
+          final previewCodes = <String>[
+            for (final m in _shortcutModifiers)
+              if (selectedMods.contains(m.$1)) m.$1,
+            if (selectedKey.isNotEmpty) selectedKey,
+          ];
+          final previewText = previewCodes.isEmpty
+              ? '请先选择修饰键或主键（例如只选 Win 可单按 Win 键）'
+              : '实际发送：${formatShortcutCodes(previewCodes)}';
 
-            final customLabel = labelCtrl.text.trim();
-            final finalLabel = customLabel.isNotEmpty ? customLabel : labelParts.join('+');
-            final id = 'custom_${DateTime.now().millisecondsSinceEpoch}_${working.length}';
+          void addCustom() {
+            final item = buildCustomShortcutItem(
+              modifiers: selectedMods,
+              primaryKey: selectedKey,
+              customLabel: labelCtrl.text,
+              id: 'custom_${DateTime.now().millisecondsSinceEpoch}_${working.length}',
+            );
+            if (item == null) return;
             setLocal(() {
-              working.add(ShortcutBarItem(id: id, label: finalLabel, codes: codes, visible: true));
+              working.add(item);
+              selectedMods.clear();
+              selectedKey = '';
               labelCtrl.clear();
             });
           }
@@ -380,10 +426,26 @@ Future<List<ShortcutBarItem>?> showShortcutBarEditorDialog(
                               },
                             ),
                             Expanded(
-                              child: Text(
-                                item.label,
-                                style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace'),
-                                overflow: TextOverflow.ellipsis,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(
+                                    item.label,
+                                    style: const TextStyle(fontSize: 12.5, fontFamily: 'monospace'),
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  if (formatShortcutCodes(item.codes) != item.label)
+                                    Text(
+                                      formatShortcutCodes(item.codes),
+                                      style: const TextStyle(
+                                        fontSize: 10.5,
+                                        fontFamily: 'monospace',
+                                        color: Color(0xFFA1A1AA),
+                                      ),
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                ],
                               ),
                             ),
                             IconButton(
@@ -427,8 +489,19 @@ Future<List<ShortcutBarItem>?> showShortcutBarEditorDialog(
                     }),
                     const SizedBox(height: 10),
                     const Text(
-                      '新增自定义组合键（最多 2 修饰键 + 1 主键）',
-                      style: TextStyle(fontSize: 11.5, color: Color(0xFF94A3B8)),
+                      '新增自定义快捷键（支持单按修饰键，或最多 2 修饰键 + 1 主键）',
+                      style: TextStyle(fontSize: 11.5, color: Color(0xFFA1A1AA)),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      previewText,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontFamily: 'monospace',
+                        color: previewCodes.isEmpty
+                            ? const Color(0xFFA1A1AA)
+                            : const Color(0xFF6BA3FF),
+                      ),
                     ),
                     const SizedBox(height: 6),
                     Wrap(
@@ -479,7 +552,7 @@ Future<List<ShortcutBarItem>?> showShortcutBarEditorDialog(
                         ),
                         const SizedBox(width: 6),
                         FilledButton.tonal(
-                          onPressed: addCustom,
+                          onPressed: previewCodes.isEmpty ? null : addCustom,
                           child: const Text('添加'),
                         ),
                       ],

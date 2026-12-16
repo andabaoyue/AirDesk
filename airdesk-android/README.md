@@ -1,14 +1,15 @@
-# AirDesk Android Client (`airdesk-android` · v0.12.1)
+# AirDesk Android Client (`airdesk-android` · v0.23.0)
 
-AirDesk 的独立 Android 控制端（Flutter + 原生 Kotlin Platform Channel），配合 `airdesk-desktop-host` 与可选 `airdesk-relay-server` 实现局域网 / 手机热点 / USB 有线 / Tailscale / 公网中继低延迟桌面串流与双向文件传输。
+AirDesk 的独立 Android 控制端（Flutter + 原生 Kotlin Platform Channel），配合 `airdesk-desktop-host` 与可选中继实现局域网 / 手机热点 / USB 有线 / Tailscale / 公网中继低延迟桌面串流与双向文件传输。
 
 ## 核心特性
 
-- **真无边框沉浸式全屏**：`Edge-to-Edge` + `Immersive Sticky` + `SHORT_EDGES` 刘海屏适配 + 双面横屏（`SENSOR_LANDSCAPE`）+ 防误触二次返回退出。
-- **硬件解码优先 + 强制低延迟 Playout**：SDP 优先协商 `H.264 (640c / 42001f / 4d001f / 6400 优先，42e01f 兼容回退)` 与可选 `H.265/HEVC`，注入 `playout-delay` RTP 扩展并在突发掉帧时快速请求关键帧刷新；悬浮调试 HUD 实时展示双端编解码耗时、抖动缓冲与 RTT。
-- **热点 / USB / 异地组网兼容网卡枚举**：原生 Kotlin 层直接枚举 OS 网络接口，兼容被 `ConnectivityManager` 忽略的 `wlan2`/`ap0`/`rndis0`，并在纯局域网直连时自动过滤蜂窝网与非异地 IPv6 干扰。
-- **双触控模式与 120Hz 本地准星**：支持「直接触控」与「笔记本触控板（本地即时准星 + 电脑光标校准 + 快捷左右键 + 双指滚轮）」，支持外接实体鼠标 `Pointer Capture` 与外接键盘直传。
-- **双向文件传输**：WebRTC `file-transfer` 通道（16KB 分片，最高 500MB）与局域网 HTTP 快传，文件安全落盘至 `Download/AirDesk`。
+- **双主题与横竖屏自适应**：内置中性深黑（Neutral Obsidian）与纯白浅色（Clean Paper）双主题（支持跟随系统）；默认跟随系统方向（尊重系统竖屏锁）并支持「跟随系统 / 横屏 / 竖屏」三档切换，兼顾横屏全屏沉浸式远控（`Edge-to-Edge` + `Immersive Sticky` + `SHORT_EDGES` 刘海屏适配）与**竖屏应急模式**（等比 `contain` 防拉伸、捏合缩放、弹出软键盘时自动抬升被遮挡光标）。
+- **小屏触控专精与外设透传**：支持「直接触控」与「分体触控板（左键 / 拖拽锁 / 右键 / 中键 + 独立垂直滚轮条 + 左右手切换 + 本地准星校准）」，内置可自定义单行快捷组合键悬浮条（`StageShortcutBar`），并支持外接实体鼠标 `Pointer Capture` 与外接键盘直传。
+- **无驱动动态分辨率与跨机工具**：手机端可直接枚举并切换被控端物理分辨率（带 15 秒倒计时自动回滚防黑屏）、开关 Windows 防窥隐私幕布、触发局域网唤醒（WoL）、双向收发纯内存 PNG 图片剪贴板（支持系统分享 `ACTION_SEND`），并支持 `airdesk-relay://v1/` 分享口令一键导入。
+- **硬件解码优先 + 弱网自愈**：优先协商 H.264 / H.265 硬件解码，注入零缓冲 `playout-delay` 扩展并配合 `JitterBufferGuard` 两阶段膨胀自愈；悬浮遥测 HUD 实时展示双端帧率、抖动缓冲与 RTT。
+- **热点 / USB / 异地组网直连**：原生 Kotlin 层直接枚举 OS 网络接口，兼容被 `ConnectivityManager` 忽略的 `wlan2` / `ap0` / `rndis0` 与 `adb reverse`，并在局域网直连时自动过滤无关虚拟网卡干扰。
+- **双向文件传输**：支持 WebRTC `file-transfer` 通道与局域网 HTTP 快传，文件统一落盘至 `Download/AirDesk`。
 
 ## 本地构建
 

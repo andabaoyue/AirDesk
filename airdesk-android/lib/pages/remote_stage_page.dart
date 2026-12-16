@@ -57,7 +57,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   bool _showShortcutBar = true;
   bool _shortcutBarExpanded = true;
   List<ShortcutBarItem> _shortcutItems = List<ShortcutBarItem>.from(defaultShortcutBarItems);
-  String _streamOrientation = 'landscape';
+  String _streamOrientation = 'auto';
   Size? _lastStageSize;
   Size? _lastVideoFrameSize;
   Orientation? _lastOrientation;
@@ -119,7 +119,6 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    NativeBridge.enterStreamFullscreen();
     NativeBridge.setLowLatencyLocks(true);
     NativeBridge.setCaptureExternalInput(true);
 
@@ -170,9 +169,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final shortcutJson = await widget.storage.getShortcutBarItemsJson();
     final streamOrientation = await widget.storage.getStreamOrientation();
     if (!mounted) return;
-    if (streamOrientation != 'landscape') {
-      unawaited(NativeBridge.setStreamOrientation(streamOrientation));
-    }
+    unawaited(NativeBridge.enterStreamFullscreen(orientation: streamOrientation));
     setState(() {
       _preset = preset;
       _scaleMode = scale;
@@ -448,6 +445,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   @override
   void dispose() {
     _releaseDragLockIfNeeded();
+    _releaseLockedMods(notifyUi: false);
     WidgetsBinding.instance.removeObserver(this);
     _longPressTimer?.cancel();
     _cursorHideTimer?.cancel();
@@ -765,6 +763,18 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _showToast('已切换预设：${preset.label} (${preset.subtitle})');
   }
 
+  void _releaseLockedMods({bool notifyUi = true}) {
+    if (_lockedMods.isEmpty) return;
+    final mods = _lockedMods.toList();
+    _lockedMods.clear();
+    if (widget.session.controlEnabled) {
+      for (final m in mods) {
+        widget.session.sendReliable({'t': 'k:up', 'code': m});
+      }
+    }
+    if (notifyUi && mounted) setState(() {});
+  }
+
   void _sendKeyTap(String code) {
     if (!widget.session.controlEnabled) {
       _showToast('当前为只读模式，请在电脑按 Ctrl+Alt+L 开启操控');
@@ -772,12 +782,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     }
     widget.session.sendReliable({'t': 'k:down', 'code': code});
     widget.session.sendReliable({'t': 'k:up', 'code': code});
-    if (_lockedMods.isNotEmpty) {
-      for (final m in _lockedMods.toList()) {
-        widget.session.sendReliable({'t': 'k:up', 'code': m});
-      }
-      setState(() => _lockedMods.clear());
-    }
+    _releaseLockedMods();
   }
 
   void _toggleMod(String code) {
@@ -794,7 +799,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   void _sendCombo(List<String> codes) {
-    if (!widget.session.controlEnabled) return;
+    if (!widget.session.controlEnabled) {
+      _showToast('当前为只读模式，请在电脑按 Ctrl+Alt+L 开启操控');
+      return;
+    }
     for (final c in codes) {
       widget.session.sendReliable({'t': 'k:down', 'code': c});
     }
@@ -858,6 +866,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
           return;
         }
         if (_showVkb) {
+          _releaseLockedMods(notifyUi: false);
           setState(() => _showVkb = false);
           _syncPointerCaptureWithUi();
           return;
@@ -1056,6 +1065,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                           controlEnabled: widget.session.controlEnabled,
                           onToggleExpanded: (exp) => setState(() => _shortcutBarExpanded = exp),
                           onTriggerCombo: (codes) {
+                            _releaseLockedMods();
                             if (codes.length == 1) {
                               _sendKeyTap(codes.first);
                             } else if (codes.length > 1) {
@@ -1146,6 +1156,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       },
                       onSendSas: () => widget.session.sendReliable({'t': 'sys:sas'}),
                       onHide: () {
+                        _releaseLockedMods(notifyUi: false);
                         setState(() => _showVkb = false);
                         _syncPointerCaptureWithUi();
                       },
@@ -1276,7 +1287,12 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                         await NativeBridge.setStreamOrientation(mode);
                         if (!mounted) return;
                         setState(() => _streamOrientation = mode);
-                        _showToast(mode == 'portrait' ? '已切换至竖屏单手应急模式' : '已切换至横屏模式');
+                        final toastText = switch (mode) {
+                          'portrait' => '已切换至竖屏单手应急模式',
+                          'landscape' => '已切换至横屏模式',
+                          _ => '已切换至跟随系统方向',
+                        };
+                        _showToast(toastText);
                       },
                       onChangeTouchpadSplitLayout: (v) async {
                         if (!v) _releaseDragLockIfNeeded();
@@ -1324,8 +1340,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       onToggleAudio: _toggleAudioFromUi,
                       onToggleHud: _toggleHudFromUi,
                       onToggleVkb: () {
+                        final nextVkb = !_showVkb;
+                        if (!nextVkb) _releaseLockedMods(notifyUi: false);
                         setState(() {
-                          _showVkb = !_showVkb;
+                          _showVkb = nextVkb;
                           _drawerOpen = false;
                         });
                         _syncPointerCaptureWithUi();

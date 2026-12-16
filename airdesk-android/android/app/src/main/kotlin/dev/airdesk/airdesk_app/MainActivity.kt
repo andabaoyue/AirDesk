@@ -327,12 +327,12 @@ class MainActivity : FlutterActivity() {
                         result.success(label)
                     }
                     "enterStreamFullscreen" -> {
-                        val orientation = call.argument<String>("orientation") ?: "landscape"
+                        val orientation = call.argument<String>("orientation") ?: "auto"
                         runOnUiThread { enterFullscreenMode(orientation) }
                         result.success(true)
                     }
                     "setStreamOrientation" -> {
-                        val orientation = call.argument<String>("orientation") ?: "landscape"
+                        val orientation = call.argument<String>("orientation") ?: "auto"
                         runOnUiThread { applyStreamOrientation(orientation) }
                         result.success(true)
                     }
@@ -501,13 +501,13 @@ class MainActivity : FlutterActivity() {
 
     private fun applyStreamOrientation(mode: String) {
         requestedOrientation = when (mode.lowercase()) {
-            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-            "auto" -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
-            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_USER
         }
     }
 
-    private fun enterFullscreenMode(orientation: String = "landscape") {
+    private fun enterFullscreenMode(orientation: String = "auto") {
         applyStreamOrientation(orientation)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

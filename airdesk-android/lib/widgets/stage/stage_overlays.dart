@@ -456,7 +456,7 @@ class StageControlDrawer extends StatelessWidget {
     required this.autoSyncClipboard,
     required this.showHud,
     required this.showVkb,
-    this.streamOrientation = 'landscape',
+    this.streamOrientation = 'auto',
     this.touchpadSplitLayout = true,
     this.touchpadLeftHanded = false,
     this.showShortcutBar = true,
@@ -852,65 +852,42 @@ class StageControlDrawer extends StatelessWidget {
           const SizedBox(height: 6),
           Row(
             children: [
-              Expanded(
-                child: Material(
-                  color: streamOrientation != 'portrait' ? c.accentSoft : c.surfaceSubtle,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    side: BorderSide(
-                      color: streamOrientation != 'portrait' ? c.accent : c.divider,
+              for (final opt in const [
+                ('auto', '跟随系统'),
+                ('landscape', '横屏'),
+                ('portrait', '竖屏'),
+              ]) ...[
+                if (opt.$1 != 'auto') const SizedBox(width: 8),
+                Expanded(
+                  child: Material(
+                    color: streamOrientation == opt.$1 ? c.accentSoft : c.surfaceSubtle,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      side: BorderSide(
+                        color: streamOrientation == opt.$1 ? c.accent : c.divider,
+                      ),
                     ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: () => onChangeStreamOrientation!('landscape'),
-                    child: Container(
-                      height: 40,
-                      alignment: Alignment.center,
-                      child: Text(
-                        '横屏（默认）',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: streamOrientation != 'portrait'
-                              ? FontWeight.w600
-                              : FontWeight.w400,
-                          color: streamOrientation != 'portrait' ? c.accent : c.textPrimary,
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: () => onChangeStreamOrientation!(opt.$1),
+                      child: Container(
+                        height: 40,
+                        alignment: Alignment.center,
+                        child: Text(
+                          opt.$2,
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: streamOrientation == opt.$1
+                                ? FontWeight.w600
+                                : FontWeight.w400,
+                            color: streamOrientation == opt.$1 ? c.accent : c.textPrimary,
+                          ),
                         ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Material(
-                  color: streamOrientation == 'portrait' ? c.accentSoft : c.surfaceSubtle,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    side: BorderSide(
-                      color: streamOrientation == 'portrait' ? c.accent : c.divider,
-                    ),
-                  ),
-                  clipBehavior: Clip.antiAlias,
-                  child: InkWell(
-                    onTap: () => onChangeStreamOrientation!('portrait'),
-                    child: Container(
-                      height: 40,
-                      alignment: Alignment.center,
-                      child: Text(
-                        '竖屏单手',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: streamOrientation == 'portrait'
-                              ? FontWeight.w600
-                              : FontWeight.w400,
-                          color: streamOrientation == 'portrait' ? c.accent : c.textPrimary,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+              ],
             ],
           ),
         ],
