@@ -9296,10 +9296,13 @@ async function runV024DualModeDesktopTests() {
   // Ensure --warn tokens remain untouched
   assert.ok(themeCss.includes('--warn: #EAB308') || themeCss.includes('--warn: #eab308'));
 
-  // 8. mode-switcher-ui diagonal slash dead-zone check
-  assert.equal(isPointInSlashDeadZone(116, 116, 232, 6), true, 'center point lies on diagonal seam');
+  // 8. mode-switcher-ui 56° diagonal slash dead-zone check (r = 108 matching SVG #slashClipCircle)
+  assert.equal(isPointInSlashDeadZone(116, 116, 232, 6), true, 'center point lies on 56° diagonal seam');
+  assert.equal(isPointInSlashDeadZone(149.7, 66, 232, 6), true, 'off-center point on 56° slash lies in dead-zone');
+  assert.equal(isPointInSlashDeadZone(166, 66, 232, 6), false, 'point on legacy 45° line is now safely outside 56° seam');
   assert.equal(isPointInSlashDeadZone(50, 50, 232, 6), false, 'upper-left Cruise sector is outside seam');
   assert.equal(isPointInSlashDeadZone(180, 180, 232, 6), false, 'lower-right Mach sector is outside seam');
+  assert.equal(isPointInSlashDeadZone(226, 116, 232, 6), true, 'point outside r=108 visual circle is rejected');
 
   // 9. Batch 1 audit fixes: multi-codec sortPreferredVideoCodecs + Mach high-Hz capture + no Cruise DOM mutation
   const sampleCodecs = [

@@ -168,3 +168,5 @@ docker compose up -d --build
 ## 开源协议
 
 基于 [MIT License](LICENSE) 开源。
+
+> **角色立绘资产声明**：内置于 `assets/modes/` 的 **初澜（Chulan）** 与 **哈基米（Hajimi）** 角色立绘资产版权归原作者/项目方保留，仅用于 AirDesk 官方双模式界面展示，不随源代码自动授予 MIT 商业再分发授权（详见 `assets/modes/NOTICE.md`）。

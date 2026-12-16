@@ -2,6 +2,17 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.25.0] - 2026-12-17
+
+### 双模式立绘联动美化、56° 整圆无缝斜线重构与资产版权边界
+- **双端 56° 无缝整圆 + 方案 A 双主题背光氛围**：
+  - 桌面端（`renderer/index.html`、`theme.css`、`modules/mode-switcher-ui.mjs`）与 Android 端（`lib/widgets/home/engine_mode_slash_circle.dart`）同步取消选中半区外推错位与中缝留白，重构为完整正圆内 `56°` 利落斜线 50/50 平分（点击热区与 6px/6dp 斜线死区同步对齐 `56°`）；
+  - 移除圆内重复的「省流·稳连 / 满码·原画」副标，改用高对比度半透明胶囊标（`巡航 Cruise` / `音爆 Mach`），并落地适配深色（Neutral Obsidian）与浅色（Clean Paper）双主题的方案 A 径向背光渐变与选中半弧高亮。
+- **双角色双表情立绘联动与版权边界**：
+  - 双端 `assets/modes/` 落盘 4 张正式透明底立绘：**巡航 · Cruise** 接入 **初澜（像素立绘）**（`chulan_normal.png` / `chulan_smile.png`，桌面端锁 `image-rendering: pixelated`、Android 端锁 `FilterQuality.none` 防糊），**音爆 · Mach** 接入 **哈基米（高清立绘）**（`hakimi_normal.webp` / `hakimi_smile.webp`，512×512 ≤ 60 KB 等比对齐）；
+  - 选中侧自动瞬切笑脸并全彩高亮，未选中侧柔和降饱和切回普通表情；同步新增 `assets/modes/NOTICE.md` 并在 `README.md` / `README.zh-CN.md` 明确“代码 MIT、立绘资产版权保留”声明。
+- **版本号对齐**：双端版本号升级至 **`v0.25.0`**（Desktop `0.25.0` / Android `0.25.0+2500`；统一 Android 正式 Keystore 签名待发布打包前在 `desk-ts` 与 GitHub Secrets 同步配置）。
+
 ## [v0.24.0] - 2026-12-16
 
 ### 巡航（Cruise）/ 音爆（Mach）双引擎独立架构与斜线分割大圆交互

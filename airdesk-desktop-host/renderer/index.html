@@ -71,7 +71,7 @@
           <div class="brand-title">
             <span>AirDesk</span>
             <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
-            <span id="appVersionBadge" class="badge-ver">v0.24.0</span>
+            <span id="appVersionBadge" class="badge-ver">v0.25.0</span>
           </div>
         </div>
       </div>
@@ -381,37 +381,57 @@
           <div class="engine-slash-hub">
             <svg id="engineSlashSvg" class="engine-slash-svg" viewBox="0 0 232 232" role="group" aria-label="双模式切换器">
               <defs>
+                <clipPath id="slashClipCircle">
+                  <circle cx="116" cy="116" r="108"></circle>
+                </clipPath>
+                <!-- 56° diagonal '/' through center (116, 116): seamless 50/50 split -->
                 <clipPath id="slashClipCruise">
-                  <path d="M 0,0 L 228,0 L 0,228 Z"></path>
+                  <path d="M 0,0 L 194.24,0 L 37.76,232 L 0,232 Z"></path>
                 </clipPath>
                 <clipPath id="slashClipMach">
-                  <path d="M 232,4 L 232,232 L 4,232 Z"></path>
+                  <path d="M 194.24,0 L 232,0 L 232,232 L 37.76,232 Z"></path>
                 </clipPath>
+                <radialGradient id="slashGradCruiseActive" cx="28%" cy="38%" r="58%">
+                  <stop offset="0%" stop-color="var(--slash-cruise-in)"></stop>
+                  <stop offset="100%" stop-color="var(--slash-cruise-out)"></stop>
+                </radialGradient>
+                <radialGradient id="slashGradCruiseIdle" cx="28%" cy="38%" r="56%">
+                  <stop offset="0%" stop-color="var(--slash-cruise-idle-in)"></stop>
+                  <stop offset="100%" stop-color="var(--slash-cruise-idle-out)"></stop>
+                </radialGradient>
+                <radialGradient id="slashGradMachActive" cx="72%" cy="62%" r="58%">
+                  <stop offset="0%" stop-color="var(--slash-mach-in)"></stop>
+                  <stop offset="100%" stop-color="var(--slash-mach-out)"></stop>
+                </radialGradient>
+                <radialGradient id="slashGradMachIdle" cx="72%" cy="62%" r="56%">
+                  <stop offset="0%" stop-color="var(--slash-mach-idle-in)"></stop>
+                  <stop offset="100%" stop-color="var(--slash-mach-idle-out)"></stop>
+                </radialGradient>
               </defs>
-              <g id="btnModeCruise" class="slash-sector is-active" data-sector="cruise" role="button" tabindex="0" aria-pressed="true" aria-label="巡航模式 Cruise 省流稳连">
-                <circle class="slash-bg" cx="116" cy="116" r="108" clip-path="url(#slashClipCruise)"></circle>
-                <g class="slash-content" transform="translate(80, 74)">
-                  <svg x="-10" y="-26" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M22 2L11 13"></path>
-                    <path d="M22 2L15 22L11 13L2 9L22 2Z"></path>
-                  </svg>
-                  <text x="0" y="10" text-anchor="middle" fill="currentColor" font-size="16" font-weight="700">巡航</text>
-                  <text x="0" y="26" text-anchor="middle" fill="currentColor" font-size="11" font-weight="500" opacity="0.82">Cruise</text>
-                  <text x="0" y="42" text-anchor="middle" fill="currentColor" font-size="11" opacity="0.72">省流稳连</text>
+              <g clip-path="url(#slashClipCircle)">
+                <g id="btnModeCruise" class="slash-sector is-active" data-sector="cruise" role="button" tabindex="0" aria-pressed="true" aria-label="巡航模式 Cruise" clip-path="url(#slashClipCruise)">
+                  <rect class="slash-bg slash-bg-cruise" x="0" y="0" width="232" height="232"></rect>
+                  <image id="imgModeChulan" class="slash-portrait slash-portrait-pixel" href="assets/modes/chulan_smile.png" x="5" y="34" width="118" height="160" preserveAspectRatio="xMidYMid meet"></image>
+                  <g class="slash-pill" transform="translate(52, 138)">
+                    <rect class="slash-pill-bg" x="-37" y="-11" width="74" height="22" rx="11"></rect>
+                    <text class="slash-pill-zh" x="-15" y="3.5" text-anchor="middle">巡航</text>
+                    <text class="slash-pill-en" x="17" y="3.2" text-anchor="middle">Cruise</text>
+                  </g>
+                </g>
+                <g id="btnModeMach" class="slash-sector" data-sector="mach" role="button" tabindex="0" aria-pressed="false" aria-label="音爆模式 Mach" clip-path="url(#slashClipMach)">
+                  <rect class="slash-bg slash-bg-mach" x="0" y="0" width="232" height="232"></rect>
+                  <image id="imgModeHakimi" class="slash-portrait slash-portrait-hd" href="assets/modes/hakimi_normal.webp" x="95" y="92" width="134" height="134" preserveAspectRatio="xMidYMid meet"></image>
+                  <g class="slash-pill" transform="translate(148, 178)">
+                    <rect class="slash-pill-bg" x="-36" y="-11" width="72" height="22" rx="11"></rect>
+                    <text class="slash-pill-zh" x="-14" y="3.5" text-anchor="middle">音爆</text>
+                    <text class="slash-pill-en" x="16" y="3.2" text-anchor="middle">Mach</text>
+                  </g>
                 </g>
               </g>
-              <g id="btnModeMach" class="slash-sector" data-sector="mach" role="button" tabindex="0" aria-pressed="false" aria-label="音爆模式 Mach 满码原画">
-                <circle class="slash-bg" cx="116" cy="116" r="108" clip-path="url(#slashClipMach)"></circle>
-                <g class="slash-content" transform="translate(152, 148)">
-                  <svg x="-10" y="-26" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon>
-                  </svg>
-                  <text x="0" y="10" text-anchor="middle" fill="currentColor" font-size="16" font-weight="700">音爆</text>
-                  <text x="0" y="26" text-anchor="middle" fill="currentColor" font-size="11" font-weight="500" opacity="0.82">Mach</text>
-                  <text x="0" y="42" text-anchor="middle" fill="currentColor" font-size="11" opacity="0.72">满码原画</text>
-                </g>
-              </g>
-              <line class="slash-seam-glow" x1="192" y1="40" x2="40" y2="192"></line>
+              <circle class="slash-outer-ring" cx="116" cy="116" r="108"></circle>
+              <path id="slashActiveArcCruise" class="slash-active-arc is-cruise" d="M 55.61,205.54 A 108,108 0 0,1 176.39,26.46"></path>
+              <path id="slashActiveArcMach" class="slash-active-arc is-mach" d="M 176.39,26.46 A 108,108 0 0,1 55.61,205.54"></path>
+              <line class="slash-seam-glow" x1="176.39" y1="26.46" x2="55.61" y2="205.54"></line>
             </svg>
           </div>
           <div class="setting-row" style="margin-top:8px;">

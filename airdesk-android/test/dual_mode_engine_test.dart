@@ -210,9 +210,13 @@ void main() {
       expect(EngineModeSlashCircle.hitTestSector(const Offset(50, 50), d), EngineMode.cruise);
       // Lower-right interior
       expect(EngineModeSlashCircle.hitTestSector(const Offset(142, 142), d), EngineMode.mach);
-      // Center seam dead-zone (on diagonal x + y = 192)
+      // Center seam dead-zone (on 56° diagonal through center)
       expect(EngineModeSlashCircle.hitTestSector(const Offset(96, 96), d), isNull);
-      // Within 4dp of diagonal (< 6dp dead-zone)
+      // Off-center point on 56° diagonal (dx=+27, dy=-40 => 27*sin56 - 40*cos56 ≈ 0.02 < 6dp)
+      expect(EngineModeSlashCircle.hitTestSector(const Offset(123, 56), d), isNull);
+      // Point on legacy 45° line (dx=+40, dy=-40) is now clearly in Mach sector under 56°
+      expect(EngineModeSlashCircle.hitTestSector(const Offset(136, 56), d), EngineMode.mach);
+      // Within 4dp of 56° diagonal (< 6dp dead-zone)
       expect(EngineModeSlashCircle.hitTestSector(const Offset(98, 98), d), isNull);
       // Outside circle corner
       expect(EngineModeSlashCircle.hitTestSector(const Offset(5, 5), d), isNull);

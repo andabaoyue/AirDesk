@@ -168,3 +168,5 @@ Real-world reports on public NAT traversal, GPU hardware encoders, and Android d
 ## License
 
 Released under the [MIT License](LICENSE).
+
+> **Character Portrait Assets Notice**: The bundled character portraits for **Chulan (初澜)** and **Hajimi (哈基米)** under `assets/modes/` are copyright-reserved by the author and are not covered by the MIT commercial redistribution grant (see `assets/modes/NOTICE.md`).

@@ -4,7 +4,7 @@ description: "AirDesk Android Client - High-definition low-latency WebRTC remote
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 
-version: 0.24.0+2400
+version: 0.25.0+2500
 
 environment:
   sdk: ">=3.8.0 <4.0.0"
@@ -46,6 +46,9 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+
+  assets:
+    - assets/modes/
 
   # To add assets to your application, add an assets section, like this:
   # assets:

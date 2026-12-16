@@ -4970,6 +4970,7 @@ if (IS_POPOUT_WINDOW && window.airdeskAPI && typeof window.airdeskAPI.onViewerPo
 // Wired synchronously at module load, NOT inside initViewer(): initViewer awaits
 // viewerGetState() first, and anything typed during that window would be lost
 // because no listener existed yet.
+applyEngineModeToDocument(readStoredEngineMode());
 wireConnectFormPersistence();
 
 initViewer();

@@ -36,16 +36,20 @@ export function writeMachTrafficGuardEnabled(enabled) {
   return val;
 }
 
+const SLASH_ANGLE_RAD = (56 * Math.PI) / 180;
+const SLASH_SIN = Math.sin(SLASH_ANGLE_RAD);
+const SLASH_COS = Math.cos(SLASH_ANGLE_RAD);
+
 export function isPointInSlashDeadZone(localX, localY, size = 232, deadZonePx = 6) {
   const cx = size / 2;
   const cy = size / 2;
-  const r = size / 2 - 4;
+  const r = size / 2 - 8;
   const dx = localX - cx;
   const dy = localY - cy;
   const distFromCenter = Math.hypot(dx, dy);
   if (distFromCenter > r) return true;
-  // Diagonal from top-right (size, 0) to bottom-left (0, size) is x + y = size => dx + dy = 0
-  const distFromSlash = Math.abs(dx + dy) / Math.SQRT2;
+  // 56° diagonal '/' through (cx, cy): signed normal distance = dx*sin(56°) + dy*cos(56°)
+  const distFromSlash = Math.abs(dx * SLASH_SIN + dy * SLASH_COS);
   return distFromSlash < deadZonePx;
 }
 
@@ -78,6 +82,24 @@ export function applyEngineModeToDocument(mode) {
       const active = normalized === ENGINE_MODES.MACH;
       btnMach.classList.toggle('is-active', active);
       btnMach.setAttribute('aria-pressed', active ? 'true' : 'false');
+    }
+    const imgChulan = document.getElementById('imgModeChulan');
+    if (imgChulan) {
+      imgChulan.setAttribute(
+        'href',
+        normalized === ENGINE_MODES.CRUISE
+          ? 'assets/modes/chulan_smile.png'
+          : 'assets/modes/chulan_normal.png'
+      );
+    }
+    const imgHakimi = document.getElementById('imgModeHakimi');
+    if (imgHakimi) {
+      imgHakimi.setAttribute(
+        'href',
+        normalized === ENGINE_MODES.MACH
+          ? 'assets/modes/hakimi_smile.webp'
+          : 'assets/modes/hakimi_normal.webp'
+      );
     }
   }
   return normalized;
