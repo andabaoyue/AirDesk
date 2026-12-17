@@ -7419,7 +7419,8 @@ async function runWeakNetPhase1AbrScalingTests() {
   assert.ok(
     !hostSrc.includes('params.encodings[0].scaleResolutionDownBy = 1.0;') &&
       hostSrc.includes('params.encodings[0].scaleResolutionDownBy = effectiveScale;') &&
-      hostSrc.includes('scaleDownBy: abr.state.adaptiveScaleDownBy'),
+      (hostSrc.includes('scaleDownBy: abr.state.adaptiveScaleDownBy') ||
+        hostSrc.includes('scaleDownBy: effectiveScaleDiag')),
     'host.js must wire dynamic scaleResolutionDownBy and export scaleDownBy telemetry'
   );
 
@@ -9339,6 +9340,259 @@ async function runV024DualModeDesktopTests() {
 
 await runV024DualModeDesktopTests();
 
+// ============================================================================
+// v0.26.0 Cruise Mode Quality (WebGL2 CAS + Static Frame Boost + Smart HEVC)
+// ============================================================================
+async function runV026CruiseQualityTests() {
+  const casMod = await import('../renderer/engines/cruise/cas-render-pipeline.mjs');
+  const sfbMod = await import('../renderer/engines/cruise/static-frame-boost.mjs');
+  const codecMod = await import('../renderer/engines/cruise/codec-capability-probe.mjs');
+  const { createMachEngine } = await import('../renderer/engines/mach/mach-engine.mjs');
+  const { createCruiseEngine } = await import('../renderer/engines/cruise/cruise-engine.mjs');
+
+  // 1. CAS pure helpers
+  assert.equal(casMod.normalizeCasLevel('text'), 'text');
+  assert.equal(casMod.normalizeCasLevel('OFF'), 'off');
+  assert.equal(casMod.normalizeCasLevel('invalid', 'standard'), 'standard');
+  assert.equal(casMod.getCasSharpness('off'), 0.0);
+  assert.equal(casMod.getCasSharpness('standard'), 0.45);
+  assert.equal(casMod.getCasSharpness('text'), 0.80);
+
+  const containLayout = casMod.computeCasCanvasBackingSize({
+    cssWidth: 1000,
+    cssHeight: 800,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'contain',
+    dpr: 3.0,
+  });
+  assert.equal(Math.round(containLayout.cssWidth), 1000);
+  assert.equal(Math.round(containLayout.cssHeight), 563);
+  assert.equal(containLayout.backingWidth, 2000, 'dpr must be capped at 2.0');
+
+  const coverLayout = casMod.computeCasCanvasBackingSize({
+    cssWidth: 1000,
+    cssHeight: 800,
+    videoWidth: 1920,
+    videoHeight: 1080,
+    scaleMode: 'cover',
+    dpr: 1.5,
+  });
+  assert.equal(Math.round(coverLayout.cssHeight), 800);
+  assert.ok(coverLayout.cssWidth > 1000);
+
+  const nativeLayout = casMod.computeCasCanvasBackingSize({
+    cssWidth: 1000,
+    cssHeight: 800,
+    videoWidth: 1280,
+    videoHeight: 720,
+    scaleMode: 'native',
+    dpr: 2.0,
+  });
+  assert.equal(nativeLayout.cssLeft, 0);
+  assert.equal(nativeLayout.cssTop, 0);
+  assert.equal(nativeLayout.cssWidth, 640);
+  assert.equal(nativeLayout.cssHeight, 360);
+  assert.equal(nativeLayout.backingWidth, 1280);
+  assert.equal(nativeLayout.backingHeight, 720);
+
+  // 2. Static frame boost state machine
+  const sfb = sfbMod.createStaticFrameBoostController();
+  const now0 = 100000;
+  // Video playback (high txKbps, 30fps) -> must NOT enter boost
+  const videoDecision = sfb.evaluate({
+    nowMs: now0,
+    lastRemoteInputAt: now0 - 5000,
+    txKbps: 4500,
+    txFps: 30,
+    currentTargetKbps: 6000,
+    baseMaxKbps: 12000,
+    currentScaleDownBy: 1.5,
+    hasActivePeer: true,
+  });
+  assert.equal(videoDecision.actionKind, 'none', 'must not enter static boost during full-screen video');
+
+  // Static reading >= 2s + low motion + scaleDownBy=1.5 -> enter_boost with 10fps, 1.0x, detail
+  const boostDecision = sfb.evaluate({
+    nowMs: now0 + 500,
+    lastRemoteInputAt: now0 - 3000,
+    txKbps: 180,
+    txFps: 12,
+    currentTargetKbps: 4000,
+    baseMaxKbps: 12000,
+    currentScaleDownBy: 1.5,
+    hasActivePeer: true,
+  });
+  assert.equal(boostDecision.actionKind, 'enter_boost');
+  assert.equal(boostDecision.targetFps, 10);
+  assert.equal(boostDecision.scaleDownBy, 1.0);
+  assert.equal(boostDecision.contentHint, 'detail');
+  assert.equal(sfb.isActive(), true);
+
+  // Input wakeup -> immediate wake + cooldown prevents jitter re-entry
+  const wakeRes = sfb.notifyInput(now0 + 1000, { currentTargetKbps: 4000, minFloorKbps: 800 });
+  assert.equal(wakeRes.shouldWake, true);
+  assert.equal(wakeRes.restoreScaleDownBy, 1.0);
+  assert.equal(sfb.isActive(), false);
+  const duringCooldown = sfb.evaluate({
+    nowMs: now0 + 1500,
+    lastRemoteInputAt: now0 - 5000,
+    txKbps: 100,
+    txFps: 10,
+    currentTargetKbps: 4000,
+    baseMaxKbps: 12000,
+    currentScaleDownBy: 1.0,
+    hasActivePeer: true,
+  });
+  assert.equal(duringCooldown.actionKind, 'none', 'cooldown must suppress immediate re-entry');
+
+  // Re-enter after cooldown, then exit on clientJbBloated
+  const reEnter = sfb.evaluate({
+    nowMs: now0 + 4000,
+    lastRemoteInputAt: now0 + 1000,
+    txKbps: 120,
+    txFps: 10,
+    currentTargetKbps: 4000,
+    baseMaxKbps: 12000,
+    currentScaleDownBy: 1.5,
+    hasActivePeer: true,
+  });
+  assert.equal(reEnter.actionKind, 'enter_boost');
+  const bloatExit = sfb.evaluate({
+    nowMs: now0 + 4500,
+    lastRemoteInputAt: now0 + 1000,
+    txKbps: 120,
+    txFps: 10,
+    currentTargetKbps: 4000,
+    baseMaxKbps: 12000,
+    currentScaleDownBy: 1.0,
+    clientJbBloated: true,
+    hasActivePeer: true,
+  });
+  assert.equal(bloatExit.actionKind, 'exit_boost');
+  assert.equal(bloatExit.scaleDownBy, 1.5);
+
+  // ABR with isStaticBoostActive=true must not false step_down on 10fps low bitrate ALR
+  const cruiseAbr = createAbrController();
+  cruiseAbr.reset({ defaultMaxKbps: 6000, isLanLike: false });
+  const abrStaticTick1 = cruiseAbr.evaluate({
+    hasActivePeer: true,
+    hasPc: true,
+    hasVideoSender: true,
+    isIdleThrottled: false,
+    hostInSecureDesktop: false,
+    isLanLike: false,
+    captureMaxFps: 60,
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+    limitReason: 'bandwidth',
+    encodeMs: 4,
+    rttMs: 120,
+    txFps: 10,
+    txKbps: 180,
+    lastClientDiag: { jbMs: 12, jbTargetMs: 40, dropped: 0, freezes: 0, jbBloated: false },
+    lastClientDiagAt: 200000,
+    isStaticBoostActive: true,
+    nowMs: 200500,
+  });
+  assert.equal(abrStaticTick1, null, 'ABR must not step down during clean static_boost ALR');
+
+  // 3. Smart HEVC AND Gate & Runtime Overload Circuit Breaker
+  assert.deepEqual(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: true,
+      hostEncoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+      clientDecoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+    }),
+    { codec: 'hevc', reason: 'dual_hw_hevc' }
+  );
+  assert.equal(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: true,
+      hostEncoders: { hevcHw: false, av1Hw: false, h264Hw: true },
+      clientDecoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+    }).reason,
+    'host_no_hevc_hw'
+  );
+  assert.equal(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: true,
+      hostEncoders: null,
+      clientDecoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+    }).reason,
+    'host_no_hevc_hw'
+  );
+  assert.equal(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: true,
+      hostEncoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+      clientDecoders: { hevcHw: false, av1Hw: false, h264Hw: true },
+    }).reason,
+    'client_no_hevc_hw'
+  );
+  assert.equal(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: false,
+      hostEncoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+      clientDecoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+    }).reason,
+    'user_disabled'
+  );
+  assert.equal(
+    codecMod.resolveCruiseSmartCodec({
+      smartHevcEnabled: true,
+      hostEncoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+      clientDecoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+      runtimeHevcBlocked: true,
+    }).reason,
+    'runtime_overload_fallback'
+  );
+
+  // Runtime overload 3-tick circuit breaker
+  let st = codecMod.evaluateCruiseHevcOverload({ activeCodec: 'video/H265', powerEfficient: false, encodeMs: 12, overloadStreak: 0 });
+  assert.equal(st.shouldFallbackH264, false);
+  assert.equal(st.nextStreak, 1);
+  st = codecMod.evaluateCruiseHevcOverload({ activeCodec: 'video/H265', powerEfficient: true, encodeMs: 32, overloadStreak: st.nextStreak });
+  assert.equal(st.shouldFallbackH264, false);
+  assert.equal(st.nextStreak, 2);
+  st = codecMod.evaluateCruiseHevcOverload({ activeCodec: 'video/H265', powerEfficient: true, encodeMs: 35, overloadStreak: st.nextStreak });
+  assert.equal(st.shouldFallbackH264, true);
+  assert.equal(st.reason, 'hevc_sw_or_overload');
+  const h264Guard = codecMod.evaluateCruiseHevcOverload({ activeCodec: 'video/H264', powerEfficient: false, encodeMs: 40, overloadStreak: 5 });
+  assert.equal(h264Guard.shouldFallbackH264, false);
+  assert.equal(h264Guard.nextStreak, 0);
+
+  // 4. Redline static guard assertions
+  const machEngine = createMachEngine();
+  assert.equal(machEngine.hooks.renderPipeline, null, 'Mach renderPipeline must remain null');
+  assert.equal(machEngine.hooks.staticFrameBoost, null, 'Mach staticFrameBoost must remain null');
+  assert.equal(machEngine.allowIdleThrottle(), false);
+  const cruiseEngine = createCruiseEngine();
+  assert.ok(cruiseEngine.hooks.staticFrameBoost, 'Cruise engine must expose staticFrameBoost hook');
+
+  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(mainSrc.includes('PlatformHEVCDecoderSupport'), 'main.cjs must enable PlatformHEVCDecoderSupport');
+  assert.ok(mainSrc.includes('WebRtcAllowH265Send'), 'main.cjs must enable WebRtcAllowH265Send');
+  assert.ok(mainSrc.includes('WebRTC-Video-H26xPacketBuffer/Enabled/'), 'main.cjs must include H26xPacketBuffer fieldtrial');
+
+  const sfbSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'engines', 'cruise', 'static-frame-boost.mjs'), 'utf8');
+  assert.ok(!/contentHint\s*=\s*['"]motion['"]/.test(sfbSrc), 'static-frame-boost.mjs must never assign contentHint = motion');
+  const hostSrcV26 = fs
+    .readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8')
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.ok(!/contentHint\s*=\s*['"]motion['"]/.test(hostSrcV26), 'host.js must never assign contentHint = motion');
+
+  const indexHtmlV26 = fs.readFileSync(path.join(rootDir, 'renderer', 'index.html'), 'utf8');
+  for (const id of ['viewerCasCanvas', 'vHudCruiseCasSelect', 'vHudCruiseSmartHevcCheck', 'vHudCruiseCodecStatus', 'enableStaticFrameBoost']) {
+    assert.ok(indexHtmlV26.includes(`id="${id}"`), `index.html must include #${id}`);
+  }
+  const themeCssV26 = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  assert.ok(themeCssV26.includes('opacity: 0.001'), 'theme.css must use opacity: 0.001 for #viewerVideo.is-cas-backing');
+}
+
+await runV026CruiseQualityTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality.`
 );

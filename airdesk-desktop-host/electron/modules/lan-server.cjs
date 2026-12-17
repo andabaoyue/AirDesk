@@ -388,6 +388,15 @@ function createLanServerManager({
         return raw === 'mach' ? 'mach' : 'cruise';
       }
 
+      function normalizeVideoEncoders(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        return {
+          hevcHw: raw.hevcHw === true,
+          av1Hw: raw.av1Hw === true,
+          h264Hw: raw.h264Hw !== false,
+        };
+      }
+
       function bindClientToRoom(
         room,
         ws,
@@ -450,6 +459,7 @@ function createLanServerManager({
           sessionToken,
           reconnected: true,
           reattached: canReattach,
+          ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(reconnectMac ? { macAddress: reconnectMac } : {}),
         });
         sendWs(room.hostWs, {
@@ -1066,6 +1076,7 @@ function createLanServerManager({
               hostWs: ws,
               hostLabel: msg.hostLabel || os.hostname(),
               audioEnabled: Boolean(msg.audioEnabled),
+              hostVideoEncoders: normalizeVideoEncoders(msg.hostVideoEncoders),
               pendingClientWs: null,
               activeClientWs: null,
               activeSessionToken: null,
@@ -1293,6 +1304,10 @@ function createLanServerManager({
             if (typeof msg.audioEnabled === 'boolean') {
               room.audioEnabled = msg.audioEnabled;
             }
+            const updatedEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+            if (updatedEncoders) {
+              room.hostVideoEncoders = updatedEncoders;
+            }
             if (msg.activeMode === 'full_control' || msg.activeMode === 'view_only') {
               if (room.activeSessionToken) {
                 trustStore.updateTokenMode(room.activeSessionToken, msg.activeMode);
@@ -1358,6 +1373,8 @@ function createLanServerManager({
                 Boolean(msg.capabilities && msg.capabilities.agentWssFallback),
             };
             room.activeSessionCapabilities = capabilities;
+            const decisionEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+            if (decisionEncoders) room.hostVideoEncoders = decisionEncoders;
             if (isEphemeral) {
               // Ephemeral one-time support: never issue or persist a trusted token,
               // and immediately burn/rotate the 6-digit pairing code so it cannot be reused.
@@ -1377,6 +1394,7 @@ function createLanServerManager({
                 mediaMode: approvedMediaMode,
                 engineMode: approvedEngineMode,
                 ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
+                ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
                 hostId: getPublicHostId(),
                 hostLabel: room.hostLabel,
                 audioEnabled: Boolean(room.audioEnabled),
@@ -1410,6 +1428,7 @@ function createLanServerManager({
               mediaMode: approvedMediaMode,
               engineMode: approvedEngineMode,
               ...(approvedHostHzTrusted !== null ? { hostDisplayFrequency: approvedHostHzTrusted } : {}),
+              ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               hostId: getPublicHostId(),
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),
@@ -1472,6 +1491,8 @@ function createLanServerManager({
               return;
             }
             const nextMode = normalizeEngineMode(msg.engineMode);
+            const readyEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+            if (readyEncoders) room.hostVideoEncoders = readyEncoders;
             sendWs(room.activeClientWs, {
               type: 'session:engine_ready',
               engineMode: nextMode,
@@ -1479,6 +1500,7 @@ function createLanServerManager({
               ...(Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
                 ? { hostDisplayFrequency: Math.round(Number(msg.hostDisplayFrequency)) }
                 : {}),
+              ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(msg.busyMcp === true ? { busyMcp: true } : {}),
               ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
             });

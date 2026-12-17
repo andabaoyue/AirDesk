@@ -1,8 +1,10 @@
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../../models/airdesk_models.dart';
+import '../../services/engines/cruise_cas_shader.dart';
 
 Size effectiveStageVideoSize({
   required RTCVideoRenderer renderer,
@@ -139,6 +141,9 @@ class StageVideoLayer extends StatelessWidget {
   final int? fallbackTxH;
   final ValueListenable<Offset?> localCursorNorm;
   final InputControlMode inputMode;
+  final EngineMode engineMode;
+  final CruiseCasLevel casLevel;
+  final ui.ImageFilter? casImageFilter;
 
   const StageVideoLayer({
     super.key,
@@ -150,6 +155,9 @@ class StageVideoLayer extends StatelessWidget {
     required this.fallbackTxH,
     required this.localCursorNorm,
     required this.inputMode,
+    this.engineMode = EngineMode.cruise,
+    this.casLevel = CruiseCasLevel.off,
+    this.casImageFilter,
   });
 
   @override
@@ -172,13 +180,28 @@ class StageVideoLayer extends StatelessWidget {
           videoH: value.height > 0 ? value.height : null,
           rotation: value.rotation,
         );
+        final bool cruiseCasRequested =
+            engineMode == EngineMode.cruise && casLevel != CruiseCasLevel.off;
+        final bool applyImpellerCas = cruiseCasRequested && casImageFilter != null;
+        final FilterQuality texFilterQuality = !cruiseCasRequested
+            ? FilterQuality.medium
+            : (applyImpellerCas
+                ? (casLevel == CruiseCasLevel.text ? FilterQuality.high : FilterQuality.medium)
+                : FilterQuality.high);
         Widget tex = Texture(
           textureId: texId,
-          filterQuality: FilterQuality.medium,
+          filterQuality: texFilterQuality,
         );
         final quarterTurns = (value.rotation ~/ 90) % 4;
         if (quarterTurns != 0) {
           tex = RotatedBox(quarterTurns: quarterTurns, child: tex);
+        }
+        Widget videoChild = RepaintBoundary(child: tex);
+        if (applyImpellerCas) {
+          videoChild = ImageFiltered(
+            imageFilter: casImageFilter!,
+            child: videoChild,
+          );
         }
         return ColoredBox(
           color: Colors.black,
@@ -189,7 +212,7 @@ class StageVideoLayer extends StatelessWidget {
                 top: rect.top,
                 width: rect.width,
                 height: rect.height,
-                child: RepaintBoundary(child: tex),
+                child: videoChild,
               ),
               ValueListenableBuilder<Offset?>(
                 valueListenable: localCursorNorm,

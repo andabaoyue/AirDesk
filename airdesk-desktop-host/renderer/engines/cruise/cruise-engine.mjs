@@ -4,20 +4,23 @@ import {
   computeTieredVideoBitrates,
   resolvePolicyBitrateCapKbps,
 } from '../../modules/sdp-codec.mjs';
+import { createStaticFrameBoostController } from './static-frame-boost.mjs';
 
 export function createCruiseEngine() {
   const abr = createAbrController();
+  const staticFrameBoost = createStaticFrameBoostController();
 
   return {
     mode: 'cruise',
     abr,
     hooks: {
       renderPipeline: null,
-      staticFrameBoost: null,
+      staticFrameBoost,
     },
 
     reset({ baseMaxOverride = null, defaultMaxKbps = 15000, isLanLike = false } = {}) {
       abr.reset({ baseMaxOverride, defaultMaxKbps, isLanLike });
+      staticFrameBoost.reset();
     },
 
     resolveBitrateEnvelope({
@@ -109,6 +112,12 @@ export function createCruiseEngine() {
 
     dispose() {
       abr.reset({});
+      staticFrameBoost.reset();
+      if (this.hooks && this.hooks.renderPipeline && typeof this.hooks.renderPipeline.dispose === 'function') {
+        try {
+          this.hooks.renderPipeline.dispose();
+        } catch {}
+      }
     },
   };
 }

@@ -71,7 +71,7 @@
           <div class="brand-title">
             <span>AirDesk</span>
             <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
-            <span id="appVersionBadge" class="badge-ver">v0.25.0</span>
+            <span id="appVersionBadge" class="badge-ver">v0.26.0</span>
           </div>
         </div>
       </div>
@@ -491,6 +491,10 @@
                   <label class="toggle-chip" title="在移动端浏览器备用端显示虚拟键盘入口；Android 原生客户端已自带快捷键工具条">
                     <input id="enableVkb" type="checkbox" />
                     <span>启用移动端网页虚拟键盘入口</span>
+                  </label>
+                  <label class="toggle-chip mode-cruise-only" title="巡航模式下静置阅读 2 秒自动收敛至 10fps 并优先拉回 1:1 清晰度，动鼠或敲键 <50ms 瞬时恢复">
+                    <input id="enableStaticFrameBoost" type="checkbox" checked />
+                    <span>静帧清晰度增强（阅读静止 2s 自动拉回 1:1 清晰度）</span>
                   </label>
                   <label class="toggle-chip" title="连续 12 秒无鼠标键盘操作时自动降至 8fps 省电，收到任意操控立刻 0ms 恢复满帧">
                     <input id="enableIdleFpsSaver" type="checkbox" />
@@ -1050,6 +1054,24 @@
                     <option value="2">2.0x（高速）</option>
                   </select>
                 </div>
+                <div class="hud-quality-row mode-cruise-only">
+                  <label for="vHudCruiseCasSelect">锐化增强</label>
+                  <select id="vHudCruiseCasSelect" title="巡航模式本地 WebGL2 CAS 轻量锐化（零流量开销，音爆模式自动旁路）">
+                    <option value="off">关闭（原生直出）</option>
+                    <option value="standard" selected>标准锐化（推荐）</option>
+                    <option value="text">文字增强</option>
+                  </select>
+                </div>
+                <div class="hud-quality-row mode-cruise-only">
+                  <label for="vHudCruiseSmartHevcCheck">智能省流编码</label>
+                  <div class="hud-cruise-hevc-box">
+                    <label class="hud-inline-check" title="双端同时具备真硬编与真硬解时自动优先 H.265/HEVC，否则透明回退 H.264">
+                      <input id="vHudCruiseSmartHevcCheck" type="checkbox" checked />
+                      <span>自动优先 HEVC</span>
+                    </label>
+                    <div id="vHudCruiseCodecStatus" class="hud-cruise-codec-status">待探测硬件编码能力</div>
+                  </div>
+                </div>
                 <div class="hud-quality-section-sep"></div>
                 <div class="hud-quality-row">
                   <label for="vHudHostModeSelect">远端物理屏</label>
@@ -1205,6 +1227,7 @@
         </div>
         <div id="viewerVideoWrap" class="viewer-video-wrap" data-scale-mode="contain">
           <video id="viewerVideo" autoplay playsinline muted></video>
+          <canvas id="viewerCasCanvas" class="viewer-cas-canvas" aria-hidden="true"></canvas>
           <img id="vFallbackSnapshotImg" alt="远端单帧截图预览" style="display:none; position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; pointer-events:none; z-index:4;" />
           <audio id="viewerAudio" autoplay playsinline style="display:none;"></audio>
         </div>

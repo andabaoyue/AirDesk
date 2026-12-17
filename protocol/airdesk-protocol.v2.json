@@ -5,7 +5,7 @@
     "shared": {
       "host:create": {
         "direction": "host->server",
-        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion"]
+        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion", "hostVideoEncoders"]
       },
       "host:created": {
         "direction": "server->host",
@@ -14,7 +14,7 @@
       },
       "host:update_config": {
         "direction": "host->server",
-        "optionalFields": ["audioEnabled", "activeMode", "capabilities"]
+        "optionalFields": ["audioEnabled", "activeMode", "capabilities", "hostVideoEncoders"]
       },
       "host:approval_request": {
         "direction": "server->host",
@@ -24,7 +24,7 @@
       "host:approval_decision": {
         "direction": "host->server",
         "requiredFields": ["approved"],
-        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps"]
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps", "hostVideoEncoders"]
       },
       "host:code_rotated": {
         "direction": "server->host",
@@ -62,7 +62,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated", "hostVideoEncoders"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -120,7 +120,7 @@
       "session:engine_ready": {
         "direction": "host->client",
         "requiredFields": ["engineMode"],
-        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp"]
+        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp", "hostVideoEncoders"]
       },
       "ws:ping": {
         "direction": "bidirectional"
@@ -151,7 +151,7 @@
       "host:token_verified": {
         "direction": "host->server",
         "requiredFields": ["verifyId", "approved"],
-        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress"]
+        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress", "hostVideoEncoders"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
@@ -171,7 +171,7 @@
       "host:password_verified": {
         "direction": "host->server",
         "requiredFields": ["challengeId", "approved"],
-        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress"]
+        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress", "hostVideoEncoders"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"
@@ -249,7 +249,8 @@
       "dataOnly": "supported",
       "agentBridge": "supported",
       "dynamicDisplayMode": "supported",
-      "dualEngineMach": "supported"
+      "dualEngineMach": "supported",
+      "cruiseQualityV26": "supported"
     },
     "desktopViewer": {
       "ephemeral": "supported",
@@ -259,7 +260,8 @@
       "dataOnly": "supported",
       "agentBridge": "supported",
       "dynamicDisplayMode": "supported",
-      "dualEngineMach": "supported"
+      "dualEngineMach": "supported",
+      "cruiseQualityV26": "supported"
     },
     "android": {
       "ephemeral": "planned",
@@ -269,7 +271,8 @@
       "dataOnly": "na",
       "agentBridge": "na",
       "dynamicDisplayMode": "supported",
-      "dualEngineMach": "supported"
+      "dualEngineMach": "supported",
+      "cruiseQualityV26": "supported"
     },
     "webPwa": {
       "ephemeral": "planned",
@@ -279,7 +282,8 @@
       "dataOnly": "na",
       "agentBridge": "na",
       "dynamicDisplayMode": "planned",
-      "dualEngineMach": "na"
+      "dualEngineMach": "na",
+      "cruiseQualityV26": "na"
     }
   }
 }

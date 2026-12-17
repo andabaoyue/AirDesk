@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../models/airdesk_models.dart';
 import 'display_mode_selector.dart';
+import 'engines/cruise_cas_shader.dart';
 import 'engines/cruise_engine.dart';
 import 'engines/mach_engine.dart';
 import 'engines/stream_engine.dart';
@@ -125,9 +126,81 @@ class WebRtcSessionService extends ChangeNotifier {
         relayMaxBitrateKbps: relayMaxBitrateKbps,
       );
 
+  HostVideoEncoders? hostVideoEncoders;
+  CruiseCasLevel cruiseCasLevel = CruiseCasLevel.off;
+  bool cruiseSmartHevcEnabled = true;
+  bool cruiseRuntimeHevcBlocked = false;
+  bool _codecFallbackInFlight = false;
+
+  CruiseCodecDecision resolveCruiseCodecDecision() {
+    return CruiseStreamEngine.resolveSmartCodec(
+      smartHevcEnabled: cruiseSmartHevcEnabled,
+      hostEncoders: hostVideoEncoders,
+      clientDecoders: decoderCaps,
+      runtimeHevcBlocked: cruiseRuntimeHevcBlocked,
+    );
+  }
+
+  Future<void> setCruiseCasLevel(CruiseCasLevel level) async {
+    cruiseCasLevel = level;
+    await storage.setCruiseCasLevelWire(level.wireValue);
+    notifyListeners();
+  }
+
+  Future<void> setCruiseSmartHevcEnabled(bool enabled) async {
+    cruiseSmartHevcEnabled = enabled;
+    await storage.setCruiseSmartHevcEnabled(enabled);
+    notifyListeners();
+  }
+
+  /// Dedicated in-place H.264 fallback renegotiation for Cruise HEVC overload.
+  /// Guarded by [cruiseRuntimeHevcBlocked] + [_codecFallbackInFlight] dual lock.
+  Future<bool> renegotiateCruiseCodecFallback() async {
+    if (engineMode != EngineMode.cruise) return false;
+    if (cruiseRuntimeHevcBlocked || _codecFallbackInFlight) return false;
+    cruiseRuntimeHevcBlocked = true;
+    notifyListeners();
+    final targetPc = _pc;
+    final ws = _ws;
+    if (targetPc == null || ws == null || ws.readyState != WebSocket.open) {
+      return false;
+    }
+    _codecFallbackInFlight = true;
+    final myRtcGen = _rtcGen;
+    try {
+      final offer = await targetPc.createOffer();
+      if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return false;
+      final preferredSdp = activeEngine.patchOfferSdp(
+        offer.sdp ?? '',
+        cruisePreferHevc: false,
+        machConfig: machConfig,
+        decoderCaps: decoderCaps,
+        hostRefreshRateHz: hostDisplayRefreshHz,
+        relayMaxBitrateKbps: relayMaxBitrateKbps,
+      );
+      final finalOffer = RTCSessionDescription(preferredSdp, offer.type);
+      await targetPc.setLocalDescription(finalOffer);
+      if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return false;
+      _sendWs({'type': 'rtc:offer', 'sdp': finalOffer.sdp, 'renegotiate': true});
+      _emitToast('主机 HEVC 编码负载过高，已自动回退 H.264 硬编');
+      return true;
+    } catch (_) {
+      try {
+        if (targetPc.signalingState == RTCSignalingState.RTCSignalingStateHaveLocalOffer) {
+          await targetPc.setLocalDescription(RTCSessionDescription('', 'rollback'));
+        }
+      } catch (_) {}
+      return false;
+    } finally {
+      _codecFallbackInFlight = false;
+    }
+  }
+
   Future<void> refreshEnginePreferences({bool probeHardware = true}) async {
     engineMode = await storage.getEngineMode();
     machConfig = await storage.getMachConfig();
+    cruiseCasLevel = CruiseCasLevel.fromWire(await storage.getCruiseCasLevelWire());
+    cruiseSmartHevcEnabled = await storage.getCruiseSmartHevcEnabled();
     if (probeHardware && !_decoderCapsLoaded) {
       decoderCaps = await NativeBridge.getVideoDecoderCapabilities();
       _decoderCapsLoaded = true;
@@ -1145,6 +1218,11 @@ class WebRtcSessionService extends ChangeNotifier {
       if (rawHostHz != null && rawHostHz > 0) {
         hostDisplayRefreshHz = rawHostHz;
       }
+      hostVideoEncoders = msg['hostVideoEncoders'] is Map
+          ? HostVideoEncoders.fromJson(msg['hostVideoEncoders'])
+          : null;
+      cruiseRuntimeHevcBlocked = false;
+      _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
       final iceServers = _resolveIceServers(
         isRelayMode: isRelayMode,
@@ -1186,6 +1264,11 @@ class WebRtcSessionService extends ChangeNotifier {
       if (rawCap != null && rawCap > 0) {
         relayMaxBitrateKbps = rawCap;
       }
+      if (msg['hostVideoEncoders'] is Map) {
+        hostVideoEncoders = HostVideoEncoders.fromJson(msg['hostVideoEncoders']);
+      }
+      cruiseRuntimeHevcBlocked = false;
+      _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
       await _startRtc(_lastResolvedIceServers);
       engineSwitching = false;
@@ -1463,7 +1546,8 @@ class WebRtcSessionService extends ChangeNotifier {
       _handleDcMessage(message.text);
     };
 
-    final preferHevc = await storage.getPreferHevc();
+    cruiseSmartHevcEnabled = await storage.getCruiseSmartHevcEnabled();
+    final preferHevc = resolveCruiseCodecDecision().preferHevc;
     if (isStale()) return;
     final offer = await pc.createOffer();
     if (isStale()) return;
@@ -1531,7 +1615,8 @@ class WebRtcSessionService extends ChangeNotifier {
     _iceRestartAttempts += 1;
     try {
       _emitToast('检测到切网/链路波动，正在无缝刷新通道 ($_iceRestartAttempts/$_maxIceRestartAttempts)...');
-      final preferHevc = await storage.getPreferHevc();
+      cruiseSmartHevcEnabled = await storage.getCruiseSmartHevcEnabled();
+      final preferHevc = resolveCruiseCodecDecision().preferHevc;
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return;
       final offer = await targetPc.createOffer({'iceRestart': true});
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return;
@@ -1672,6 +1757,10 @@ class WebRtcSessionService extends ChangeNotifier {
     } else if (t == 'diag:tx') {
       _lastRxAliveAtMs = DateTime.now().millisecondsSinceEpoch;
       telemetry = telemetry.copyWithTx(d);
+      if (engineMode == EngineMode.cruise &&
+          telemetry.codecFallbackReason == 'hevc_sw_or_overload') {
+        unawaited(renegotiateCruiseCodecFallback());
+      }
       notifyListeners();
     } else if (t == 'clip:data') {
       final clip = (d['text'] ?? '').toString();

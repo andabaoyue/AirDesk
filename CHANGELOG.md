@@ -2,6 +2,21 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.26.0] - 2026-12-17
+
+### 巡航模式画质拔高（轻量化 GPU CAS 锐化 + 静帧清晰度增强 + 双端真硬编/硬解智能 HEVC）
+- **协议与信令底座（Batch 0）**：
+  - `protocol/airdesk-protocol.v2.json` 在 `host:create`、`host:update_config`、`host:approval_decision`、`host:token_verified`、`host:password_verified`、`client:approved`、`session:engine_ready` 登记可选字段 `hostVideoEncoders`，并在 `clientCapabilities` 登记 `cruiseQualityV26`；
+  - `airdesk-relay-server/server.mjs` 与 `airdesk-desktop-host/electron/modules/lan-server.cjs` 新增 `normalizeVideoEncoders` 归一化并透传主机硬件编码能力，100% 兼容省略该字段的旧主机与旧客户端（Relay 冒烟测试增至 19/19 项）。
+- **桌面端巡航引擎三板斧（Batch 1，音爆引擎零侵入）**：
+  - **轻量 WebGL2 5-tap AMD CAS 锐化**（`renderer/engines/cruise/cas-render-pipeline.mjs`）：通过 `pointer-events: none` 覆盖层 `#viewerCasCanvas` 与 `#viewerVideo.is-cas-backing`（`opacity: 0.001`）实现零指针偏移与零解码节流，`requestVideoFrameCallback` 按帧驱动，内置 `webglcontextlost` 瞬时回退与完整显存释放；音爆模式彻底旁路直通原生 `<video>`；
+  - **主机静帧清晰度增强**（`renderer/engines/cruise/static-frame-boost.mjs`）：静止阅读 ≥ 2s 且低运动特征时收敛至 `10fps`、保持码率预算、锁定 `contentHint = 'detail'` 并优先将 `scaleResolutionDownBy` 拉回 `1.0`，收到键鼠事件同步路径 `<50ms` 唤醒，且与旧 12s 节能和 `abr-controller.mjs` 彻底解耦防死锁；
+  - **双端真硬编 + 真硬解智能 HEVC**（`renderer/engines/cruise/codec-capability-probe.mjs` + `electron/main.cjs`）：解锁 Electron 33（Chromium 130）`PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport,WebRtcAllowH265Send,WebRtcAllowH265Receive` 与 `WebRTC-Video-H26xPacketBuffer/Enabled/`，双端硬件与门（AND Gate）默认优先 HEVC、缺硬件透明走 H.264，辅以 6s 软编/过载自动熔断原地重协商回退 H.264。
+- **Android 原生端 Impeller CAS 与巡航智能 HEVC（Batch 2）**：
+  - 新增 `shaders/cas_sharpen.frag`（遵循 Impeller `uSize` 首位 uniform、无 `layout(location=...)`、含 `IMPELLER_TARGET_OPENGLES` Y 轴保护）与 `lib/services/engines/cruise_cas_shader.dart`，在 `StageVideoLayer` 实现 Impeller `ImageFilter.shader` + Skia `FilterQuality.high` 双轨降级（默认关闭、显式开启、异常自动熔断），音爆模式 100% 直通原生 `Texture`；
+  - `CruiseStreamEngine.resolveSmartCodec` 与 `WebRtcSessionService` 接入双端硬编/硬解与门及运行期过载原地回退 H.264；升级设置页与遥控抽屉巡航画质控件，新增 `test/cruise_quality_test.dart`。
+- **版本号对齐（Batch 3）**：双端版本号统一升级至 **`v0.26.0`**（Desktop `0.26.0` / `index.html` `v0.26.0` / Android `0.26.0+2600`）。
+
 ## [v0.25.0] - 2026-12-17
 
 ### 双模式立绘联动美化、56° 整圆无缝斜线重构与资产版权边界

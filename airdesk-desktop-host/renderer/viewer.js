@@ -15,6 +15,16 @@ import {
   normalizeEngineMode,
 } from './engines/engine-contract.mjs';
 import {
+  CAS_LEVELS,
+  createCasRenderPipeline,
+  normalizeCasLevel,
+} from './engines/cruise/cas-render-pipeline.mjs';
+import {
+  normalizeCodecCapabilities,
+  probeClientHardwareVideoDecoders,
+  resolveCruiseSmartCodec,
+} from './engines/cruise/codec-capability-probe.mjs';
+import {
   applyEngineModeToDocument,
   initEngineModeSwitcher,
   readMachTrafficGuardEnabled,
@@ -78,6 +88,128 @@ const vIceDiagBanner = el('vIceDiagBanner');
 const vIceDiagTitle = el('vIceDiagTitle');
 const vIceDiagAdvice = el('vIceDiagAdvice');
 const vBtnSwitchAgentWss = el('vBtnSwitchAgentWss');
+const viewerCasCanvas = el('viewerCasCanvas');
+const vHudCruiseCasSelect = el('vHudCruiseCasSelect');
+const vHudCruiseSmartHevcCheck = el('vHudCruiseSmartHevcCheck');
+const vHudCruiseCodecStatus = el('vHudCruiseCodecStatus');
+
+const STORAGE_CRUISE_CAS_KEY = 'airdesk_cruise_cas_level_v1';
+const STORAGE_CRUISE_SMART_HEVC_KEY = 'airdesk_cruise_smart_hevc_v1';
+
+let cruiseCasLevel = normalizeCasLevel(
+  typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_CRUISE_CAS_KEY) : null,
+  CAS_LEVELS.STANDARD
+);
+let cruiseSmartHevcEnabled =
+  typeof localStorage === 'undefined' ? true : localStorage.getItem(STORAGE_CRUISE_SMART_HEVC_KEY) !== '0';
+let localClientVideoDecoders = { hevcHw: false, av1Hw: false, h264Hw: true };
+let remoteHostVideoEncoders = null;
+let cruiseRuntimeHevcBlocked = false;
+let codecFallbackInFlight = false;
+let cruiseCasPipeline = null;
+let lastCruiseActiveCodecLabel = '';
+
+function updateCruiseCodecStatusUi() {
+  if (!vHudCruiseCodecStatus) return;
+  const decision = resolveCruiseSmartCodec({
+    smartHevcEnabled: cruiseSmartHevcEnabled,
+    hostEncoders: remoteHostVideoEncoders,
+    clientDecoders: localClientVideoDecoders,
+    runtimeHevcBlocked: cruiseRuntimeHevcBlocked,
+  });
+  const hostHevc = Boolean(remoteHostVideoEncoders && remoteHostVideoEncoders.hevcHw);
+  const clientHevc = Boolean(localClientVideoDecoders && localClientVideoDecoders.hevcHw);
+  if (decision.reason === 'runtime_overload_fallback') {
+    vHudCruiseCodecStatus.textContent = '已熔断回退 H.264（主机 HEVC 过载）';
+  } else if (decision.codec === 'hevc') {
+    vHudCruiseCodecStatus.textContent = `双端硬编/硬解就绪 · HEVC${lastCruiseActiveCodecLabel ? ` (${lastCruiseActiveCodecLabel})` : ''}`;
+  } else if (!cruiseSmartHevcEnabled) {
+    vHudCruiseCodecStatus.textContent = '已关闭 · 使用 H.264 通用硬编';
+  } else if (!clientHevc) {
+    vHudCruiseCodecStatus.textContent = '本机无 HEVC 硬解 · 自动 H.264';
+  } else if (!remoteHostVideoEncoders) {
+    vHudCruiseCodecStatus.textContent = '主机未上报能力 · 自动 H.264';
+  } else if (!hostHevc) {
+    vHudCruiseCodecStatus.textContent = '主机无 HEVC 硬编 · 自动 H.264';
+  } else {
+    vHudCruiseCodecStatus.textContent = '当前编码：H.264';
+  }
+}
+
+function syncCruiseCasPipeline() {
+  if (activeEngineMode === ENGINE_MODES.MACH) {
+    if (cruiseCasPipeline) {
+      cruiseCasPipeline.dispose();
+    }
+    return;
+  }
+  if (!viewerVideo || !viewerCasCanvas) return;
+  if (!cruiseCasPipeline) {
+    cruiseCasPipeline = createCasRenderPipeline({
+      videoEl: viewerVideo,
+      canvasEl: viewerCasCanvas,
+      wrapEl: viewerVideoWrap,
+      onFallback: (reason) => {
+        if (reason === 'no_webgl2' || reason === 'shader_compile_failed') {
+          cruiseCasLevel = CAS_LEVELS.OFF;
+          if (vHudCruiseCasSelect) vHudCruiseCasSelect.value = CAS_LEVELS.OFF;
+        }
+        setViewerStatus('本地 GPU 锐化已自动回退至原生画面渲染');
+      },
+    });
+  }
+  cruiseCasPipeline.setLevel(cruiseCasLevel);
+  cruiseCasPipeline.syncLayout(normalizeViewerScaleMode(viewerPrefs && viewerPrefs.scaleMode));
+  const shouldRun = Boolean(pc && activeMediaMode !== 'data_only' && cruiseCasLevel !== CAS_LEVELS.OFF);
+  cruiseCasPipeline.setEnabled(shouldRun);
+}
+
+async function renegotiateCruiseCodecFallback(reason = 'hevc_sw_or_overload') {
+  if (activeEngineMode === ENGINE_MODES.MACH) return false;
+  if (cruiseRuntimeHevcBlocked || codecFallbackInFlight) return false;
+  cruiseRuntimeHevcBlocked = true;
+  updateCruiseCodecStatusUi();
+  if (!pc || !ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) {
+    return false;
+  }
+  codecFallbackInFlight = true;
+  try {
+    const vt = pc.getTransceivers().find((t) => t.receiver && t.receiver.track && t.receiver.track.kind === 'video');
+    if (
+      vt &&
+      typeof vt.setCodecPreferences === 'function' &&
+      typeof RTCRtpReceiver !== 'undefined' &&
+      typeof RTCRtpReceiver.getCapabilities === 'function'
+    ) {
+      const caps = RTCRtpReceiver.getCapabilities('video');
+      if (caps && Array.isArray(caps.codecs) && caps.codecs.length > 0) {
+        const sorted = sortPreferredVideoCodecs(caps.codecs, false);
+        if (sorted.length > 0) vt.setCodecPreferences(sorted);
+      }
+    }
+    const rawOffer = await pc.createOffer();
+    const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
+    await pc.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true });
+    setViewerStatus('主机 HEVC 编码负载过高，已自动回退 H.264 硬编');
+    return true;
+  } catch {
+    if (pc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    return false;
+  } finally {
+    codecFallbackInFlight = false;
+  }
+}
+
+const clientDecoderProbePromise = probeClientHardwareVideoDecoders()
+  .then((caps) => {
+    localClientVideoDecoders = caps;
+    updateCruiseCodecStatusUi();
+    return caps;
+  })
+  .catch(() => localClientVideoDecoders);
 const vBtnGrabSnapshot = el('vBtnGrabSnapshot');
 const vAutoSnapshotWrap = el('vAutoSnapshotWrap');
 const vAutoSnapshotCheck = el('vAutoSnapshotCheck');
@@ -253,7 +385,13 @@ function resolveViewerCodecPreference() {
     }
     return pref;
   }
-  return Boolean(viewerPrefs.preferHevc);
+  const decision = resolveCruiseSmartCodec({
+    smartHevcEnabled: cruiseSmartHevcEnabled,
+    hostEncoders: remoteHostVideoEncoders,
+    clientDecoders: localClientVideoDecoders,
+    runtimeHevcBlocked: cruiseRuntimeHevcBlocked,
+  });
+  return decision.codec === 'hevc';
 }
 
 function resolveMachBitrateEnvelopeForViewer() {
@@ -1107,6 +1245,9 @@ function applyViewerScaleMode() {
     vHudScaleHint.style.display = mode === 'cover' ? 'flex' : 'none';
   }
   invalidateCachedVideoRect();
+  if (cruiseCasPipeline) {
+    cruiseCasPipeline.syncLayout(mode);
+  }
 }
 
 function syncTuningSelectsFromPrefs() {
@@ -1176,7 +1317,11 @@ function sendCurrentPolicy() {
     sendReliable(payload);
     return;
   }
-  const payload = buildViewerPolicyPayload(viewerPrefs);
+  const payload = buildViewerPolicyPayload({
+    ...viewerPrefs,
+    engineMode: ENGINE_MODES.CRUISE,
+    cruiseSmartCodec: cruiseSmartHevcEnabled ? 'auto_hevc' : 'h264_only',
+  });
   sendReliable({
     t: payload.t,
     preset: payload.preset,
@@ -1184,6 +1329,7 @@ function sendCurrentPolicy() {
     fps: payload.fps,
     maxBitrateKbps: payload.maxBitrateKbps,
     contentHint: payload.contentHint,
+    cruiseSmartCodec: payload.cruiseSmartCodec,
   });
 }
 
@@ -1970,6 +2116,10 @@ async function cleanupRtc() {
   remoteAudioTrack = null;
   pendingRemoteIce = [];
   controlEnabled = false;
+  codecFallbackInFlight = false;
+  if (cruiseCasPipeline) {
+    cruiseCasPipeline.dispose();
+  }
   clearIceDiagUi();
   destroyViewerAgentWssE2ee('viewer_cleanup');
   localIceCandidates = [];
@@ -2240,6 +2390,7 @@ async function startRtc(
       viewerVideo.addEventListener('loadeddata', clearFallbackOnLiveVideo, { once: true });
       viewerVideo.addEventListener('playing', clearFallbackOnLiveVideo, { once: true });
       viewerVideo.play().catch(() => {});
+      syncCruiseCasPipeline();
       updateHudUi();
     }
   };
@@ -2271,6 +2422,11 @@ async function startRtc(
   };
 
   if (activeMediaMode !== 'data_only') {
+    await Promise.race([
+      clientDecoderProbePromise,
+      new Promise((resolve) => setTimeout(resolve, 250)),
+    ]);
+    if (isStale()) return;
     const videoTransceiver = peer.addTransceiver('video', { direction: 'recvonly' });
     try {
       if (
@@ -2495,6 +2651,15 @@ async function startRtc(
         renderRemoteDisplays();
       } else if (msg.t === 'diag:tx') {
         updateMachHudTelemetry(msg);
+        if (activeEngineMode !== ENGINE_MODES.MACH) {
+          if (typeof msg.codec === 'string' && msg.codec) {
+            lastCruiseActiveCodecLabel = msg.codec.replace(/^video\//i, '').toUpperCase();
+            updateCruiseCodecStatusUi();
+          }
+          if (msg.codecFallbackReason === 'hevc_sw_or_overload') {
+            renegotiateCruiseCodecFallback(msg.codecFallbackReason).catch(() => {});
+          }
+        }
       } else if (msg.t === 'display:modes') {
         renderHostDisplayModes(msg);
       } else if (msg.t === 'display:mode_state') {
@@ -2865,6 +3030,12 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       const parsedCap = Number(msg.relayMaxBitrateKbps);
       activeRelayMaxBitrateKbps =
         Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
+      remoteHostVideoEncoders = msg.hostVideoEncoders
+        ? normalizeCodecCapabilities(msg.hostVideoEncoders)
+        : null;
+      cruiseRuntimeHevcBlocked = false;
+      lastCruiseActiveCodecLabel = '';
+      updateCruiseCodecStatusUi();
       machTrafficGuardDismissed = false;
       hideMachTrafficGuard();
       syncMachControlsUi();
@@ -2922,6 +3093,13 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         const parsedCap = Number(msg.relayMaxBitrateKbps);
         activeRelayMaxBitrateKbps =
           Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
+        if (msg.hostVideoEncoders) {
+          remoteHostVideoEncoders = normalizeCodecCapabilities(msg.hostVideoEncoders);
+        }
+        cruiseRuntimeHevcBlocked = false;
+        lastCruiseActiveCodecLabel = '';
+        updateCruiseCodecStatusUi();
+        syncCruiseCasPipeline();
         machTrafficGuardDismissed = false;
         hideMachTrafficGuard();
         syncMachControlsUi();
@@ -4298,6 +4476,30 @@ async function initViewer() {
   if (vHudFpsSelect) vHudFpsSelect.onchange = onCustomTuningChange;
   if (vHudBitrateSelect) vHudBitrateSelect.onchange = onCustomTuningChange;
   if (vHudLatencySelect) vHudLatencySelect.onchange = onCustomTuningChange;
+  if (vHudCruiseCasSelect) {
+    vHudCruiseCasSelect.value = cruiseCasLevel;
+    vHudCruiseCasSelect.onchange = () => {
+      cruiseCasLevel = normalizeCasLevel(vHudCruiseCasSelect.value, CAS_LEVELS.OFF);
+      try {
+        localStorage.setItem(STORAGE_CRUISE_CAS_KEY, cruiseCasLevel);
+      } catch {}
+      syncCruiseCasPipeline();
+      vHudCruiseCasSelect.blur();
+      if (pc && viewerStage) viewerStage.focus();
+    };
+  }
+  if (vHudCruiseSmartHevcCheck) {
+    vHudCruiseSmartHevcCheck.checked = cruiseSmartHevcEnabled;
+    updateCruiseCodecStatusUi();
+    vHudCruiseSmartHevcCheck.onchange = () => {
+      cruiseSmartHevcEnabled = Boolean(vHudCruiseSmartHevcCheck.checked);
+      try {
+        localStorage.setItem(STORAGE_CRUISE_SMART_HEVC_KEY, cruiseSmartHevcEnabled ? '1' : '0');
+      } catch {}
+      updateCruiseCodecStatusUi();
+      sendCurrentPolicy();
+    };
+  }
   if (vHudRelSensSelect) {
     vHudRelSensSelect.onchange = async () => {
       const nextSens = normalizeRelSensitivity(vHudRelSensSelect.value);

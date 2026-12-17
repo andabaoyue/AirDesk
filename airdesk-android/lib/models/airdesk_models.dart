@@ -495,6 +495,35 @@ class VideoDecoderCapabilities {
   }
 }
 
+class HostVideoEncoders {
+  final bool hevcHw;
+  final bool av1Hw;
+  final bool h264Hw;
+
+  const HostVideoEncoders({
+    this.hevcHw = false,
+    this.av1Hw = false,
+    this.h264Hw = true,
+  });
+
+  factory HostVideoEncoders.fromJson(dynamic raw) {
+    if (raw is! Map) return const HostVideoEncoders();
+    return HostVideoEncoders(
+      hevcHw: raw['hevcHw'] == true,
+      av1Hw: raw['av1Hw'] == true,
+      h264Hw: raw['h264Hw'] != false,
+    );
+  }
+
+  String get summaryLabel {
+    final parts = <String>[];
+    if (hevcHw) parts.add('HEVC');
+    if (av1Hw) parts.add('AV1');
+    if (h264Hw) parts.add('H.264');
+    return parts.isEmpty ? 'H.264' : '${parts.join(' / ')} 硬编';
+  }
+}
+
 class MachTrafficGuardPrompt {
   final int estimatedMbPerMin;
   final String reasonLabel;
@@ -562,6 +591,8 @@ class TelemetrySnapshot {
   final int? txTargetFps;
   final int? txEffectiveBitrateKbps;
   final String txCapReason;
+  final bool staticBoostActive;
+  final String? codecFallbackReason;
 
   // Phone RX (inbound-rtp)
   final num? rxFps;
@@ -598,6 +629,8 @@ class TelemetrySnapshot {
     this.txTargetFps,
     this.txEffectiveBitrateKbps,
     this.txCapReason = '',
+    this.staticBoostActive = false,
+    this.codecFallbackReason,
     this.rxFps,
     this.decodeMs,
     this.decoder = '',
@@ -641,6 +674,10 @@ class TelemetrySnapshot {
       txTargetFps: (d['targetFps'] as num?)?.toInt() ?? txTargetFps,
       txEffectiveBitrateKbps: (d['effectiveBitrateKbps'] as num?)?.toInt() ?? txEffectiveBitrateKbps,
       txCapReason: (d['capReason'] ?? '').toString(),
+      staticBoostActive: d['staticBoostActive'] == true,
+      codecFallbackReason: d['codecFallbackReason'] is String && (d['codecFallbackReason'] as String).isNotEmpty
+          ? d['codecFallbackReason'] as String
+          : null,
       rxFps: rxFps,
       decodeMs: decodeMs,
       decoder: decoder,
@@ -694,6 +731,8 @@ class TelemetrySnapshot {
       txTargetFps: txTargetFps,
       txEffectiveBitrateKbps: txEffectiveBitrateKbps,
       txCapReason: txCapReason,
+      staticBoostActive: staticBoostActive,
+      codecFallbackReason: codecFallbackReason,
       rxFps: rxFps ?? this.rxFps,
       decodeMs: decodeMs ?? this.decodeMs,
       decoder: decoder ?? this.decoder,

@@ -111,6 +111,11 @@ process.on('unhandledRejection', (reason) => {
 
 // Force Chromium WebRTC to expose real private LAN / Hotspot IPs instead of .local mDNS
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+// Unlock Windows/macOS hardware HEVC encoding/decoding & WebRTC H.265 send/receive on Electron 33 (Chromium 130)
+app.commandLine.appendSwitch(
+  'enable-features',
+  'PlatformHEVCDecoderSupport,PlatformHEVCEncoderSupport,WebRtcAllowH265Send,WebRtcAllowH265Receive'
+);
 // Unlock AMD MediaFoundation hardware H.264 encoder when blocklisted by Chromium
 app.commandLine.appendSwitch('ignore-gpu-blocklist');
 // Prevent Chromium WebRTC CPU overuse detector from throttling high-fps Mach streams
@@ -121,7 +126,8 @@ app.commandLine.appendSwitch(
   'force-fieldtrials',
   'WebRTC-ForceSendPlayoutDelay/min_ms:0,max_ms:0/' +
     'WebRTC-Pacer-DrainQueue/Enabled/' +
-    'WebRTC-Pacer-KeyframeFlushing/Enabled/'
+    'WebRTC-Pacer-KeyframeFlushing/Enabled/' +
+    'WebRTC-Video-H26xPacketBuffer/Enabled/'
 );
 // Bypass system HTTP/SOCKS proxy for local LAN (IPv4/IPv6), loopback, and Tailscale signaling/health endpoints
 app.commandLine.appendSwitch(

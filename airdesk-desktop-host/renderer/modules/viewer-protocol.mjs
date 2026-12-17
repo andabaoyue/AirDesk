@@ -341,6 +341,8 @@ export function buildViewerPolicyPayload({
   minBitrateKbps = 0,
   lockNativeResolution = undefined,
   codecPreference = '',
+  staticFrameBoost = undefined,
+  cruiseSmartCodec = '',
 } = {}) {
   const isMach = engineMode === 'mach';
   const finalLockNative = isMach ? lockNativeResolution !== false : Boolean(lockNativeResolution);
@@ -395,6 +397,12 @@ export function buildViewerPolicyPayload({
     }
   } else if (engineMode === 'cruise') {
     payload.engineMode = 'cruise';
+    if (typeof staticFrameBoost === 'boolean') {
+      payload.staticFrameBoost = staticFrameBoost;
+    }
+    if (cruiseSmartCodec === 'auto_hevc' || cruiseSmartCodec === 'h264_only') {
+      payload.cruiseSmartCodec = cruiseSmartCodec;
+    }
   }
   if (lat.contentHint) {
     payload.contentHint = lat.contentHint;

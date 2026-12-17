@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import '../models/airdesk_models.dart';
 import '../services/display_mode_selector.dart';
 import '../services/double_tap_snap.dart';
+import '../services/engines/cruise_cas_shader.dart';
 import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
 import '../services/webrtc_session_service.dart';
@@ -85,6 +86,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   String? _lastUiMachFallbackNotice;
   bool _machGuardDialogOpen = false;
   bool _busyMcpDialogOpen = false;
+  final CruiseCasShaderController _casShaderCtrl = CruiseCasShaderController();
+  CruiseCasLevel _lastUiCruiseCasLevel = CruiseCasLevel.off;
 
   // Floating orb position
   double _orbX = 16;
@@ -132,6 +135,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     widget.session.addListener(_onSessionUpdated);
     widget.session.remoteCursorNorm.addListener(_onRemoteCursorUpdated);
     widget.session.remoteRenderer.addListener(_onRendererValueChanged);
+    _lastUiCruiseCasLevel = widget.session.cruiseCasLevel;
+    if (widget.session.engineMode == EngineMode.cruise &&
+        widget.session.cruiseCasLevel != CruiseCasLevel.off) {
+      _ensureCasShaderLoaded();
+    }
     _toastSub = widget.session.toasts.listen(_showToast);
     _clipSub = widget.session.remoteClipboards.listen((txt) async {
       _lastSyncedClip = txt;
@@ -397,6 +405,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.machConfig != _lastUiMachConfig ||
         s.hostDisplayRefreshHz != _lastUiHostRefreshHz ||
         s.machFallbackNotice != _lastUiMachFallbackNotice ||
+        s.cruiseCasLevel != _lastUiCruiseCasLevel ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
     _lastUiPhase = s.phase;
@@ -425,6 +434,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _lastUiMachConfig = s.machConfig;
     _lastUiHostRefreshHz = s.hostDisplayRefreshHz;
     _lastUiMachFallbackNotice = s.machFallbackNotice;
+    _lastUiCruiseCasLevel = s.cruiseCasLevel;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
     setState(() {});
@@ -589,8 +599,19 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     widget.session.sendReliable({'t': 'm:btn', 'button': 'left', 'state': next ? 'down' : 'up'});
   }
 
+  Future<void> _ensureCasShaderLoaded() async {
+    if (_casShaderCtrl.isReady || _casShaderCtrl.hasFailed) return;
+    final ok = await _casShaderCtrl.ensureLoaded();
+    if (!mounted) return;
+    if (!ok && _casShaderCtrl.hasFailed) {
+      _showToast('当前设备 GPU 锐化初始化失败，已自动回退原生画面');
+    }
+    setState(() {});
+  }
+
   @override
   void dispose() {
+    _casShaderCtrl.dispose();
     _releaseDragLockIfNeeded();
     _releaseLockedMods(notifyUi: false);
     WidgetsBinding.instance.removeObserver(this);
@@ -1074,6 +1095,19 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
               );
             }
 
+            final activeCasLevel = widget.session.cruiseCasLevel;
+            if (widget.session.engineMode == EngineMode.cruise &&
+                activeCasLevel != CruiseCasLevel.off &&
+                !_casShaderCtrl.isReady &&
+                !_casShaderCtrl.hasFailed &&
+                CruiseCasShaderController.isShaderSupported) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) _ensureCasShaderLoaded();
+              });
+            }
+            final casFilter = widget.session.engineMode == EngineMode.cruise
+                ? _casShaderCtrl.buildImageFilter(activeCasLevel)
+                : null;
             final videoWidget = StageVideoLayer(
               stageSize: stageSize,
               renderer: widget.session.remoteRenderer,
@@ -1083,6 +1117,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
               fallbackTxH: widget.session.telemetry.txH,
               localCursorNorm: _localCursorNorm,
               inputMode: _inputMode,
+              engineMode: widget.session.engineMode,
+              casLevel: activeCasLevel,
+              casImageFilter: casFilter,
             );
             final enableInteractiveZoom = _scaleMode == ViewScaleMode.freeZoom || isPortrait;
 

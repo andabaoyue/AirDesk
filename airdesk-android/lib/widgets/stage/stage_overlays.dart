@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/display_mode_selector.dart';
+import '../../services/engines/cruise_cas_shader.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 import 'stage_host_display_panel.dart';
@@ -1028,6 +1029,92 @@ class StageControlDrawer extends StatelessWidget {
           ),
           const SizedBox(height: 8),
           ...rows,
+          const SizedBox(height: 10),
+          Text(
+            '巡航 · GPU 锐化（CAS）',
+            style: TextStyle(fontSize: 12.5, color: c.textPrimary, fontWeight: FontWeight.w600),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            CruiseCasShaderController.isShaderSupported
+                ? '本地零流量锐化小字与代码边缘'
+                : '当前渲染器不支持着色器，自动启用高阶缩放滤波',
+            style: TextStyle(fontSize: 11, color: c.textSecondary),
+          ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              for (final lvl in CruiseCasLevel.values) ...[
+                if (lvl != CruiseCasLevel.off) const SizedBox(width: 6),
+                Expanded(
+                  child: Material(
+                    color: session.cruiseCasLevel == lvl ? c.accentSoft : c.surfaceSubtle,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      side: BorderSide(
+                        color: session.cruiseCasLevel == lvl ? c.accent : c.divider,
+                      ),
+                    ),
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(10),
+                      onTap: () => session.setCruiseCasLevel(lvl),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Center(
+                          child: Text(
+                            lvl.label,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: session.cruiseCasLevel == lvl
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                              color: session.cruiseCasLevel == lvl
+                                  ? c.accent
+                                  : c.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          const SizedBox(height: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: c.divider),
+            ),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '智能省流编码（自动优先 HEVC）',
+                        style: TextStyle(fontSize: 12, color: c.textPrimary, fontWeight: FontWeight.w500),
+                      ),
+                      Text(
+                        session.resolveCruiseCodecDecision().preferHevc
+                            ? '双端真硬编/硬解就绪 · 优先 HEVC'
+                            : '当前自动走 H.264 通用硬编',
+                        style: TextStyle(fontSize: 10.5, color: c.textSecondary),
+                      ),
+                    ],
+                  ),
+                ),
+                Switch(
+                  value: session.cruiseSmartHevcEnabled,
+                  onChanged: (v) => session.setCruiseSmartHevcEnabled(v),
+                ),
+              ],
+            ),
+          ),
         ],
         const SizedBox(height: 10),
         _buildResolutionAdapterSection(context),
@@ -1386,70 +1473,72 @@ class StageControlDrawer extends StatelessWidget {
                     );
                   }).toList(),
                 ),
-                const SizedBox(height: 10),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    '视频编码格式偏好（重连后生效）',
-                    style: TextStyle(fontSize: 12, color: c.textSecondary),
+                if (session.engineMode == EngineMode.mach) ...[
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '视频编码格式偏好（重连后生效）',
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
                   ),
-                ),
-                const SizedBox(height: 6),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Material(
-                        color: !preferHevc ? c.accentSoft : c.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          side: BorderSide(color: !preferHevc ? c.accent : c.divider),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: () => onChangePreferHevc(false),
-                          child: Container(
-                            height: 38,
-                            alignment: Alignment.center,
-                            child: Text(
-                              'H.264 通用硬解',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: !preferHevc ? FontWeight.w600 : FontWeight.w400,
-                                color: !preferHevc ? c.accent : c.textPrimary,
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Material(
+                          color: !preferHevc ? c.accentSoft : c.surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(color: !preferHevc ? c.accent : c.divider),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => onChangePreferHevc(false),
+                            child: Container(
+                              height: 38,
+                              alignment: Alignment.center,
+                              child: Text(
+                                'H.264 通用硬解',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: !preferHevc ? FontWeight.w600 : FontWeight.w400,
+                                  color: !preferHevc ? c.accent : c.textPrimary,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                    const SizedBox(width: 6),
-                    Expanded(
-                      child: Material(
-                        color: preferHevc ? c.accentSoft : c.surface,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                          side: BorderSide(color: preferHevc ? c.accent : c.divider),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: InkWell(
-                          onTap: () => onChangePreferHevc(true),
-                          child: Container(
-                            height: 38,
-                            alignment: Alignment.center,
-                            child: Text(
-                              'H.265 (HEVC)',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: preferHevc ? FontWeight.w600 : FontWeight.w400,
-                                color: preferHevc ? c.accent : c.textPrimary,
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Material(
+                          color: preferHevc ? c.accentSoft : c.surface,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(8),
+                            side: BorderSide(color: preferHevc ? c.accent : c.divider),
+                          ),
+                          clipBehavior: Clip.antiAlias,
+                          child: InkWell(
+                            onTap: () => onChangePreferHevc(true),
+                            child: Container(
+                              height: 38,
+                              alignment: Alignment.center,
+                              child: Text(
+                                'H.265 (HEVC)',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: preferHevc ? FontWeight.w600 : FontWeight.w400,
+                                  color: preferHevc ? c.accent : c.textPrimary,
+                                ),
                               ),
                             ),
                           ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 6),
                 SwitchListTile.adaptive(
                   contentPadding: EdgeInsets.zero,

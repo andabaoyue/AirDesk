@@ -150,6 +150,7 @@ export function createAbrController() {
     txKbps = null,
     lastClientDiag,
     lastClientDiagAt,
+    isStaticBoostActive = false,
     nowMs = Date.now(),
   }) {
     if (!hasActivePeer || !hasPc || !hasVideoSender || isIdleThrottled || hostInSecureDesktop) {
@@ -192,10 +193,11 @@ export function createAbrController() {
     // 20-300 kbps. Do not treat stale ALR bandwidth flags as active congestion or block recovery.
     const staleAlrBandwidth =
       limitReason === 'bandwidth' &&
-      typeof txKbps === 'number' &&
-      txKbps < Math.min(500, Math.round(state.currentTargetKbps * 0.25)) &&
+      (isStaticBoostActive ||
+        (typeof txKbps === 'number' &&
+          txKbps < Math.min(500, Math.round(state.currentTargetKbps * 0.25)))) &&
       rttMs !== null &&
-      rttMs <= (isLanLike ? 30 : 80) &&
+      rttMs <= (isLanLike ? 30 : isStaticBoostActive ? 280 : 80) &&
       (clientJbMs === null || clientJbMs <= 20) &&
       (clientJbTargetMs === null || clientJbTargetMs <= 120) &&
       !clientJbBloated;
@@ -220,7 +222,10 @@ export function createAbrController() {
     // congestion signal (dropped frames, jitter buffer > 60ms, jbTargetMs > 250ms,
     // jbBloated, RTT > freezeRttThreshold, or encoder/network limit).
     const isStaticIdleStream =
-      typeof txFps === 'number' && txFps < 6 && effectiveDropped === 0 && !limitCongested && !clientJbBloated;
+      (isStaticBoostActive || (typeof txFps === 'number' && txFps < 6)) &&
+      effectiveDropped === 0 &&
+      !limitCongested &&
+      !clientJbBloated;
     const staticZeroBacklog =
       isStaticIdleStream && clientJbTargetMs !== null && clientJbTargetMs <= 60;
     const rttCongested =

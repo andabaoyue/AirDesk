@@ -79,6 +79,15 @@ export function normalizeEngineMode(raw) {
   return raw === 'mach' ? 'mach' : 'cruise';
 }
 
+export function normalizeVideoEncoders(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  return {
+    hevcHw: raw.hevcHw === true,
+    av1Hw: raw.av1Hw === true,
+    h264Hw: raw.h264Hw !== false,
+  };
+}
+
 export function parseOptionalRelayMaxBitrateKbps(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   const n = Number(raw);
@@ -942,6 +951,10 @@ export function createRelayServer(options = {}) {
               if (msg.capabilities && typeof msg.capabilities === 'object') {
                 existing.hostCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
               }
+              const resumedEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+              if (resumedEncoders) {
+                existing.hostVideoEncoders = resumedEncoders;
+              }
               existing.failedAttempts = 0;
               roomsByCode.set(resumedCode, existing);
               roomsByHostId.delete(hostId);
@@ -1002,6 +1015,7 @@ export function createRelayServer(options = {}) {
             msg.capabilities && typeof msg.capabilities === 'object'
               ? normalizeSessionCapabilities(msg.capabilities, false)
               : null,
+          hostVideoEncoders: normalizeVideoEncoders(msg.hostVideoEncoders),
           activeSessionCapabilities: null,
           pendingClientWs: null,
           pendingClientMeta: null,
@@ -1218,6 +1232,7 @@ export function createRelayServer(options = {}) {
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
             engineMode: requestedEngineMode,
             ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+            ...(matchedRoom.hostVideoEncoders ? { hostVideoEncoders: matchedRoom.hostVideoEncoders } : {}),
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
             sessionToken: msg.sessionToken,
@@ -1324,6 +1339,10 @@ export function createRelayServer(options = {}) {
         if (typeof msg.audioEnabled === 'boolean') {
           room.audioEnabled = msg.audioEnabled;
         }
+        const updatedEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+        if (updatedEncoders) {
+          room.hostVideoEncoders = updatedEncoders;
+        }
         if (msg.capabilities && typeof msg.capabilities === 'object') {
           room.hostCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
           if (room.activeSessionCapabilities && !room.activeSessionEphemeral) {
@@ -1421,6 +1440,8 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
         room.activeSessionCapabilities = capabilities;
+        const pwEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+        if (pwEncoders) room.hostVideoEncoders = pwEncoders;
         const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
@@ -1431,6 +1452,7 @@ export function createRelayServer(options = {}) {
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           engineMode: approvedEngineMode,
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+          ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
@@ -1493,6 +1515,8 @@ export function createRelayServer(options = {}) {
         const approvedMode = msg.mode === 'full_control' ? 'full_control' : 'view_only';
         const capabilities = normalizeSessionCapabilities(msg.capabilities || room.hostCapabilities, false);
         room.activeSessionCapabilities = capabilities;
+        const tokEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+        if (tokEncoders) room.hostVideoEncoders = tokEncoders;
         const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
@@ -1503,6 +1527,7 @@ export function createRelayServer(options = {}) {
           mediaMode: pending.mediaMode === 'data_only' ? 'data_only' : 'av',
           engineMode: approvedEngineMode,
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+          ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
@@ -1549,6 +1574,8 @@ export function createRelayServer(options = {}) {
             : null;
         const capabilities = normalizeSessionCapabilities(msg.capabilities, isEphemeral);
         room.activeSessionCapabilities = capabilities;
+        const decisionEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+        if (decisionEncoders) room.hostVideoEncoders = decisionEncoders;
         if (isEphemeral) {
           room.activeSessionToken = null;
           room.activeSessionEphemeral = true;
@@ -1563,6 +1590,7 @@ export function createRelayServer(options = {}) {
             engineMode: approvedEngineMode,
             ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
             ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+            ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
             iceServers: await getIceServersAsync(),
@@ -1601,6 +1629,7 @@ export function createRelayServer(options = {}) {
           ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
           engineMode: approvedEngineMode,
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
+          ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
@@ -1669,6 +1698,8 @@ export function createRelayServer(options = {}) {
           return;
         }
         const nextMode = normalizeEngineMode(msg.engineMode);
+        const readyEncoders = normalizeVideoEncoders(msg.hostVideoEncoders);
+        if (readyEncoders) room.hostVideoEncoders = readyEncoders;
         sendWs(room.activeClientWs, {
           type: 'session:engine_ready',
           engineMode: nextMode,
@@ -1677,6 +1708,7 @@ export function createRelayServer(options = {}) {
           ...(Number.isFinite(Number(msg.hostDisplayFrequency)) && Number(msg.hostDisplayFrequency) > 0
             ? { hostDisplayFrequency: Math.round(Number(msg.hostDisplayFrequency)) }
             : {}),
+          ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(msg.busyMcp === true ? { busyMcp: true } : {}),
           ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
         });

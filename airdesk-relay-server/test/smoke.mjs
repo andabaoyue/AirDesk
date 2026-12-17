@@ -2005,6 +2005,51 @@ async function run() {
         assert.equal(legacyApp.engineMode, 'cruise');
         assert.equal(legacyApp.relayMaxBitrateKbps, 20000);
 
+        // 19. v0.26.0 hostVideoEncoders forwarding, legacy omission, engine_ready & sanitizer
+        const encHost = await openWs(cappedWs);
+        const encCreatedP = nextMsg(encHost, (m) => m.type === 'host:created');
+        encHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            accessKey: 'dual-mode-key',
+            hostLabel: 'HevcHost',
+            protoVersion: 2,
+            hostVideoEncoders: { hevcHw: true, av1Hw: false, h264Hw: true },
+          })
+        );
+        const encCreated = await encCreatedP;
+        const encClient = await openWs(cappedWs);
+        const encReqP = nextMsg(encHost, (m) => m.type === 'host:approval_request');
+        encClient.send(
+          JSON.stringify({
+            type: 'client:join',
+            code: encCreated.code,
+            deviceLabel: 'HevcClient',
+            protoVersion: 2,
+          })
+        );
+        await encReqP;
+        const encAppP = nextMsg(encClient, (m) => m.type === 'client:approved');
+        encHost.send(JSON.stringify({ type: 'host:approval_decision', approved: true, mode: 'view_only' }));
+        const encApp = await encAppP;
+        assert.deepEqual(encApp.hostVideoEncoders, { hevcHw: true, av1Hw: false, h264Hw: true });
+        assert.equal('hostVideoEncoders' in legacyApp, false);
+
+        const encReadyP = nextMsg(encClient, (m) => m.type === 'session:engine_ready');
+        encHost.send(
+          JSON.stringify({
+            type: 'session:engine_ready',
+            engineMode: 'cruise',
+            ok: true,
+            hostVideoEncoders: { hevcHw: 'yes', av1Hw: 1, h264Hw: true, extraJunk: 'x'.repeat(2048) },
+          })
+        );
+        const encReady = await encReadyP;
+        assert.deepEqual(encReady.hostVideoEncoders, { hevcHw: false, av1Hw: false, h264Hw: true });
+        assert.deepEqual(Object.keys(encReady.hostVideoEncoders).sort(), ['av1Hw', 'h264Hw', 'hevcHw']);
+
+        encClient.close();
+        encHost.close();
         cLegacy.close();
         hWs2.close();
         hWs.close();
@@ -2013,7 +2058,7 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_18_CHECKS_PASSED');
+    console.log('RELAY_SMOKE_TEST_ALL_19_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

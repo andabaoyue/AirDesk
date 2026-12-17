@@ -1,6 +1,7 @@
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
+import '../../services/engines/cruise_cas_shader.dart';
 import '../../services/storage_service.dart';
 import '../../theme/airdesk_theme.dart';
 import 'engine_mode_slash_circle.dart';
@@ -78,6 +79,8 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   late bool _machTrafficGuardEnabled;
   late ScenePreset _preset;
   late bool _preferHevc;
+  CruiseCasLevel _cruiseCasLevel = CruiseCasLevel.off;
+  bool _cruiseSmartHevc = true;
   late bool _allowOverlayTun;
   String? _tailscaleIp;
   late List<String> _overlayIps;
@@ -103,6 +106,17 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     _customIceRaw = widget.customIceRaw;
     _forceTurnRelay = widget.forceTurnRelay;
     _batteryExempt = widget.batteryExempt;
+    _loadCruiseQualityPrefs();
+  }
+
+  Future<void> _loadCruiseQualityPrefs() async {
+    final casWire = await widget.storage.getCruiseCasLevelWire();
+    final smartHevc = await widget.storage.getCruiseSmartHevcEnabled();
+    if (!mounted) return;
+    setState(() {
+      _cruiseCasLevel = CruiseCasLevel.fromWire(casWire);
+      _cruiseSmartHevc = smartHevc;
+    });
   }
 
   Future<void> _setEngineMode(EngineMode mode) async {
@@ -365,18 +379,92 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 ),
               SwitchListTile(
                 title: Text(
-                  '优先使用 H.265 编码',
+                  '智能省流编码（自动优先 HEVC）',
                   style: TextStyle(fontSize: 15, color: c.textPrimary),
                 ),
                 subtitle: Text(
-                  '画质更清、省流量；不支持时自动回退 H.264',
+                  '双端真硬编+硬解自动走 HEVC，否则安全回退 H.264（本机：${widget.decoderCaps.summaryLabel}）',
                   style: TextStyle(fontSize: 12.5, color: c.textSecondary),
                 ),
-                value: _preferHevc,
-                onChanged: (v) {
-                  setState(() => _preferHevc = v);
+                value: _cruiseSmartHevc,
+                onChanged: (v) async {
+                  setState(() {
+                    _cruiseSmartHevc = v;
+                    _preferHevc = v;
+                  });
+                  await widget.storage.setCruiseSmartHevcEnabled(v);
                   widget.onToggleHevc(v);
                 },
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '巡航 GPU 锐化（AMD CAS）',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      CruiseCasShaderController.isShaderSupported
+                          ? '零流量开销提升弱网小字清晰度（默认关闭，可按需开启）'
+                          : '当前设备渲染器不支持 GPU 锐化（开启时自动启用高阶缩放滤波）',
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(11),
+                        border: Border.all(color: c.divider),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final lvl in CruiseCasLevel.values)
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () async {
+                                  setState(() => _cruiseCasLevel = lvl);
+                                  await widget.storage.setCruiseCasLevelWire(lvl.wireValue);
+                                },
+                                child: Container(
+                                  constraints: const BoxConstraints(minHeight: 38),
+                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: _cruiseCasLevel == lvl ? c.surface : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: _cruiseCasLevel == lvl
+                                        ? Border.all(color: c.divider)
+                                        : null,
+                                  ),
+                                  child: Text(
+                                    lvl.label,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: _cruiseCasLevel == lvl
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: _cruiseCasLevel == lvl
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
             ]),
           ] else ...[
