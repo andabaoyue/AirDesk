@@ -237,12 +237,29 @@ function computeTieredVideoBitrates() {
       relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
     });
   }
+  const isRelay = getEffectiveChannel() === 'relay';
+  const fps = captureMaxFps();
+  const resolution = (resolutionSelect && resolutionSelect.value) || '1080p';
+  if (typeof activeSessionEngine !== 'undefined' && activeSessionEngine && typeof activeSessionEngine.resolveBitrateEnvelope === 'function') {
+    const env = activeSessionEngine.resolveBitrateEnvelope({
+      isRelay,
+      isOverlay: activePeerIsOverlay,
+      lanNoStun: getEffectiveLanNoStun(),
+      fps,
+      resolution,
+      activeSignalingChannel,
+      signalingMode: signalingModeSelect ? signalingModeSelect.value : 'local',
+      relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+    });
+    activeSessionCapReason = env.capReason || null;
+    return env;
+  }
   return calcTieredBitrates({
-    isRelay: getEffectiveChannel() === 'relay',
+    isRelay,
     lanNoStun: getEffectiveLanNoStun(),
     activePeerIsOverlay,
-    fps: captureMaxFps(),
-    resolution: (resolutionSelect && resolutionSelect.value) || '1080p',
+    fps,
+    resolution,
   });
 }
 
@@ -3271,12 +3288,30 @@ async function handleOffer(remoteSdp) {
             mediaCapture.clearWarmDisplayTracks();
             await mediaCapture.switchActiveDisplay(displaySelect.value, true);
           }
-          const maxPolicyCap = resolvePolicyBitrateCapKbps({
-            activeSignalingChannel,
-            signalingMode: signalingModeSelect ? signalingModeSelect.value : 'local',
-          });
-          const targetBitrate = Math.min(maxPolicyCap, Math.max(1000, Number(data.maxBitrateKbps) || 15000));
           const targetFps = reqFps > 0 ? reqFps : data.preset === 'office_saver' ? 20 : captureMaxFps();
+          let targetBitrate;
+          if (activeSessionEngine && typeof activeSessionEngine.resolveBitrateEnvelope === 'function') {
+            const env = activeSessionEngine.resolveBitrateEnvelope({
+              isRelay: getEffectiveChannel() === 'relay',
+              isOverlay: activePeerIsOverlay,
+              lanNoStun: getEffectiveLanNoStun(),
+              fps: targetFps,
+              resolution: (resolutionSelect && resolutionSelect.value) || '1080p',
+              requestedMaxKbps: Number(data.maxBitrateKbps) || 15000,
+              activeSignalingChannel,
+              signalingMode: signalingModeSelect ? signalingModeSelect.value : 'local',
+              relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+            });
+            targetBitrate = env.maxKbps;
+            activeSessionCapReason = env.capReason || null;
+          } else {
+            const maxPolicyCap = resolvePolicyBitrateCapKbps({
+              activeSignalingChannel,
+              signalingMode: signalingModeSelect ? signalingModeSelect.value : 'local',
+            });
+            targetBitrate = Math.min(maxPolicyCap, Math.max(1000, Number(data.maxBitrateKbps) || 15000));
+            activeSessionCapReason = null;
+          }
           resetAdaptiveBitrate(targetBitrate);
           lastAppliedVideoParams = null;
           await applyVideoParameters(abr.state.currentTargetKbps, targetFps);

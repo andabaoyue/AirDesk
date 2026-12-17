@@ -112,7 +112,7 @@ void main() {
   group('A1.2 JitterBufferGuard state machine', () {
     test('soft_reclamp after 2 ticks, hard_escalate + jbBloated after 3 ticks, recovers after 3 healthy ticks', () {
       final guard = JitterBufferGuard();
-      // LAN: soft=200, hard=380, healthy=120
+      // LAN: soft=150, hard=290, healthy=90
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 250, nowMs: 1000), isNull);
       final dSoft = guard.evaluate(isWan: false, rxFps: 30, jbMs: 260, nowMs: 3000);
       expect(dSoft, isNotNull);
@@ -120,7 +120,7 @@ void main() {
       expect(dSoft.sendPli, isTrue);
       expect(guard.jbBloated, isFalse);
 
-      // Escalate to hard (>380ms for 3 ticks, >600ms triggers track rebind)
+      // Escalate to hard (>290ms for 3 ticks, >600ms triggers track rebind)
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 5000), isNull);
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 7000), isNull);
       final dHard = guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 9000);

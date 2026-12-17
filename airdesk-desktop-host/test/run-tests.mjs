@@ -9605,6 +9605,20 @@ async function runV026CruiseQualityTests() {
   assert.equal(getJitterBufferProfile('balanced').softMs, 210);
   assert.equal(getJitterBufferProfile('sharp_text').softMs, 260);
   assert.equal(getJitterBufferProfile('mach').softMs, 90, 'Mach JB profile must remain untouched');
+  const cruiseRelayCapEnv = cruiseEngine.resolveBitrateEnvelope({
+    isRelay: true,
+    activeSignalingChannel: 'relay',
+    signalingMode: 'remote',
+    requestedMaxKbps: 12000,
+    relayMaxBitrateKbps: 6000,
+  });
+  assert.equal(cruiseRelayCapEnv.maxKbps, 6000, 'Cruise relay policy must obey RELAY_MAX_BITRATE_KBPS hard cap');
+  assert.equal(cruiseRelayCapEnv.capReason, 'relay_cap');
+  assert.ok(
+    hostSrcV26.includes('activeSessionEngine.resolveBitrateEnvelope({') &&
+      hostSrcV26.includes('activeSessionCapReason = env.capReason || null;'),
+    'host.js Cruise path must route through resolveBitrateEnvelope and report relay_cap'
+  );
 }
 
 await runV026CruiseQualityTests();
