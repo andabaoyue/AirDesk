@@ -241,7 +241,7 @@ function computeTieredVideoBitrates() {
   const fps = captureMaxFps();
   const resolution = (resolutionSelect && resolutionSelect.value) || '1080p';
   if (typeof activeSessionEngine !== 'undefined' && activeSessionEngine && typeof activeSessionEngine.resolveBitrateEnvelope === 'function') {
-    const env = activeSessionEngine.resolveBitrateEnvelope({
+    return activeSessionEngine.resolveBitrateEnvelope({
       isRelay,
       isOverlay: activePeerIsOverlay,
       lanNoStun: getEffectiveLanNoStun(),
@@ -251,8 +251,6 @@ function computeTieredVideoBitrates() {
       signalingMode: signalingModeSelect ? signalingModeSelect.value : 'local',
       relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
     });
-    activeSessionCapReason = env.capReason || null;
-    return env;
   }
   return calcTieredBitrates({
     isRelay,
@@ -591,7 +589,7 @@ function setActiveSessionEngine(mode) {
 }
 
 function resetAdaptiveBitrate(baseMaxOverride = null) {
-  const defaultMax = computeTieredVideoBitrates().maxKbps || 15000;
+  const defaultMax = baseMaxOverride || computeTieredVideoBitrates().maxKbps || 15000;
   abr.reset({
     baseMaxOverride,
     defaultMaxKbps: defaultMax,
@@ -2684,6 +2682,7 @@ async function handleIceRestartOffer(remoteSdp) {
     disconnectGraceTimer = null;
   }
   const tier = computeTieredVideoBitrates();
+  activeSessionCapReason = tier.capReason || null;
   const boostedOfferSdp = boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps);
   const offerExt = ensurePlayoutDelayExtInSdp(boostedOfferSdp);
   const tunedOfferSdp = enhanceAudioOpusSdp(offerExt.sdp);
@@ -2830,6 +2829,7 @@ async function handleMediaUpgradeOffer(remoteSdp) {
 
   try {
     const tier = computeTieredVideoBitrates();
+    if (wantsVideo) activeSessionCapReason = tier.capReason || null;
     const boostedOfferSdp = wantsVideo
       ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
       : remoteSdp;
@@ -3464,6 +3464,7 @@ async function handleOffer(remoteSdp) {
 
   try {
     const tier = computeTieredVideoBitrates();
+    if (wantsVideo) activeSessionCapReason = tier.capReason || null;
     const boostedOfferSdp = wantsVideo
       ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
       : remoteSdp;
