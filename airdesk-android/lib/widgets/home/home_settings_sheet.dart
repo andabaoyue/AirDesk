@@ -164,11 +164,11 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
 
   Widget _groupBox(List<Widget> children) {
     final c = context.adColors;
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
+    return Material(
+      color: c.surface,
+      shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: c.divider, width: 1),
+        side: BorderSide(color: c.divider, width: 1),
       ),
       clipBehavior: Clip.antiAlias,
       child: Column(

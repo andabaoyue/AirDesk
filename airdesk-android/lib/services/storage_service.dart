@@ -700,7 +700,8 @@ class StorageService {
   Future<String> getKeyRemapMode() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_kKeyRemapMode);
-    if (raw == 'off' || raw == 'swap_cmd_ctrl' || raw == 'auto') return raw;
+    if (raw == 'off') return 'off';
+    if (raw == 'swap_cmd_ctrl') return 'swap_cmd_ctrl';
     return 'auto';
   }
 

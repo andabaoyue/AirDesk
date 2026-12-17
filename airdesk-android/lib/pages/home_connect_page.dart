@@ -2028,7 +2028,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
                   FilledButton.icon(
                     onPressed: busy ? null : () => _openConnectSheet(),
                     icon: const Icon(Icons.add_rounded, size: 18),
-                    label: const Text('连接新电脑'),
+                    label: const Text('连接电脑'),
                   ),
                   OutlinedButton.icon(
                     onPressed: busy ? null : _scanQrAndConnect,
