@@ -101,7 +101,7 @@ class EngineModeSlashCircle extends StatelessWidget {
       fit: BoxFit.contain,
       filterQuality: FilterQuality.none,
       gaplessPlayback: true,
-      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      errorBuilder: (_, _, _) => const SizedBox.shrink(),
     );
     if (!cruiseSelected) {
       chulanImg = ColorFiltered(
@@ -117,7 +117,7 @@ class EngineModeSlashCircle extends StatelessWidget {
       fit: BoxFit.contain,
       filterQuality: FilterQuality.medium,
       gaplessPlayback: true,
-      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+      errorBuilder: (_, _, _) => const SizedBox.shrink(),
     );
     if (!machSelected) {
       hakimiImg = ColorFiltered(

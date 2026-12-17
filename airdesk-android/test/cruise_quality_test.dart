@@ -11,23 +11,39 @@ import 'package:airdesk_app/services/engines/cruise_engine.dart';
 import 'package:airdesk_app/services/storage_service.dart';
 import 'package:airdesk_app/widgets/stage/stage_video_layer.dart';
 
-class _FakeVideoRenderer extends ValueNotifier<RTCVideoValue> implements RTCVideoRenderer {
-  _FakeVideoRenderer({this.fakeTextureId = 7})
-      : super(const RTCVideoValue(width: 1920, height: 1080, renderVideo: true));
-
-  final int? fakeTextureId;
-
-  @override
-  int? get textureId => fakeTextureId;
+class _FakeVideoRenderer implements RTCVideoRenderer {
+  final ValueNotifier<RTCVideoValue> _notifier = ValueNotifier<RTCVideoValue>(
+    const RTCVideoValue(width: 1920, height: 1080, renderVideo: true),
+  );
 
   @override
-  bool get renderVideo => value.renderVideo;
+  RTCVideoValue get value => _notifier.value;
 
   @override
-  int get videoWidth => value.width.toInt();
+  set value(RTCVideoValue newValue) => _notifier.value = newValue;
 
   @override
-  int get videoHeight => value.height.toInt();
+  void addListener(VoidCallback listener) => _notifier.addListener(listener);
+
+  @override
+  void removeListener(VoidCallback listener) => _notifier.removeListener(listener);
+
+  @override
+  Future<void> dispose() async {
+    _notifier.dispose();
+  }
+
+  @override
+  int? get textureId => 7;
+
+  @override
+  bool get renderVideo => _notifier.value.renderVideo;
+
+  @override
+  int get videoWidth => _notifier.value.width.toInt();
+
+  @override
+  int get videoHeight => _notifier.value.height.toInt();
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);

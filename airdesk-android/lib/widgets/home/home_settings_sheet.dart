@@ -78,7 +78,6 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   late MachConfig _machConfig;
   late bool _machTrafficGuardEnabled;
   late ScenePreset _preset;
-  late bool _preferHevc;
   CruiseCasLevel _cruiseCasLevel = CruiseCasLevel.off;
   bool _cruiseSmartHevc = true;
   late bool _allowOverlayTun;
@@ -98,7 +97,6 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     _machConfig = widget.machConfig;
     _machTrafficGuardEnabled = widget.machTrafficGuardEnabled;
     _preset = widget.selectedPreset;
-    _preferHevc = widget.preferHevc;
     _allowOverlayTun = widget.allowOverlayTun;
     _tailscaleIp = widget.localTailscaleIp;
     _overlayIps = List<String>.from(widget.overlayIps);
@@ -390,7 +388,6 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 onChanged: (v) async {
                   setState(() {
                     _cruiseSmartHevc = v;
-                    _preferHevc = v;
                   });
                   await widget.storage.setCruiseSmartHevcEnabled(v);
                   widget.onToggleHevc(v);

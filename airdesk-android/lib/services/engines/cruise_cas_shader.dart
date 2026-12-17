@@ -31,7 +31,6 @@ class CruiseCasShaderController {
 
   static bool get isShaderSupported => ui.ImageFilter.isShaderFilterSupported;
 
-  ui.FragmentProgram? _program;
   ui.FragmentShader? _shader;
   bool _loading = false;
   bool _failed = false;
@@ -56,7 +55,6 @@ class CruiseCasShaderController {
     try {
       final program = await ui.FragmentProgram.fromAsset(_assetPath);
       if (_disposed) return false;
-      _program = program;
       _shader = program.fragmentShader();
       _fallbackReason = null;
       return true;
@@ -93,6 +91,5 @@ class CruiseCasShaderController {
       _shader?.dispose();
     } catch (_) {}
     _shader = null;
-    _program = null;
   }
 }
