@@ -582,6 +582,9 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun applyStreamOrientation(mode: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode) {
+            return
+        }
         requestedOrientation = when (mode.lowercase()) {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
             "landscape" -> ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
@@ -590,19 +593,22 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun enterFullscreenMode(orientation: String = "auto") {
-        applyStreamOrientation(orientation)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            val lp = window.attributes
-            lp.layoutInDisplayCutoutMode =
-                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            window.attributes = lp
+        val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
+        if (!inMultiWindow) {
+            applyStreamOrientation(orientation)
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val lp = window.attributes
+                lp.layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                window.attributes = lp
+            }
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
         }
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val controller = WindowInsetsControllerCompat(window, window.decorView)
-        controller.systemBarsBehavior =
-            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
     private fun exitFullscreenMode() {
@@ -1265,7 +1271,12 @@ class MainActivity : FlutterActivity() {
                 return true
             }
             if (isExternal) {
-                val code = mapKeyCodeToWebCode(event.keyCode)
+                // Many tablet magnetic/Bluetooth keyboards map physical Esc to KEYCODE_BACK
+                val code = if (event.keyCode == KeyEvent.KEYCODE_BACK) {
+                    "Escape"
+                } else {
+                    mapKeyCodeToWebCode(event.keyCode)
+                }
                 if (code != null && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP)) {
                     if (event.repeatCount == 0 || event.action == KeyEvent.ACTION_DOWN) {
                         eventSink?.success(
@@ -1295,12 +1306,18 @@ class MainActivity : FlutterActivity() {
         if ((prev and MotionEvent.BUTTON_TERTIARY) != 0) {
             eventSink?.success(mapOf("t" to "m:btn", "button" to "middle", "state" to "up"))
         }
+        if ((prev and MotionEvent.BUTTON_FORWARD) != 0) {
+            eventSink?.success(mapOf("t" to "m:btn", "button" to "x2", "state" to "up"))
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (!hasFocus) {
             releaseCapturedMouseButtons()
+            if (captureExternalInput) {
+                eventSink?.success(mapOf("t" to "k:release_all", "reason" to "window_focus_lost"))
+            }
         }
     }
 
@@ -1357,20 +1374,39 @@ class MainActivity : FlutterActivity() {
                     mapOf("t" to "m:btn", "button" to "middle", "state" to if (middleNow) "down" else "up")
                 )
             }
+
+            val forwardNow = (buttons and MotionEvent.BUTTON_FORWARD) != 0
+            val forwardPrev = (prev and MotionEvent.BUTTON_FORWARD) != 0
+            if (forwardNow != forwardPrev) {
+                eventSink?.success(
+                    mapOf("t" to "m:btn", "button" to "x2", "state" to if (forwardNow) "down" else "up")
+                )
+            }
         }
 
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE -> {
-                val dx = event.getAxisValue(MotionEvent.AXIS_X)
-                val dy = event.getAxisValue(MotionEvent.AXIS_Y)
+                var dx = event.getAxisValue(MotionEvent.AXIS_X)
+                var dy = event.getAxisValue(MotionEvent.AXIS_Y)
+                if (dx == 0f && dy == 0f) {
+                    dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                    dy = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+                }
                 if (dx != 0f || dy != 0f) {
                     eventSink?.success(mapOf("t" to "m:rel", "dx" to dx.toDouble(), "dy" to dy.toDouble()))
                 }
             }
             MotionEvent.ACTION_SCROLL -> {
                 val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vScroll != 0f) {
-                    eventSink?.success(mapOf("t" to "m:whl", "dy" to (-vScroll).toDouble()))
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (vScroll != 0f || hScroll != 0f) {
+                    eventSink?.success(
+                        mapOf(
+                            "t" to "m:whl",
+                            "dx" to hScroll.toDouble(),
+                            "dy" to (-vScroll).toDouble()
+                        )
+                    )
                 }
             }
         }
@@ -1379,7 +1415,8 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         if (captureExternalInput && eventSink != null) {
-            val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE
+            val isMouse = (event.source and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                (event.source and InputDevice.SOURCE_MOUSE_RELATIVE) == InputDevice.SOURCE_MOUSE_RELATIVE
             if (isMouse && pointerCaptureEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val decor = window?.decorView
                 if (decor != null && !decor.hasPointerCapture()) {
@@ -1388,8 +1425,15 @@ class MainActivity : FlutterActivity() {
             }
             if (isMouse && event.action == MotionEvent.ACTION_SCROLL) {
                 val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                if (vScroll != 0f) {
-                    eventSink?.success(mapOf("t" to "m:whl", "dy" to (-vScroll).toDouble()))
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                if (vScroll != 0f || hScroll != 0f) {
+                    eventSink?.success(
+                        mapOf(
+                            "t" to "m:whl",
+                            "dx" to hScroll.toDouble(),
+                            "dy" to (-vScroll).toDouble()
+                        )
+                    )
                     return true
                 }
             }

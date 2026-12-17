@@ -1,6 +1,6 @@
 {
   "name": "airdesk-desktop-host",
-  "version": "0.26.1",
+  "version": "0.27.0",
   "description": "AirDesk Unified Electron Desktop Host — Adaptive HW encode detection, LAN/Hotspot UDP discovery, Android APK & PWA dual-client support, low-latency WebRTC, bidirectional file transfer & optional SYSTEM input service.",
   "author": "AirDesk Contributors",
   "license": "MIT",
@@ -66,11 +66,20 @@
     },
     "mac": {
       "icon": "build/icon.png",
-      "target": "dmg",
+      "hardenedRuntime": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
       "category": "public.app-category.utilities",
       "extendInfo": {
         "NSScreenCaptureUsageDescription": "AirDesk 需要屏幕录制权限以采集并串流桌面画面。",
-        "NSAppleEventsUsageDescription": "AirDesk 需要辅助控制权限以注入远程鼠标与键盘操作。"
+        "NSAppleEventsUsageDescription": "AirDesk 需要辅助控制权限以注入远程鼠标与键盘操作。",
+        "NSAudioCaptureUsageDescription": "AirDesk 在 macOS 14.2+ 上需要系统音频录制权限以采集桌面音频回环。"
       }
     }
   }

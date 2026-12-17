@@ -433,6 +433,7 @@ let lastRemoteInputAt = Date.now();
 let isIdleThrottled = false;
 let activeTargetBitrateKbps = 15000;
 let cachedHostVideoEncoders = null;
+let cachedHostPlatform = null;
 let cruiseHevcOverloadStreak = 0;
 let cruiseHevcFallbackReason = null;
 let staticBoostPollTimer = null;
@@ -1919,6 +1920,7 @@ const relaySignalingClient = createSignalingClient({
       audioEnabled: Boolean(enableAudioCheckbox && enableAudioCheckbox.checked),
       capabilities: buildHostSessionCapabilities(false),
       ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
     };
     if (activeSignalingChannel === 'relay' && hasLivePc) {
       createPayload.resumeIfActive = true;
@@ -2031,6 +2033,7 @@ const localSignalingClient = createSignalingClient({
       audioEnabled: Boolean(enableAudioCheckbox && enableAudioCheckbox.checked),
       capabilities: buildHostSessionCapabilities(false),
       ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
     };
     if (hostIdentity && hostIdentity.hostId && hostIdentity.hostSecret) {
       createPayload.hostId = hostIdentity.hostId;
@@ -2432,6 +2435,7 @@ async function handleSignalingMessage(channel, msg, sock) {
         mode: (verifyRes && verifyRes.mode) || 'full_control',
         capabilities: buildHostSessionCapabilities(false),
         ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
         code: (verifyRes && verifyRes.code) || '',
         message: (verifyRes && verifyRes.message) || '',
       };
@@ -2475,6 +2479,7 @@ async function handleSignalingMessage(channel, msg, sock) {
         mode: (verifyRes && verifyRes.mode) || 'view_only',
         capabilities: buildHostSessionCapabilities(false),
         ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
         reason: (verifyRes && verifyRes.reason) || '',
       };
       if (approved && verifyRes && verifyRes.macAddress) {
@@ -2627,6 +2632,9 @@ async function handleSignalingMessage(channel, msg, sock) {
       }
       return;
     }
+    if (window.airdeskAPI && typeof window.airdeskAPI.injectInput === 'function') {
+      window.airdeskAPI.injectInput({ t: 'k:release_all', reason: 'engine_switch' }).catch(() => {});
+    }
     cleanupPeerConnection(false, { preserveSessionPolicy: true });
     setActiveSessionEngine(targetMode);
     if (sock && sock.readyState === WebSocket.OPEN) {
@@ -2638,6 +2646,7 @@ async function handleSignalingMessage(channel, msg, sock) {
           relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
           hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
           ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
         })
       );
     }
@@ -3575,6 +3584,7 @@ async function approveRequest(mode) {
     engineMode: activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE,
     hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
     ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
+      ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
   };
   if (activeRelayMaxBitrateKbps) {
     decisionPayload.relayMaxBitrateKbps = activeRelayMaxBitrateKbps;
@@ -3645,6 +3655,78 @@ async function init() {
     document.title = 'AirDesk Desktop ' + verLabel;
   }
   cachedHostname = typeof info.hostname === 'string' ? info.hostname.trim() : '';
+  cachedHostPlatform =
+    info && (info.platform === 'win32' || info.platform === 'darwin' || info.platform === 'linux')
+      ? info.platform
+      : null;
+  if (cachedHostPlatform && document.body) {
+    document.body.dataset.platform = cachedHostPlatform;
+  }
+  const macPermCard = document.getElementById('macPermissionCard');
+  const macPermScreenBadge = document.getElementById('macPermScreenBadge');
+  const macPermAccessBadge = document.getElementById('macPermAccessBadge');
+  const renderMacPermissionsCard = (perm) => {
+    if (!macPermCard) return;
+    if (!perm || !perm.supported) {
+      macPermCard.style.display = 'none';
+      return;
+    }
+    const screenOk = perm.screen === 'granted';
+    const accessOk = Boolean(perm.accessibility);
+    if (macPermScreenBadge) {
+      macPermScreenBadge.textContent = screenOk ? '屏幕录制：已授权' : '屏幕录制：未授权';
+      macPermScreenBadge.classList.toggle('live', screenOk);
+    }
+    if (macPermAccessBadge) {
+      macPermAccessBadge.textContent = accessOk ? '辅助功能：已授权' : '辅助功能：未授权';
+      macPermAccessBadge.classList.toggle('live', accessOk);
+    }
+    macPermCard.style.display = screenOk && accessOk ? 'none' : '';
+  };
+  if (info && info.macPermissions) {
+    renderMacPermissionsCard(info.macPermissions);
+  }
+  const btnMacPermRefresh = document.getElementById('btnMacPermRefresh');
+  if (btnMacPermRefresh && window.airdeskAPI && typeof window.airdeskAPI.getMacPermissions === 'function') {
+    btnMacPermRefresh.addEventListener('click', async () => {
+      try {
+        const latest = await window.airdeskAPI.getMacPermissions();
+        renderMacPermissionsCard(latest);
+        if (latest && latest.screen === 'granted' && latest.accessibility) {
+          showNotice('macOS 屏幕录制与辅助功能权限已全部就绪');
+        }
+      } catch {}
+    });
+  }
+  const btnOpenMacScreenPerm = document.getElementById('btnOpenMacScreenPerm');
+  if (btnOpenMacScreenPerm && window.airdeskAPI && typeof window.airdeskAPI.openMacPrivacySettings === 'function') {
+    btnOpenMacScreenPerm.addEventListener('click', () => {
+      window.airdeskAPI.openMacPrivacySettings('screen').catch(() => {});
+    });
+  }
+  const btnOpenMacAccessPerm = document.getElementById('btnOpenMacAccessPerm');
+  if (btnOpenMacAccessPerm && window.airdeskAPI && typeof window.airdeskAPI.openMacPrivacySettings === 'function') {
+    btnOpenMacAccessPerm.addEventListener('click', () => {
+      window.airdeskAPI.openMacPrivacySettings('accessibility').catch(() => {});
+    });
+  }
+  const btnRestartMacHelper = document.getElementById('btnRestartMacHelper');
+  if (btnRestartMacHelper && window.airdeskAPI && typeof window.airdeskAPI.restartInputHelper === 'function') {
+    btnRestartMacHelper.addEventListener('click', async () => {
+      try {
+        const res = await window.airdeskAPI.restartInputHelper();
+        if (res && res.macPermissions) renderMacPermissionsCard(res.macPermissions);
+        showNotice('已重启 macOS 原生输入服务');
+      } catch {}
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onMacPermissionStatus === 'function') {
+    window.airdeskAPI.onMacPermissionStatus(() => {
+      if (typeof window.airdeskAPI.getMacPermissions === 'function') {
+        window.airdeskAPI.getMacPermissions().then(renderMacPermissionsCard).catch(() => {});
+      }
+    });
+  }
   hostIdentity = info.hostIdentity || null;
   if (hostIdTextEl) {
     hostIdTextEl.textContent = (hostIdentity && hostIdentity.hostId) || '------------';

@@ -7,8 +7,10 @@ import '../models/airdesk_models.dart';
 import '../services/display_mode_selector.dart';
 import '../services/double_tap_snap.dart';
 import '../services/engines/cruise_cas_shader.dart';
+import '../services/keyboard_remap.dart';
 import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
+import '../services/tablet_layout.dart';
 import '../services/webrtc_session_service.dart';
 import '../theme/airdesk_theme.dart';
 import '../widgets/stage/stage_display_confirm_banner.dart';
@@ -59,6 +61,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   bool _shortcutBarExpanded = true;
   List<ShortcutBarItem> _shortcutItems = List<ShortcutBarItem>.from(defaultShortcutBarItems);
   String _streamOrientation = 'auto';
+  KeyRemapMode _keyRemapMode = KeyRemapMode.auto;
   Size? _lastStageSize;
   Size? _lastVideoFrameSize;
   Orientation? _lastOrientation;
@@ -148,16 +151,27 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     });
     _hwSub = NativeBridge.hardwareInputEvents.listen((evt) {
       if (!widget.session.controlEnabled) return;
-      if (evt.kind == 'k:down' || evt.kind == 'k:up') {
+      if (evt.kind == 'k:release_all') {
+        widget.session.sendReliable({'t': 'k:release_all', 'reason': 'window_focus_lost'});
+      } else if (evt.kind == 'k:down' || evt.kind == 'k:up') {
         if (evt.code != null) {
-          widget.session.sendReliable({'t': evt.kind, 'code': evt.code});
+          final mapped = remapWebKeyCode(
+            evt.code!,
+            mode: _keyRemapMode,
+            remoteHostPlatform: widget.session.remoteHostPlatform,
+          );
+          widget.session.sendReliable({'t': evt.kind, 'code': mapped});
         }
       } else if (evt.kind == 'm:btn' && evt.button != null && evt.state != null) {
         widget.session.sendReliable({'t': 'm:btn', 'button': evt.button, 'state': evt.state});
       } else if (evt.kind == 'm:rel' && evt.dx != null && evt.dy != null) {
         widget.session.sendPointerFast({'t': 'm:rel', 'dx': evt.dx, 'dy': evt.dy});
-      } else if (evt.kind == 'm:whl' && evt.dy != null) {
-        widget.session.sendPointerFast({'t': 'm:whl', 'dy': evt.dy});
+      } else if (evt.kind == 'm:whl' && (evt.dy != null || evt.dx != null)) {
+        widget.session.sendPointerFast({
+          't': 'm:whl',
+          if (evt.dx != null) 'dx': evt.dx,
+          if (evt.dy != null) 'dy': evt.dy,
+        });
       }
     });
     _intentSub = NativeBridge.appIntents.listen((payload) {
@@ -183,6 +197,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final showShortcut = await widget.storage.getShowShortcutBar();
     final shortcutJson = await widget.storage.getShortcutBarItemsJson();
     final streamOrientation = await widget.storage.getStreamOrientation();
+    final keyRemapRaw = await widget.storage.getKeyRemapMode();
     if (!mounted) return;
     unawaited(NativeBridge.enterStreamFullscreen(orientation: streamOrientation));
     setState(() {
@@ -200,6 +215,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _showShortcutBar = showShortcut;
       _shortcutItems = decodeShortcutItemsJson(shortcutJson);
       _streamOrientation = streamOrientation;
+      _keyRemapMode = KeyRemapMode.fromWire(keyRemapRaw);
     });
     _syncPointerCaptureWithUi();
   }
@@ -726,24 +742,26 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     }
 
     _longPressTimer?.cancel();
-    _longPressTimer = Timer(const Duration(milliseconds: 430), () {
-      if (!mounted ||
-          _dragSent ||
-          _maxPointerCount > 1 ||
-          _downFocal == null ||
-          _directPointerId != ev.pointer) {
-        return;
-      }
-      _longPressTriggered = true;
-      _doubleTapSnap.reset();
-      HapticFeedback.mediumImpact();
-      final norm = _screenToNormalizedDesktop(_downFocal!, stageSize);
-      if (norm != null) {
-        widget.session.sendReliable({'t': 'm:abs', 'x': norm.dx, 'y': norm.dy});
-      }
-      widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'down'});
-      widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'up'});
-    });
+    if (ev.kind != PointerDeviceKind.mouse) {
+      _longPressTimer = Timer(const Duration(milliseconds: 430), () {
+        if (!mounted ||
+            _dragSent ||
+            _maxPointerCount > 1 ||
+            _downFocal == null ||
+            _directPointerId != ev.pointer) {
+          return;
+        }
+        _longPressTriggered = true;
+        _doubleTapSnap.reset();
+        HapticFeedback.mediumImpact();
+        final norm = _screenToNormalizedDesktop(_downFocal!, stageSize);
+        if (norm != null) {
+          widget.session.sendReliable({'t': 'm:abs', 'x': norm.dx, 'y': norm.dy});
+        }
+        widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'down'});
+        widget.session.sendReliable({'t': 'm:btn', 'button': 'right', 'state': 'up'});
+      });
+    }
   }
 
   void _handlePointerMove(PointerMoveEvent ev, Size stageSize) {
@@ -760,7 +778,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _lastSingleFocal = ev.localPosition;
 
       final speed = math.sqrt(dx * dx + dy * dy);
-      final gain = 1.2 + math.min(2.2, speed * 0.08);
+      final layoutScale = AirDeskLayoutMetrics.fromSize(stageSize).touchpadGainScale;
+      final gain = (1.2 + math.min(2.2, speed * 0.08)) * layoutScale;
       if (dx.abs() > 0.2 || dy.abs() > 0.2) {
         final relDx = dx * gain;
         final relDy = dy * gain;
@@ -1420,12 +1439,13 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
                 if (_drawerOpen)
                   Positioned(
-                    right: 12,
-                    top: 12,
-                    bottom: 12,
-                    width: screenSize.width < 520
-                        ? math.min(340, screenSize.width * 0.84)
-                        : math.min(350, screenSize.width * 0.46),
+                    right: AirDeskLayoutMetrics.fromSize(screenSize).stageDrawerFloating ? 16 : 12,
+                    top: AirDeskLayoutMetrics.fromSize(screenSize).stageDrawerFloating ? 16 : 12,
+                    bottom: AirDeskLayoutMetrics.fromSize(screenSize).stageDrawerFloating ? null : 12,
+                    width: AirDeskLayoutMetrics.fromSize(screenSize).stageDrawerWidth,
+                    height: AirDeskLayoutMetrics.fromSize(screenSize).stageDrawerFloating
+                        ? math.min(screenSize.height - 32, 680.0)
+                        : null,
                     child: StageControlDrawer(
                       session: widget.session,
                       activeTab: _drawerTab,

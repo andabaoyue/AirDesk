@@ -320,6 +320,10 @@ function createNativeHelperManager({
       win.webContents.send('airdesk:inputs-released', {
         reason: evt.message || 'missing_os_permission',
       });
+    } else if (evt.event === 'permission_status' && win && !win.isDestroyed()) {
+      win.webContents.send('airdesk:mac-permission-status', {
+        accessibility: Boolean(evt.accessibility),
+      });
     }
   }
 
@@ -336,10 +340,16 @@ function createNativeHelperManager({
       });
     } else if (process.platform === 'darwin') {
       const prebuiltMac = resolveNativeAssetPath('airdesk-mac-helper');
-      if (fs.existsSync(prebuiltMac)) {
+      const swiftFile = resolveNativeAssetPath('mac-input-helper.swift');
+      const usePrebuilt =
+        fs.existsSync(prebuiltMac) &&
+        (!fs.existsSync(swiftFile) || isPrebuiltExeFresh(prebuiltMac, swiftFile));
+      if (usePrebuilt) {
+        try {
+          fs.chmodSync(prebuiltMac, 0o755);
+        } catch {}
         nativeHelper = spawn(prebuiltMac, [], { stdio: ['pipe', 'pipe', 'pipe'] });
       } else {
-        const swiftFile = resolveNativeAssetPath('mac-input-helper.swift');
         if (!fs.existsSync(swiftFile)) return;
         nativeHelper = spawn('swift', [swiftFile], { stdio: ['pipe', 'pipe', 'pipe'] });
       }
@@ -772,9 +782,31 @@ function createNativeHelperManager({
     }
   }
 
+  function restartHelper() {
+    if (helperRespawnTimer) {
+      clearTimeout(helperRespawnTimer);
+      helperRespawnTimer = null;
+    }
+    const helperProc = nativeHelper;
+    nativeHelper = null;
+    if (helperProc && !helperProc.killed) {
+      try {
+        if (helperProc.stdin && !helperProc.stdin.destroyed && !helperProc.stdin.writableEnded) {
+          helperProc.stdin.end();
+        }
+      } catch {}
+      try {
+        helperProc.kill();
+      } catch {}
+    }
+    spawnNativeHelper();
+    return { ok: true, helperReady: isHelperReady() };
+  }
+
   return {
     resolveWinHelperExePath,
     spawnNativeHelper,
+    restartHelper,
     getElevatedServiceStatus,
     getElevatedServiceStatusAsync,
     connectElevatedPipe,

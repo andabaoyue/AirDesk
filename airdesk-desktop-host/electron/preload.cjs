@@ -423,6 +423,18 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:viewer-mcp-status', listener);
     return () => ipcRenderer.removeListener('airdesk:viewer-mcp-status', listener);
   },
+  getMacPermissions: () => ipcRenderer.invoke('airdesk:get-mac-permissions'),
+  openMacPrivacySettings: (pane) =>
+    ipcRenderer.invoke(
+      'airdesk:open-mac-privacy-settings',
+      pane === 'accessibility' ? 'accessibility' : 'screen'
+    ),
+  restartInputHelper: () => ipcRenderer.invoke('airdesk:restart-input-helper'),
+  onMacPermissionStatus: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:mac-permission-status', listener);
+    return () => ipcRenderer.removeListener('airdesk:mac-permission-status', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);

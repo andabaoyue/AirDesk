@@ -549,6 +549,20 @@ code {
   -webkit-app-region: drag;
 }
 
+body[data-platform="darwin"] .sidebar-brand {
+  padding-top: 38px;
+}
+
+body[data-platform="darwin"] .topbar {
+  -webkit-app-region: drag;
+}
+
+body[data-platform="darwin"] .topbar button,
+body[data-platform="darwin"] .topbar select,
+body[data-platform="darwin"] .topbar input {
+  -webkit-app-region: no-drag;
+}
+
 .brand-icon {
   width: 30px;
   height: 30px;

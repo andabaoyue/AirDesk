@@ -2050,6 +2050,52 @@ async function run() {
 
         encClient.close();
         encHost.close();
+
+        // 20. v0.27.0 hostPlatform forwarding, whitelist sanitization & legacy omission
+        const platHost = await openWs(cappedWs);
+        const platCreatedP = nextMsg(platHost, (m) => m.type === 'host:created');
+        platHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            accessKey: 'dual-mode-key',
+            hostLabel: 'MacBookHost',
+            protoVersion: 2,
+            hostPlatform: 'darwin',
+          })
+        );
+        const platCreated = await platCreatedP;
+        const platClient = await openWs(cappedWs);
+        const platReqP = nextMsg(platHost, (m) => m.type === 'host:approval_request');
+        platClient.send(
+          JSON.stringify({
+            type: 'client:join',
+            code: platCreated.code,
+            deviceLabel: 'AndroidTablet',
+            protoVersion: 2,
+          })
+        );
+        await platReqP;
+        const platAppP = nextMsg(platClient, (m) => m.type === 'client:approved');
+        platHost.send(JSON.stringify({ type: 'host:approval_decision', approved: true, mode: 'full_control' }));
+        const platApp = await platAppP;
+        assert.equal(platApp.hostPlatform, 'darwin');
+        assert.equal('hostPlatform' in legacyApp, false);
+
+        const platReadyP = nextMsg(platClient, (m) => m.type === 'session:engine_ready');
+        platHost.send(
+          JSON.stringify({
+            type: 'session:engine_ready',
+            engineMode: 'mach',
+            ok: true,
+            hostPlatform: 'invalid_os_injection',
+          })
+        );
+        const platReady = await platReadyP;
+        // Invalid value must be ignored; room retains last valid whitelisted hostPlatform ('darwin')
+        assert.equal(platReady.hostPlatform, 'darwin');
+
+        platClient.close();
+        platHost.close();
         cLegacy.close();
         hWs2.close();
         hWs.close();
@@ -2058,7 +2104,7 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_19_CHECKS_PASSED');
+    console.log('RELAY_SMOKE_TEST_ALL_20_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

@@ -5,7 +5,7 @@
     "shared": {
       "host:create": {
         "direction": "host->server",
-        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion", "hostVideoEncoders"]
+        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion", "hostVideoEncoders", "hostPlatform"]
       },
       "host:created": {
         "direction": "server->host",
@@ -14,7 +14,7 @@
       },
       "host:update_config": {
         "direction": "host->server",
-        "optionalFields": ["audioEnabled", "activeMode", "capabilities", "hostVideoEncoders"]
+        "optionalFields": ["audioEnabled", "activeMode", "capabilities", "hostVideoEncoders", "hostPlatform"]
       },
       "host:approval_request": {
         "direction": "server->host",
@@ -24,7 +24,7 @@
       "host:approval_decision": {
         "direction": "host->server",
         "requiredFields": ["approved"],
-        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps", "hostVideoEncoders"]
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps", "hostVideoEncoders", "hostPlatform"]
       },
       "host:code_rotated": {
         "direction": "server->host",
@@ -62,7 +62,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated", "hostVideoEncoders"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated", "hostVideoEncoders", "hostPlatform"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -120,7 +120,7 @@
       "session:engine_ready": {
         "direction": "host->client",
         "requiredFields": ["engineMode"],
-        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp", "hostVideoEncoders"]
+        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp", "hostVideoEncoders", "hostPlatform"]
       },
       "ws:ping": {
         "direction": "bidirectional"
@@ -151,7 +151,7 @@
       "host:token_verified": {
         "direction": "host->server",
         "requiredFields": ["verifyId", "approved"],
-        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress", "hostVideoEncoders"]
+        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress", "hostVideoEncoders", "hostPlatform"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
@@ -171,7 +171,7 @@
       "host:password_verified": {
         "direction": "host->server",
         "requiredFields": ["challengeId", "approved"],
-        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress", "hostVideoEncoders"]
+        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress", "hostVideoEncoders", "hostPlatform"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"

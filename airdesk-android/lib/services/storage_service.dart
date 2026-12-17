@@ -672,10 +672,14 @@ class StorageService {
     await prefs.setString(_kEngineMode, serializeEngineMode(mode));
   }
 
-  Future<MachConfig> getMachConfig() async {
+  static const String _kKeyRemapMode = 'airdesk_key_remap_mode_v1';
+
+  Future<MachConfig> getMachConfig({bool isTablet = false}) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_kMachConfigJson);
-    if (raw == null || raw.isEmpty) return const MachConfig();
+    if (raw == null || raw.isEmpty) {
+      return MachConfig.defaultForDevice(isTablet: isTablet);
+    }
     try {
       final decoded = jsonDecode(raw);
       if (decoded is Map<String, dynamic>) {
@@ -685,12 +689,25 @@ class StorageService {
         return MachConfig.fromJson(Map<String, dynamic>.from(decoded));
       }
     } catch (_) {}
-    return const MachConfig();
+    return MachConfig.defaultForDevice(isTablet: isTablet);
   }
 
   Future<void> setMachConfig(MachConfig config) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_kMachConfigJson, jsonEncode(config.toJson()));
+  }
+
+  Future<String> getKeyRemapMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kKeyRemapMode);
+    if (raw == 'off' || raw == 'swap_cmd_ctrl' || raw == 'auto') return raw!;
+    return 'auto';
+  }
+
+  Future<void> setKeyRemapMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final normalized = (mode == 'off' || mode == 'swap_cmd_ctrl') ? mode : 'auto';
+    await prefs.setString(_kKeyRemapMode, normalized);
   }
 
   Future<bool> getMachTrafficGuardEnabled() async {

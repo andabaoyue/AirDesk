@@ -2,7 +2,9 @@
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/engines/cruise_cas_shader.dart';
+import '../../services/keyboard_remap.dart';
 import '../../services/storage_service.dart';
+import '../../services/tablet_layout.dart';
 import '../../theme/airdesk_theme.dart';
 import 'engine_mode_slash_circle.dart';
 
@@ -88,6 +90,8 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   late bool _forceTurnRelay;
   late bool _batteryExempt;
   bool _refreshingOverlay = false;
+  KeyRemapMode _keyRemapMode = KeyRemapMode.auto;
+  int _tabletNavIndex = 0;
 
   @override
   void initState() {
@@ -110,11 +114,18 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   Future<void> _loadCruiseQualityPrefs() async {
     final casWire = await widget.storage.getCruiseCasLevelWire();
     final smartHevc = await widget.storage.getCruiseSmartHevcEnabled();
+    final keyRemapWire = await widget.storage.getKeyRemapMode();
     if (!mounted) return;
     setState(() {
       _cruiseCasLevel = CruiseCasLevel.fromWire(casWire);
       _cruiseSmartHevc = smartHevc;
+      _keyRemapMode = KeyRemapMode.fromWire(keyRemapWire);
     });
+  }
+
+  Future<void> _setKeyRemapMode(KeyRemapMode mode) async {
+    setState(() => _keyRemapMode = mode);
+    await widget.storage.setKeyRemapMode(mode.wireValue);
   }
 
   Future<void> _setEngineMode(EngineMode mode) async {
@@ -249,40 +260,48 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   @override
   Widget build(BuildContext context) {
     final c = context.adColors;
+    final layout = AirDeskLayoutMetrics.fromSize(MediaQuery.sizeOf(context));
     final overlayDesc = _tailscaleIp != null && _tailscaleIp!.isNotEmpty
         ? '本机 Tailscale IP：$_tailscaleIp'
         : (_overlayIps.isNotEmpty
             ? '检测到异地组网 IP：${_overlayIps.join(", ")}'
             : '未检测到本机异地组网连接');
 
-    return Scaffold(
-      appBar: AppBar(title: const Text('设置')),
-      body: ListView(
+    final showModeSection = !layout.useTwoPane;
+    final showEngineSection = !layout.useTwoPane || _tabletNavIndex == 0;
+    final showAppearanceAndKeyboard = !layout.useTwoPane || _tabletNavIndex == 1;
+    final showNetworkSection = !layout.useTwoPane || _tabletNavIndex == 2;
+    final showRuntimeAboutSection = !layout.useTwoPane || _tabletNavIndex == 3;
+
+    final singlePaneList = ListView(
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
-          _sectionLabel('运行模式'),
-          _groupBox([
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 16, 14, 14),
-              child: Column(
-                children: [
-                  EngineModeSlashCircle(
-                    mode: _engineMode,
-                    onSelectMode: _setEngineMode,
-                  ),
-                  const SizedBox(height: 12),
-                  Text(
-                    _engineMode == EngineMode.mach
-                        ? '音爆 · Mach：满码率、1:1 原生分辨率、无降帧，适合局域网 / 高速直连'
-                        : '巡航 · Cruise：省流量、抗弱网自适应，适合公网中继与移动网络',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(fontSize: 12.5, color: c.textSecondary, height: 1.4),
-                  ),
-                ],
+          if (showModeSection) ...[
+            _sectionLabel('运行模式'),
+            _groupBox([
+              Padding(
+                padding: const EdgeInsets.fromLTRB(14, 16, 14, 14),
+                child: Column(
+                  children: [
+                    EngineModeSlashCircle(
+                      mode: _engineMode,
+                      onSelectMode: _setEngineMode,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      _engineMode == EngineMode.mach
+                          ? '音爆 · Mach：满码率、1:1 原生分辨率、无降帧，适合局域网 / 高速直连'
+                          : '巡航 · Cruise：省流量、抗弱网自适应，适合公网中继与移动网络',
+                      textAlign: TextAlign.center,
+                      style: TextStyle(fontSize: 12.5, color: c.textSecondary, height: 1.4),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ]),
-          _sectionLabel('外观'),
+            ]),
+          ],
+          if (showAppearanceAndKeyboard) ...[
+            _sectionLabel('外观'),
           _groupBox([
             Padding(
               padding: const EdgeInsets.all(14),
@@ -348,7 +367,8 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               ),
             ),
           ]),
-          if (_engineMode == EngineMode.cruise) ...[
+          ],
+          if (showEngineSection && _engineMode == EngineMode.cruise) ...[
             _sectionLabel('巡航 · 默认画面'),
             _groupBox([
               for (final p in ScenePreset.values)
@@ -464,7 +484,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 ),
               ),
             ]),
-          ] else ...[
+          ] else if (showEngineSection) ...[
             _sectionLabel('音爆 · 满码参数'),
             _groupBox([
               ListTile(
@@ -601,7 +621,47 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               ),
             ]),
           ],
-          _sectionLabel('异地与网络'),
+          if (showAppearanceAndKeyboard) ...[
+            _sectionLabel('外设与键盘'),
+          _groupBox([
+            Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '外接键盘 Cmd ↔ Ctrl 映射',
+                    style: TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '自动模式下，连接 macOS 电脑自动互换 Ctrl 与 Cmd，连接 Windows 保持 1:1 透传',
+                    style: TextStyle(fontSize: 12.5, color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final mode in KeyRemapMode.values)
+                        ChoiceChip(
+                          label: Text(mode.labelZh),
+                          selected: _keyRemapMode == mode,
+                          onSelected: (_) => _setKeyRemapMode(mode),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ]),
+          ],
+          if (showNetworkSection) ...[
+            _sectionLabel('异地与网络'),
           _groupBox([
             ListTile(
               minTileHeight: 58,
@@ -681,7 +741,9 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               onTap: _openRelayDefaultsDialog,
             ),
           ]),
-          _sectionLabel('运行与关于'),
+          ],
+          if (showRuntimeAboutSection) ...[
+            _sectionLabel('运行与关于'),
           _groupBox([
             ListTile(
               minTileHeight: 58,
@@ -724,7 +786,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 style: TextStyle(fontSize: 15, color: c.textPrimary),
               ),
               trailing: Text(
-                'v0.23.0',
+                'v0.27.0',
                 style: TextStyle(
                   fontSize: 13.5,
                   color: c.textSecondary,
@@ -733,6 +795,83 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               ),
             ),
           ]),
+          ],
+        ],
+      );
+
+    if (!layout.useTwoPane) {
+      return Scaffold(
+        appBar: AppBar(title: const Text('设置')),
+        body: singlePaneList,
+      );
+    }
+
+    const navItems = [
+      (Icons.tune_rounded, '引擎与画质'),
+      (Icons.keyboard_alt_outlined, '外设与外观'),
+      (Icons.hub_outlined, '异地与网络'),
+      (Icons.info_outline_rounded, '运行与关于'),
+    ];
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('设置')),
+      body: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            width: layout.settingsNavWidth,
+            child: ListView(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+              children: [
+                Center(
+                  child: EngineModeSlashCircle(
+                    mode: _engineMode,
+                    diameterOverride: 208.0,
+                    onSelectMode: _setEngineMode,
+                  ),
+                ),
+                const SizedBox(height: 16),
+                for (var i = 0; i < navItems.length; i++)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: ListTile(
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                      selected: _tabletNavIndex == i,
+                      selectedTileColor: c.accentSoft,
+                      leading: Icon(
+                        navItems[i].$1,
+                        size: 20,
+                        color: _tabletNavIndex == i ? c.accent : c.textSecondary,
+                      ),
+                      title: Text(
+                        navItems[i].$2,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: _tabletNavIndex == i
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                          color: _tabletNavIndex == i
+                              ? c.accentText
+                              : c.textPrimary,
+                        ),
+                      ),
+                      onTap: () => setState(() => _tabletNavIndex = i),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          VerticalDivider(width: 1, thickness: 1, color: c.divider),
+          Expanded(
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 680),
+                child: singlePaneList,
+              ),
+            ),
+          ),
         ],
       ),
     );

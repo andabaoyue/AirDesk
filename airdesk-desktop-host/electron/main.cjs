@@ -13,6 +13,9 @@ const {
   shell,
   safeStorage,
   dialog,
+  systemPreferences,
+  nativeTheme,
+  session,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -891,6 +894,11 @@ function createWindow(startHidden = false) {
             height: 34,
           },
         }
+      : process.platform === 'darwin'
+      ? {
+          titleBarStyle: 'hiddenInset',
+          trafficLightPosition: { x: 14, y: 12 },
+        }
       : {}),
     autoHideMenuBar: true,
     title: 'AirDesk Desktop Host',
@@ -991,6 +999,33 @@ function syncStreamingProcessPriority(active) {
 
 app.whenReady().then(async () => {
   activeDisplayId = String(screen.getPrimaryDisplay().id);
+  if (
+    process.platform === 'darwin' &&
+    session &&
+    session.defaultSession &&
+    typeof session.defaultSession.setDisplayMediaRequestHandler === 'function'
+  ) {
+    session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+      try {
+        const sources = await desktopCapturer.getSources({
+          types: ['screen'],
+          thumbnailSize: { width: 1, height: 1 },
+        });
+        const target =
+          sources.find((s) => String(s.display_id || '') === String(activeDisplayId || '')) ||
+          sources[0] ||
+          null;
+        if (!target) {
+          callback({});
+          return;
+        }
+        // Experimental macOS 14.2+ system audio loopback; renderer strictly checks readyState === 'live'.
+        callback({ video: target, audio: 'loopback' });
+      } catch {
+        callback({});
+      }
+    });
+  }
   mainLoopWatchdog.start();
   const svcStatus = await helperManager.getElevatedServiceStatusAsync();
   const pipeOk = svcStatus.running ? await helperManager.connectElevatedPipe(1200) : false;
@@ -1101,6 +1136,26 @@ ipcMain.on('airdesk:pointer-fast', (event, msg) => {
   });
 });
 
+let lastMacAccessibilityTrusted = null;
+function getMacPermissionsSnapshot() {
+  if (process.platform !== 'darwin' || !systemPreferences) {
+    return { supported: false, screen: 'granted', accessibility: true };
+  }
+  let screenStatus = 'unknown';
+  let accessibility = false;
+  try {
+    if (typeof systemPreferences.getMediaAccessStatus === 'function') {
+      screenStatus = String(systemPreferences.getMediaAccessStatus('screen') || 'unknown');
+    }
+  } catch {}
+  try {
+    if (typeof systemPreferences.isTrustedAccessibilityClient === 'function') {
+      accessibility = Boolean(systemPreferences.isTrustedAccessibilityClient(false));
+    }
+  } catch {}
+  return { supported: true, screen: screenStatus, accessibility };
+}
+
 // --- Reliable Request/Response Control Channels ---
 ipcMain.handle('airdesk:get-system-info', async (event) => {
   validateIpcSender(event);
@@ -1110,6 +1165,8 @@ ipcMain.handle('airdesk:get-system-info', async (event) => {
       virtualAudioManager.queryVirtualAudioInfo(),
       lanServerManager.checkFirewallRule(lanServerManager.getLocalSignalingPort()),
     ]);
+    const macPermissions = getMacPermissionsSnapshot();
+    lastMacAccessibilityTrusted = macPermissions.accessibility;
     return {
       appVersion: APP_VERSION,
       hostname: os.hostname(),
@@ -1128,8 +1185,47 @@ ipcMain.handle('airdesk:get-system-info', async (event) => {
       hostIdentity: trustStore.getOrCreateHostIdentity(),
       hostSettings: trustStore.getHostSettings(),
       unattendedPasswordStatus: trustStore.getUnattendedPasswordStatus(),
+      macPermissions,
     };
   });
+});
+
+ipcMain.handle('airdesk:get-mac-permissions', (event) => {
+  validateIpcSender(event, 'host');
+  const snapshot = getMacPermissionsSnapshot();
+  if (snapshot.supported && snapshot.accessibility) {
+    if (lastMacAccessibilityTrusted === false) {
+      // Accessibility transitioned false -> true: restart mac-input-helper so CGEventTap activates
+      helperManager.restartHelper();
+    } else {
+      helperManager.sendToHelper({ t: 'sys:check_permission' });
+    }
+  }
+  lastMacAccessibilityTrusted = snapshot.accessibility;
+  return snapshot;
+});
+
+ipcMain.handle('airdesk:open-mac-privacy-settings', async (event, pane) => {
+  validateIpcSender(event, 'host');
+  if (process.platform !== 'darwin') return { ok: false, unsupported: true };
+  const targetUrl =
+    pane === 'accessibility'
+      ? 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'
+      : 'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture';
+  try {
+    await shell.openExternal(targetUrl);
+    return { ok: true, pane: pane === 'accessibility' ? 'accessibility' : 'screen' };
+  } catch (err) {
+    return { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:restart-input-helper', (event) => {
+  validateIpcSender(event, 'host');
+  const res = helperManager.restartHelper();
+  const snapshot = getMacPermissionsSnapshot();
+  lastMacAccessibilityTrusted = snapshot.accessibility;
+  return { ...res, macPermissions: snapshot };
 });
 
 ipcMain.handle('airdesk:get-elevated-service-status', async (event) => {
@@ -1697,6 +1793,11 @@ ipcMain.handle('airdesk:set-titlebar-theme', (event, theme) => {
   validateIpcSender(event, 'host');
   const normalized = theme === 'light' ? 'light' : 'dark';
   const bgColor = normalized === 'light' ? '#F5F5F7' : '#0D0E10';
+  if (nativeTheme) {
+    try {
+      nativeTheme.themeSource = normalized;
+    } catch {}
+  }
   if (mainWindow && !mainWindow.isDestroyed()) {
     if (typeof mainWindow.setBackgroundColor === 'function') {
       try {

@@ -71,7 +71,7 @@
           <div class="brand-title">
             <span>AirDesk</span>
             <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
-            <span id="appVersionBadge" class="badge-ver">v0.26.1</span>
+            <span id="appVersionBadge" class="badge-ver">v0.27.0</span>
           </div>
         </div>
       </div>
@@ -182,6 +182,28 @@
           </button>
         </div>
       </header>
+
+      <!-- macOS Permissions Guide Card (darwin only, hidden when all granted) -->
+      <div id="macPermissionCard" class="card card-banner-warn" style="display:none;">
+        <div class="card-head" style="margin-bottom:6px;">
+          <div class="card-title" style="display:flex; align-items:center; gap:6px;">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+            </svg>
+            <span>macOS 系统权限尚未完整授予</span>
+          </div>
+          <button id="btnMacPermRefresh" type="button" class="secondary sm">重新检测</button>
+        </div>
+        <div class="row" style="margin:4px 0 8px; gap:8px; flex-wrap:wrap;">
+          <span id="macPermScreenBadge" class="pill">屏幕录制：检测中</span>
+          <span id="macPermAccessBadge" class="pill">辅助功能：检测中</span>
+        </div>
+        <div class="row" style="margin:0; gap:8px; flex-wrap:wrap;">
+          <button id="btnOpenMacScreenPerm" type="button" class="secondary sm">打开屏幕录制设置</button>
+          <button id="btnOpenMacAccessPerm" type="button" class="secondary sm">打开辅助功能设置</button>
+          <button id="btnRestartMacHelper" type="button" class="secondary sm">重启输入服务</button>
+        </div>
+      </div>
 
       <!-- Incoming Connection Approval Card -->
       <div id="approvalCard" class="card card-banner-info" style="display:none;">
@@ -411,7 +433,7 @@
               <g clip-path="url(#slashClipCircle)">
                 <g id="btnModeCruise" class="slash-sector is-active" data-sector="cruise" role="button" tabindex="0" aria-pressed="true" aria-label="巡航模式 Cruise" clip-path="url(#slashClipCruise)">
                   <rect class="slash-bg slash-bg-cruise" x="0" y="0" width="232" height="232"></rect>
-                  <image id="imgModeChulan" class="slash-portrait slash-portrait-pixel" href="assets/modes/chulan_smile.png" x="5" y="34" width="118" height="160" preserveAspectRatio="xMidYMid meet"></image>
+                  <image id="imgModeChulan" class="slash-portrait slash-portrait-pixel" image-rendering="pixelated" href="assets/modes/chulan_smile.png" x="5" y="34" width="118" height="160" preserveAspectRatio="xMidYMid meet"></image>
                   <g class="slash-pill" transform="translate(52, 138)">
                     <rect class="slash-pill-bg" x="-37" y="-11" width="74" height="22" rx="11"></rect>
                     <text class="slash-pill-zh" x="-15" y="3.5" text-anchor="middle">巡航</text>
@@ -1124,6 +1146,14 @@
                 <label class="hud-keys-toggle">
                   <input id="vHudCaptureSysKeysCheck" type="checkbox" checked />
                   <span>全屏捕获系统键（Alt+Tab / Win）</span>
+                </label>
+                <label class="hud-keys-toggle" style="justify-content:space-between; gap:8px; margin-top:4px;">
+                  <span>Cmd / Ctrl 映射</span>
+                  <select id="vHudKeyRemapSelect" class="sm" style="width:auto; min-width:132px; height:26px; font-size:11px;">
+                    <option value="auto">自动跨平台</option>
+                    <option value="off">关闭（1:1 透传）</option>
+                    <option value="swap_cmd_ctrl">强制互换 Cmd/Ctrl</option>
+                  </select>
                 </label>
                 <div class="hud-keys-grid">
                   <button type="button" class="secondary sm" data-key-combo="AltLeft,Tab">Alt + Tab</button>

@@ -9623,6 +9623,64 @@ async function runV026CruiseQualityTests() {
 
 await runV026CruiseQualityTests();
 
+async function runV027TabletAndMacOsTests() {
+  const keyRemap = await import('../renderer/modules/key-remap.mjs');
+
+  // 1. Cross-platform Cmd <-> Ctrl remapper full matrix
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'auto', clientPlatform: 'win32', hostPlatform: 'darwin' }), true);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'auto', clientPlatform: 'darwin', hostPlatform: 'win32' }), true);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'auto', clientPlatform: 'darwin', hostPlatform: 'darwin' }), false);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'auto', clientPlatform: 'win32', hostPlatform: 'win32' }), false);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'auto', clientPlatform: 'win32', hostPlatform: '' }), false);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'off', clientPlatform: 'win32', hostPlatform: 'darwin' }), false);
+  assert.equal(keyRemap.shouldSwapCmdCtrl({ mode: 'swap_cmd_ctrl', clientPlatform: 'win32', hostPlatform: 'win32' }), true);
+
+  assert.equal(keyRemap.remapKeyCode('ControlLeft', { swapCmdCtrl: true }), 'MetaLeft');
+  assert.equal(keyRemap.remapKeyCode('ControlRight', { swapCmdCtrl: true }), 'MetaRight');
+  assert.equal(keyRemap.remapKeyCode('MetaLeft', { swapCmdCtrl: true }), 'ControlLeft');
+  assert.equal(keyRemap.remapKeyCode('MetaRight', { swapCmdCtrl: true }), 'ControlRight');
+  assert.equal(keyRemap.remapKeyCode('KeyC', { swapCmdCtrl: true }), 'KeyC');
+  assert.equal(keyRemap.remapKeyCode('ControlLeft', { swapCmdCtrl: false }), 'ControlLeft');
+
+  // 2. mac-input-helper.swift independent left/right modifier codes, bounds clamping, raw delta & permission check
+  const swiftSrc = fs.readFileSync(path.join(rootDir, 'native', 'mac-input-helper.swift'), 'utf8');
+  assert.ok(swiftSrc.includes('case "MetaRight": return 54'), 'mac-input-helper must distinguish MetaRight (54)');
+  assert.ok(swiftSrc.includes('case "MetaLeft": return 55'), 'mac-input-helper must distinguish MetaLeft (55)');
+  assert.ok(swiftSrc.includes('case "ShiftRight": return 60'), 'mac-input-helper must distinguish ShiftRight (60)');
+  assert.ok(swiftSrc.includes('case "AltRight": return 61'), 'mac-input-helper must distinguish AltRight (61)');
+  assert.ok(swiftSrc.includes('case "ControlRight": return 62'), 'mac-input-helper must distinguish ControlRight (62)');
+  assert.ok(swiftSrc.includes('computeModifierFlags(from: activeKeyCodes)'), 'mac-input-helper must derive CGEventFlags dynamically');
+  assert.ok(swiftSrc.includes('clampToActiveDisplays'), 'mac-input-helper must clamp m:rel inside active display bounds');
+  assert.ok(swiftSrc.includes('.mouseEventDeltaX') && swiftSrc.includes('.mouseEventDeltaY'), 'mac-input-helper must populate raw mouse delta fields');
+  assert.ok(swiftSrc.includes('case "sys:check_permission":'), 'mac-input-helper must support live sys:check_permission');
+
+  // 3. macOS main.cjs, preload.cjs, media-capture.mjs, index.html, theme.css & package.json contracts
+  const mainSrc = fs.readFileSync(path.join(rootDir, 'electron', 'main.cjs'), 'utf8');
+  assert.ok(mainSrc.includes("titleBarStyle: 'hiddenInset'"), 'main.cjs must enable hiddenInset on darwin');
+  assert.ok(mainSrc.includes('nativeTheme.themeSource = normalized'), 'main.cjs must sync nativeTheme.themeSource');
+  assert.ok(mainSrc.includes("ipcMain.handle('airdesk:get-mac-permissions'"), 'main.cjs must expose airdesk:get-mac-permissions');
+  assert.ok(mainSrc.includes("ipcMain.handle('airdesk:open-mac-privacy-settings'"), 'main.cjs must expose airdesk:open-mac-privacy-settings');
+  assert.ok(mainSrc.includes("ipcMain.handle('airdesk:restart-input-helper'"), 'main.cjs must expose airdesk:restart-input-helper');
+  assert.ok(mainSrc.includes('setDisplayMediaRequestHandler'), 'main.cjs must register setDisplayMediaRequestHandler on darwin');
+
+  const mediaCapSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'modules', 'media-capture.mjs'), 'utf8');
+  assert.ok(mediaCapSrc.includes("at.readyState === 'live'"), 'media-capture.mjs must reject ended macOS audio tracks');
+
+  const indexHtml = fs.readFileSync(path.join(rootDir, 'renderer', 'index.html'), 'utf8');
+  assert.ok(indexHtml.includes('id="macPermissionCard"'), 'index.html must include #macPermissionCard');
+  assert.ok(indexHtml.includes('id="vHudKeyRemapSelect"'), 'index.html must include #vHudKeyRemapSelect');
+  assert.ok(indexHtml.includes('image-rendering="pixelated"'), 'index.html #imgModeChulan must declare image-rendering="pixelated"');
+
+  const themeCss = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  assert.ok(themeCss.includes('body[data-platform="darwin"] .sidebar-brand'), 'theme.css must reserve traffic-light top padding on darwin');
+
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+  assert.equal(pkgJson.build.mac.hardenedRuntime, false, 'package.json build.mac must disable hardenedRuntime for ad-hoc arm64 dmg');
+  assert.ok(pkgJson.build.mac.extendInfo.NSAudioCaptureUsageDescription, 'package.json build.mac must include NSAudioCaptureUsageDescription');
+}
+
+await runV027TabletAndMacOsTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS.`
 );

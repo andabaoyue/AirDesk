@@ -383,6 +383,19 @@ class MachConfig {
     this.codecPreference = 'auto',
   });
 
+  factory MachConfig.defaultForDevice({required bool isTablet}) {
+    if (isTablet) {
+      return const MachConfig(
+        targetFps: 60,
+        maxBitrateKbps: 60000,
+        startBitrateKbps: 20000,
+        minBitrateKbps: 8000,
+        codecPreference: 'auto',
+      );
+    }
+    return const MachConfig();
+  }
+
   MachConfig copyWith({
     int? targetFps,
     int? maxBitrateKbps,

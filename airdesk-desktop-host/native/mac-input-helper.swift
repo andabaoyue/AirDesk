@@ -17,12 +17,13 @@ var rightDown = false
 var middleDown = false
 var x1Down = false
 var x2Down = false
-var activeModifierFlags: CGEventFlags = []
 var activeKeyCodes = Set<CGKeyCode>()
+var physicalTapActive = false
 
 // Background CGEvent tap to detect real physical mouse movement (ignoring our own AIRDESK_MAGIC events)
 var lastPhysicalNotifyNs: UInt64 = 0
 func startPhysicalMouseTap() {
+  if physicalTapActive { return }
   DispatchQueue.global(qos: .userInteractive).async {
     let mask = CGEventMask(1 << CGEventType.mouseMoved.rawValue)
     let callback: CGEventTapCallBack = { _, _, event, _ in
@@ -45,10 +46,12 @@ func startPhysicalMouseTap() {
       callback: callback,
       userInfo: nil
     ) {
+      physicalTapActive = true
       let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
       CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
       CGEvent.tapEnable(tap: tap, enable: true)
       CFRunLoopRun()
+      physicalTapActive = false
     }
   }
 }
@@ -66,103 +69,145 @@ func moveEventType() -> (CGEventType, CGMouseButton) {
   return (.mouseMoved, .left)
 }
 
-func mapCodeToMacKey(_ code: String) -> (CGKeyCode, CGEventFlags?)? {
+func computeModifierFlags(from pressed: Set<CGKeyCode>) -> CGEventFlags {
+  var flags: CGEventFlags = []
+  if pressed.contains(55) || pressed.contains(54) { flags.insert(.maskCommand) }
+  if pressed.contains(56) || pressed.contains(60) { flags.insert(.maskShift) }
+  if pressed.contains(58) || pressed.contains(61) { flags.insert(.maskAlternate) }
+  if pressed.contains(59) || pressed.contains(62) { flags.insert(.maskControl) }
+  return flags
+}
+
+func clampToActiveDisplays(_ pt: CGPoint) -> CGPoint {
+  var displays = [CGDirectDisplayID](repeating: 0, count: 16)
+  var count: UInt32 = 0
+  guard CGGetActiveDisplayList(UInt32(displays.count), &displays, &count) == .success, count > 0 else {
+    return pt
+  }
+  var bestPoint = pt
+  var bestDistSq = Double.greatestFiniteMagnitude
+  for i in 0..<Int(count) {
+    let rect = CGDisplayBounds(displays[i])
+    if rect.width <= 0 || rect.height <= 0 { continue }
+    let maxX = max(rect.minX, rect.maxX - 1.0)
+    let maxY = max(rect.minY, rect.maxY - 1.0)
+    if pt.x >= rect.minX && pt.x <= maxX && pt.y >= rect.minY && pt.y <= maxY {
+      return pt
+    }
+    let cx = min(max(pt.x, rect.minX), maxX)
+    let cy = min(max(pt.y, rect.minY), maxY)
+    let dx = Double(pt.x - cx)
+    let dy = Double(pt.y - cy)
+    let distSq = dx * dx + dy * dy
+    if distSq < bestDistSq {
+      bestDistSq = distSq
+      bestPoint = CGPoint(x: cx, y: cy)
+    }
+  }
+  return bestPoint
+}
+
+func mapCodeToMacKey(_ code: String) -> CGKeyCode? {
   switch code {
-  case "KeyA": return (0, nil)
-  case "KeyS": return (1, nil)
-  case "KeyD": return (2, nil)
-  case "KeyF": return (3, nil)
-  case "KeyH": return (4, nil)
-  case "KeyG": return (5, nil)
-  case "KeyZ": return (6, nil)
-  case "KeyX": return (7, nil)
-  case "KeyC": return (8, nil)
-  case "KeyV": return (9, nil)
-  case "KeyB": return (11, nil)
-  case "KeyQ": return (12, nil)
-  case "KeyW": return (13, nil)
-  case "KeyE": return (14, nil)
-  case "KeyR": return (15, nil)
-  case "KeyY": return (16, nil)
-  case "KeyT": return (17, nil)
-  case "Digit1": return (18, nil)
-  case "Digit2": return (19, nil)
-  case "Digit3": return (20, nil)
-  case "Digit4": return (21, nil)
-  case "Digit6": return (22, nil)
-  case "Digit5": return (23, nil)
-  case "Equal": return (24, nil)
-  case "Digit9": return (25, nil)
-  case "Digit7": return (26, nil)
-  case "Minus": return (27, nil)
-  case "Digit8": return (28, nil)
-  case "Digit0": return (29, nil)
-  case "BracketRight": return (30, nil)
-  case "KeyO": return (31, nil)
-  case "KeyU": return (32, nil)
-  case "BracketLeft": return (33, nil)
-  case "KeyI": return (34, nil)
-  case "KeyP": return (35, nil)
-  case "Enter", "NumpadEnter": return (36, nil)
-  case "KeyL": return (37, nil)
-  case "KeyJ": return (38, nil)
-  case "Quote": return (39, nil)
-  case "KeyK": return (40, nil)
-  case "Semicolon": return (41, nil)
-  case "Backslash": return (42, nil)
-  case "Comma": return (43, nil)
-  case "Slash": return (44, nil)
-  case "KeyN": return (45, nil)
-  case "KeyM": return (46, nil)
-  case "Period": return (47, nil)
-  case "Tab": return (48, nil)
-  case "Space": return (49, nil)
-  case "Backquote": return (50, nil)
-  case "Backspace": return (51, nil)
-  case "Escape": return (53, nil)
-  case "CapsLock": return (57, nil)
-  case "MetaLeft", "MetaRight": return (55, .maskCommand)
-  case "ShiftLeft", "ShiftRight": return (56, .maskShift)
-  case "AltLeft", "AltRight": return (58, .maskAlternate)
-  case "ControlLeft", "ControlRight": return (59, .maskControl)
-  case "Insert": return (114, nil)
-  case "PrintScreen": return (105, nil)
-  case "Delete": return (117, nil)
-  case "Home": return (115, nil)
-  case "End": return (119, nil)
-  case "PageUp": return (116, nil)
-  case "PageDown": return (121, nil)
-  case "ArrowLeft": return (123, nil)
-  case "ArrowRight": return (124, nil)
-  case "ArrowDown": return (125, nil)
-  case "ArrowUp": return (126, nil)
-  case "Numpad0": return (82, nil)
-  case "Numpad1": return (83, nil)
-  case "Numpad2": return (84, nil)
-  case "Numpad3": return (85, nil)
-  case "Numpad4": return (86, nil)
-  case "Numpad5": return (87, nil)
-  case "Numpad6": return (88, nil)
-  case "Numpad7": return (89, nil)
-  case "Numpad8": return (91, nil)
-  case "Numpad9": return (92, nil)
-  case "NumpadDecimal": return (65, nil)
-  case "NumpadMultiply": return (67, nil)
-  case "NumpadAdd": return (69, nil)
-  case "NumpadDivide": return (75, nil)
-  case "NumpadSubtract": return (78, nil)
-  case "F1": return (122, nil)
-  case "F2": return (120, nil)
-  case "F3": return (99, nil)
-  case "F4": return (118, nil)
-  case "F5": return (96, nil)
-  case "F6": return (97, nil)
-  case "F7": return (98, nil)
-  case "F8": return (100, nil)
-  case "F9": return (101, nil)
-  case "F10": return (109, nil)
-  case "F11": return (103, nil)
-  case "F12": return (111, nil)
+  case "KeyA": return 0
+  case "KeyS": return 1
+  case "KeyD": return 2
+  case "KeyF": return 3
+  case "KeyH": return 4
+  case "KeyG": return 5
+  case "KeyZ": return 6
+  case "KeyX": return 7
+  case "KeyC": return 8
+  case "KeyV": return 9
+  case "KeyB": return 11
+  case "KeyQ": return 12
+  case "KeyW": return 13
+  case "KeyE": return 14
+  case "KeyR": return 15
+  case "KeyY": return 16
+  case "KeyT": return 17
+  case "Digit1": return 18
+  case "Digit2": return 19
+  case "Digit3": return 20
+  case "Digit4": return 21
+  case "Digit6": return 22
+  case "Digit5": return 23
+  case "Equal": return 24
+  case "Digit9": return 25
+  case "Digit7": return 26
+  case "Minus": return 27
+  case "Digit8": return 28
+  case "Digit0": return 29
+  case "BracketRight": return 30
+  case "KeyO": return 31
+  case "KeyU": return 32
+  case "BracketLeft": return 33
+  case "KeyI": return 34
+  case "KeyP": return 35
+  case "Enter", "NumpadEnter": return 36
+  case "KeyL": return 37
+  case "KeyJ": return 38
+  case "Quote": return 39
+  case "KeyK": return 40
+  case "Semicolon": return 41
+  case "Backslash": return 42
+  case "Comma": return 43
+  case "Slash": return 44
+  case "KeyN": return 45
+  case "KeyM": return 46
+  case "Period": return 47
+  case "Tab": return 48
+  case "Space": return 49
+  case "Backquote": return 50
+  case "Backspace": return 51
+  case "Escape": return 53
+  case "MetaRight": return 54
+  case "MetaLeft": return 55
+  case "ShiftLeft": return 56
+  case "CapsLock": return 57
+  case "AltLeft": return 58
+  case "ControlLeft": return 59
+  case "ShiftRight": return 60
+  case "AltRight": return 61
+  case "ControlRight": return 62
+  case "Insert": return 114
+  case "PrintScreen": return 105
+  case "Delete": return 117
+  case "Home": return 115
+  case "End": return 119
+  case "PageUp": return 116
+  case "PageDown": return 121
+  case "ArrowLeft": return 123
+  case "ArrowRight": return 124
+  case "ArrowDown": return 125
+  case "ArrowUp": return 126
+  case "Numpad0": return 82
+  case "Numpad1": return 83
+  case "Numpad2": return 84
+  case "Numpad3": return 85
+  case "Numpad4": return 86
+  case "Numpad5": return 87
+  case "Numpad6": return 88
+  case "Numpad7": return 89
+  case "Numpad8": return 91
+  case "Numpad9": return 92
+  case "NumpadDecimal": return 65
+  case "NumpadMultiply": return 67
+  case "NumpadAdd": return 69
+  case "NumpadDivide": return 75
+  case "NumpadSubtract": return 78
+  case "F1": return 122
+  case "F2": return 120
+  case "F3": return 99
+  case "F4": return 118
+  case "F5": return 96
+  case "F6": return 97
+  case "F7": return 98
+  case "F8": return 100
+  case "F9": return 101
+  case "F10": return 109
+  case "F11": return 103
+  case "F12": return 111
   default: return nil
   }
 }
@@ -177,12 +222,24 @@ while let line = readLine(strippingNewline: true) {
   let currentPos = CGEvent(source: nil)?.location ?? CGPoint(x: 0, y: 0)
 
   switch t {
+  case "sys:check_permission":
+    let trusted = AXIsProcessTrusted()
+    if trusted && !physicalTapActive {
+      startPhysicalMouseTap()
+    }
+    print("{\"event\":\"permission_status\",\"accessibility\":\(trusted ? "true" : "false")}")
+    fflush(stdout)
+
   case "m:rel":
     let dx = obj["dx"] as? Double ?? 0
     let dy = obj["dy"] as? Double ?? 0
-    let next = CGPoint(x: currentPos.x + dx, y: currentPos.y + dy)
+    let next = clampToActiveDisplays(CGPoint(x: currentPos.x + dx, y: currentPos.y + dy))
     let (evtType, btn) = moveEventType()
-    postTagged(CGEvent(mouseEventSource: nil, mouseType: evtType, mouseCursorPosition: next, mouseButton: btn))
+    if let evt = CGEvent(mouseEventSource: nil, mouseType: evtType, mouseCursorPosition: next, mouseButton: btn) {
+      evt.setIntegerValueField(.mouseEventDeltaX, value: Int64(dx.rounded()))
+      evt.setIntegerValueField(.mouseEventDeltaY, value: Int64(dy.rounded()))
+      postTagged(evt)
+    }
 
   case "m:abs":
     // Main process sends exact macOS logical point coordinates (px/py in DIP, NOT scaled by Retina 2x)
@@ -219,23 +276,22 @@ while let line = readLine(strippingNewline: true) {
 
   case "k:down", "k:up":
     let down = t == "k:down"
-    if let code = obj["code"] as? String, let (vk, modFlag) = mapCodeToMacKey(code) {
-      if let flag = modFlag {
-        if down { activeModifierFlags.insert(flag) } else { activeModifierFlags.remove(flag) }
-      }
+    if let code = obj["code"] as? String, let vk = mapCodeToMacKey(code) {
       if down { activeKeyCodes.insert(vk) } else { activeKeyCodes.remove(vk) }
       if let evt = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: down) {
-        evt.flags = activeModifierFlags
+        evt.flags = computeModifierFlags(from: activeKeyCodes)
         postTagged(evt)
       }
     }
 
   case "k:release_all":
     for vk in activeKeyCodes {
-      postTagged(CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false))
+      if let evt = CGEvent(keyboardEventSource: nil, virtualKey: vk, keyDown: false) {
+        evt.flags = []
+        postTagged(evt)
+      }
     }
     activeKeyCodes.removeAll()
-    activeModifierFlags = []
     if leftDown {
       leftDown = false
       postTagged(CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left))

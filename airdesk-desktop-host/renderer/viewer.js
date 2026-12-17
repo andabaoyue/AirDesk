@@ -31,6 +31,12 @@ import {
   readStoredEngineMode,
   writeStoredEngineMode,
 } from './modules/mode-switcher-ui.mjs';
+import {
+  KEY_REMAP_MODES,
+  normalizeKeyRemapMode,
+  remapKeyCode,
+  shouldSwapCmdCtrl,
+} from './modules/key-remap.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
@@ -104,6 +110,34 @@ let cruiseSmartHevcEnabled =
   typeof localStorage === 'undefined' ? true : localStorage.getItem(STORAGE_CRUISE_SMART_HEVC_KEY) !== '0';
 let localClientVideoDecoders = { hevcHw: false, av1Hw: false, h264Hw: true };
 let remoteHostVideoEncoders = null;
+let remoteHostPlatform = '';
+const STORAGE_KEY_REMAP_MODE = 'airdesk_viewer_key_remap_mode_v1';
+const localClientPlatform =
+  typeof navigator !== 'undefined' && /mac/i.test(String(navigator.platform || navigator.userAgent || ''))
+    ? 'darwin'
+    : 'win32';
+let viewerKeyRemapMode = normalizeKeyRemapMode(
+  typeof localStorage === 'undefined' ? KEY_REMAP_MODES.AUTO : localStorage.getItem(STORAGE_KEY_REMAP_MODE)
+);
+const vHudKeyRemapSelect = document.getElementById('vHudKeyRemapSelect');
+if (vHudKeyRemapSelect) {
+  vHudKeyRemapSelect.value = viewerKeyRemapMode;
+  vHudKeyRemapSelect.addEventListener('change', () => {
+    if (pc) releaseAllRemoteKeys('key_remap_changed');
+    viewerKeyRemapMode = normalizeKeyRemapMode(vHudKeyRemapSelect.value);
+    try {
+      localStorage.setItem(STORAGE_KEY_REMAP_MODE, viewerKeyRemapMode);
+    } catch {}
+  });
+}
+function mapViewerKeyCode(rawCode) {
+  const swapCmdCtrl = shouldSwapCmdCtrl({
+    mode: viewerKeyRemapMode,
+    clientPlatform: localClientPlatform,
+    hostPlatform: remoteHostPlatform,
+  });
+  return remapKeyCode(rawCode, { swapCmdCtrl });
+}
 let cruiseRuntimeHevcBlocked = false;
 let codecFallbackInFlight = false;
 let cruiseCasPipeline = null;
@@ -3033,6 +3067,10 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       remoteHostVideoEncoders = msg.hostVideoEncoders
         ? normalizeCodecCapabilities(msg.hostVideoEncoders)
         : null;
+      remoteHostPlatform =
+        msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux'
+          ? msg.hostPlatform
+          : '';
       cruiseRuntimeHevcBlocked = false;
       lastCruiseActiveCodecLabel = '';
       updateCruiseCodecStatusUi();
@@ -3095,6 +3133,9 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           Number.isFinite(parsedCap) && parsedCap > 0 ? Math.round(parsedCap) : null;
         if (msg.hostVideoEncoders) {
           remoteHostVideoEncoders = normalizeCodecCapabilities(msg.hostVideoEncoders);
+        }
+        if (msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux') {
+          remoteHostPlatform = msg.hostPlatform;
         }
         cruiseRuntimeHevcBlocked = false;
         lastCruiseActiveCodecLabel = '';
@@ -3826,9 +3867,10 @@ function wireStageInputHandlers() {
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
-    if (!pressedCodes.has(e.code) || (e.repeat && !isModifierKeyCode(e.code))) {
-      pressedCodes.add(e.code);
-      sendReliable({ t: 'k:down', code: e.code });
+    const wireCode = mapViewerKeyCode(e.code);
+    if (!pressedCodes.has(wireCode) || (e.repeat && !isModifierKeyCode(e.code))) {
+      pressedCodes.add(wireCode);
+      sendReliable({ t: 'k:down', code: wireCode });
     }
   });
 
@@ -3837,8 +3879,9 @@ function wireStageInputHandlers() {
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     e.preventDefault();
-    pressedCodes.delete(e.code);
-    sendReliable({ t: 'k:up', code: e.code });
+    const wireCode = mapViewerKeyCode(e.code);
+    pressedCodes.delete(wireCode);
+    sendReliable({ t: 'k:up', code: wireCode });
   });
 
   viewerStage.addEventListener('blur', () => {
@@ -4150,14 +4193,15 @@ async function initViewer() {
         return;
       }
       if (!controlEnabled || !evt.code) return;
+      const wireCode = mapViewerKeyCode(evt.code);
       if (evt.type === 'keyDown') {
-        if (!pressedCodes.has(evt.code) || (evt.isAutoRepeat && !isModifierKeyCode(evt.code))) {
-          pressedCodes.add(evt.code);
-          sendReliable({ t: 'k:down', code: evt.code });
+        if (!pressedCodes.has(wireCode) || (evt.isAutoRepeat && !isModifierKeyCode(evt.code))) {
+          pressedCodes.add(wireCode);
+          sendReliable({ t: 'k:down', code: wireCode });
         }
       } else if (evt.type === 'keyUp') {
-        pressedCodes.delete(evt.code);
-        sendReliable({ t: 'k:up', code: evt.code });
+        pressedCodes.delete(wireCode);
+        sendReliable({ t: 'k:up', code: wireCode });
       }
     });
   }

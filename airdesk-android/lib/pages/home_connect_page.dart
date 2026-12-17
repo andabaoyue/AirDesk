@@ -9,10 +9,12 @@ import '../services/lan_file_service.dart';
 import '../services/native_bridge.dart';
 import '../services/relay_share_token.dart';
 import '../services/storage_service.dart';
+import '../services/tablet_layout.dart';
 import '../services/webrtc_session_service.dart';
 import '../theme/airdesk_theme.dart';
 import '../widgets/home/connect_new_host_sheet.dart';
 import '../widgets/home/device_book_section.dart';
+import '../widgets/home/engine_mode_slash_circle.dart';
 import '../widgets/home/home_settings_sheet.dart';
 import 'remote_stage_page.dart';
 
@@ -114,7 +116,9 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     final preset = await widget.storage.getScenePreset();
     final preferHevc = await widget.storage.getPreferHevc();
     final engineMode = await widget.storage.getEngineMode();
-    final machConfig = await widget.storage.getMachConfig();
+    final machConfig = await widget.storage.getMachConfig(
+      isTablet: AirDeskLayoutMetrics.isCurrentDeviceTablet(),
+    );
     final machGuard = await widget.storage.getMachTrafficGuardEnabled();
     final decoderCaps = await NativeBridge.getVideoDecoderCapabilities();
     final exempt = await NativeBridge.isIgnoringBatteryOptimizations();
@@ -1937,12 +1941,222 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
     );
   }
 
+  Future<void> _selectEngineModeFromHome(EngineMode mode) async {
+    if (_engineMode == mode) return;
+    setState(() => _engineMode = mode);
+    widget.engineModeNotifier?.value = mode;
+    await widget.storage.setEngineMode(mode);
+  }
+
+  Widget _buildTabletCommandDeck(
+    AirDeskColors c,
+    AirDeskLayoutMetrics layout,
+    bool busy,
+  ) {
+    final isMach = _engineMode == EngineMode.mach;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(24, 24, 24, 32),
+      child: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 520),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              EngineModeSlashCircle(
+                mode: _engineMode,
+                diameterOverride: layout.slashCircleDiameter,
+                onSelectMode: _selectEngineModeFromHome,
+              ),
+              const SizedBox(height: 18),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: c.surface,
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: isMach ? c.accent.withValues(alpha: 0.4) : c.divider,
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          isMach ? Icons.bolt_rounded : Icons.near_me_rounded,
+                          size: 18,
+                          color: c.accent,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            isMach ? '音爆发射台 · Mach 就绪' : '巡航模式 · Cruise 省流稳连',
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          onPressed: _openSettingsPage,
+                          child: const Text('调参'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      isMach
+                          ? '1:1 原生 · ${_machConfig.targetFps}fps · ${(_machConfig.maxBitrateKbps / 1000).round()}M · ${_decoderCaps.summaryLabel}'
+                          : '画质预设：${_selectedPreset.label} · ${_preferHevc ? "智能 HEVC 优先" : "H.264 通用硬解"}',
+                      style: TextStyle(
+                        fontSize: 13,
+                        color: c.textSecondary,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+              Wrap(
+                spacing: 10,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: busy ? null : () => _openConnectSheet(),
+                    icon: const Icon(Icons.add_rounded, size: 18),
+                    label: const Text('连接新电脑'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: busy ? null : _scanQrAndConnect,
+                    icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                    label: const Text('扫码连接'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: _openSettingsPage,
+                    icon: const Icon(Icons.settings_outlined, size: 18),
+                    label: const Text('全部设置'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = context.adColors;
     final busy = _isSessionBusy;
     final hasAnyDevice =
         _hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty || _discovered.isNotEmpty;
+    final layout = AirDeskLayoutMetrics.fromSize(MediaQuery.sizeOf(context));
+
+    final deviceListView = RefreshIndicator(
+      onRefresh: _refreshAll,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(16, 12, 16, layout.useTwoPane ? 24 : 96),
+        children: [
+          _buildStatusBanner(c),
+          _buildBatteryBanner(c),
+          if (!layout.useTwoPane && _engineMode == EngineMode.mach) ...[
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: c.accent.withValues(alpha: 0.4)),
+              ),
+              child: Row(
+                children: [
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: c.accentSoft,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(Icons.bolt_rounded, size: 19, color: c.accent),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '音爆发射台 · Mach 就绪',
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '1:1 原生 · ${_machConfig.targetFps}fps · ${(_machConfig.maxBitrateKbps / 1000).round()}M · ${_decoderCaps.summaryLabel}',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: _openSettingsPage,
+                    child: const Text('调参'),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty) ...[
+            DeviceBookSection(
+              profiles: _hostProfiles,
+              remoteHosts: _remoteHosts,
+              discoveredHosts: _discovered,
+              relayProbeStatus: _relayProbeStatus,
+              profileHasToken: _profileHasToken,
+              remoteHasToken: _remoteHasToken,
+              busy: busy,
+              scanning: _scanning || _probingRelay,
+              onRefresh: _refreshAll,
+              onConnect: _smartConnectProfile,
+              onDelete: (p) async {
+                await widget.storage.removeHostProfile(p.hostId);
+                await _initData();
+              },
+              onQuickFile: (lanHost) => _showLanFileTransferSheet(
+                lanHost.ip,
+                lanHost.port,
+                lanHost.hostname.isNotEmpty ? lanHost.hostname : lanHost.ip,
+              ),
+              onWakeOnLan: _triggerWakeOnLan,
+              onEditMac: _showEditMacDialog,
+              onConnectRemote: (r) => _connectHost(r.ip, r.port, tryToken: true),
+              onQuickFileRemote: (r) => _showLanFileTransferSheet(r.ip, r.port, r.label),
+              onDeleteRemote: (r) async {
+                await widget.storage.removeRemoteHost(r.ip, r.port);
+                await _initData();
+              },
+            ),
+            const SizedBox(height: 16),
+          ],
+          if (!hasAnyDevice) _buildEmptyState(c),
+          _buildNearbyLanSection(c, busy),
+          if (_discovered.isNotEmpty && _recent.isNotEmpty) const SizedBox(height: 16),
+          _buildRecentSection(c, busy),
+        ],
+      ),
+    );
 
     return Scaffold(
       appBar: AppBar(
@@ -2012,111 +2226,28 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
           const SizedBox(width: 4),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _refreshAll,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 96),
-          children: [
-            _buildStatusBanner(c),
-            _buildBatteryBanner(c),
-            if (_engineMode == EngineMode.mach) ...[
-              Container(
-                margin: const EdgeInsets.only(bottom: 12),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: c.surface,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: c.accent.withValues(alpha: 0.4)),
+      body: layout.useTwoPane
+          ? Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SizedBox(
+                  width: layout.leftPaneWidth,
+                  child: deviceListView,
                 ),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 34,
-                      height: 34,
-                      decoration: BoxDecoration(
-                        color: c.accentSoft,
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      child: Icon(Icons.bolt_rounded, size: 19, color: c.accent),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            '音爆发射台 · Mach 就绪',
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w700,
-                              color: c.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '1:1 原生 · ${_machConfig.targetFps}fps · ${(_machConfig.maxBitrateKbps / 1000).round()}M · ${_decoderCaps.summaryLabel}',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: c.textSecondary,
-                              fontFeatures: const [FontFeature.tabularFigures()],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    TextButton(
-                      onPressed: _openSettingsPage,
-                      child: const Text('调参'),
-                    ),
-                  ],
+                VerticalDivider(width: 1, thickness: 1, color: c.divider),
+                Expanded(
+                  child: _buildTabletCommandDeck(c, layout, busy),
                 ),
-              ),
-            ],
-            if (_hostProfiles.isNotEmpty || _remoteHosts.isNotEmpty) ...[
-              DeviceBookSection(
-                profiles: _hostProfiles,
-                remoteHosts: _remoteHosts,
-                discoveredHosts: _discovered,
-                relayProbeStatus: _relayProbeStatus,
-                profileHasToken: _profileHasToken,
-                remoteHasToken: _remoteHasToken,
-                busy: busy,
-                scanning: _scanning || _probingRelay,
-                onRefresh: _refreshAll,
-                onConnect: _smartConnectProfile,
-                onDelete: (p) async {
-                  await widget.storage.removeHostProfile(p.hostId);
-                  await _initData();
-                },
-                onQuickFile: (lanHost) => _showLanFileTransferSheet(
-                  lanHost.ip,
-                  lanHost.port,
-                  lanHost.hostname.isNotEmpty ? lanHost.hostname : lanHost.ip,
-                ),
-                onWakeOnLan: _triggerWakeOnLan,
-                onEditMac: _showEditMacDialog,
-                onConnectRemote: (r) => _connectHost(r.ip, r.port, tryToken: true),
-                onQuickFileRemote: (r) => _showLanFileTransferSheet(r.ip, r.port, r.label),
-                onDeleteRemote: (r) async {
-                  await widget.storage.removeRemoteHost(r.ip, r.port);
-                  await _initData();
-                },
-              ),
-              const SizedBox(height: 16),
-            ],
-            if (!hasAnyDevice) _buildEmptyState(c),
-            _buildNearbyLanSection(c, busy),
-            if (_discovered.isNotEmpty && _recent.isNotEmpty) const SizedBox(height: 16),
-            _buildRecentSection(c, busy),
-          ],
-        ),
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: busy ? null : () => _openConnectSheet(),
-        icon: const Icon(Icons.add_rounded),
-        label: const Text('连接电脑'),
-      ),
+              ],
+            )
+          : deviceListView,
+      floatingActionButton: layout.useTwoPane
+          ? null
+          : FloatingActionButton.extended(
+              onPressed: busy ? null : () => _openConnectSheet(),
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('连接电脑'),
+            ),
     );
   }
 }

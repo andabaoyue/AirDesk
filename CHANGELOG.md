@@ -2,6 +2,25 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.27.0] - 2026-12-17
+
+### 全平台拓展：Android 平板大屏深度适配 + macOS Apple Silicon 双模式闭环
+- **协议与信令透传（Batch 0）**：
+  - `protocol/airdesk-protocol.v2.json` 在 `host:create`、`host:update_config`、`host:approval_decision`、`host:token_verified`、`host:password_verified`、`client:approved`、`session:engine_ready` 登记可选字段 `hostPlatform`；
+  - `airdesk-relay-server/server.mjs` 与 `airdesk-desktop-host/electron/modules/lan-server.cjs` 新增 `normalizeHostPlatform` 严格白名单归一化（`'win32' | 'darwin' | 'linux'`）并在房间级缓存透传，旧主机省略时 100% 透明兼容（Relay 冒烟测试增至 20/20 项）。
+- **macOS Apple Silicon 双模式、输入、标题栏与 CI 闭环（Batch 1）**：
+  - 修复 `native/mac-input-helper.swift` 左右修饰键码合并冲突，改为独立左右键码集合动态派生 `CGEventFlags`；补齐 `m:rel` 多屏 `CGDisplayBounds` 边界夹紧与 `mouseEventDeltaX/Y` 原始位移字段、`k:release_all` 清空 flags，以及 `sys:check_permission` 热检权限并自动拉活物理鼠标接管 `CGEventTap`；
+  - `electron/main.cjs` 为 `darwin` 启用 `hiddenInset` 融合标题栏（`theme.css` 预留 `38px` 红绿灯顶距避让）、同步 `nativeTheme.themeSource`，新增屏幕录制/辅助功能权限自检、一键跳转系统设置与输入服务热重启 IPC 及首页 `#macPermissionCard` 引导卡；
+  - 接入 macOS 14.2+ 实验性 `setDisplayMediaRequestHandler` 桌面音频回环，`media-capture.mjs` 强校验 `readyState === 'live'` 防静默死轨并优雅降级，同时对 `native` Retina 采集宽高做偶数对齐；`#imgModeChulan` 增补 `image-rendering="pixelated"` 守护 Retina 2x 像素清晰度；
+  - 新建桌面端 `renderer/modules/key-remap.mjs` 与 HUD `#vHudKeyRemapSelect`（`auto / off / swap_cmd_ctrl`），引擎 1s 热切与切换映射前均主动 `k:release_all` 防粘键；
+  - `package.json` 补齐 `hardenedRuntime: false`、`arm64` `.dmg` 与 `NSAudioCaptureUsageDescription`；`.github/workflows/ci.yml` 新增 `desktop-mac-check`（`macos-latest` 自动实编 `airdesk-mac-helper`）。
+- **Android 平板大屏、分屏与外设深化（Batch 2）**：
+  - 新建 `lib/services/tablet_layout.dart`（统一 `compact / medium / expanded` 动态断点，50/50 窄分屏自动平滑回退单栏）与 `lib/services/keyboard_remap.dart`（跨平台 `Cmd ↔ Ctrl` 映射）；
+  - `HomeConnectPage` 与 `HomeSettingsPage` 宽屏切换响应式双栏布局（首页右侧 `248dp` 放大版斜线大圆中枢台，设置页左侧 `208dp` 导航栏 + 右侧详情区），手机窄屏 100% 保持原单栏零回归；
+  - `RemoteStagePage` 宽屏抽屉升级为右侧固定 `388dp` 浮层卡；平板音爆默认上限提升至 `60 Mbps`（仅在未保存过自定义配置时生效，严禁覆写老配置）；
+  - `MainActivity.kt` 与 `AndroidManifest.xml` 加固：显式 `resizeableActivity="true"` 与 `isInMultiWindowMode` 方向保护、外接磁吸键盘 `KEYCODE_BACK → Escape` 防误退、失焦自动发 `k:release_all` 防粘键、Pointer Capture 补齐 `AXIS_HSCROLL` / `AXIS_RELATIVE_X/Y` 与 `BUTTON_FORWARD → x2`（含失焦释放）、物理鼠标跳过 430ms 长按计时与大屏触控板比例自适应。
+- **版本号对齐（Batch 3）**：三端升级至 **`v0.27.0`**（Desktop `0.27.0` / `index.html` `v0.27.0` / Android `0.27.0+2700` + 关于页 `v0.27.0`）。
+
 ## [v0.26.1] - 2026-12-17
 
 ### 巡航模式全档位甜点调优（温和放宽码率 + 延迟与自愈全面提速）

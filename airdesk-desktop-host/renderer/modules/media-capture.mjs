@@ -125,6 +125,46 @@ export function createMediaCaptureManager({
       return localAudioTrack;
     }
     stopAudioCaptureOnly();
+    const isDarwin =
+      typeof document !== 'undefined' &&
+      document.body &&
+      document.body.dataset &&
+      document.body.dataset.platform === 'darwin';
+    if (isDarwin) {
+      try {
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function') {
+          const aStream = await navigator.mediaDevices.getDisplayMedia({
+            video: true,
+            audio: true,
+          });
+          aStream.getVideoTracks().forEach((vt) => {
+            vt.stop();
+            try {
+              aStream.removeTrack(vt);
+            } catch {}
+          });
+          const at = aStream.getAudioTracks()[0] || null;
+          // Electron on macOS may return an audio track with readyState === 'ended' when
+          // macOS < 14.2 or System Audio Recording permission is missing; never attach a dead track.
+          if (at && at.readyState === 'live') {
+            localAudioStream = aStream;
+            localAudioTrack = at;
+            return at;
+          }
+          aStream.getTracks().forEach((t) => {
+            try {
+              t.stop();
+            } catch {}
+          });
+        }
+      } catch {
+        // Fall through to graceful video-only notice below
+      }
+      showNotice(
+        'macOS 桌面音频回环暂未就绪（需 macOS 14.2+ 系统音频权限或安装 BlackHole 虚拟声卡），已优雅降级为纯画面'
+      );
+      return null;
+    }
     try {
       const screenSources = getScreenSources();
       const selectedId = getSelectedDisplayId();
@@ -161,7 +201,7 @@ export function createMediaCaptureManager({
         } catch {}
       });
       const at = aStream.getAudioTracks()[0] || null;
-      if (at) {
+      if (at && at.readyState === 'live') {
         localAudioStream = aStream;
         localAudioTrack = at;
         return at;
@@ -223,10 +263,11 @@ export function createMediaCaptureManager({
       mandatory.maxHeight = 1440;
     } else if (resPref === 'native') {
       // Legacy chromeMediaSource:'desktop' silently falls back to 720p when maxWidth/maxHeight are omitted.
+      // Round down to even dimensions to keep Apple VideoToolbox / NV12 encoders happy on Retina displays.
       const nativeW = physW > 0 ? physW : 3840;
       const nativeH = physH > 0 ? physH : 2160;
-      mandatory.maxWidth = Math.max(1280, Math.min(7680, nativeW));
-      mandatory.maxHeight = Math.max(720, Math.min(4320, nativeH));
+      mandatory.maxWidth = Math.floor(Math.max(1280, Math.min(7680, nativeW)) / 2) * 2;
+      mandatory.maxHeight = Math.floor(Math.max(720, Math.min(4320, nativeH)) / 2) * 2;
     }
     if (resPref !== 'native' && hasPhysBounds && mandatory.maxWidth && mandatory.maxHeight) {
       // Preserve non-16:9 display aspect ratios (16:10, 3:2, 21:9, portrait) so Chromium desktop

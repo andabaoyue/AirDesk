@@ -8,12 +8,14 @@ class EngineModeSlashCircle extends StatelessWidget {
   final EngineMode mode;
   final ValueChanged<EngineMode> onSelectMode;
   final bool enabled;
+  final double? diameterOverride;
 
   const EngineModeSlashCircle({
     super.key,
     required this.mode,
     required this.onSelectMode,
     this.enabled = true,
+    this.diameterOverride,
   });
 
   static const double slashAngleDeg = 56.0;
@@ -58,7 +60,7 @@ class EngineModeSlashCircle extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final screenW = MediaQuery.sizeOf(context).width;
-    final diameter = screenW < 360 ? 204.0 : 220.0;
+    final diameter = diameterOverride ?? (screenW < 360 ? 204.0 : 220.0);
     final reduceMotion = MediaQuery.disableAnimationsOf(context);
     final animDuration = reduceMotion ? Duration.zero : const Duration(milliseconds: 220);
 

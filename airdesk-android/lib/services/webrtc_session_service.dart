@@ -16,6 +16,7 @@ import 'native_bridge.dart';
 import 'scrypt_helper.dart';
 import 'sdp_helper.dart';
 import 'storage_service.dart';
+import 'tablet_layout.dart';
 
 enum SessionPhase {
   idle,
@@ -127,6 +128,7 @@ class WebRtcSessionService extends ChangeNotifier {
       );
 
   HostVideoEncoders? hostVideoEncoders;
+  String remoteHostPlatform = '';
   CruiseCasLevel cruiseCasLevel = CruiseCasLevel.off;
   bool cruiseSmartHevcEnabled = true;
   bool cruiseRuntimeHevcBlocked = false;
@@ -198,7 +200,9 @@ class WebRtcSessionService extends ChangeNotifier {
 
   Future<void> refreshEnginePreferences({bool probeHardware = true}) async {
     engineMode = await storage.getEngineMode();
-    machConfig = await storage.getMachConfig();
+    machConfig = await storage.getMachConfig(
+      isTablet: AirDeskLayoutMetrics.isCurrentDeviceTablet(),
+    );
     cruiseCasLevel = CruiseCasLevel.fromWire(await storage.getCruiseCasLevelWire());
     cruiseSmartHevcEnabled = await storage.getCruiseSmartHevcEnabled();
     if (probeHardware && !_decoderCapsLoaded) {
@@ -1221,6 +1225,11 @@ class WebRtcSessionService extends ChangeNotifier {
       hostVideoEncoders = msg['hostVideoEncoders'] is Map
           ? HostVideoEncoders.fromJson(msg['hostVideoEncoders'])
           : null;
+      final rawHostPlat = msg['hostPlatform']?.toString() ?? '';
+      remoteHostPlatform =
+          (rawHostPlat == 'win32' || rawHostPlat == 'darwin' || rawHostPlat == 'linux')
+              ? rawHostPlat
+              : '';
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -1266,6 +1275,10 @@ class WebRtcSessionService extends ChangeNotifier {
       }
       if (msg['hostVideoEncoders'] is Map) {
         hostVideoEncoders = HostVideoEncoders.fromJson(msg['hostVideoEncoders']);
+      }
+      final readyPlat = msg['hostPlatform']?.toString() ?? '';
+      if (readyPlat == 'win32' || readyPlat == 'darwin' || readyPlat == 'linux') {
+        remoteHostPlatform = readyPlat;
       }
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
