@@ -150,8 +150,8 @@ void main() {
       expect(JitterBufferProfile.mach.softCooldownMs, 4000);
       expect(JitterBufferProfile.mach.hardCooldownMs, 10000);
 
-      expect(JitterBufferProfile.lan.softMs, 200);
-      expect(JitterBufferProfile.wan.softMs, 260);
+      expect(JitterBufferProfile.lan.softMs, 150);
+      expect(JitterBufferProfile.wan.softMs, 175);
 
       final guard = JitterBufferGuard();
       // 110ms exceeds Mach bloat (90ms) but is below LAN bloat (150ms)

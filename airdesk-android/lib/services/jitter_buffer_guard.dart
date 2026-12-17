@@ -14,12 +14,12 @@ class JitterBufferProfile {
     required this.softMs,
     required this.hardMs,
     required this.healthyMs,
-    this.softCooldownMs = 8000,
+    this.softCooldownMs = 6000,
     this.hardCooldownMs = 20000,
   });
 
-  static const lan = JitterBufferProfile(softMs: 200, hardMs: 380, healthyMs: 120);
-  static const wan = JitterBufferProfile(softMs: 260, hardMs: 440, healthyMs: 160);
+  static const lan = JitterBufferProfile(softMs: 150, hardMs: 290, healthyMs: 90);
+  static const wan = JitterBufferProfile(softMs: 175, hardMs: 330, healthyMs: 105);
   static const mach = JitterBufferProfile(
     softMs: 90,
     hardMs: 190,
@@ -49,7 +49,7 @@ class JitterBufferGuard {
   static const int _softStreakRequired = 2;
   static const int _hardStreakRequired = 3;
   static const int _healthyStreakRequired = 3;
-  static const int _softCooldownMs = 8000;
+  static const int _softCooldownMs = 6000;
   static const int _hardCooldownMs = 20000;
   static const int _rebindCooldownMs = 30000;
   static const int _rebindThresholdMs = 600;

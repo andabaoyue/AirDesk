@@ -18,12 +18,12 @@ export const STATIC_BOOST_STATES = Object.freeze({
 
 export function createStaticFrameBoostController({
   enterDelayMs = 2000,
-  boostFps = 10,
+  boostFps = 12,
   cooldownMs = 1500,
   lowMotionRatio = 0.22,
   wakeMotionRatio = 0.45,
 } = {}) {
-  const clampedBoostFps = Math.max(8, Math.min(12, Math.round(Number(boostFps) || 10)));
+  const clampedBoostFps = Math.max(8, Math.min(12, Math.round(Number(boostFps) || 12)));
   let enabled = true;
 
   const state = {
@@ -58,9 +58,9 @@ export function createStaticFrameBoostController({
   }
 
   function computeBoostTargetKbps(currentTargetKbps, baseMaxKbps) {
-    const cur = Math.max(500, Number(currentTargetKbps) || 2500);
+    const cur = Math.max(500, Number(currentTargetKbps) || 3500);
     const base = Math.max(cur, Number(baseMaxKbps) || cur);
-    return Math.min(base, Math.max(cur, 2500));
+    return Math.min(base, Math.max(cur, 3500));
   }
 
   function evaluate({

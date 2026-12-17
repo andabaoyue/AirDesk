@@ -9,27 +9,27 @@ export const JITTER_BUFFER_PROFILES = Object.freeze({
   }),
   ultra_low: Object.freeze({
     baseTargetMs: 0,
-    softMs: 200,
-    hardMs: 380,
-    healthyMs: 120,
+    softMs: 150,
+    hardMs: 290,
+    healthyMs: 90,
   }),
   wan_low: Object.freeze({
-    baseTargetMs: 15,
-    softMs: 240,
-    hardMs: 420,
-    healthyMs: 150,
+    baseTargetMs: 10,
+    softMs: 165,
+    hardMs: 310,
+    healthyMs: 100,
   }),
   balanced: Object.freeze({
-    baseTargetMs: 30,
-    softMs: 300,
-    hardMs: 500,
-    healthyMs: 190,
+    baseTargetMs: 20,
+    softMs: 210,
+    hardMs: 380,
+    healthyMs: 130,
   }),
   sharp_text: Object.freeze({
-    baseTargetMs: 50,
-    softMs: 360,
-    hardMs: 580,
-    healthyMs: 230,
+    baseTargetMs: 35,
+    softMs: 260,
+    hardMs: 440,
+    healthyMs: 160,
   }),
 });
 
@@ -40,7 +40,7 @@ export function getJitterBufferProfile(latencyMode) {
 const SOFT_STREAK_REQUIRED = 2;
 const HARD_STREAK_REQUIRED = 3;
 const HEALTHY_STREAK_REQUIRED = 3;
-const SOFT_COOLDOWN_MS = 8000;
+const SOFT_COOLDOWN_MS = 6000;
 const HARD_COOLDOWN_MS = 20000;
 const REBIND_COOLDOWN_MS = 30000;
 const REBIND_THRESHOLD_MS = 600;

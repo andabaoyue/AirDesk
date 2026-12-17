@@ -83,7 +83,7 @@ export function resolveEffectiveChannel({ activeSignalingChannel, signalingMode 
 
 export function resolvePolicyBitrateCapKbps({ activeSignalingChannel, signalingMode } = {}) {
   const effectiveChannel = resolveEffectiveChannel({ activeSignalingChannel, signalingMode });
-  return effectiveChannel === 'relay' ? 8000 : 35000;
+  return effectiveChannel === 'relay' ? 12000 : 35000;
 }
 
 export function resolveEffectiveLanNoStun({
@@ -148,17 +148,21 @@ export function computeTieredVideoBitrates({
   const res = resolution || '1080p';
 
   if (isRelay) {
-    return { minKbps: 600, startKbps: 2500, maxKbps: fps >= 60 ? 8000 : 6000 };
+    return fps >= 60
+      ? { minKbps: 1000, startKbps: 4000, maxKbps: 12000 }
+      : { minKbps: 800, startKbps: 3000, maxKbps: 8000 };
   }
   if (activePeerIsOverlay) {
-    return { minKbps: 800, startKbps: 4000, maxKbps: fps >= 60 ? 14000 : 10000 };
+    return fps >= 60
+      ? { minKbps: 1200, startKbps: 6000, maxKbps: 18000 }
+      : { minKbps: 1000, startKbps: 4500, maxKbps: 12000 };
   }
   if (isLan) {
     let maxKbps;
     if (res === 'native') {
-      maxKbps = fps >= 60 ? 24000 : 18000;
+      maxKbps = fps >= 60 ? 28000 : 18000;
     } else if (res === '1440p') {
-      maxKbps = fps >= 60 ? 23000 : 15000;
+      maxKbps = fps >= 60 ? 24000 : 15000;
     } else if (res === '1080p') {
       maxKbps = fps >= 60 ? 22000 : 12000;
     } else if (res === '900p') {
@@ -166,7 +170,7 @@ export function computeTieredVideoBitrates({
     } else {
       maxKbps = fps >= 60 ? 14000 : 8000;
     }
-    return { minKbps: 2000, startKbps: fps >= 60 ? 8000 : 6000, maxKbps };
+    return { minKbps: 2000, startKbps: fps >= 60 ? 10000 : 7000, maxKbps };
   }
   return { minKbps: 1200, startKbps: 5000, maxKbps: fps >= 60 ? 16000 : 10000 };
 }

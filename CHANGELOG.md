@@ -2,6 +2,20 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.26.1] - 2026-12-17
+
+### 巡航模式全档位甜点调优（温和放宽码率 + 延迟与自愈全面提速）
+- **桌面端 6 档巡航预设升级**（`viewer-protocol.mjs`、`index.html`；保留 `smooth` 16M 与 `lan_ultra` 35M 既有契约）：
+  - `lan_2k`：`20M → 24M`；`wan_game`（跨网甜点）：`8M / 15ms → 12M / 10ms`；`office`（异地办公）：`30fps / 6M / 30ms → 60fps / 8M / 20ms`；`wan_eco`（蜂窝省流）：`2.5M / 30ms → 4M / 20ms`；
+  - `#vHudBitrateSelect` 补齐 `12000` / `24000` 选项，`#vHudLatencySelect` 文案同步 `10ms / 20ms / 35ms`。
+- **Android 端 5 档巡航预设升级**（`airdesk_models.dart`，全员统一 `contentHint: 'detail'`）：
+  - 默认档 `officeClear` 升级为 `1080p@60 · 10Mbps`；`nativeUltra` 升 `native@60 · 28Mbps`；`wanHighFps` 升 `12Mbps`；`wanEco` 升 `4Mbps`；`lanHighFps` 升 `18Mbps`。
+- **跨档位零成本延迟与回血提速**（零侵入 `engines/mach/`）：
+  - `sdp-codec.mjs` 中继策略上限放宽至 `12000 kbps`（仍严格服从服务端 `RELAY_MAX_BITRATE_KBPS` 硬顶），起跳码率与 Tailscale/LAN 档位包络同步抬升；
+  - 双端巡航 `JitterBufferGuard` 软/硬排空阈值整体收紧约 30%、冷却缩至 `6000ms`（`mach` 档 `90/190/50ms` 保持不变）；
+  - WAN ABR 地板由 `800 → 1200 kbps`，恢复节奏收紧至 `4 ticks / 8s`（退避 `16s`），静帧清晰度增强微调为 `12fps` + `3500 kbps` 保底预算（按 `baseMaxKbps` 封顶）。
+- **版本号对齐**：双端升级至 **`v0.26.1`**（Desktop `0.26.1` / `index.html` `v0.26.1` / Android `0.26.1+2601`）。
+
 ## [v0.26.0] - 2026-12-17
 
 ### 巡航模式画质拔高（轻量化 GPU CAS 锐化 + 静帧清晰度增强 + 双端真硬编/硬解智能 HEVC）

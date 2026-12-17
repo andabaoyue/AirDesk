@@ -1522,7 +1522,7 @@ function startRtcStatsMonitor() {
             }
             await applyVideoParameters(
               sfbDecision.targetKbps || abr.state.currentTargetKbps,
-              sfbDecision.targetFps || 10,
+              sfbDecision.targetFps || 12,
               1.0
             );
             startStaticBoostMotionPoll();
@@ -1568,10 +1568,10 @@ function startRtcStatsMonitor() {
               abrAdjustment.scaleDownBy !== undefined ? abrAdjustment.scaleDownBy : abr.state.adaptiveScaleDownBy
             );
           } else if (isStaticBoostActive && abrAdjustment.action === 'ramp_up') {
-            // Preserve 10fps static_boost and 1.0x scale while letting ABR raise the bitrate budget
+            // Preserve 12fps static_boost and 1.0x scale while letting ABR raise the bitrate budget (capped by baseMaxKbps)
             await applyVideoParameters(
-              Math.max(abrAdjustment.targetKbps, 2500),
-              10,
+              Math.min(abr.state.baseMaxKbps, Math.max(abrAdjustment.targetKbps, 3500)),
+              12,
               1.0
             );
           } else {

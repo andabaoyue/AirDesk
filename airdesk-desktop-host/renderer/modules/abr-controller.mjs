@@ -1,5 +1,5 @@
 export function computeAbrFloorKbps(isLanLike) {
-  return isLanLike ? 2500 : 800;
+  return isLanLike ? 2500 : 1200;
 }
 
 export function clampScaleDownBy(raw) {
@@ -349,8 +349,8 @@ export function createAbrController() {
     state.congestedStreak = 0;
     state.healthyStreak++;
 
-    const requiredHealthyTicks = isLanLike ? 4 : 6;
-    const rampCooldownMs = isLanLike ? 6000 : state.wanBackoffActive ? 24000 : 12000;
+    const requiredHealthyTicks = 4;
+    const rampCooldownMs = isLanLike ? 6000 : state.wanBackoffActive ? 16000 : 8000;
 
     if (
       (state.currentTargetKbps < state.baseMaxKbps ||
@@ -365,7 +365,7 @@ export function createAbrController() {
 
       const step = isLanLike
         ? Math.max(1200, Math.round(state.currentTargetKbps * 0.15))
-        : Math.max(300, Math.min(1200, Math.round(state.baseMaxKbps * 0.12)));
+        : Math.max(600, Math.min(1600, Math.round(state.baseMaxKbps * 0.15)));
 
       if (state.adaptiveScaleDownBy > 1.0) {
         const rawRestoreKbps = getScaleRestoreThresholdKbps(state.adaptiveScaleDownBy, sourceHeight);

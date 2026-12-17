@@ -240,11 +240,11 @@ ResolvedHostRoute resolveSmartRoutePriority({
 }
 
 enum ScenePreset {
-  lanHighFps('lan_high_fps', '局域网高帧', '1080p@60 · 16Mbps · 硬编顺滑', '1080p', 60, 16000, ''),
-  officeClear('office_clear', '清晰办公', '1080p@30 · 10Mbps · 锐利稳帧', '1080p', 30, 10000, 'detail'),
-  nativeUltra('native_ultra', '极清原生', '原生@30 · 25Mbps · 点对点', 'native', 30, 25000, 'detail'),
-  wanHighFps('wan_high_fps', '异地高帧', '1080p@60 · 8Mbps · 跨网流畅', '1080p', 60, 8000, ''),
-  wanEco('wan_eco', '蜂窝省流', '720p@30 · 2.5Mbps · 省流稳连', '720p', 30, 2500, '');
+  lanHighFps('lan_high_fps', '局域网高帧', '1080p@60 · 18Mbps · 锐利顺滑', '1080p', 60, 18000, 'detail'),
+  officeClear('office_clear', '清晰办公', '1080p@60 · 10Mbps · 锐利跟手', '1080p', 60, 10000, 'detail'),
+  nativeUltra('native_ultra', '极清原生', '原生@60 · 28Mbps · 点对点', 'native', 60, 28000, 'detail'),
+  wanHighFps('wan_high_fps', '异地高帧', '1080p@60 · 12Mbps · 跨网甜点', '1080p', 60, 12000, 'detail'),
+  wanEco('wan_eco', '蜂窝省流', '720p@30 · 4Mbps · 省流清晰', '720p', 30, 4000, 'detail');
 
   final String id;
   final String label;

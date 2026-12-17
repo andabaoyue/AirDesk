@@ -10,12 +10,20 @@ import 'package:airdesk_app/services/storage_service.dart';
 
 void main() {
   group('A1.1 ScenePreset refactor & hardware encode preservation', () {
-    test('no preset uses motion contentHint or deprecated 900p', () {
+    test('no preset uses motion contentHint or deprecated 900p and v0.26.1 sweetspot values hold', () {
       expect(ScenePreset.values.length, 5);
       for (final p in ScenePreset.values) {
+        expect(p.contentHint, 'detail', reason: '${p.id} must use detail contentHint');
         expect(p.contentHint, isNot('motion'), reason: '${p.id} must never use motion');
         expect(p.resolution, isNot('900p'), reason: '${p.id} must not use deprecated 900p');
       }
+      expect(ScenePreset.officeClear.fps, 60);
+      expect(ScenePreset.officeClear.bitrateKbps, 10000);
+      expect(ScenePreset.nativeUltra.fps, 60);
+      expect(ScenePreset.nativeUltra.bitrateKbps, 28000);
+      expect(ScenePreset.wanHighFps.bitrateKbps, 12000);
+      expect(ScenePreset.wanEco.bitrateKbps, 4000);
+      expect(ScenePreset.lanHighFps.bitrateKbps, 18000);
     });
 
     test('legacy preset IDs migrate cleanly without crashing', () {

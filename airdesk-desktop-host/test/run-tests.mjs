@@ -151,15 +151,15 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
 
   assert.deepEqual(
     computeTieredVideoBitrates({ isRelay: false, lanNoStun: true, activePeerIsOverlay: false, fps: 30, resolution: '1080p' }),
-    { minKbps: 2000, startKbps: 6000, maxKbps: 12000 }
+    { minKbps: 2000, startKbps: 7000, maxKbps: 12000 }
   );
   assert.deepEqual(
     computeTieredVideoBitrates({ isRelay: false, lanNoStun: true, activePeerIsOverlay: false, fps: 60, resolution: 'native' }),
-    { minKbps: 2000, startKbps: 8000, maxKbps: 24000 }
+    { minKbps: 2000, startKbps: 10000, maxKbps: 28000 }
   );
   assert.deepEqual(
     computeTieredVideoBitrates({ isRelay: true, lanNoStun: false, activePeerIsOverlay: false, fps: 30, resolution: '1080p' }),
-    { minKbps: 600, startKbps: 2500, maxKbps: 6000 }
+    { minKbps: 800, startKbps: 3000, maxKbps: 8000 }
   );
 
   const rawSdp = [
@@ -201,7 +201,7 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
 // 3. Unit tests: AIMD Adaptive Bitrate controller (abr-controller.mjs)
 {
   assert.equal(computeAbrFloorKbps(true), 2500);
-  assert.equal(computeAbrFloorKbps(false), 800);
+  assert.equal(computeAbrFloorKbps(false), 1200);
 
   const abr = createAbrController();
   abr.reset({ baseMaxOverride: 12000, isLanLike: true });
@@ -1168,7 +1168,7 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
   // 9b. Dual-mode channel policy ensures LAN traffic in remote mode is NOT capped at 8 Mbps or forced to use STUN/TURN
   assert.equal(resolveEffectiveChannel({ activeSignalingChannel: 'lan', signalingMode: 'remote' }), 'lan');
   assert.equal(resolvePolicyBitrateCapKbps({ activeSignalingChannel: 'lan', signalingMode: 'remote' }), 35000);
-  assert.equal(resolvePolicyBitrateCapKbps({ activeSignalingChannel: 'relay', signalingMode: 'remote' }), 8000);
+  assert.equal(resolvePolicyBitrateCapKbps({ activeSignalingChannel: 'relay', signalingMode: 'remote' }), 12000);
 
   const dualLanNoStun = resolveEffectiveLanNoStun({
     activeSignalingChannel: 'lan',
@@ -2424,7 +2424,7 @@ async function runViewerPhase2Tests() {
     latencyMode: 'sharp_text',
   });
   assert.equal(sharp.contentHint, 'detail');
-  assert.equal(sharp.playoutDelayHintSec, 0.05);
+  assert.equal(sharp.playoutDelayHintSec, 0.035);
 
   // 3. Fullscreen hotkey capture rules + Ctrl+Alt+Shift+F escape hatch
   assert.equal(viewerProto.shouldCaptureViewerHotkey({ alt: true, code: 'Tab' }, true), true);
@@ -3493,9 +3493,9 @@ async function runV0121FixesTests() {
   // (b) VIEWER_LATENCY_MODES.wan_low must exist with 15ms playoutDelayHintSec
   const { VIEWER_LATENCY_MODES, buildViewerPolicyPayload } = await import('../renderer/modules/viewer-protocol.mjs');
   assert.ok(VIEWER_LATENCY_MODES.wan_low, 'VIEWER_LATENCY_MODES must define wan_low');
-  assert.equal(VIEWER_LATENCY_MODES.wan_low.playoutDelayHintSec, 0.015, 'wan_low must use 15ms (0.015s) buffer');
+  assert.equal(VIEWER_LATENCY_MODES.wan_low.playoutDelayHintSec, 0.01, 'wan_low must use 10ms (0.010s) buffer');
   const wanPolicy = buildViewerPolicyPayload({ preset: 'smooth', latencyMode: 'wan_low' });
-  assert.equal(wanPolicy.playoutDelayHintSec, 0.015, 'buildViewerPolicyPayload must propagate wan_low 0.015s');
+  assert.equal(wanPolicy.playoutDelayHintSec, 0.01, 'buildViewerPolicyPayload must propagate wan_low 0.010s');
 
   // (c) media-capture.mjs native branch must explicitly set maxWidth / maxHeight
   const mediaCapSrc = fs.readFileSync(
@@ -3605,7 +3605,7 @@ async function runV0121FixesTests() {
   assert.ok(VIEWER_SCENE_PRESETS.wan_game, 'VIEWER_SCENE_PRESETS must define wan_game preset');
   assert.equal(VIEWER_SCENE_PRESETS.wan_game.resolution, '1080p');
   assert.equal(VIEWER_SCENE_PRESETS.wan_game.fps, 60);
-  assert.equal(VIEWER_SCENE_PRESETS.wan_game.maxBitrateKbps, 8000);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_game.maxBitrateKbps, 12000);
   assert.equal(VIEWER_SCENE_PRESETS.wan_game.contentHint, 'detail');
   assert.equal(VIEWER_SCENE_PRESETS.wan_game.latencyMode, 'wan_low');
   const wanGamePolicy = buildViewerPolicyPayload({
@@ -3614,8 +3614,8 @@ async function runV0121FixesTests() {
   });
   assert.equal(wanGamePolicy.resolution, '1080p');
   assert.equal(wanGamePolicy.fps, 60);
-  assert.equal(wanGamePolicy.maxBitrateKbps, 8000);
-  assert.equal(wanGamePolicy.playoutDelayHintSec, 0.015);
+  assert.equal(wanGamePolicy.maxBitrateKbps, 12000);
+  assert.equal(wanGamePolicy.playoutDelayHintSec, 0.01);
 }
 
 await runV0121FixesTests();
@@ -3636,17 +3636,17 @@ async function runBatch1UiAndQualitySpecTests() {
 
   assert.equal(VIEWER_SCENE_PRESETS.lan_2k.resolution, '1440p');
   assert.equal(VIEWER_SCENE_PRESETS.lan_2k.fps, 60);
-  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.maxBitrateKbps, 20000);
+  assert.equal(VIEWER_SCENE_PRESETS.lan_2k.maxBitrateKbps, 24000);
   assert.equal(VIEWER_SCENE_PRESETS.lan_2k.latencyMode, 'ultra_low');
 
   assert.equal(VIEWER_SCENE_PRESETS.office.resolution, '1080p');
-  assert.equal(VIEWER_SCENE_PRESETS.office.fps, 30);
-  assert.equal(VIEWER_SCENE_PRESETS.office.maxBitrateKbps, 6000);
+  assert.equal(VIEWER_SCENE_PRESETS.office.fps, 60);
+  assert.equal(VIEWER_SCENE_PRESETS.office.maxBitrateKbps, 8000);
   assert.equal(VIEWER_SCENE_PRESETS.office.latencyMode, 'balanced');
 
   assert.equal(VIEWER_SCENE_PRESETS.wan_eco.resolution, '720p');
   assert.equal(VIEWER_SCENE_PRESETS.wan_eco.fps, 30);
-  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.maxBitrateKbps, 2500);
+  assert.equal(VIEWER_SCENE_PRESETS.wan_eco.maxBitrateKbps, 4000);
   assert.equal(VIEWER_SCENE_PRESETS.wan_eco.latencyMode, 'balanced');
 
   // 2. 1440p support + silent legacy 900p -> 1080p migration in protocol & policy builder
@@ -3657,7 +3657,7 @@ async function runBatch1UiAndQualitySpecTests() {
   const p2k = buildViewerPolicyPayload({ preset: 'lan_2k', latencyMode: 'ultra_low' });
   assert.equal(p2k.resolution, '1440p');
   assert.equal(p2k.fps, 60);
-  assert.equal(p2k.maxBitrateKbps, 20000);
+  assert.equal(p2k.maxBitrateKbps, 24000);
   assert.equal(p2k.playoutDelayHintSec, 0);
 
   const pLegacy900 = buildViewerPolicyPayload({ preset: 'smooth', resolution: '900p', latencyMode: 'ultra_low' });
@@ -3666,7 +3666,7 @@ async function runBatch1UiAndQualitySpecTests() {
   // 3. sdp-codec tiered bitrate for 1440p
   assert.deepEqual(
     computeTieredVideoBitrates({ isRelay: false, lanNoStun: true, activePeerIsOverlay: false, fps: 60, resolution: '1440p' }),
-    { minKbps: 2000, startKbps: 8000, maxKbps: 23000 }
+    { minKbps: 2000, startKbps: 10000, maxKbps: 24000 }
   );
 
   // 4. viewer-store persists 1440p and silently migrates legacy 900p on load & updatePrefs
@@ -3820,8 +3820,8 @@ async function runBatch1UiAndQualitySpecTests() {
   });
   assert.deepEqual(cellDrop, { action: 'step_down', targetKbps: 1875, fps: 30 });
   assert.equal(wanAbr.state.wanBackoffActive, false);
-  // WAN ramp-up requires 6 healthy ticks + >=12s cooldown and steps proportionally (+300k, not +1200k jump)
-  for (let i = 0; i < 5; i++) {
+  // WAN ramp-up requires 4 healthy ticks + >=8s cooldown and steps proportionally (min +600k)
+  for (let i = 0; i < 3; i++) {
     assert.equal(
       wanAbr.evaluate({
         ...wanBase,
@@ -3835,21 +3835,21 @@ async function runBatch1UiAndQualitySpecTests() {
   const wanRamp = wanAbr.evaluate({
     ...wanBase,
     lastClientDiag: { jbMs: 30, dropped: 0, freezes: 4 },
-    lastClientDiagAt: 25500,
-    nowMs: 26000,
+    lastClientDiagAt: 21500,
+    nowMs: 22000,
   });
-  assert.deepEqual(wanRamp, { action: 'ramp_up', targetKbps: 2175, fps: 30 });
-  // Second step-down within 60s activates 24s WAN backoff; reset() must clear both fields
+  assert.deepEqual(wanRamp, { action: 'ramp_up', targetKbps: 2475, fps: 30 });
+  // Second step-down within 60s activates 16s WAN backoff; reset() must clear both fields
   const secondDrop = wanAbr.evaluate({
     ...wanBase,
     lastClientDiag: { jbMs: 85, dropped: 0, freezes: 6 },
     lastClientDiagAt: 31500,
     nowMs: 32000,
   });
-  assert.deepEqual(secondDrop, { action: 'step_down', targetKbps: 1631, fps: 30 });
+  assert.deepEqual(secondDrop, { action: 'step_down', targetKbps: 1856, fps: 30 });
   assert.equal(wanAbr.state.wanBackoffActive, true);
   assert.equal(wanAbr.state.lastStepDownAtMs, 32000);
-  // 12s later (44000ms) is still blocked by 24s backoff even after 6 healthy ticks
+  // 12s later (44000ms) is still blocked by 16s backoff even after 4+ healthy ticks
   for (let i = 0; i < 6; i++) {
     assert.equal(
       wanAbr.evaluate({
@@ -3861,14 +3861,14 @@ async function runBatch1UiAndQualitySpecTests() {
       null
     );
   }
-  // At 56000ms (24s after 32000ms), backoff allows ramp-up
+  // At 48000ms (16s after 32000ms), backoff allows ramp-up (+600k -> 2456)
   const afterBackoff = wanAbr.evaluate({
     ...wanBase,
     lastClientDiag: { jbMs: 30, dropped: 0, freezes: 6 },
-    lastClientDiagAt: 55500,
-    nowMs: 56000,
+    lastClientDiagAt: 47500,
+    nowMs: 48000,
   });
-  assert.deepEqual(afterBackoff, { action: 'ramp_up', targetKbps: 1931, fps: 30 });
+  assert.deepEqual(afterBackoff, { action: 'ramp_up', targetKbps: 2456, fps: 30 });
   wanAbr.reset({ baseMaxOverride: 2500, isLanLike: false });
   assert.equal(wanAbr.state.lastStepDownAtMs, 0);
   assert.equal(wanAbr.state.wanBackoffActive, false);
@@ -7314,8 +7314,8 @@ async function runWeakNetPhase1AbrScalingTests() {
   assert.ok(step1 && step1.action === 'step_down', '2560x1600 congested WAN must step down');
   assert.equal(step1.scaleDownBy, 1.5, 'first severe step-down on 2560x1600 should scale down to 1.5x');
 
-  // Force bitrate down to 800 kbps floor and verify floor still allows 1.5 -> 2.0 downscale
-  abr2k.state.currentTargetKbps = 800;
+  // Force bitrate down to 1200 kbps floor and verify floor still allows 1.5 -> 2.0 downscale
+  abr2k.state.currentTargetKbps = 1200;
   abr2k.state.adaptiveFpsCap = 30;
   const step2 = abr2k.evaluate({
     ...base2k,
@@ -7323,14 +7323,14 @@ async function runWeakNetPhase1AbrScalingTests() {
     lastClientDiagAt: 16500,
     nowMs: 17000,
   });
-  assert.ok(step2 && step2.action === 'step_down', '800kbps floor + jbBloated must still trigger scale step-down');
-  assert.equal(step2.targetKbps, 800);
+  assert.ok(step2 && step2.action === 'step_down', '1200kbps floor + jbBloated must still trigger scale step-down');
+  assert.equal(step2.targetKbps, 1200);
   assert.equal(step2.scaleDownBy, 2.0, '2560x1600 must step down to 2.0x (1280x800)');
 
-  // 2. Anti-sawtooth hysteresis recovery: at 800 kbps, healthy ticks MUST ramp bitrate FIRST before lifting 2.0x -> 1.5x
+  // 2. Anti-sawtooth hysteresis recovery: at 1200 kbps, healthy ticks MUST ramp bitrate FIRST before lifting 2.0x -> 1.5x
   let now = 20000;
   let rampRes = null;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     now += 4000;
     rampRes = abr2k.evaluate({
       ...base2k,
@@ -7344,13 +7344,13 @@ async function runWeakNetPhase1AbrScalingTests() {
     });
   }
   assert.ok(rampRes && rampRes.action === 'ramp_up', 'sustained healthy WAN ticks must ramp up');
-  assert.ok(rampRes.targetKbps > 800, 'must ramp bitrate before restoring resolution');
+  assert.ok(rampRes.targetKbps > 1200, 'must ramp bitrate before restoring resolution');
   assert.equal(rampRes.scaleDownBy, 2.0, 'must NOT jump scale back to 1.5x/1.0x while bitrate is below restore threshold');
 
   // Once bitrate crosses >= 2200 kbps, next healthy ramp lifts 2.0 -> 1.5
   abr2k.state.currentTargetKbps = 2400;
   abr2k.state.wanBackoffActive = false;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     now += 2500;
     rampRes = abr2k.evaluate({
       ...base2k,
@@ -7367,7 +7367,7 @@ async function runWeakNetPhase1AbrScalingTests() {
   assert.equal(rampRes.scaleDownBy, 1.5, 'crossing >=2200kbps restores 2.0x -> 1.5x');
 
   // At 2400 kbps (< 4500 restore threshold for 1.5 -> 1.0 on 2K), next ramp raises bitrate instead of bouncing to 1.0x
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     now += 2500;
     rampRes = abr2k.evaluate({
       ...base2k,
@@ -7384,7 +7384,7 @@ async function runWeakNetPhase1AbrScalingTests() {
 
   // Crossing >= 4500 kbps restores 1.5 -> 1.0
   abr2k.state.currentTargetKbps = 4800;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     now += 2500;
     rampRes = abr2k.evaluate({
       ...base2k,
@@ -7424,15 +7424,15 @@ async function runWeakNetPhase1AbrScalingTests() {
     'host.js must wire dynamic scaleResolutionDownBy and export scaleDownBy telemetry'
   );
 
-  // 5. 200ms DERP relay static desktop with jbTargetMs=0 MUST recover instead of deadlocking at 800kbps + 2.0x
+  // 5. 200ms DERP relay static desktop with jbTargetMs=0 MUST recover instead of deadlocking at 1200kbps + 2.0x
   const abrRelay = createAbrController();
   abrRelay.reset({ baseMaxOverride: 8000, isLanLike: false });
-  abrRelay.state.currentTargetKbps = 800;
+  abrRelay.state.currentTargetKbps = 1200;
   abrRelay.state.adaptiveScaleDownBy = 2.0;
   abrRelay.state.state = 'throttled';
   let relayNow = 50000;
   let relayRamp = null;
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 4; i++) {
     relayNow += 3000;
     relayRamp = abrRelay.evaluate({
       ...base2k,
@@ -7446,7 +7446,7 @@ async function runWeakNetPhase1AbrScalingTests() {
     });
   }
   assert.ok(relayRamp && relayRamp.action === 'ramp_up', '210ms stable relay with jbTargetMs=0 must recover bitrate');
-  assert.ok(relayRamp.targetKbps > 800, '210ms relay recovery must raise bitrate above 800kbps floor');
+  assert.ok(relayRamp.targetKbps > 1200, '210ms relay recovery must raise bitrate above 1200kbps floor');
 
   // 5b. LAN Android HW decoder benign VSync drops (jbMs=0, rttMs=4, deltaDropped=1..5) MUST NOT throttle or downscale
   const abrLanAndroid = createAbrController();
@@ -7602,8 +7602,8 @@ async function runWeakNetPhase1AbrScalingTests() {
 await runWeakNetPhase1AbrScalingTests();
 
 async function runWeakNetPhase2JitterBufferGuardTests() {
-  assert.equal(getJitterBufferProfile('ultra_low').softMs, 200);
-  assert.equal(getJitterBufferProfile('balanced').baseTargetMs, 30);
+  assert.equal(getJitterBufferProfile('ultra_low').softMs, 150);
+  assert.equal(getJitterBufferProfile('balanced').baseTargetMs, 20);
 
   const guard = createJitterBufferGuard();
 
@@ -7666,7 +7666,7 @@ async function runWeakNetPhase2JitterBufferGuardTests() {
   );
   const restored = gHard.evaluate({ latencyMode: 'balanced', jbMs: 35, jbTargetMs: 50, rxFps: 30, nowMs: 34000 });
   assert.ok(restored && restored.action === 'restore_base', '3 healthy ticks must restore base target delay');
-  assert.equal(restored.applyTargetMs, 30);
+  assert.equal(restored.applyTargetMs, 20);
   assert.equal(gHard.state.jbBloated, false);
 
   // 6. Verify viewer.js wires jbGuard and reports jbSettingMs / jbBloated / jbHealCount in diag:rx
@@ -9228,7 +9228,7 @@ async function runV024DualModeDesktopTests() {
   assert.equal(JITTER_BUFFER_PROFILES.mach.softMs, 90);
   assert.equal(JITTER_BUFFER_PROFILES.mach.hardMs, 190);
   assert.equal(JITTER_BUFFER_PROFILES.ultra_low.baseTargetMs, 0);
-  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 30);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 20);
   const machJbGuard = createJitterBufferGuard();
   const s1 = machJbGuard.evaluate({ latencyMode: 'mach', jbMs: 95, rxFps: 60, nowMs: 10000 });
   assert.equal(s1, null, 'single sample must not immediately drain');
@@ -9424,7 +9424,7 @@ async function runV026CruiseQualityTests() {
     hasActivePeer: true,
   });
   assert.equal(boostDecision.actionKind, 'enter_boost');
-  assert.equal(boostDecision.targetFps, 10);
+  assert.equal(boostDecision.targetFps, 12);
   assert.equal(boostDecision.scaleDownBy, 1.0);
   assert.equal(boostDecision.contentHint, 'detail');
   assert.equal(sfb.isActive(), true);
@@ -9589,6 +9589,22 @@ async function runV026CruiseQualityTests() {
   }
   const themeCssV26 = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
   assert.ok(themeCssV26.includes('opacity: 0.001'), 'theme.css must use opacity: 0.001 for #viewerVideo.is-cas-backing');
+
+  // 5. v0.26.1 Cruise sweetspot tuning assertions (#vHudBitrateSelect completeness + relay/overlay/JB profiles)
+  assert.ok(indexHtmlV26.includes('<option value="12000">12 Mbps</option>'), '#vHudBitrateSelect must include 12000');
+  assert.ok(indexHtmlV26.includes('<option value="24000">24 Mbps</option>'), '#vHudBitrateSelect must include 24000');
+  assert.deepEqual(
+    computeTieredVideoBitrates({ isRelay: true, lanNoStun: false, activePeerIsOverlay: false, fps: 60, resolution: '1080p' }),
+    { minKbps: 1000, startKbps: 4000, maxKbps: 12000 }
+  );
+  assert.deepEqual(
+    computeTieredVideoBitrates({ isRelay: false, lanNoStun: false, activePeerIsOverlay: true, fps: 60, resolution: '1080p' }),
+    { minKbps: 1200, startKbps: 6000, maxKbps: 18000 }
+  );
+  assert.equal(getJitterBufferProfile('wan_low').softMs, 165);
+  assert.equal(getJitterBufferProfile('balanced').softMs, 210);
+  assert.equal(getJitterBufferProfile('sharp_text').softMs, 260);
+  assert.equal(getJitterBufferProfile('mach').softMs, 90, 'Mach JB profile must remain untouched');
 }
 
 await runV026CruiseQualityTests();
