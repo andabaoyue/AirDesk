@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/display_mode_selector.dart';
 import '../../services/engines/cruise_cas_shader.dart';
+import '../../services/keyboard_remap.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 import 'stage_host_display_panel.dart';
@@ -406,6 +407,8 @@ class StageControlDrawer extends StatelessWidget {
   final bool showHud;
   final bool showVkb;
   final String streamOrientation;
+  final KeyRemapMode keyRemapMode;
+  final ValueChanged<KeyRemapMode>? onChangeKeyRemapMode;
   final bool touchpadSplitLayout;
   final bool touchpadLeftHanded;
   final bool showShortcutBar;
@@ -458,6 +461,8 @@ class StageControlDrawer extends StatelessWidget {
     required this.showHud,
     required this.showVkb,
     this.streamOrientation = 'auto',
+    this.keyRemapMode = KeyRemapMode.auto,
+    this.onChangeKeyRemapMode,
     this.touchpadSplitLayout = true,
     this.touchpadLeftHanded = false,
     this.showShortcutBar = true,
@@ -1568,6 +1573,38 @@ class StageControlDrawer extends StatelessWidget {
                   value: autoSyncClipboard,
                   onChanged: onChangeAutoClipboard,
                 ),
+                if (onChangeKeyRemapMode != null) ...[
+                  Divider(height: 16, color: c.divider),
+                  Text(
+                    '外接键盘 Cmd ↔ Ctrl 映射',
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '切换前自动释放远端修饰键防粘键',
+                    style: TextStyle(fontSize: 11, color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 6,
+                    children: [
+                      for (final mode in KeyRemapMode.values)
+                        ChoiceChip(
+                          label: Text(
+                            mode.labelZh,
+                            style: const TextStyle(fontSize: 11.5),
+                          ),
+                          selected: keyRemapMode == mode,
+                          onSelected: (_) => onChangeKeyRemapMode!(mode),
+                        ),
+                    ],
+                  ),
+                ],
               ],
             ),
           ),

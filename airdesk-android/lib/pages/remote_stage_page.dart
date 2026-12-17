@@ -1461,6 +1461,20 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       showHud: _showHud,
                       showVkb: _showVkb,
                       streamOrientation: _streamOrientation,
+                      keyRemapMode: _keyRemapMode,
+                      onChangeKeyRemapMode: (mode) async {
+                        if (mode == _keyRemapMode) return;
+                        if (widget.session.controlEnabled) {
+                          widget.session.sendReliable({
+                            't': 'k:release_all',
+                            'reason': 'key_remap_changed',
+                          });
+                        }
+                        await widget.storage.setKeyRemapMode(mode.wireValue);
+                        if (!mounted) return;
+                        setState(() => _keyRemapMode = mode);
+                        _showToast('外接键盘映射已切换：${mode.labelZh}');
+                      },
                       touchpadSplitLayout: _touchpadSplitLayout,
                       touchpadLeftHanded: _touchpadLeftHanded,
                       showShortcutBar: _showShortcutBar,
