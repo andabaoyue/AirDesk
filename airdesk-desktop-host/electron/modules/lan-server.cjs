@@ -402,6 +402,36 @@ function createLanServerManager({
         return null;
       }
 
+      function normalizeHostMachNative(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const vendorRaw = typeof raw.vendor === 'string' ? raw.vendor.trim().toLowerCase() : '';
+        const vendor =
+          vendorRaw === 'nvidia' || vendorRaw === 'amd' || vendorRaw === 'intel' || vendorRaw === 'software'
+            ? vendorRaw
+            : 'unknown';
+        const captureApis = Array.isArray(raw.captureApis)
+          ? raw.captureApis
+              .filter((a) => a === 'dxgi_dd' || a === 'wgc')
+              .filter((v, idx, arr) => arr.indexOf(v) === idx)
+          : [];
+        const maxFpsNum = Number(raw.maxFps);
+        const maxFps =
+          Number.isFinite(maxFpsNum) && maxFpsNum >= 30 && maxFpsNum <= 240 ? Math.round(maxFpsNum) : 60;
+        return {
+          supported: raw.supported === true,
+          vendor,
+          captureApis,
+          hevc444: raw.hevc444 === true,
+          hevc10: raw.hevc10 === true,
+          hevc420: raw.hevc420 === true,
+          av1444: raw.av1444 === true,
+          av1420: raw.av1420 === true,
+          h264444: raw.h264444 === true,
+          h264420: raw.h264420 === true,
+          maxFps,
+        };
+      }
+
       function bindClientToRoom(
         room,
         ws,
@@ -466,6 +496,7 @@ function createLanServerManager({
           reattached: canReattach,
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           ...(reconnectMac ? { macAddress: reconnectMac } : {}),
         });
         sendWs(room.hostWs, {
@@ -1084,6 +1115,7 @@ function createLanServerManager({
               audioEnabled: Boolean(msg.audioEnabled),
               hostVideoEncoders: normalizeVideoEncoders(msg.hostVideoEncoders),
               hostPlatform: normalizeHostPlatform(msg.hostPlatform) || normalizeHostPlatform(process.platform),
+              hostMachNative: normalizeHostMachNative(msg.hostMachNative),
               pendingClientWs: null,
               activeClientWs: null,
               activeSessionToken: null,
@@ -1319,6 +1351,10 @@ function createLanServerManager({
             if (updatedPlatform) {
               room.hostPlatform = updatedPlatform;
             }
+            const updatedMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (updatedMachNative) {
+              room.hostMachNative = updatedMachNative;
+            }
             if (msg.activeMode === 'full_control' || msg.activeMode === 'view_only') {
               if (room.activeSessionToken) {
                 trustStore.updateTokenMode(room.activeSessionToken, msg.activeMode);
@@ -1388,6 +1424,8 @@ function createLanServerManager({
             if (decisionEncoders) room.hostVideoEncoders = decisionEncoders;
             const decisionPlatform = normalizeHostPlatform(msg.hostPlatform);
             if (decisionPlatform) room.hostPlatform = decisionPlatform;
+            const decisionMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (decisionMachNative) room.hostMachNative = decisionMachNative;
             if (isEphemeral) {
               // Ephemeral one-time support: never issue or persist a trusted token,
               // and immediately burn/rotate the 6-digit pairing code so it cannot be reused.
@@ -1409,6 +1447,7 @@ function createLanServerManager({
                 ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
                 ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
                 hostId: getPublicHostId(),
                 hostLabel: room.hostLabel,
                 audioEnabled: Boolean(room.audioEnabled),
@@ -1444,6 +1483,7 @@ function createLanServerManager({
               ...(approvedHostHzTrusted !== null ? { hostDisplayFrequency: approvedHostHzTrusted } : {}),
               ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
               hostId: getPublicHostId(),
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),
@@ -1510,6 +1550,8 @@ function createLanServerManager({
             if (readyEncoders) room.hostVideoEncoders = readyEncoders;
             const readyPlatform = normalizeHostPlatform(msg.hostPlatform);
             if (readyPlatform) room.hostPlatform = readyPlatform;
+            const readyMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (readyMachNative) room.hostMachNative = readyMachNative;
             sendWs(room.activeClientWs, {
               type: 'session:engine_ready',
               engineMode: nextMode,
@@ -1519,6 +1561,7 @@ function createLanServerManager({
                 : {}),
               ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
               ...(msg.busyMcp === true ? { busyMcp: true } : {}),
               ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
             });

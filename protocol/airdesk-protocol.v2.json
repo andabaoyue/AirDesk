@@ -5,7 +5,7 @@
     "shared": {
       "host:create": {
         "direction": "host->server",
-        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["hostLabel", "hostId", "hostSecret", "accessKey", "audioEnabled", "capabilities", "protoVersion", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "host:created": {
         "direction": "server->host",
@@ -14,7 +14,7 @@
       },
       "host:update_config": {
         "direction": "host->server",
-        "optionalFields": ["audioEnabled", "activeMode", "capabilities", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["audioEnabled", "activeMode", "capabilities", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "host:approval_request": {
         "direction": "server->host",
@@ -24,7 +24,7 @@
       "host:approval_decision": {
         "direction": "host->server",
         "requiredFields": ["approved"],
-        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["mode", "ephemeral", "capabilities", "sessionToken", "macAddress", "engineMode", "hostDisplayFrequency", "relayMaxBitrateKbps", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "host:code_rotated": {
         "direction": "server->host",
@@ -62,7 +62,7 @@
       "client:approved": {
         "direction": "server->client",
         "requiredFields": ["mode", "hostLabel", "audioEnabled", "protoVersion"],
-        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["hostId", "sessionToken", "ephemeral", "capabilities", "mediaMode", "iceServers", "reconnected", "reattached", "macAddress", "engineMode", "relayMaxBitrateKbps", "hostDisplayFrequency", "machNegotiated", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "client:rejected": {
         "direction": "server->client",
@@ -120,7 +120,7 @@
       "session:engine_ready": {
         "direction": "host->client",
         "requiredFields": ["engineMode"],
-        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["ok", "relayMaxBitrateKbps", "hostDisplayFrequency", "reason", "busyMcp", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "ws:ping": {
         "direction": "bidirectional"
@@ -151,7 +151,7 @@
       "host:token_verified": {
         "direction": "host->server",
         "requiredFields": ["verifyId", "approved"],
-        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["reattached", "mode", "capabilities", "reason", "macAddress", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "host:password_challenge_request": {
         "direction": "server->host",
@@ -171,7 +171,7 @@
       "host:password_verified": {
         "direction": "host->server",
         "requiredFields": ["challengeId", "approved"],
-        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress", "hostVideoEncoders", "hostPlatform"]
+        "optionalFields": ["mode", "capabilities", "sessionToken", "code", "message", "macAddress", "hostVideoEncoders", "hostPlatform", "hostMachNative"]
       },
       "session:signaling_resumed": {
         "direction": "server->client"
@@ -213,6 +213,10 @@
       "host:secure_desktop",
       "privacy:set",
       "privacy:state",
+      "mach:hello",
+      "mach:config",
+      "mach:state",
+      "mach:fallback",
       "ping",
       "pong"
     ],
@@ -222,6 +226,7 @@
       "m:whl",
       "cursor:pos"
     ],
+    "mach-video": [],
     "file-transfer": [
       "file:offer",
       "file:accept",
@@ -250,7 +255,8 @@
       "agentBridge": "supported",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
-      "cruiseQualityV26": "supported"
+      "cruiseQualityV26": "supported",
+      "machPhase2Native": "supported"
     },
     "desktopViewer": {
       "ephemeral": "supported",
@@ -261,7 +267,8 @@
       "agentBridge": "supported",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
-      "cruiseQualityV26": "supported"
+      "cruiseQualityV26": "supported",
+      "machPhase2Native": "supported"
     },
     "android": {
       "ephemeral": "planned",
@@ -272,7 +279,8 @@
       "agentBridge": "na",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
-      "cruiseQualityV26": "supported"
+      "cruiseQualityV26": "supported",
+      "machPhase2Native": "supported"
     },
     "webPwa": {
       "ephemeral": "planned",
@@ -283,7 +291,8 @@
       "agentBridge": "na",
       "dynamicDisplayMode": "planned",
       "dualEngineMach": "na",
-      "cruiseQualityV26": "na"
+      "cruiseQualityV26": "na",
+      "machPhase2Native": "na"
     }
   }
 }

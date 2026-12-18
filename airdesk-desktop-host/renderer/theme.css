@@ -2452,6 +2452,26 @@ body.viewer-popout-mode #vHudCollapseBtn,
   opacity: 0.001;
 }
 
+.viewer-mach-canvas {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 2;
+  background: #000;
+}
+
+.viewer-mach-canvas.is-active {
+  display: block;
+}
+
+#viewerVideo.is-mach-backing {
+  opacity: 0.001;
+}
+
 .hud-cruise-hevc-box {
   display: flex;
   flex-direction: column;

@@ -53,6 +53,9 @@ jobs:
         run: npm ci
       - run: npm test
       - run: npm run prebuild:win
+      - run: npm run prebuild:mach-win
+      - run: native\airdesk-mach-encoder.exe --self-test
+      - run: native\airdesk-mach-encoder.exe --probe
 
   desktop-mac-check:
     name: Desktop macOS Tests & Apple Silicon Helper Build

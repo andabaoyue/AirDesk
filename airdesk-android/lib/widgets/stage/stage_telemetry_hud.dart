@@ -61,6 +61,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
           final pathTag = t.routeTransport.isNotEmpty ? ' · ${t.routeTransport}' : '';
           final jbTag = t.jbBloated ? ' · JB自愈' : '';
           final isMach = widget.session.engineMode == EngineMode.mach;
+          final machPipelineBadge = isMach ? widget.session.machPipelineBadgeLabel : null;
           final encodeHot = t.isEncodeBottlenecked;
           final effectiveCapReason = t.txCapReason.isNotEmpty
               ? t.txCapReason
@@ -130,7 +131,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
-                                      isMach ? '音爆' : '巡航',
+                                      isMach ? (machPipelineBadge ?? '音爆') : '巡航',
                                       style: TextStyle(
                                         fontSize: 10,
                                         fontWeight: FontWeight.w700,
@@ -189,7 +190,9 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                             if (isMach) ...[
                               const SizedBox(width: 5),
                               Text(
-                                '音爆',
+                                widget.session.machActivePipeline == 'mach_native'
+                                    ? '音爆·原生'
+                                    : '音爆',
                                 style: TextStyle(
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w700,

@@ -2590,7 +2590,7 @@ async function runViewerControlRegressionTests() {
   // cleanupRtc genuinely resets it — if that ever changes, the restore above
   // becomes dead code and this guard should be revisited deliberately.
   assert.ok(
-    /cleanupRtc[\s\S]{0,2000}?controlEnabled = false;/.test(viewerSrc),
+    /cleanupRtc[\s\S]{0,2600}?controlEnabled = false;/.test(viewerSrc),
     'cleanupRtc is expected to reset controlEnabled; startRtc compensates for it'
   );
 
@@ -9681,6 +9681,328 @@ async function runV027TabletAndMacOsTests() {
 
 await runV027TabletAndMacOsTests();
 
+async function runV028MachPacketAndNegotiatorTests() {
+  const pktMod = await import('../renderer/engines/mach/mach-packet.mjs');
+  const negMod = await import('../renderer/engines/mach/mach-negotiator.mjs');
+
+  // 1. AMF1 multi-fragment roundtrip + out-of-order reassembly
+  const payload = new Uint8Array(35000);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;
+  const flags = pktMod.encodeAmf1Flags({
+    keyframe: true,
+    hasConfig: true,
+    chroma444: true,
+    bitDepth10: false,
+    codec: 'hevc',
+  });
+  const chunks = pktMod.fragmentMachFrame(payload, {
+    frameId: 42,
+    ptsUs: 123456789,
+    width: 2560,
+    height: 1440,
+    flags,
+    maxPayloadBytes: pktMod.computeSafeMaxPayloadBytes(16384),
+  });
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0][0], 0x41);
+  assert.equal(chunks[0][1], 0x4d);
+
+  let now = 1000;
+  const pliEvents = [];
+  let stormCount = 0;
+  const reassembler = pktMod.createMachFrameReassembler({
+    nowFn: () => now,
+    onRequestPli: (e) => pliEvents.push(e.reason),
+    onPliStorm: () => {
+      stormCount += 1;
+    },
+  });
+  assert.equal(reassembler.pushPacket(chunks[2]), null);
+  assert.equal(reassembler.pushPacket(chunks[0]), null);
+  const frame = reassembler.pushPacket(chunks[1]);
+  assert.ok(frame);
+  assert.equal(frame.frameId, 42);
+  assert.equal(frame.keyframe, true);
+  assert.equal(frame.chroma444, true);
+  assert.equal(frame.codec, 'hevc');
+  assert.equal(frame.width, 2560);
+  assert.equal(frame.height, 1440);
+  assert.deepEqual(frame.data, payload);
+
+  // 2. Frame gap triggers PLI & PLI storm trips after 6 PLIs within 10s
+  for (let n = 0; n < 6; n++) {
+    now += 300;
+    const gapDelta = pktMod.fragmentMachFrame(new Uint8Array([0, 0, 0, 1, 0x02]), {
+      frameId: 50 + n * 2,
+      ptsUs: 200000 + n * 16000,
+      width: 2560,
+      height: 1440,
+      flags: pktMod.encodeAmf1Flags({ keyframe: false, codec: 'hevc' }),
+    });
+    // First re-arm with a keyframe so delta isn't skipped by awaitingKeyframe
+    const keyPkt = pktMod.fragmentMachFrame(new Uint8Array([0, 0, 0, 1, 0x26]), {
+      frameId: 48 + n * 2,
+      ptsUs: 199000 + n * 16000,
+      width: 2560,
+      height: 1440,
+      flags: pktMod.encodeAmf1Flags({ keyframe: true, codec: 'hevc' }),
+    });
+    assert.ok(reassembler.pushPacket(keyPkt[0]));
+    assert.equal(reassembler.pushPacket(gapDelta[0]), null);
+  }
+  assert.ok(pliEvents.length >= 6);
+  assert.ok(stormCount >= 1);
+
+  // 3. Negotiator priority & fallback matrix
+  const host444 = {
+    supported: true,
+    vendor: 'nvidia',
+    captureApis: ['dxgi_dd', 'wgc'],
+    hevc444: true,
+    hevc10: true,
+    hevc420: true,
+    h264420: true,
+    maxFps: 120,
+  };
+  const desktop444 = { supported: true, hevc444: true, hevc10: true, hevc420: true, h264420: true };
+  const android420 = { supported: true, hevc444: false, hevc10: true, hevc420: true, h264420: true };
+
+  const resDesktop = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: desktop444, hostPlatform: 'win32' });
+  assert.equal(resDesktop.accepted, true);
+  assert.equal(resDesktop.codec, 'hevc');
+  assert.equal(resDesktop.chroma, '444');
+  assert.equal(resDesktop.bitDepth, 10);
+  assert.equal(negMod.formatMachPipelineBadge(resDesktop), 'Mach Native (4:4:4 · 10-bit)');
+
+  const resAndroid = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: android420, hostPlatform: 'win32' });
+  assert.equal(resAndroid.accepted, true);
+  assert.equal(resAndroid.chroma, '420');
+  assert.equal(resAndroid.bitDepth, 10);
+
+  const resMacHost = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: desktop444, hostPlatform: 'darwin' });
+  assert.equal(resMacHost.accepted, false);
+  assert.equal(resMacHost.fallbackReason, 'host_non_windows');
+
+  const resLowRelay = negMod.negotiateMachPipeline({
+    hostCaps: host444,
+    clientCaps: desktop444,
+    hostPlatform: 'win32',
+    routeIsRelay: true,
+    relayMaxBitrateKbps: 6000,
+  });
+  assert.equal(resLowRelay.accepted, false);
+  assert.equal(resLowRelay.fallbackReason, 'relay_cap_too_low');
+}
+
+await runV028MachPacketAndNegotiatorTests();
+
+async function runV028MachNativeManagerTests() {
+  const { createMachNativeManager } = require('../electron/modules/mach-native-manager.cjs');
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const pktMod = await import('../renderer/engines/mach/mach-packet.mjs');
+
+  // 1. Graceful fallback when sidecar binary is missing
+  const missingMgr = createMachNativeManager({
+    platform: 'win32',
+    binaryPathOverride: path.join(rootDir, 'native', '__nonexistent_mach_sidecar__.exe'),
+  });
+  const probeMissing = await missingMgr.probeCapabilities({ force: true });
+  assert.equal(probeMissing.supported, false);
+  assert.equal(probeMissing.reason, 'sidecar_binary_missing');
+
+  // 2. Host pipeline backpressure: drops delta > 512KB, steps down bitrate > 1.5MB, forwards IDR
+  const sentBufs = [];
+  let fakeBuffered = 0;
+  let steppedBitrate = null;
+  let idrCount = 0;
+  const fakeDc = {
+    readyState: 'open',
+    get bufferedAmount() {
+      return fakeBuffered;
+    },
+    send(buf) {
+      sentBufs.push(buf);
+    },
+  };
+  const pipe = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    getSctpMaxMessageSize: () => 16384,
+    onRequestIdr: () => {
+      idrCount += 1;
+    },
+    onReconfigureBitrate: (kbps) => {
+      steppedBitrate = kbps;
+    },
+  });
+  pipe.configure({ bitrateKbps: 50000, minKbps: 8000 });
+
+  const makeSidecarFrame = (keyframe, payloadSize) => {
+    const flags = pktMod.encodeAmf1Flags({ keyframe, hasConfig: keyframe, chroma444: true, codec: 'hevc' });
+    const raw = new Uint8Array(24 + payloadSize);
+    raw[0] = 0x41;
+    raw[1] = 0x4d;
+    raw[2] = 0x01;
+    raw[3] = flags;
+    const view = new DataView(raw.buffer);
+    view.setBigUint64(12, 10000n, true);
+    view.setUint16(20, 1920, true);
+    view.setUint16(22, 1080, true);
+    return raw;
+  };
+
+  const okRes = pipe.handleSidecarFrame(makeSidecarFrame(true, 1000));
+  assert.equal(okRes.sent, true);
+  assert.equal(sentBufs.length, 1);
+
+  fakeBuffered = 1600 * 1024;
+  const dropDelta = pipe.handleSidecarFrame(makeSidecarFrame(false, 1000));
+  assert.equal(dropDelta.sent, false);
+  assert.equal(dropDelta.reason, 'backpressure_drop_delta');
+  assert.equal(steppedBitrate, 40000);
+
+  fakeBuffered = 0;
+  const afterDrain = pipe.handleSidecarFrame(makeSidecarFrame(true, 1000));
+  assert.equal(afterDrain.sent, true);
+  assert.ok(idrCount >= 1);
+
+  // 3. Static security guard: preload-viewer.cjs must NOT expose machNative*
+  const preloadViewerSrc = fs.readFileSync(path.join(rootDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  assert.ok(!preloadViewerSrc.includes('machNative'), 'preload-viewer.cjs must never expose Host machNative IPC');
+}
+
+await runV028MachNativeManagerTests();
+
+async function runV028ViewerWebCodecsTests() {
+  const { probeClientMachWebCodecsCaps } = await import('../renderer/engines/mach/mach-capability-probe.mjs');
+  const { createMachWebCodecsDecoder } = await import('../renderer/engines/mach/mach-webcodecs-decoder.mjs');
+
+  // 1. Capability probe with mock VideoDecoder
+  const mockCaps = await probeClientMachWebCodecsCaps({
+    VideoDecoderCtor: {
+      async isConfigSupported(cfg) {
+        return { supported: cfg.codec.startsWith('hev1.4.10') || cfg.codec.startsWith('avc1.64') };
+      },
+    },
+  });
+  assert.equal(mockCaps.supported, true);
+  assert.equal(mockCaps.hevc444, true);
+  assert.equal(mockCaps.hevc10, true);
+  assert.equal(mockCaps.h264420, true);
+
+  // 2. WebCodecs decoder keyframe gating, canvas draw & VideoFrame.close() 100% guarantee
+  let closedCount = 0;
+  let drawCount = 0;
+  let firstFrameCalled = false;
+  let pliReason = '';
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext() {
+      return {
+        drawImage() {
+          drawCount += 1;
+        },
+      };
+    },
+  };
+  class MockEncodedVideoChunk {
+    constructor(init) {
+      this.chunkType = init.type;
+      this.timestamp = init.timestamp;
+      this.data = init.data;
+    }
+  }
+  class MockVideoDecoder {
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this.state = 'unconfigured';
+      this.decodeQueueSize = 0;
+    }
+    configure(cfg) {
+      this.cfg = cfg;
+      this.state = 'configured';
+    }
+    decode(chunk) {
+      this._output({
+        displayWidth: 2560,
+        displayHeight: 1440,
+        close() {
+          closedCount += 1;
+        },
+      });
+    }
+    reset() {
+      this.state = 'unconfigured';
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  const dec = createMachWebCodecsDecoder({
+    canvas: fakeCanvas,
+    VideoDecoderCtor: MockVideoDecoder,
+    EncodedVideoChunkCtor: MockEncodedVideoChunk,
+    onFirstFrame: () => {
+      firstFrameCalled = true;
+    },
+    onRequestPli: (r) => {
+      pliReason = r;
+    },
+  });
+  assert.equal(dec.configure({ codec: 'hevc', chroma: '444', bitDepth: 8, width: 2560, height: 1440 }), true);
+  // Delta before first keyframe must be ignored
+  assert.equal(dec.decodeFrame({ keyframe: false, ptsUs: 1000, data: new Uint8Array([1, 2]) }), false);
+  // Keyframe decodes & closes VideoFrame
+  assert.equal(dec.decodeFrame({ keyframe: true, ptsUs: 2000, data: new Uint8Array([0, 0, 0, 1]) }), true);
+  assert.equal(firstFrameCalled, true);
+  assert.equal(drawCount, 1);
+  assert.equal(closedCount, 1);
+  assert.equal(fakeCanvas.width, 2560);
+  dec.close();
+
+  // Phase 1 lifecycle & safety regression guards
+  const hostRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const viewerSrc = fs.readFileSync(path.join(hostRoot, 'renderer', 'viewer.js'), 'utf8');
+  const cleanupIdx = viewerSrc.indexOf('async function cleanupRtc()');
+  assert.ok(cleanupIdx > 0, 'cleanupRtc() must exist in viewer.js');
+  const cleanupSlice = viewerSrc.slice(cleanupIdx, cleanupIdx + 800);
+  assert.ok(
+    cleanupSlice.includes("deactivateMachNativePipeline('rtc_cleanup', false)"),
+    'cleanupRtc() must deactivate Mach Native pipeline to avoid canvas/decoder leak'
+  );
+  assert.ok(cleanupSlice.includes('machVideoDc.close()'), 'cleanupRtc() must close machVideoDc');
+  assert.ok(
+    viewerSrc.includes('const hasVideo = hasActiveVideoFrame();') &&
+      viewerSrc.includes("activeMediaMode !== 'data_only' && !hasActiveVideoFrame()"),
+    'viewer.js must use hasActiveVideoFrame() for fallback snapshot and ICE diagnostics'
+  );
+
+  const mainSrc = fs.readFileSync(path.join(hostRoot, 'electron', 'main.cjs'), 'utf8');
+  const emergencyIdx = mainSrc.indexOf('function triggerEmergencyStop(reason)');
+  assert.ok(
+    mainSrc.slice(emergencyIdx, emergencyIdx + 400).includes('machNativeManager.stopSession'),
+    'triggerEmergencyStop must stop Mach Native sidecar'
+  );
+  const sessionActiveIdx = mainSrc.indexOf("ipcMain.handle('airdesk:set-session-active'");
+  const sessionActiveSlice = mainSrc.slice(sessionActiveIdx, sessionActiveIdx + 2400);
+  assert.ok(
+    sessionActiveSlice.includes("machNativeManager.stopSession('session_inactive')") &&
+      sessionActiveSlice.includes("machNativeManager.stopSession('session_data_only')"),
+    'airdesk:set-session-active must stop Mach Native sidecar on inactive or data_only'
+  );
+
+  const hostSrc = fs.readFileSync(path.join(hostRoot, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    hostSrc.includes('pauseWebRtcVideoForMachNative()') &&
+      hostSrc.includes('resumeWebRtcVideoAfterMachFallback()'),
+    'host.js must pause Chromium WebRTC video on Mach Native start and restore on fallback'
+  );
+}
+
+await runV028ViewerWebCodecsTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2.`
 );

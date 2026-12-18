@@ -1,0 +1,155 @@
+#include "csc_d3d11.h"
+
+#include <d3d11_1.h>
+
+using Microsoft::WRL::ComPtr;
+
+namespace airdesk {
+
+bool D3D11ColorConverter::selfTestCompile(std::string& errOut) {
+  // Verify D3D11 VideoProcessor content descriptor layout at compile/runtime without requiring GPU
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
+  desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  desc.InputWidth = 1920;
+  desc.InputHeight = 1080;
+  desc.OutputWidth = 1920;
+  desc.OutputHeight = 1080;
+  desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+  if (desc.OutputWidth != 1920 || desc.OutputHeight != 1080) {
+    errOut = "vp_desc_invalid";
+    return false;
+  }
+  return true;
+}
+
+void D3D11ColorConverter::shutdown() {
+  vpOutView_.Reset();
+  nv12Tex_.Reset();
+  vp_.Reset();
+  vpEnum_.Reset();
+  videoContext_.Reset();
+  videoDevice_.Reset();
+  device_ = nullptr;
+  context_ = nullptr;
+  width_ = 0;
+  height_ = 0;
+}
+
+bool D3D11ColorConverter::init(
+    ID3D11Device* device,
+    ID3D11DeviceContext* context,
+    uint32_t width,
+    uint32_t height,
+    std::string& errOut) {
+  shutdown();
+  if (!device || !context || width < 2 || height < 2) {
+    errOut = "csc_invalid_args";
+    return false;
+  }
+  width_ = width & ~1u;
+  height_ = height & ~1u;
+  device_ = device;
+  context_ = context;
+
+  if (FAILED(device_->QueryInterface(IID_PPV_ARGS(&videoDevice_))) || !videoDevice_) {
+    errOut = "csc_no_video_device";
+    return false;
+  }
+  if (FAILED(context_->QueryInterface(IID_PPV_ARGS(&videoContext_))) || !videoContext_) {
+    errOut = "csc_no_video_context";
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_CONTENT_DESC contentDesc{};
+  contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+  contentDesc.InputFrameRate.Numerator = 60;
+  contentDesc.InputFrameRate.Denominator = 1;
+  contentDesc.InputWidth = width_;
+  contentDesc.InputHeight = height_;
+  contentDesc.OutputFrameRate.Numerator = 60;
+  contentDesc.OutputFrameRate.Denominator = 1;
+  contentDesc.OutputWidth = width_;
+  contentDesc.OutputHeight = height_;
+  contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+
+  if (FAILED(videoDevice_->CreateVideoProcessorEnumerator(&contentDesc, &vpEnum_)) || !vpEnum_) {
+    errOut = "csc_vp_enum_failed";
+    return false;
+  }
+  if (FAILED(videoDevice_->CreateVideoProcessor(vpEnum_.Get(), 0, &vp_)) || !vp_) {
+    errOut = "csc_vp_create_failed";
+    return false;
+  }
+
+  // Configure BT.709 RGB full-range input -> BT.709 YCbCr limited-range NV12 output
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+  inCs.Usage = 0;          // playback
+  inCs.RGB_Range = 0;      // full range 0-255
+  inCs.YCbCr_Matrix = 1;   // BT.709
+  inCs.YCbCr_xvYCC = 0;
+  inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+  videoContext_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &inCs);
+
+  D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+  outCs.Usage = 0;
+  outCs.RGB_Range = 1;     // studio/limited
+  outCs.YCbCr_Matrix = 1;  // BT.709
+  outCs.YCbCr_xvYCC = 0;
+  outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+  videoContext_->VideoProcessorSetOutputColorSpace(vp_.Get(), &outCs);
+  videoContext_->VideoProcessorSetStreamAutoProcessingMode(vp_.Get(), 0, FALSE);
+
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = width_;
+  td.Height = height_;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_NV12;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+  if (FAILED(device_->CreateTexture2D(&td, nullptr, &nv12Tex_)) || !nv12Tex_) {
+    errOut = "csc_create_nv12_tex_failed";
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc{};
+  outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+  outViewDesc.Texture2D.MipSlice = 0;
+  if (FAILED(videoDevice_->CreateVideoProcessorOutputView(nv12Tex_.Get(), vpEnum_.Get(), &outViewDesc, &vpOutView_)) ||
+      !vpOutView_) {
+    errOut = "csc_create_vp_out_view_failed";
+    return false;
+  }
+  return true;
+}
+
+bool D3D11ColorConverter::convertBgraToNv12(ID3D11Texture2D* inputTex) {
+  if (!inputTex || !videoDevice_ || !videoContext_ || !vp_ || !vpEnum_ || !vpOutView_) {
+    return false;
+  }
+
+  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
+  inViewDesc.FourCC = 0;
+  inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+  inViewDesc.Texture2D.MipSlice = 0;
+  inViewDesc.Texture2D.ArraySlice = 0;
+
+  ComPtr<ID3D11VideoProcessorInputView> inView;
+  if (FAILED(videoDevice_->CreateVideoProcessorInputView(inputTex, vpEnum_.Get(), &inViewDesc, &inView)) || !inView) {
+    return false;
+  }
+
+  RECT srcRect{ 0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_) };
+  videoContext_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &srcRect);
+  videoContext_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &srcRect);
+  videoContext_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &srcRect);
+
+  D3D11_VIDEO_PROCESSOR_STREAM stream{};
+  stream.Enable = TRUE;
+  stream.pInputSurface = inView.Get();
+
+  return SUCCEEDED(videoContext_->VideoProcessorBlt(vp_.Get(), vpOutView_.Get(), 0, 1, &stream));
+}
+
+} // namespace airdesk

@@ -219,10 +219,16 @@ class MainActivity : FlutterActivity() {
         return false
     }
 
+    private var machVideoDecoder: MachVideoDecoder? = null
+
     private fun queryVideoDecoderCapabilities(): Map<String, Any> {
         var hevcHw = false
         var av1Hw = false
         var h264Hw = false
+        var hevcMain10Hw = false
+        var av1Main10Hw = false
+        var lowLatencyHw = false
+        val hevc444Hw = false
         var maxFps = 60
         var maxBitrateKbps = 60000
         try {
@@ -239,13 +245,34 @@ class MainActivity : FlutterActivity() {
                     if (m == "video/av01") av1Hw = true
                     if (m == "video/avc") h264Hw = true
                     try {
-                        val caps = info.getCapabilitiesForType(mime)?.videoCapabilities
-                        if (caps != null) {
-                            val upperFps = caps.supportedFrameRates.upper
-                            if (upperFps > maxFps) maxFps = upperFps.coerceAtMost(120)
-                            val upperBps = caps.bitrateRange.upper
-                            val kbps = (upperBps / 1000).coerceIn(20000, 120000)
-                            if (kbps > maxBitrateKbps) maxBitrateKbps = kbps
+                        val codecCaps = info.getCapabilitiesForType(mime)
+                        if (codecCaps != null) {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                codecCaps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                            ) {
+                                lowLatencyHw = true
+                            }
+                            for (pl in codecCaps.profileLevels) {
+                                if (m == "video/hevc" &&
+                                    pl.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                                ) {
+                                    hevcMain10Hw = true
+                                }
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                                    m == "video/av01" &&
+                                    pl.profile == MediaCodecInfo.CodecProfileLevel.AV1ProfileMain10
+                                ) {
+                                    av1Main10Hw = true
+                                }
+                            }
+                            val caps = codecCaps.videoCapabilities
+                            if (caps != null) {
+                                val upperFps = caps.supportedFrameRates.upper
+                                if (upperFps > maxFps) maxFps = upperFps.coerceAtMost(120)
+                                val upperBps = caps.bitrateRange.upper
+                                val kbps = (upperBps / 1000).coerceIn(20000, 120000)
+                                if (kbps > maxBitrateKbps) maxBitrateKbps = kbps
+                            }
                         }
                     } catch (_: Exception) {
                     }
@@ -258,6 +285,10 @@ class MainActivity : FlutterActivity() {
             "hevcHw" to hevcHw,
             "av1Hw" to av1Hw,
             "h264Hw" to h264Hw,
+            "hevcMain10Hw" to hevcMain10Hw,
+            "av1Main10Hw" to av1Main10Hw,
+            "lowLatencyHw" to lowLatencyHw,
+            "hevc444Hw" to hevc444Hw,
             "maxFps" to maxFps,
             "maxBitrateKbps" to maxBitrateKbps
         )
@@ -533,6 +564,29 @@ class MainActivity : FlutterActivity() {
                     }
                     "getVideoDecoderCapabilities" -> {
                         result.success(queryVideoDecoderCapabilities())
+                    }
+                    "machDecoderStart" -> {
+                        val codec = call.argument<String>("codec") ?: "hevc"
+                        val width = call.argument<Int>("width") ?: 1920
+                        val height = call.argument<Int>("height") ?: 1080
+                        if (machVideoDecoder == null) {
+                            machVideoDecoder = MachVideoDecoder(flutterEngine.renderer) { evt ->
+                                runOnUiThread { appIntentSink?.success(evt) }
+                            }.also { it.attachBinaryChannel(flutterEngine.dartExecutor.binaryMessenger) }
+                        }
+                        val texId = machVideoDecoder!!.start(codec, width, height)
+                        result.success(texId)
+                    }
+                    "machDecoderStop" -> {
+                        machVideoDecoder?.stop()
+                        result.success(true)
+                    }
+                    "machDecoderFlush" -> {
+                        machVideoDecoder?.flush()
+                        result.success(true)
+                    }
+                    "machDecoderGetStats" -> {
+                        result.success(machVideoDecoder?.getStats() ?: mapOf("running" to false))
                     }
                     "isOnCellularNetwork" -> {
                         result.success(queryIsOnCellularNetwork())
@@ -1251,6 +1305,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        machVideoDecoder?.stop()
+        machVideoDecoder = null
         clearClipboardImageCacheSync()
         fileIoExecutor.shutdownNow()
         setLowLatencyLocks(false)

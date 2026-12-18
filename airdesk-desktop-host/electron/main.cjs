@@ -16,6 +16,7 @@ const {
   systemPreferences,
   nativeTheme,
   session,
+  MessageChannelMain,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -28,6 +29,7 @@ const APP_VERSION = require('../package.json').version;
 const { buildEmbeddedMobileClientHtml } = require('./modules/web-client-template.cjs');
 const { createVirtualAudioManager } = require('./modules/virtual-audio.cjs');
 const { createNativeHelperManager } = require('./modules/native-helper.cjs');
+const { createMachNativeManager } = require('./modules/mach-native-manager.cjs');
 const { createInputRouter } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
@@ -255,6 +257,9 @@ const helperManager = createNativeHelperManager({
   onSecureDesktop: (active) => {
     if (active && typeof privacyCurtain !== 'undefined' && privacyCurtain) {
       privacyCurtain.disable('secure_desktop_entered');
+    }
+    if (!active && typeof machNativeManager !== 'undefined' && machNativeManager && machNativeManager.isActive()) {
+      machNativeManager.requestIdr('secure_desktop_exit');
     }
   },
   onDisplayModeEvent: (evt) => {
@@ -590,6 +595,9 @@ function wakeHostForReconnect() {
 
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
+  if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+    machNativeManager.stopSession(reason || 'emergency_stop_hotkey');
+  }
   privacyCurtain.disable(reason || 'emergency_stop_hotkey');
   displayModeManager.onEmergencyStop().catch(() => {});
   sessionCapabilities.reset();
@@ -1095,6 +1103,9 @@ app.on('before-quit', () => {
 });
 
 app.on('will-quit', () => {
+  if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+    machNativeManager.stopSession('app_quit');
+  }
   privacyCurtain.disable('app_quit');
   displayModeManager.onAppQuit();
   stopHeartbeatWatchdog();
@@ -1226,6 +1237,37 @@ ipcMain.handle('airdesk:restart-input-helper', (event) => {
   const snapshot = getMacPermissionsSnapshot();
   lastMacAccessibilityTrusted = snapshot.accessibility;
   return { ...res, macPermissions: snapshot };
+});
+
+const machNativeManager = createMachNativeManager({
+  app,
+  getMainWindow: () => mainWindow,
+  MessageChannelMain,
+});
+
+ipcMain.handle('airdesk:mach-native-probe', (event, opts) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.probeCapabilities(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:mach-native-start', (event, opts) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.startSession(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:mach-native-stop', (event, reason) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.stopSession(typeof reason === 'string' ? reason : 'stopped');
+});
+
+ipcMain.handle('airdesk:mach-native-reconfigure', (event, opts) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.reconfigure(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:mach-native-idr', (event, reason) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.requestIdr(typeof reason === 'string' ? reason : 'pli');
 });
 
 ipcMain.handle('airdesk:get-elevated-service-status', async (event) => {
@@ -1496,6 +1538,9 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
     syncBackgroundThrottling();
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
     if (!hasActiveSession) {
+      if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+        machNativeManager.stopSession('session_inactive');
+      }
       privacyCurtain.disable('session_inactive');
       displayModeManager.onSessionClose().catch(() => {});
       stopHeartbeatWatchdog();
@@ -1517,6 +1562,9 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
       helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
     } else {
       if (activeSessionMediaMode !== 'av') {
+        if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+          machNativeManager.stopSession('session_data_only');
+        }
         privacyCurtain.disable('data_only_mode');
       }
       startHeartbeatWatchdog();

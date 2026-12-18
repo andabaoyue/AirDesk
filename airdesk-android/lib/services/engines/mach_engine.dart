@@ -100,6 +100,18 @@ class MachStreamEngine implements AndroidStreamEngine {
     };
   }
 
+  Map<String, dynamic> buildMachHelloPayload({
+    required VideoDecoderCapabilities decoderCaps,
+    required MachConfig machConfig,
+  }) {
+    return {
+      't': 'mach:hello',
+      'clientCaps': decoderCaps.toMachNativeClientCapsMap(),
+      'pipelinePref': machConfig.pipelinePreference,
+      'chromaPref': machConfig.chromaPreference,
+    };
+  }
+
   @override
   String patchOfferSdp(
     String sdp, {

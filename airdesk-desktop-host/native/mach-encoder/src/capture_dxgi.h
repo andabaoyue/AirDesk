@@ -1,0 +1,62 @@
+#pragma once
+
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <wrl/client.h>
+
+#include <cstdint>
+#include <string>
+
+namespace airdesk {
+
+enum class CaptureStatus {
+  Ok,
+  Timeout,
+  SecureDesktop,
+  Reconfigured,
+  FatalError,
+};
+
+struct DisplayBounds {
+  int x = 0;
+  int y = 0;
+  int width = 0;
+  int height = 0;
+  bool hasBounds = false;
+};
+
+class DxgiCapture {
+ public:
+  DxgiCapture() = default;
+  ~DxgiCapture();
+
+  bool init(const DisplayBounds& targetBounds, std::string& errOut);
+  void shutdown();
+
+  CaptureStatus acquireFrame(uint32_t timeoutMs);
+
+  ID3D11Device* device() const { return device_.Get(); }
+  ID3D11DeviceContext* context() const { return context_.Get(); }
+  ID3D11Texture2D* currentBgraTexture() const { return stagingCopy_.Get(); }
+  uint32_t width() const { return width_; }
+  uint32_t height() const { return height_; }
+  bool hasValidFrame() const { return hasFrame_; }
+
+ private:
+  bool recreateDuplication(std::string& errOut);
+  bool ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt);
+
+  DisplayBounds targetBounds_{};
+  Microsoft::WRL::ComPtr<ID3D11Device> device_;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<IDXGIOutput1> output1_;
+  Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingCopy_;
+
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
+  bool hasFrame_ = false;
+};
+
+} // namespace airdesk

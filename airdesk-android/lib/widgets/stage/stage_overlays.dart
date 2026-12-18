@@ -869,6 +869,27 @@ class StageControlDrawer extends StatelessWidget {
                 ),
             ],
           ),
+          const SizedBox(height: 8),
+          Text('底层管线（异常自动回退 WebRTC）', style: TextStyle(fontSize: 12, color: c.textSecondary)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final item in const [
+                ('auto', '原生硬解优先'),
+                ('webrtc_only', 'WebRTC 兼容'),
+              ])
+                ChoiceChip(
+                  label: Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                  selected: cfg.pipelinePreference == item.$1,
+                  onSelected: (_) => session.updateMachConfig(
+                    cfg.copyWith(pipelinePreference: item.$1),
+                    rebuildIfCodecChanged: true,
+                  ),
+                ),
+            ],
+          ),
         ],
       ),
     );

@@ -9,6 +9,7 @@ import 'display_mode_selector.dart';
 import 'engines/cruise_cas_shader.dart';
 import 'engines/cruise_engine.dart';
 import 'engines/mach_engine.dart';
+import 'engines/mach_packet.dart';
 import 'engines/stream_engine.dart';
 import 'file_transfer_manager.dart';
 import 'jitter_buffer_guard.dart';
@@ -129,6 +130,125 @@ class WebRtcSessionService extends ChangeNotifier {
 
   HostVideoEncoders? hostVideoEncoders;
   String remoteHostPlatform = '';
+  Map<String, dynamic>? hostMachNative;
+  int? machNativeTextureId;
+  int machNativeWidth = 0;
+  int machNativeHeight = 0;
+  String machActivePipeline = 'mach_webrtc';
+  String machActiveChroma = '420';
+  int machActiveBitDepth = 8;
+  String machActiveFallbackReason = '';
+  RTCDataChannel? _machVideoDc;
+  MachFrameReassembler? _machReassembler;
+  Timer? _machFirstFrameTimer;
+  bool _machFirstFrameReceived = false;
+  StreamSubscription<Map<String, dynamic>>? _machNativeEventSub;
+
+  String get machPipelineBadgeLabel {
+    if (machActivePipeline != 'mach_native') {
+      return 'Mach WebRTC (4:2:0)';
+    }
+    final chroma = machActiveChroma == '444' ? '4:4:4' : '4:2:0';
+    return machActiveBitDepth == 10
+        ? 'Mach Native ($chroma · 10-bit)'
+        : 'Mach Native ($chroma)';
+  }
+
+  void requestMachPli(String reason) {
+    sendReliable({'t': 'video:pli', 'reason': reason});
+  }
+
+  void _ensureMachNativeEventSub() {
+    if (_machNativeEventSub != null) return;
+    try {
+      _machNativeEventSub = NativeBridge.appIntents.listen((evt) {
+        final kind = evt['kind']?.toString() ?? '';
+        if (kind == 'mach_surface_recreated') {
+          if (machActivePipeline == 'mach_native') {
+            requestMachPli('surface_recreated');
+          }
+        } else if (kind == 'mach_decoder_error') {
+          if (machActivePipeline == 'mach_native') {
+            _deactivateMachNative('android_decoder_error', notifyHost: true);
+          }
+        }
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _deactivateMachNative(String reason, {bool notifyHost = false}) {
+    _machFirstFrameTimer?.cancel();
+    _machFirstFrameTimer = null;
+    _machFirstFrameReceived = false;
+    final wasActive = machActivePipeline == 'mach_native' || machNativeTextureId != null;
+    _machReassembler?.reset();
+    _machReassembler = null;
+    final dc = _machVideoDc;
+    _machVideoDc = null;
+    if (dc != null) {
+      unawaited(dc.close().catchError((_) {}));
+    }
+    if (wasActive) {
+      unawaited(NativeBridge.machDecoderStop());
+    }
+    machNativeTextureId = null;
+    machNativeWidth = 0;
+    machNativeHeight = 0;
+    machActivePipeline = 'mach_webrtc';
+    machActiveChroma = '420';
+    machActiveBitDepth = 8;
+    machActiveFallbackReason =
+        (reason == 'rtc_cleanup' || reason.isEmpty) ? '' : reason;
+    if (notifyHost && wasActive) {
+      sendReliable({
+        't': 'mach:fallback',
+        'reason': reason.isNotEmpty ? reason : 'android_fallback',
+        'fromPipeline': 'mach_native',
+        'toPipeline': 'mach_webrtc',
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> _activateMachNativeFromConfig(Map<String, dynamic> d) async {
+    final myGen = _rtcGen;
+    _ensureMachNativeEventSub();
+    final codec = (d['codec'] ?? 'hevc').toString();
+    final chroma = d['chroma']?.toString() == '444' ? '444' : '420';
+    final bitDepth = (d['bitDepth'] as num?)?.toInt() == 10 ? 10 : 8;
+    final width = (d['width'] as num?)?.toInt() ?? (telemetry.txW > 0 ? telemetry.txW : 1920);
+    final height = (d['height'] as num?)?.toInt() ?? (telemetry.txH > 0 ? telemetry.txH : 1080);
+    final texId = await NativeBridge.machDecoderStart(
+      codec: codec,
+      width: width,
+      height: height,
+    );
+    if (_manualDisconnect || myGen != _rtcGen || engineMode != EngineMode.mach) {
+      if (texId != null) {
+        unawaited(NativeBridge.machDecoderStop());
+      }
+      return;
+    }
+    if (texId == null) {
+      _deactivateMachNative('android_decoder_start_failed', notifyHost: true);
+      return;
+    }
+    machNativeTextureId = texId;
+    machNativeWidth = width;
+    machNativeHeight = height;
+    machActivePipeline = 'mach_native';
+    machActiveChroma = chroma;
+    machActiveBitDepth = bitDepth;
+    machActiveFallbackReason = '';
+    _machFirstFrameReceived = false;
+    _machFirstFrameTimer?.cancel();
+    _machFirstFrameTimer = Timer(const Duration(seconds: 3), () {
+      if (machActivePipeline == 'mach_native' && !_machFirstFrameReceived) {
+        _deactivateMachNative('first_frame_timeout', notifyHost: true);
+      }
+    });
+    notifyListeners();
+  }
   CruiseCasLevel cruiseCasLevel = CruiseCasLevel.off;
   bool cruiseSmartHevcEnabled = true;
   bool cruiseRuntimeHevcBlocked = false;
@@ -249,6 +369,7 @@ class WebRtcSessionService extends ChangeNotifier {
     bool rebuildIfCodecChanged = true,
   }) async {
     final prevCodec = machConfig.codecPreference;
+    final prevPipeline = machConfig.pipelinePreference;
     machConfig = next;
     await storage.setMachConfig(next);
     machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -256,6 +377,14 @@ class WebRtcSessionService extends ChangeNotifier {
     if (engineMode == EngineMode.mach &&
         phase == SessionPhase.connected &&
         wsOpen) {
+      if (prevPipeline != next.pipelinePreference) {
+        if (next.pipelinePreference == 'webrtc_only') {
+          _deactivateMachNative('user_webrtc_only', notifyHost: true);
+          return;
+        }
+        await switchEngineMode(EngineMode.mach, force: false);
+        return;
+      }
       if (rebuildIfCodecChanged && prevCodec != next.codecPreference) {
         await switchEngineMode(EngineMode.mach, force: false);
         return;
@@ -1230,6 +1359,9 @@ class WebRtcSessionService extends ChangeNotifier {
           (rawHostPlat == 'win32' || rawHostPlat == 'darwin' || rawHostPlat == 'linux')
               ? rawHostPlat
               : '';
+      hostMachNative = msg['hostMachNative'] is Map
+          ? Map<String, dynamic>.from(msg['hostMachNative'] as Map)
+          : null;
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -1279,6 +1411,9 @@ class WebRtcSessionService extends ChangeNotifier {
       final readyPlat = msg['hostPlatform']?.toString() ?? '';
       if (readyPlat == 'win32' || readyPlat == 'darwin' || readyPlat == 'linux') {
         remoteHostPlatform = readyPlat;
+      }
+      if (msg['hostMachNative'] is Map) {
+        hostMachNative = Map<String, dynamic>.from(msg['hostMachNative'] as Map);
       }
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
@@ -1525,6 +1660,57 @@ class WebRtcSessionService extends ChangeNotifier {
     if (isStale()) return;
     _fileTransfer.attachChannel(fileDc, isStale: isStale);
 
+    final wantsMachNative = engineMode == EngineMode.mach &&
+        hostMachNative?['supported'] == true &&
+        machConfig.pipelinePreference != 'webrtc_only';
+    if (wantsMachNative) {
+      final machDc = await pc.createDataChannel(
+        'mach-video',
+        RTCDataChannelInit()
+          ..ordered = false
+          ..maxRetransmits = 0,
+      );
+      if (isStale()) return;
+      _machVideoDc = machDc;
+      _machReassembler = MachFrameReassembler(
+        onRequestPli: (reason, lastFrameId) {
+          sendReliable({
+            't': 'video:pli',
+            'reason': reason,
+            'lastFrameId': lastFrameId,
+          });
+        },
+        onPliStorm: (_, reason) {
+          _deactivateMachNative('pli_storm_$reason', notifyHost: true);
+        },
+      );
+      machDc.onMessage = (RTCDataChannelMessage message) {
+        if (isStale() || !message.isBinary || machActivePipeline != 'mach_native') return;
+        final assembled = _machReassembler?.pushPacket(message.binary);
+        if (assembled == null) return;
+        if (!_machFirstFrameReceived) {
+          _machFirstFrameReceived = true;
+          _machFirstFrameTimer?.cancel();
+          _machFirstFrameTimer = null;
+        }
+        if (assembled.width > 0 &&
+            assembled.height > 0 &&
+            (assembled.width != machNativeWidth || assembled.height != machNativeHeight)) {
+          machNativeWidth = assembled.width;
+          machNativeHeight = assembled.height;
+          notifyListeners();
+        }
+        unawaited(NativeBridge.sendMachVideoFrame(assembled.toNativeBinaryEnvelope()));
+      };
+      machDc.onDataChannelState = (state) {
+        if (isStale()) return;
+        if (state == RTCDataChannelState.RTCDataChannelClosed &&
+            machActivePipeline == 'mach_native') {
+          _deactivateMachNative('mach_dc_closed', notifyHost: false);
+        }
+      };
+    }
+
     reliableDc.onDataChannelState = (state) async {
       if (isStale()) return;
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
@@ -1534,6 +1720,14 @@ class WebRtcSessionService extends ChangeNotifier {
         final isOverlay = _activeHostIp != null && isOverlayHost(_activeHostIp!);
         if (engineMode == EngineMode.mach) {
           unawaited(_evaluateMachTrafficGuard(routeIsRelay: _forceTurnRelay));
+          if (wantsMachNative && _machVideoDc != null) {
+            sendReliable(
+              const MachStreamEngine().buildMachHelloPayload(
+                decoderCaps: decoderCaps,
+                machConfig: machConfig,
+              ),
+            );
+          }
         } else {
           final preset = await storage.getScenePreset();
           if (isStale()) return;
@@ -1795,6 +1989,25 @@ class WebRtcSessionService extends ChangeNotifier {
     } else if (t == 'privacy:state') {
       privacyCurtain = PrivacyCurtainState.fromJson(d);
       notifyListeners();
+    } else if (t == 'mach:config') {
+      final accepted = d['accepted'] == true && d['pipeline']?.toString() == 'mach_native';
+      if (accepted) {
+        unawaited(_activateMachNativeFromConfig(d));
+      } else {
+        _deactivateMachNative(
+          (d['fallbackReason'] ?? 'host_declined').toString(),
+          notifyHost: false,
+        );
+      }
+    } else if (t == 'mach:state') {
+      if (d['pausedReason']?.toString() == 'secure_desktop') {
+        _emitToast('远端进入安全桌面，等待恢复画面...');
+      }
+    } else if (t == 'mach:fallback') {
+      _deactivateMachNative(
+        (d['reason'] ?? 'host_fallback').toString(),
+        notifyHost: false,
+      );
     }
   }
 
@@ -2260,6 +2473,7 @@ class WebRtcSessionService extends ChangeNotifier {
   Future<void> sendLocalFile(PickedLocalFile file) => _fileTransfer.sendLocalFile(file);
 
   Future<void> _cleanupRtc() async {
+    _deactivateMachNative('rtc_cleanup', notifyHost: false);
     _iceRestartTimer?.cancel();
     _iceRestartTimer = null;
     _iceRestartWatchdogTimer?.cancel();
@@ -2414,6 +2628,8 @@ class WebRtcSessionService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _machNativeEventSub?.cancel();
+    _machNativeEventSub = null;
     final wasInit = _rendererInitialized;
     _rendererInitialized = false;
     disconnect(silent: true);

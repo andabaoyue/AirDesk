@@ -93,6 +93,36 @@ export function normalizeHostPlatform(raw) {
   return null;
 }
 
+export function normalizeHostMachNative(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const vendorRaw = typeof raw.vendor === 'string' ? raw.vendor.trim().toLowerCase() : '';
+  const vendor =
+    vendorRaw === 'nvidia' || vendorRaw === 'amd' || vendorRaw === 'intel' || vendorRaw === 'software'
+      ? vendorRaw
+      : 'unknown';
+  const captureApis = Array.isArray(raw.captureApis)
+    ? raw.captureApis
+        .filter((a) => a === 'dxgi_dd' || a === 'wgc')
+        .filter((v, idx, arr) => arr.indexOf(v) === idx)
+    : [];
+  const maxFpsNum = Number(raw.maxFps);
+  const maxFps =
+    Number.isFinite(maxFpsNum) && maxFpsNum >= 30 && maxFpsNum <= 240 ? Math.round(maxFpsNum) : 60;
+  return {
+    supported: raw.supported === true,
+    vendor,
+    captureApis,
+    hevc444: raw.hevc444 === true,
+    hevc10: raw.hevc10 === true,
+    hevc420: raw.hevc420 === true,
+    av1444: raw.av1444 === true,
+    av1420: raw.av1420 === true,
+    h264444: raw.h264444 === true,
+    h264420: raw.h264420 === true,
+    maxFps,
+  };
+}
+
 export function parseOptionalRelayMaxBitrateKbps(raw) {
   if (raw === undefined || raw === null || raw === '') return null;
   const n = Number(raw);
@@ -964,6 +994,10 @@ export function createRelayServer(options = {}) {
               if (resumedPlatform) {
                 existing.hostPlatform = resumedPlatform;
               }
+              const resumedMachNative = normalizeHostMachNative(msg.hostMachNative);
+              if (resumedMachNative) {
+                existing.hostMachNative = resumedMachNative;
+              }
               existing.failedAttempts = 0;
               roomsByCode.set(resumedCode, existing);
               roomsByHostId.delete(hostId);
@@ -1026,6 +1060,7 @@ export function createRelayServer(options = {}) {
               : null,
           hostVideoEncoders: normalizeVideoEncoders(msg.hostVideoEncoders),
           hostPlatform: normalizeHostPlatform(msg.hostPlatform),
+          hostMachNative: normalizeHostMachNative(msg.hostMachNative),
           activeSessionCapabilities: null,
           pendingClientWs: null,
           pendingClientMeta: null,
@@ -1244,6 +1279,7 @@ export function createRelayServer(options = {}) {
             ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
             ...(matchedRoom.hostVideoEncoders ? { hostVideoEncoders: matchedRoom.hostVideoEncoders } : {}),
             ...(matchedRoom.hostPlatform ? { hostPlatform: matchedRoom.hostPlatform } : {}),
+            ...(matchedRoom.hostMachNative ? { hostMachNative: matchedRoom.hostMachNative } : {}),
             hostLabel: matchedRoom.hostLabel,
             audioEnabled: Boolean(matchedRoom.audioEnabled),
             sessionToken: msg.sessionToken,
@@ -1358,6 +1394,10 @@ export function createRelayServer(options = {}) {
         if (updatedPlatform) {
           room.hostPlatform = updatedPlatform;
         }
+        const updatedMachNative = normalizeHostMachNative(msg.hostMachNative);
+        if (updatedMachNative) {
+          room.hostMachNative = updatedMachNative;
+        }
         if (msg.capabilities && typeof msg.capabilities === 'object') {
           room.hostCapabilities = normalizeSessionCapabilities(msg.capabilities, false);
           if (room.activeSessionCapabilities && !room.activeSessionEphemeral) {
@@ -1459,6 +1499,8 @@ export function createRelayServer(options = {}) {
         if (pwEncoders) room.hostVideoEncoders = pwEncoders;
         const pwPlatform = normalizeHostPlatform(msg.hostPlatform);
         if (pwPlatform) room.hostPlatform = pwPlatform;
+        const pwMachNative = normalizeHostMachNative(msg.hostMachNative);
+        if (pwMachNative) room.hostMachNative = pwMachNative;
         const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
@@ -1471,6 +1513,7 @@ export function createRelayServer(options = {}) {
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+          ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
@@ -1537,6 +1580,8 @@ export function createRelayServer(options = {}) {
         if (tokEncoders) room.hostVideoEncoders = tokEncoders;
         const tokPlatform = normalizeHostPlatform(msg.hostPlatform);
         if (tokPlatform) room.hostPlatform = tokPlatform;
+        const tokMachNative = normalizeHostMachNative(msg.hostMachNative);
+        if (tokMachNative) room.hostMachNative = tokMachNative;
         const approvedEngineMode = normalizeEngineMode(pending.engineMode);
         const approvedPayload = {
           type: 'client:approved',
@@ -1549,6 +1594,7 @@ export function createRelayServer(options = {}) {
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+          ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
@@ -1599,6 +1645,8 @@ export function createRelayServer(options = {}) {
         if (decisionEncoders) room.hostVideoEncoders = decisionEncoders;
         const decisionPlatform = normalizeHostPlatform(msg.hostPlatform);
         if (decisionPlatform) room.hostPlatform = decisionPlatform;
+        const decisionMachNative = normalizeHostMachNative(msg.hostMachNative);
+        if (decisionMachNative) room.hostMachNative = decisionMachNative;
         if (isEphemeral) {
           room.activeSessionToken = null;
           room.activeSessionEphemeral = true;
@@ -1615,6 +1663,7 @@ export function createRelayServer(options = {}) {
             ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
             ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+          ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
             iceServers: await getIceServersAsync(),
@@ -1655,6 +1704,7 @@ export function createRelayServer(options = {}) {
           ...(relayMaxBitrateKbps !== null ? { relayMaxBitrateKbps } : {}),
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+          ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
@@ -1727,6 +1777,8 @@ export function createRelayServer(options = {}) {
         if (readyEncoders) room.hostVideoEncoders = readyEncoders;
         const readyPlatform = normalizeHostPlatform(msg.hostPlatform);
         if (readyPlatform) room.hostPlatform = readyPlatform;
+        const readyMachNative = normalizeHostMachNative(msg.hostMachNative);
+        if (readyMachNative) room.hostMachNative = readyMachNative;
         sendWs(room.activeClientWs, {
           type: 'session:engine_ready',
           engineMode: nextMode,
@@ -1737,6 +1789,7 @@ export function createRelayServer(options = {}) {
             : {}),
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
           ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+          ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           ...(msg.busyMcp === true ? { busyMcp: true } : {}),
           ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
         });

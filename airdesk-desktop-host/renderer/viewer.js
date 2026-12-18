@@ -37,6 +37,10 @@ import {
   remapKeyCode,
   shouldSwapCmdCtrl,
 } from './modules/key-remap.mjs';
+import { createMachFrameReassembler } from './engines/mach/mach-packet.mjs';
+import { formatMachPipelineBadge } from './engines/mach/mach-negotiator.mjs';
+import { probeClientMachWebCodecsCaps } from './engines/mach/mach-capability-probe.mjs';
+import { createMachWebCodecsDecoder } from './engines/mach/mach-webcodecs-decoder.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
@@ -111,6 +115,95 @@ let cruiseSmartHevcEnabled =
 let localClientVideoDecoders = { hevcHw: false, av1Hw: false, h264Hw: true };
 let remoteHostVideoEncoders = null;
 let remoteHostPlatform = '';
+let remoteHostMachNative = null;
+let clientMachWebCodecsCaps = null;
+let machVideoDc = null;
+let machNativeActive = false;
+let machNativeMeta = {
+  pipeline: 'mach_webrtc',
+  chroma: '420',
+  bitDepth: 8,
+  fallbackReason: '',
+};
+let machFirstFrameTimer = null;
+const viewerMachCanvas = document.getElementById('viewerMachCanvas');
+let machWebCodecsDecoder = null;
+const machFrameReassembler = createMachFrameReassembler({
+  onFrame: (assembled) => {
+    if (machWebCodecsDecoder) machWebCodecsDecoder.decodeFrame(assembled);
+  },
+  onRequestPli: ({ reason, lastFrameId }) => {
+    sendReliable({ t: 'video:pli', reason: reason || 'mach_loss', lastFrameId });
+  },
+  onPliStorm: ({ reason }) => {
+    deactivateMachNativePipeline('pli_storm_' + (reason || 'loss'), true);
+  },
+});
+
+probeClientMachWebCodecsCaps()
+  .then((caps) => {
+    clientMachWebCodecsCaps = caps;
+  })
+  .catch(() => {});
+
+function updateMachPipelineBadgeUi() {
+  const badgeEl = document.getElementById('vMachHudPipelineBadge');
+  if (!badgeEl) return;
+  const label = formatMachPipelineBadge(machNativeMeta);
+  badgeEl.textContent = machNativeMeta.fallbackReason
+    ? `${label} · ${machNativeMeta.fallbackReason}`
+    : label;
+}
+
+function deactivateMachNativePipeline(reason = '', notifyHost = false) {
+  if (machFirstFrameTimer) {
+    clearTimeout(machFirstFrameTimer);
+    machFirstFrameTimer = null;
+  }
+  const wasActive = machNativeActive;
+  machNativeActive = false;
+  machFrameReassembler.reset();
+  if (machWebCodecsDecoder) {
+    machWebCodecsDecoder.close();
+    machWebCodecsDecoder = null;
+  }
+  if (viewerMachCanvas) viewerMachCanvas.classList.remove('is-active');
+  if (viewerVideo) viewerVideo.classList.remove('is-mach-backing');
+  const clearFallbackReason = reason === 'rtc_cleanup' || reason === '';
+  machNativeMeta = {
+    pipeline: 'mach_webrtc',
+    chroma: '420',
+    bitDepth: 8,
+    fallbackReason: clearFallbackReason ? '' : reason || machNativeMeta.fallbackReason || '',
+  };
+  updateMachPipelineBadgeUi();
+  if (notifyHost && wasActive) {
+    sendReliable({
+      t: 'mach:fallback',
+      reason: reason || 'viewer_fallback',
+      fromPipeline: 'mach_native',
+      toPipeline: 'mach_webrtc',
+    });
+  }
+}
+
+function getActiveVideoDimensions() {
+  if (machNativeActive && machWebCodecsDecoder) {
+    const st = machWebCodecsDecoder.getStats();
+    if (st.videoWidth > 0 && st.videoHeight > 0) {
+      return { width: st.videoWidth, height: st.videoHeight };
+    }
+  }
+  return {
+    width: viewerVideo ? viewerVideo.videoWidth || 0 : 0,
+    height: viewerVideo ? viewerVideo.videoHeight || 0 : 0,
+  };
+}
+
+function hasActiveVideoFrame() {
+  const dim = getActiveVideoDimensions();
+  return dim.width > 0 && dim.height > 0;
+}
 const STORAGE_KEY_REMAP_MODE = 'airdesk_viewer_key_remap_mode_v1';
 const localClientPlatform =
   typeof navigator !== 'undefined' && /mac/i.test(String(navigator.platform || navigator.userAgent || ''))
@@ -351,6 +444,8 @@ const vMachHudDrops = el('vMachHudDrops');
 const vMachFpsSelect = el('vMachFpsSelect');
 const vMachBitrateSelect = el('vMachBitrateSelect');
 const vMachCodecSelect = el('vMachCodecSelect');
+const vMachPipelineSelect = el('vMachPipelineSelect');
+const vMachChromaSelect = el('vMachChromaSelect');
 const vMachCapBadge = el('vMachCapBadge');
 
 const STORAGE_MACH_PREFS_KEY = 'airdesk.machPrefs';
@@ -365,7 +460,13 @@ let pendingEngineSwitchTarget = null;
 let engineModeSwitcherCtrl = null;
 
 function loadMachPrefs() {
-  const defaults = { fps: 60, maxBitrateKbps: 60000, codecPreference: 'hevc' };
+  const defaults = {
+    fps: 60,
+    maxBitrateKbps: 60000,
+    codecPreference: 'hevc',
+    pipelinePreference: 'auto',
+    chromaPreference: 'auto',
+  };
   try {
     const raw = localStorage.getItem(STORAGE_MACH_PREFS_KEY);
     if (!raw) return defaults;
@@ -377,7 +478,13 @@ function loadMachPrefs() {
     const codecPreference = ['hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
       ? String(parsed.codecPreference)
       : 'hevc';
-    return { fps, maxBitrateKbps, codecPreference };
+    const pipelinePreference = ['auto', 'webrtc_only'].includes(String(parsed.pipelinePreference))
+      ? String(parsed.pipelinePreference)
+      : 'auto';
+    const chromaPreference = ['auto', '444', '420'].includes(String(parsed.chromaPreference))
+      ? String(parsed.chromaPreference)
+      : 'auto';
+    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference };
   } catch {
     return defaults;
   }
@@ -475,6 +582,12 @@ function syncMachControlsUi() {
   }
   if (vMachCodecSelect) {
     vMachCodecSelect.value = machPrefs.codecPreference;
+  }
+  if (vMachPipelineSelect) {
+    vMachPipelineSelect.value = machPrefs.pipelinePreference || 'auto';
+  }
+  if (vMachChromaSelect) {
+    vMachChromaSelect.value = machPrefs.chromaPreference || 'auto';
   }
   const env = resolveMachBitrateEnvelopeForViewer();
   const fpsClamp = clampRefreshFps(machPrefs.fps, hz);
@@ -1262,15 +1375,19 @@ function applyViewerScaleMode() {
   if (viewerVideoWrap) {
     viewerVideoWrap.dataset.scaleMode = mode;
   }
+  const activeDim = getActiveVideoDimensions();
   if (viewerVideo) {
-    if (mode === 'native' && viewerVideo.videoWidth > 0 && viewerVideo.videoHeight > 0) {
+    if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
       const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
-      viewerVideo.style.width = `${Math.max(1, Math.round(viewerVideo.videoWidth / dpr))}px`;
-      viewerVideo.style.height = `${Math.max(1, Math.round(viewerVideo.videoHeight / dpr))}px`;
+      viewerVideo.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
+      viewerVideo.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
     } else {
       viewerVideo.style.width = '';
       viewerVideo.style.height = '';
     }
+  }
+  if (viewerMachCanvas) {
+    viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
   }
   if (vHudScaleModeSelect) {
     vHudScaleModeSelect.value = mode;
@@ -1861,7 +1978,7 @@ let snapshotRequestInFlight = false;
 let snapshotPreviewActive = false;
 
 function canUseFallbackSnapshot() {
-  const hasVideo = Boolean(viewerVideo && viewerVideo.videoWidth > 0);
+  const hasVideo = hasActiveVideoFrame();
   return Boolean(
     !hasVideo &&
     !manualDisconnect &&
@@ -1908,7 +2025,7 @@ async function grabFallbackSnapshot({ fromAuto = false } = {}) {
     return false;
   }
   if (!canUseFallbackSnapshot()) {
-    stopFallbackSnapshotPreview({ clearImage: Boolean(viewerVideo && viewerVideo.videoWidth > 0) });
+    stopFallbackSnapshotPreview({ clearImage: hasActiveVideoFrame() });
     return false;
   }
   if (snapshotRequestInFlight) return false;
@@ -2069,6 +2186,13 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
 
 async function cleanupRtc() {
   releaseAllRemoteKeys('cleanup');
+  deactivateMachNativePipeline('rtc_cleanup', false);
+  if (machVideoDc) {
+    try {
+      machVideoDc.close();
+    } catch {}
+    machVideoDc = null;
+  }
   if (pingTimer) {
     clearInterval(pingTimer);
     pingTimer = null;
@@ -2350,7 +2474,7 @@ async function startRtc(
   iceDiagTimer = setTimeout(() => {
     iceDiagTimer = null;
     if (isStale()) return;
-    const noVideo = activeMediaMode !== 'data_only' && (!viewerVideo || viewerVideo.videoWidth === 0);
+    const noVideo = activeMediaMode !== 'data_only' && !hasActiveVideoFrame();
     if (peer.iceConnectionState === 'checking' && (noVideo || activeMediaMode === 'data_only')) {
       renderIceDiagUi('checking');
     }
@@ -2483,6 +2607,28 @@ async function startRtc(
     ordered: false,
     maxRetransmits: 0,
   });
+  if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
+    machVideoDc = peer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    machVideoDc.binaryType = 'arraybuffer';
+    machVideoDc.onmessage = (ev) => {
+      if (isStale() || !machNativeActive) return;
+      if (ev.data instanceof ArrayBuffer) {
+        machFrameReassembler.pushPacket(new Uint8Array(ev.data));
+      } else if (ArrayBuffer.isView(ev.data)) {
+        machFrameReassembler.pushPacket(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
+      }
+    };
+    machVideoDc.onclose = () => {
+      if (!isStale() && machNativeActive) {
+        deactivateMachNativePipeline('mach_dc_closed', false);
+      }
+    };
+  } else {
+    machVideoDc = null;
+  }
   if (activeMediaMode === 'data_only' || activeAgentBridgeMode !== 'off') {
     agentDc = peer.createDataChannel(VIEWER_DC_LABELS.agent, { ordered: true });
     const createdAgentDc = agentDc;
@@ -2639,6 +2785,23 @@ async function startRtc(
   reliableDc.onopen = () => {
     if (isStale()) return;
     sendCurrentPolicy();
+    if (
+      activeEngineMode === ENGINE_MODES.MACH &&
+      activeMediaMode !== 'data_only' &&
+      remoteHostMachNative &&
+      remoteHostMachNative.supported &&
+      clientMachWebCodecsCaps &&
+      clientMachWebCodecsCaps.supported
+    ) {
+      const pipeSel = document.getElementById('vMachPipelineSelect');
+      const chromaSel = document.getElementById('vMachChromaSelect');
+      sendReliable({
+        t: 'mach:hello',
+        clientCaps: clientMachWebCodecsCaps,
+        pipelinePref: pipeSel ? pipeSel.value : 'auto',
+        chromaPref: chromaSel ? chromaSel.value : 'auto',
+      });
+    }
     updateHudUi();
   };
   reliableDc.onmessage = async (evt) => {
@@ -2652,6 +2815,59 @@ async function startRtc(
         }
         syncHotkeyCaptureState();
         updateHudUi();
+      } else if (msg.t === 'mach:config') {
+        if (msg.accepted === true && msg.pipeline === 'mach_native' && viewerMachCanvas) {
+          deactivateMachNativePipeline('', false);
+          machNativeMeta = {
+            pipeline: 'mach_native',
+            chroma: msg.chroma === '444' ? '444' : '420',
+            bitDepth: msg.bitDepth === 10 ? 10 : 8,
+            fallbackReason: '',
+          };
+          machWebCodecsDecoder = createMachWebCodecsDecoder({
+            canvas: viewerMachCanvas,
+            onDimensions: () => applyViewerScaleMode(),
+            onFirstFrame: () => {
+              if (machFirstFrameTimer) {
+                clearTimeout(machFirstFrameTimer);
+                machFirstFrameTimer = null;
+              }
+              stopFallbackSnapshotPreview({ clearImage: true });
+              if (typeof clearIceDiagUi === 'function') clearIceDiagUi();
+            },
+            onRequestPli: (reason) => sendReliable({ t: 'video:pli', reason }),
+            onSlowDecode: () => deactivateMachNativePipeline('slow_decode_fallback', true),
+            onError: () => deactivateMachNativePipeline('decoder_error', true),
+          });
+          const okCfg = machWebCodecsDecoder.configure({
+            codec: msg.codec || 'hevc',
+            chroma: machNativeMeta.chroma,
+            bitDepth: machNativeMeta.bitDepth,
+            width: Number(msg.width) || 0,
+            height: Number(msg.height) || 0,
+          });
+          if (okCfg) {
+            machNativeActive = true;
+            viewerMachCanvas.classList.add('is-active');
+            if (viewerVideo) viewerVideo.classList.add('is-mach-backing');
+            updateMachPipelineBadgeUi();
+            machFirstFrameTimer = setTimeout(() => {
+              if (machNativeActive && (!machWebCodecsDecoder || machWebCodecsDecoder.getStats().decodedFrames === 0)) {
+                deactivateMachNativePipeline('first_frame_timeout', true);
+              }
+            }, 3000);
+          } else {
+            deactivateMachNativePipeline('decoder_configure_failed', true);
+          }
+        } else {
+          deactivateMachNativePipeline(msg.fallbackReason || 'host_declined', false);
+        }
+      } else if (msg.t === 'mach:state') {
+        if (msg.pausedReason === 'secure_desktop') {
+          setViewerStatus('远端进入安全桌面，等待恢复画面...');
+        }
+      } else if (msg.t === 'mach:fallback') {
+        deactivateMachNativePipeline(msg.reason || 'host_fallback', false);
       } else if (msg.t === 'privacy:state') {
         remotePrivacyState = {
           supported: Boolean(msg.supported),
@@ -3071,6 +3287,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux'
           ? msg.hostPlatform
           : '';
+      remoteHostMachNative = msg.hostMachNative && typeof msg.hostMachNative === 'object' ? msg.hostMachNative : null;
       cruiseRuntimeHevcBlocked = false;
       lastCruiseActiveCodecLabel = '';
       updateCruiseCodecStatusUi();
@@ -3205,7 +3422,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
               .catch(() => {});
             setViewerStatus('AI 通道已通过 E2EE WSS 降级联通（画面待 TURN/直连，可抓取单帧截图预览）');
             if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
-            if (vIceDiagBanner && (!viewerVideo || viewerVideo.videoWidth === 0)) {
+            if (vIceDiagBanner && !hasActiveVideoFrame()) {
               if (vIceDiagTitle && !vIceDiagTitle.textContent) {
                 vIceDiagTitle.textContent = 'E2EE WSS 降级通道已就绪';
               }
@@ -5130,6 +5347,34 @@ async function initViewer() {
         saveMachPrefs();
         syncMachControlsUi();
         resolveViewerCodecPreference();
+        if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
+          requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachPipelineSelect) {
+    vMachPipelineSelect.onchange = () => {
+      const nextPipe = String(vMachPipelineSelect.value || 'auto');
+      if (['auto', 'webrtc_only'].includes(nextPipe)) {
+        machPrefs.pipelinePreference = nextPipe;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (nextPipe === 'webrtc_only' && machNativeActive) {
+          deactivateMachNativePipeline('user_webrtc_only', true);
+        } else if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
+          requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachChromaSelect) {
+    vMachChromaSelect.onchange = () => {
+      const nextChroma = String(vMachChromaSelect.value || 'auto');
+      if (['auto', '444', '420'].includes(nextChroma)) {
+        machPrefs.chromaPreference = nextChroma;
+        saveMachPrefs();
+        syncMachControlsUi();
         if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
           requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
         }

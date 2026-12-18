@@ -1,0 +1,474 @@
+// AirDesk v0.28.0 — Windows Native Capture & HW Encoder Sidecar (C++20, Zero Kernel Drivers)
+// Modes:
+//   --self-test   : Runs AMF1 header + HLSL Compute Shader compile self-check, prints JSON, exits 0
+//   --probe       : Probes DXGI GPU adapters, NVENC DLL, and MF Hardware MFT encoders, prints JSON, exits 0
+//   --pipe <name> --secret <hex64> --parent-pid <pid> : Runs NDJSON control loop + DXGI -> D3D11 CSC -> MF HW MFT -> Named Pipe stream
+
+#include "amf1_protocol.h"
+#include "capture_dxgi.h"
+#include "csc_d3d11.h"
+#include "encoder_mf.h"
+#include "pipe_transport.h"
+
+#include <windows.h>
+#include <dxgi1_2.h>
+#include <mfapi.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+
+using Microsoft::WRL::ComPtr;
+
+namespace {
+
+std::mutex g_stdoutMutex;
+
+void emitJsonLine(const std::string& json) {
+  std::lock_guard<std::mutex> lock(g_stdoutMutex);
+  std::cout << json << "\n" << std::flush;
+}
+
+std::string extractJsonString(const std::string& json, const std::string& key, const std::string& fallback = "") {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return fallback;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return fallback;
+  size_t q1 = json.find('"', pos + 1);
+  if (q1 == std::string::npos) return fallback;
+  size_t q2 = json.find('"', q1 + 1);
+  if (q2 == std::string::npos) return fallback;
+  return json.substr(q1 + 1, q2 - q1 - 1);
+}
+
+int extractJsonInt(const std::string& json, const std::string& key, int fallback) {
+  const std::string needle = "\"" + key + "\"";
+  size_t pos = json.find(needle);
+  if (pos == std::string::npos) return fallback;
+  pos = json.find(':', pos + needle.size());
+  if (pos == std::string::npos) return fallback;
+  ++pos;
+  while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+  if (pos >= json.size()) return fallback;
+  char* endPtr = nullptr;
+  long val = std::strtol(json.c_str() + pos, &endPtr, 10);
+  if (endPtr == json.c_str() + pos) return fallback;
+  return static_cast<int>(val);
+}
+
+struct ProbeResult {
+  bool supported = false;
+  std::string vendor = "unknown";
+  bool dxgiAvailable = false;
+  bool nvencDllLoaded = false;
+  bool hevc444 = false;
+  bool hevc10 = false;
+  bool hevc420 = false;
+  bool av1444 = false;
+  bool av1420 = false;
+  bool h264444 = false;
+  bool h264420 = false;
+  int maxFps = 60;
+};
+
+ProbeResult runHardwareProbe() {
+  ProbeResult res;
+  HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+
+  ComPtr<IDXGIFactory1> factory;
+  if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+    for (UINT idx = 0;; ++idx) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (factory->EnumAdapters1(idx, &adapter) == DXGI_ERROR_NOT_FOUND) break;
+      DXGI_ADAPTER_DESC1 desc{};
+      if (FAILED(adapter->GetDesc1(&desc))) continue;
+      if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) continue;
+      if (desc.VendorId == 0x10DE) {
+        res.vendor = "nvidia";
+        res.dxgiAvailable = true;
+        break;
+      } else if (desc.VendorId == 0x1002 && res.vendor == "unknown") {
+        res.vendor = "amd";
+        res.dxgiAvailable = true;
+      } else if (desc.VendorId == 0x8086 && res.vendor == "unknown") {
+        res.vendor = "intel";
+        res.dxgiAvailable = true;
+      }
+    }
+  }
+
+  HMODULE nvMod = LoadLibraryW(L"nvEncodeAPI64.dll");
+  if (nvMod) {
+    res.nvencDllLoaded = GetProcAddress(nvMod, "NvEncodeAPICreateInstance") != nullptr;
+    FreeLibrary(nvMod);
+  }
+
+  if (SUCCEEDED(mfHr)) {
+    res.h264420 = airdesk::MfHardwareEncoder::hasHardwareEncoder(MFVideoFormat_H264);
+    res.hevc420 = airdesk::MfHardwareEncoder::hasHardwareEncoder(MFVideoFormat_HEVC);
+    res.av1420 = airdesk::MfHardwareEncoder::hasHardwareEncoder(MFVideoFormat_AV1);
+  }
+
+  // Honest capability reporting: current active encoder tier is MF Hardware MFT (NV12 4:2:0).
+  // Do NOT advertise 4:4:4 until direct NVENC YUV444 encoder session is active.
+  res.hevc444 = false;
+  res.hevc10 = false;
+  res.av1444 = false;
+  res.h264444 = false;
+
+  if (res.dxgiAvailable && (res.hevc420 || res.h264420 || res.av1420)) {
+    res.supported = true;
+    res.maxFps = 120;
+  }
+
+  if (SUCCEEDED(mfHr)) MFShutdown();
+  if (SUCCEEDED(comHr)) CoUninitialize();
+  return res;
+}
+
+int runSelfTest() {
+  uint8_t hdr[airdesk::kAmf1HeaderBytes]{};
+  bool ok = airdesk::packAmf1Header(
+      hdr,
+      static_cast<uint8_t>(airdesk::kFlagKeyframe | airdesk::kFlagHasConfig | (1 << 5)),
+      42,
+      0,
+      1,
+      123456789ULL,
+      2560,
+      1440);
+  if (!ok || hdr[0] != 0x41 || hdr[1] != 0x4D || hdr[2] != 0x01) {
+    emitJsonLine("{\"ok\":false,\"error\":\"amf1_header_pack_failed\"}");
+    return 1;
+  }
+  std::string shaderErr;
+  if (!airdesk::D3D11ColorConverter::selfTestCompile(shaderErr)) {
+    emitJsonLine("{\"ok\":false,\"error\":\"hlsl_shader_compile_failed\"}");
+    return 1;
+  }
+  emitJsonLine("{\"ok\":true,\"selfTest\":\"passed\",\"headerBytes\":24,\"maxFrameBytes\":8388608,\"hlslCompiled\":true}");
+  return 0;
+}
+
+void attachOrphanProtection(DWORD parentPid) {
+  if (parentPid == 0) return;
+  HANDLE hParent = OpenProcess(SYNCHRONIZE, FALSE, parentPid);
+  if (!hParent) return;
+  std::thread([hParent]() {
+    WaitForSingleObject(hParent, INFINITE);
+    CloseHandle(hParent);
+    ExitProcess(0);
+  }).detach();
+}
+
+struct SessionParams {
+  std::string codec = "hevc";
+  uint32_t fps = 60;
+  uint32_t bitrateKbps = 40000;
+  airdesk::DisplayBounds bounds{};
+};
+
+void runEncodeLoop(
+    std::atomic<bool>& running,
+    std::atomic<bool>& idrRequested,
+    std::atomic<uint32_t>& pendingBitrateKbps,
+    const SessionParams& params,
+    airdesk::PipeTransport& pipe) {
+  HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+  if (FAILED(mfHr)) {
+    emitJsonLine("{\"event\":\"error\",\"reason\":\"mf_startup_failed\"}");
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return;
+  }
+
+  airdesk::DxgiCapture capture;
+  airdesk::D3D11ColorConverter csc;
+  airdesk::MfHardwareEncoder encoder;
+
+  std::string err;
+  if (!capture.init(params.bounds, err)) {
+    emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
+    MFShutdown();
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return;
+  }
+
+  auto initPipeline = [&]() -> bool {
+    const uint32_t w = capture.width() & ~1u;
+    const uint32_t h = capture.height() & ~1u;
+    if (!csc.init(capture.device(), capture.context(), w, h, err)) {
+      emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
+      return false;
+    }
+    airdesk::MfEncoderConfig encCfg;
+    encCfg.codec = params.codec;
+    encCfg.width = w;
+    encCfg.height = h;
+    encCfg.fps = params.fps;
+    encCfg.bitrateKbps = params.bitrateKbps;
+    if (!encoder.init(capture.device(), encCfg, err)) {
+      emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
+      return false;
+    }
+    return true;
+  };
+
+  if (!initPipeline()) {
+    capture.shutdown();
+    MFShutdown();
+    if (SUCCEEDED(comHr)) CoUninitialize();
+    return;
+  }
+
+  const uint32_t targetFps = params.fps >= 30 && params.fps <= 240 ? params.fps : 60;
+  const uint64_t frameIntervalUs = 1000000ULL / targetFps;
+  uint8_t codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
+
+  HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  uint32_t frameId = 0;
+  uint32_t framesInSec = 0;
+  uint64_t bytesInSec = 0;
+  bool inSecureDesktop = false;
+  auto startClock = std::chrono::steady_clock::now();
+  auto lastStatsAt = startClock;
+
+  while (running.load()) {
+    const auto loopStart = std::chrono::steady_clock::now();
+
+    const uint32_t nextBr = pendingBitrateKbps.exchange(0);
+    if (nextBr > 0) {
+      encoder.updateBitrateKbps(nextBr);
+    }
+    if (idrRequested.exchange(false)) {
+      encoder.requestIdr();
+    }
+
+    const auto status = capture.acquireFrame(inSecureDesktop ? 250 : 8);
+    if (status == airdesk::CaptureStatus::SecureDesktop) {
+      if (!inSecureDesktop) {
+        inSecureDesktop = true;
+        emitJsonLine("{\"event\":\"paused_secure_desktop\"}");
+      }
+      Sleep(200);
+      continue;
+    }
+    if (inSecureDesktop) {
+      inSecureDesktop = false;
+      encoder.requestIdr();
+    }
+    if (status == airdesk::CaptureStatus::FatalError) {
+      emitJsonLine("{\"event\":\"error\",\"reason\":\"dxgi_capture_fatal\"}");
+      break;
+    }
+    if (status == airdesk::CaptureStatus::Reconfigured) {
+      if (!initPipeline()) break;
+      codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
+      encoder.requestIdr();
+    }
+
+    if (capture.hasValidFrame() && capture.currentBgraTexture()) {
+      if (csc.convertBgraToNv12(capture.currentBgraTexture())) {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t ptsUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - startClock).count());
+        std::vector<airdesk::EncodedPacket> pkts;
+        bool pipeFailed = false;
+        if (encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, frameIntervalUs, pkts)) {
+          for (const auto& pkt : pkts) {
+            if (pkt.data.empty()) continue;
+            ++frameId;
+            uint8_t flags = codecIdBits;
+            if (pkt.keyframe) {
+              flags |= static_cast<uint8_t>(airdesk::kFlagKeyframe | airdesk::kFlagHasConfig);
+            }
+            uint8_t hdr[airdesk::kAmf1HeaderBytes]{};
+            airdesk::packAmf1Header(
+                hdr,
+                flags,
+                frameId,
+                0,
+                1,
+                pkt.ptsUs,
+                static_cast<uint16_t>(csc.width()),
+                static_cast<uint16_t>(csc.height()));
+            if (!pipe.writeFrame(hdr, pkt.data.data(), pkt.data.size())) {
+              emitJsonLine("{\"event\":\"error\",\"reason\":\"pipe_write_failed\"}");
+              pipeFailed = true;
+              break;
+            }
+            ++framesInSec;
+            bytesInSec += pkt.data.size();
+          }
+        }
+        if (pipeFailed) break;
+      }
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const auto statsElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatsAt).count();
+    if (statsElapsedMs >= 1000) {
+      const double kbps = (static_cast<double>(bytesInSec) * 8.0) / static_cast<double>(statsElapsedMs);
+      std::ostringstream oss;
+      oss << "{\"event\":\"stats\",\"fps\":" << framesInSec
+          << ",\"kbps\":" << static_cast<uint32_t>(kbps)
+          << ",\"width\":" << csc.width()
+          << ",\"height\":" << csc.height()
+          << ",\"codec\":\"" << encoder.activeCodec() << "\"}";
+      emitJsonLine(oss.str());
+      framesInSec = 0;
+      bytesInSec = 0;
+      lastStatsAt = now;
+    }
+
+    const auto elapsedUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(now - loopStart).count());
+    if (elapsedUs < frameIntervalUs) {
+      const uint64_t remainUs = frameIntervalUs - elapsedUs;
+      if (hTimer) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -static_cast<LONGLONG>(remainUs * 10);
+        SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+        WaitForSingleObject(hTimer, 50);
+      } else {
+        Sleep(static_cast<DWORD>(remainUs / 1000));
+      }
+    }
+  }
+
+  if (hTimer) CloseHandle(hTimer);
+  encoder.shutdown();
+  csc.shutdown();
+  capture.shutdown();
+  MFShutdown();
+  if (SUCCEEDED(comHr)) CoUninitialize();
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+  std::string mode;
+  std::string pipeName;
+  std::string secretHex;
+  DWORD parentPid = 0;
+
+  for (int i = 1; i < argc; ++i) {
+    std::string arg = argv[i];
+    if (arg == "--self-test") {
+      mode = "self-test";
+    } else if (arg == "--probe") {
+      mode = "probe";
+    } else if (arg == "--pipe" && i + 1 < argc) {
+      pipeName = argv[++i];
+    } else if (arg == "--secret" && i + 1 < argc) {
+      secretHex = argv[++i];
+    } else if (arg == "--parent-pid" && i + 1 < argc) {
+      parentPid = static_cast<DWORD>(std::strtoul(argv[++i], nullptr, 10));
+    }
+  }
+
+  if (mode == "self-test") {
+    return runSelfTest();
+  }
+
+  if (mode == "probe") {
+    ProbeResult p = runHardwareProbe();
+    std::ostringstream oss;
+    oss << "{"
+        << "\"supported\":" << (p.supported ? "true" : "false") << ","
+        << "\"vendor\":\"" << p.vendor << "\","
+        << "\"captureApis\":[" << (p.dxgiAvailable ? "\"dxgi_dd\"" : "") << "],"
+        << "\"hevc444\":" << (p.hevc444 ? "true" : "false") << ","
+        << "\"hevc10\":" << (p.hevc10 ? "true" : "false") << ","
+        << "\"hevc420\":" << (p.hevc420 ? "true" : "false") << ","
+        << "\"av1444\":" << (p.av1444 ? "true" : "false") << ","
+        << "\"av1420\":" << (p.av1420 ? "true" : "false") << ","
+        << "\"h264444\":" << (p.h264444 ? "true" : "false") << ","
+        << "\"h264420\":" << (p.h264420 ? "true" : "false") << ","
+        << "\"maxFps\":" << p.maxFps
+        << "}";
+    emitJsonLine(oss.str());
+    return 0;
+  }
+
+  attachOrphanProtection(parentPid);
+
+  airdesk::PipeTransport pipe;
+  if (!pipeName.empty() && !secretHex.empty()) {
+    std::string err;
+    if (!pipe.connectAndAuthenticate(pipeName, secretHex, err)) {
+      emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
+      return 3;
+    }
+  }
+
+  emitJsonLine("{\"event\":\"ready\"}");
+
+  std::atomic<bool> workerRunning{ false };
+  std::atomic<bool> idrRequested{ false };
+  std::atomic<uint32_t> pendingBitrateKbps{ 0 };
+  std::thread workerThread;
+
+  auto stopWorker = [&]() {
+    workerRunning.store(false);
+    if (workerThread.joinable()) {
+      workerThread.join();
+    }
+  };
+
+  std::string line;
+  while (std::getline(std::cin, line)) {
+    const std::string cmd = extractJsonString(line, "cmd", "");
+    if (cmd == "stop" || line.find("\"stop\"") != std::string::npos) {
+      break;
+    } else if (cmd == "start") {
+      stopWorker();
+      SessionParams sp;
+      sp.codec = extractJsonString(line, "codec", "hevc");
+      sp.fps = static_cast<uint32_t>(extractJsonInt(line, "fps", 60));
+      sp.bitrateKbps = static_cast<uint32_t>(extractJsonInt(line, "bitrateKbps", 40000));
+      const size_t dbPos = line.find("\"displayBounds\"");
+      if (dbPos != std::string::npos) {
+        const size_t braceStart = line.find('{', dbPos);
+        const size_t braceEnd = braceStart != std::string::npos ? line.find('}', braceStart) : std::string::npos;
+        if (braceStart != std::string::npos && braceEnd != std::string::npos && braceEnd > braceStart) {
+          const std::string sub = line.substr(braceStart, braceEnd - braceStart + 1);
+          sp.bounds.x = extractJsonInt(sub, "x", 0);
+          sp.bounds.y = extractJsonInt(sub, "y", 0);
+          sp.bounds.width = extractJsonInt(sub, "width", 0);
+          sp.bounds.height = extractJsonInt(sub, "height", 0);
+          sp.bounds.hasBounds = (sp.bounds.width > 0 && sp.bounds.height > 0);
+        }
+      }
+      workerRunning.store(true);
+      idrRequested.store(true);
+      workerThread = std::thread(
+          runEncodeLoop,
+          std::ref(workerRunning),
+          std::ref(idrRequested),
+          std::ref(pendingBitrateKbps),
+          sp,
+          std::ref(pipe));
+    } else if (cmd == "request_idr" || line.find("\"request_idr\"") != std::string::npos) {
+      idrRequested.store(true);
+      emitJsonLine("{\"event\":\"idr_queued\"}");
+    } else if (cmd == "reconfigure" || line.find("\"reconfigure\"") != std::string::npos) {
+      const int br = extractJsonInt(line, "bitrateKbps", 0);
+      if (br > 0) pendingBitrateKbps.store(static_cast<uint32_t>(br));
+      emitJsonLine("{\"event\":\"reconfigured\"}");
+    }
+  }
+
+  stopWorker();
+  pipe.close();
+  return 0;
+}

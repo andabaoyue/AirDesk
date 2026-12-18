@@ -71,7 +71,7 @@
           <div class="brand-title">
             <span>AirDesk</span>
             <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
-            <span id="appVersionBadge" class="badge-ver">v0.27.0</span>
+            <span id="appVersionBadge" class="badge-ver">v0.28.0</span>
           </div>
         </div>
       </div>
@@ -949,6 +949,7 @@
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
             </span>
             <span id="vMachHudTelemetry" class="mach-hud-bar mode-mach-only" title="音爆实时遥测仪表">
+              <span id="vMachHudPipelineBadge" class="mach-cap-badge">Mach WebRTC (4:2:0)</span>
               <span id="vMachHudBitrate">-- Mbps</span>
               <span id="vMachHudFps">-- fps</span>
               <span id="vMachHudEncodeMs" class="mach-encode-warn">编码 --ms</span>
@@ -1008,6 +1009,21 @@
                       <option value="hevc">H.265 / HEVC</option>
                       <option value="h264">H.264 High</option>
                       <option value="av1">AV1</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vMachPipelineSelect">音爆管线</label>
+                    <select id="vMachPipelineSelect" title="自动优先使用 Windows 原生硬编与 WebCodecs，异常时自动回退 WebRTC">
+                      <option value="auto" selected>自动（原生优先）</option>
+                      <option value="webrtc_only">仅 WebRTC（兼容模式）</option>
+                    </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <label for="vMachChromaSelect">色彩采样</label>
+                    <select id="vMachChromaSelect" title="原生管线色彩采样偏好（双端支持时启用 4:4:4）">
+                      <option value="auto" selected>自动（双端协商）</option>
+                      <option value="444">4:4:4 优先（文字锐利）</option>
+                      <option value="420">4:2:0（带宽优先）</option>
                     </select>
                   </div>
                   <div id="vMachCapBadge" class="mach-cap-badge" style="display:none; margin-top:4px;"></div>
@@ -1260,6 +1276,7 @@
         <div id="viewerVideoWrap" class="viewer-video-wrap" data-scale-mode="contain">
           <video id="viewerVideo" autoplay playsinline muted></video>
           <canvas id="viewerCasCanvas" class="viewer-cas-canvas" aria-hidden="true"></canvas>
+          <canvas id="viewerMachCanvas" class="viewer-mach-canvas" aria-hidden="true"></canvas>
           <img id="vFallbackSnapshotImg" alt="远端单帧截图预览" style="display:none; position:absolute; inset:0; width:100%; height:100%; object-fit:contain; background:#000; pointer-events:none; z-index:4;" />
           <audio id="viewerAudio" autoplay playsinline style="display:none;"></audio>
         </div>
