@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 // AirDesk v0.28.0 — Build helper for Windows C++20 Mach Native Sidecar (airdesk-mach-encoder.exe)
-const { spawnSync } = require('child_process');
-const fs = require('fs');
-const path = require('path');
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 const strict = process.argv.includes('--strict');
 const hostDir = path.resolve(__dirname, '..');

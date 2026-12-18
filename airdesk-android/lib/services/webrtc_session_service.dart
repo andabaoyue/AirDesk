@@ -216,8 +216,12 @@ class WebRtcSessionService extends ChangeNotifier {
     final codec = (d['codec'] ?? 'hevc').toString();
     final chroma = d['chroma']?.toString() == '444' ? '444' : '420';
     final bitDepth = (d['bitDepth'] as num?)?.toInt() == 10 ? 10 : 8;
-    final width = (d['width'] as num?)?.toInt() ?? (telemetry.txW > 0 ? telemetry.txW : 1920);
-    final height = (d['height'] as num?)?.toInt() ?? (telemetry.txH > 0 ? telemetry.txH : 1080);
+    final txW = telemetry.txW;
+    final txH = telemetry.txH;
+    final fallbackW = (txW != null && txW > 0) ? txW : 1920;
+    final fallbackH = (txH != null && txH > 0) ? txH : 1080;
+    final width = (d['width'] as num?)?.toInt() ?? fallbackW;
+    final height = (d['height'] as num?)?.toInt() ?? fallbackH;
     final texId = await NativeBridge.machDecoderStart(
       codec: codec,
       width: width,

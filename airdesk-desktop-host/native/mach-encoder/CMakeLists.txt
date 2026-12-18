@@ -34,6 +34,7 @@ target_link_libraries(airdesk-mach-encoder PRIVATE
   mfplat.lib
   mfuuid.lib
   mfreadwrite.lib
+  strmiids.lib
   ole32.lib
   oleaut32.lib
   advapi32.lib

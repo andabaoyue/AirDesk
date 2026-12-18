@@ -88,7 +88,7 @@ void main() {
 
     testWidgets('StageVideoLayer renders native Texture when Mach Native textureId is active', (tester) async {
       final renderer = RTCVideoRenderer();
-      final cursor = ValueNotifier<Offset>(const Offset(0.5, 0.5));
+      final cursor = ValueNotifier<Offset?>(const Offset(0.5, 0.5));
       addTearDown(cursor.dispose);
 
       await tester.pumpWidget(
@@ -97,7 +97,7 @@ void main() {
             body: StageVideoLayer(
               stageSize: const Size(800, 450),
               renderer: renderer,
-              scaleMode: StageScaleMode.fit,
+              scaleMode: ViewScaleMode.contain,
               fillRatio: 1.0,
               fallbackTxW: 1920,
               fallbackTxH: 1080,

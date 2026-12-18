@@ -202,9 +202,10 @@ class StageVideoLayer extends StatelessWidget {
               ),
             ),
             if (inputMode == InputControlMode.touchpad)
-              ValueListenableBuilder<Offset>(
+              ValueListenableBuilder<Offset?>(
                 valueListenable: localCursorNorm,
-                builder: (_, norm, __) {
+                builder: (_, norm, _) {
+                  if (norm == null) return const SizedBox.shrink();
                   final cx = rect.left + norm.dx.clamp(0.0, 1.0) * rect.width;
                   final cy = rect.top + norm.dy.clamp(0.0, 1.0) * rect.height;
                   return Positioned(
