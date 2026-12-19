@@ -448,6 +448,18 @@ const airdeskAPI = Object.freeze({
     ),
   machNativeRequestIdr: (reason) =>
     ipcRenderer.invoke('airdesk:mach-native-idr', typeof reason === 'string' ? reason : 'pli'),
+  viewerGetTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-get-traffic-stats'),
+  viewerRecordTrafficSession: (entry) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-record-traffic-session',
+      entry && typeof entry === 'object' ? entry : {}
+    ),
+  viewerClearTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-clear-traffic-stats'),
+  onTrafficStatsUpdated: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:traffic-stats-updated', listener);
+    return () => ipcRenderer.removeListener('airdesk:traffic-stats-updated', listener);
+  },
   onMachNativeEvent: (cb) => {
     const listener = (_e, data) => cb(data);
     ipcRenderer.on('airdesk:mach-native-event', listener);

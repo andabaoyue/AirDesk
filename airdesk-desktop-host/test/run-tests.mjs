@@ -10003,6 +10003,151 @@ async function runV028ViewerWebCodecsTests() {
 
 await runV028ViewerWebCodecsTests();
 
+async function runTrafficMeterAndStoreTests() {
+  const {
+    formatTrafficBytes,
+    formatTrafficRate,
+    formatTrafficDuration,
+    createTrafficMeter,
+  } = await import('../renderer/modules/traffic-meter.mjs');
+
+  assert.equal(formatTrafficBytes(0), '0 B');
+  assert.equal(formatTrafficBytes(512), '512 B');
+  assert.equal(formatTrafficBytes(1536), '1.5 KB');
+  assert.equal(formatTrafficBytes(1024 * 1024 * 12.5), '12.50 MB');
+  assert.equal(formatTrafficBytes(1024 * 1024 * 1024 * 1.25), '1.25 GB');
+
+  assert.equal(formatTrafficRate(0), '0 B/s');
+  assert.equal(formatTrafficRate(2048), '2.0 KB/s');
+  assert.equal(formatTrafficRate(2.5 * 1024 * 1024), '2.50 MB/s');
+
+  assert.equal(formatTrafficDuration(45000), '45秒');
+  assert.equal(formatTrafficDuration(125000), '2分5秒');
+  assert.equal(formatTrafficDuration(3665000), '1小时1分');
+
+  // Monotonic accumulation across segment banking & counter drops (ICE restart / Cruise<->Mach switch)
+  let fakeNow = 1000;
+  const meter = createTrafficMeter({ nowFn: () => fakeNow });
+  meter.startSession({ hostLabel: 'DeskPC', engineMode: 'cruise', route: 'lan' });
+  fakeNow = 2000;
+  let snap = meter.updateCounters(10000, 2000);
+  assert.equal(snap.rxBytes, 10000);
+  assert.equal(snap.txBytes, 2000);
+  assert.equal(snap.totalBytes, 12000);
+
+  fakeNow = 4000;
+  snap = meter.updateCounters(30000, 6000);
+  assert.equal(snap.rxBytes, 30000);
+  assert.equal(snap.txBytes, 6000);
+  assert.equal(snap.rxBytesPerSec, 10000);
+  assert.equal(snap.txBytesPerSec, 2000);
+
+  // Explicit commitSegment (e.g. Cruise -> Mach rebuild)
+  meter.commitSegment();
+  meter.updateMeta({ engineMode: 'mach', route: 'tailscale' });
+  fakeNow = 5000;
+  snap = meter.updateCounters(5000, 1000);
+  assert.equal(snap.rxBytes, 35000, 'rxBytes must keep prior banked segment');
+  assert.equal(snap.txBytes, 7000, 'txBytes must keep prior banked segment');
+
+  // Implicit counter drop (ICE restart without commitSegment) -> banks previous segment and resets rate
+  fakeNow = 6000;
+  snap = meter.updateCounters(2000, 500);
+  assert.equal(snap.rxBytes, 37000, 'implicit drop must bank previous segment');
+  assert.equal(snap.txBytes, 7500);
+  assert.equal(snap.rxBytesPerSec, 0, 'rate must reset to 0 on counter drop');
+  assert.equal(snap.txBytesPerSec, 0);
+
+  // Multi-candidate-pair jitter (pair-A -> pair-B -> pair-A) must NOT double-count pair-A
+  meter.commitSegment();
+  fakeNow = 7000;
+  snap = meter.updateCounters(100000, 10000, 'pair-A');
+  assert.equal(snap.rxBytes, 137000);
+  fakeNow = 8000;
+  snap = meter.updateCounters(1000, 100, 'pair-B');
+  assert.equal(snap.rxBytes, 138000);
+  fakeNow = 9000;
+  snap = meter.updateCounters(105000, 11000, 'pair-A');
+  assert.equal(snap.rxBytes, 143000, 'returning to pair-A must only add delta (+5000), never double-count');
+  assert.equal(snap.txBytes, 18600);
+
+  fakeNow = 11000;
+  const summary = meter.finishSession();
+  assert.ok(summary);
+  assert.equal(summary.hostLabel, 'DeskPC');
+  assert.equal(summary.engineMode, 'mach');
+  assert.equal(summary.route, 'tailscale');
+  assert.equal(summary.rxBytes, 143000);
+  assert.equal(summary.txBytes, 18600);
+  assert.equal(summary.startedAtMs, 1000);
+  assert.equal(summary.endedAtMs, 11000);
+
+  // Guard: theme.css must never reference undefined --bg-surface / --bg-subtle tokens
+  const themeCssSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  assert.ok(!themeCssSrc.includes('var(--bg-surface)'), 'theme.css must use --surface-1 instead of undefined --bg-surface');
+  assert.ok(!themeCssSrc.includes('var(--bg-subtle)'), 'theme.css must use --surface-2 instead of undefined --bg-subtle');
+
+  // Zero-byte session returns null so failed dials do not pollute history
+  fakeNow = 20000;
+  meter.startSession({ hostLabel: 'EmptyHost' });
+  fakeNow = 25000;
+  assert.equal(meter.finishSession(), null);
+
+  // ViewerStore migration, accumulation, 100-session cap & clear
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-traffic-store-'));
+  try {
+    // Legacy state file without trafficStats must migrate cleanly
+    fs.writeFileSync(
+      path.join(tmpDir, 'viewer-state.json'),
+      JSON.stringify({ hosts: [], tokens: {}, prefs: { resolution: '1080p' } }),
+      'utf8'
+    );
+    const store = createViewerStore({ userDataDir: tmpDir });
+    const initial = store.getTrafficStats();
+    assert.equal(initial.lifetimeRxBytes, 0);
+    assert.equal(initial.lifetimeTxBytes, 0);
+    assert.equal(initial.sessions.length, 0);
+
+    // Record 105 sessions -> sessions capped at 100, lifetime totals retain all 105
+    for (let i = 1; i <= 105; i += 1) {
+      store.recordTrafficSession({
+        id: `s-${i}`,
+        hostLabel: `Host-${i}`,
+        startedAtMs: 1700000000000 + i * 1000,
+        endedAtMs: 1700000005000 + i * 1000,
+        durationMs: 5000,
+        engineMode: i % 2 === 0 ? 'mach' : 'cruise',
+        route: 'lan',
+        rxBytes: 1000,
+        txBytes: 200,
+      });
+    }
+    const stats = store.getTrafficStats();
+    assert.equal(stats.lifetimeRxBytes, 105 * 1000);
+    assert.equal(stats.lifetimeTxBytes, 105 * 200);
+    assert.equal(stats.sessions.length, 100, 'session list must cap at 100 entries');
+    assert.equal(stats.sessions[0].id, 's-105', 'newest session must be first');
+
+    // Reload from disk to verify persistence
+    const store2 = createViewerStore({ userDataDir: tmpDir });
+    const reloaded = store2.getTrafficStats();
+    assert.equal(reloaded.lifetimeRxBytes, 105 * 1000);
+    assert.equal(reloaded.lifetimeTxBytes, 105 * 200);
+    assert.equal(reloaded.sessions.length, 100);
+
+    // Clear resets lifetime + history
+    const cleared = store2.clearTrafficStats();
+    assert.equal(cleared.lifetimeRxBytes, 0);
+    assert.equal(cleared.lifetimeTxBytes, 0);
+    assert.equal(cleared.sessions.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runTrafficMeterAndStoreTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store.`
 );

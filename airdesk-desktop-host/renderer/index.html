@@ -118,6 +118,15 @@
       </nav>
 
       <div class="sidebar-footer">
+        <button id="btnTrafficStats" type="button" class="sidebar-util-btn sidebar-traffic-btn" title="查看总流量消耗与每次连接明细">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12"></polyline>
+          </svg>
+          <span class="sidebar-traffic-meta">
+            <span class="sidebar-util-label">总流量</span>
+            <span id="sidebarTotalTrafficVal" class="sidebar-traffic-val mono">0 B</span>
+          </span>
+        </button>
         <button id="btnQuickDiag" type="button" class="sidebar-util-btn" title="一键导出脱敏诊断包">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -947,6 +956,7 @@
             <span class="hud-stats-pill">
               <span id="vHudHealthDot" class="hud-health-dot" title="链路健康指示灯"></span>
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
+              <span id="vHudTraffic" class="mono hud-traffic-inline" title="实时流量速率与本次连接累计消耗">↓ -- · 本次 0 B</span>
             </span>
             <span id="vMachHudTelemetry" class="mach-hud-bar mode-mach-only" title="音爆实时遥测仪表">
               <span id="vMachHudPipelineBadge" class="mach-cap-badge">Mach WebRTC (4:2:0)</span>
@@ -978,6 +988,16 @@
                 <div class="hud-quality-header">
                   <span>画质与画面设置</span>
                   <button id="vHudQualityCloseBtn" type="button" class="secondary sm" style="padding:0 7px; font-size:11px; height:24px;">完成</button>
+                </div>
+                <div class="hud-traffic-box">
+                  <div class="hud-traffic-row">
+                    <span>实时速率</span>
+                    <span id="vSideTrafficRate" class="mono">↓ 0 B/s · ↑ 0 B/s</span>
+                  </div>
+                  <div class="hud-traffic-row">
+                    <span>本次累计</span>
+                    <span id="vSideTrafficTotal" class="mono">0 B</span>
+                  </div>
                 </div>
                 <div id="vMachControlStrip" class="mode-mach-only" style="margin-bottom:8px;">
                   <div class="hud-quality-row">
@@ -1291,6 +1311,23 @@
       <div id="vSavedHostsList" class="hk-grid">暂无常用电脑；成功连接一次后会自动保存在这里。</div>
     </div>
   </section>
+  <div id="trafficStatsModal" class="traffic-modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="流量消耗统计">
+    <div class="traffic-modal-card">
+      <div class="traffic-modal-header">
+        <div>
+          <div class="traffic-modal-title">流量消耗统计</div>
+          <div id="trafficModalSummary" class="traffic-modal-sub mono">累计总计 0 B（下行 0 B · 上行 0 B）</div>
+        </div>
+        <div class="traffic-modal-actions">
+          <button id="btnClearTrafficStats" type="button" class="secondary sm">清空记录</button>
+          <button id="btnCloseTrafficModal" type="button" class="secondary sm">关闭</button>
+        </div>
+      </div>
+      <div id="trafficModalList" class="traffic-modal-list">
+        <div class="traffic-empty">暂无连接流量记录</div>
+      </div>
+    </div>
+  </div>
   <script type="module" src="./host.js"></script>
   <script type="module" src="./viewer.js"></script>
 </body>

@@ -2,6 +2,7 @@ import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
+import '../../services/traffic_meter.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 
@@ -170,7 +171,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                line2,
+                                '$line2 · ↓${formatTrafficRate(widget.session.currentRxBytesPerSec)} · 本次 ${formatTrafficBytes(widget.session.sessionTotalTrafficBytes)}',
                                 style: const TextStyle(color: Color(0xFF9CA3AF)),
                               ),
                             ],

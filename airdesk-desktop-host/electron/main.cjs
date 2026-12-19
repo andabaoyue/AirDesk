@@ -2164,8 +2164,36 @@ ipcMain.handle('airdesk:viewer-get-state', (event) => {
     hosts: viewerStore.listHosts(),
     prefs: viewerStore.getPrefs(),
     lastEndpoint: viewerStore.getLastEndpoint(),
+    trafficStats: viewerStore.getTrafficStats(),
     localHostname: os.hostname(),
   };
+});
+
+ipcMain.handle('airdesk:viewer-get-traffic-stats', (event) => {
+  validateIpcSender(event, 'viewer');
+  return viewerStore.getTrafficStats();
+});
+
+ipcMain.handle('airdesk:viewer-record-traffic-session', (event, entry) => {
+  validateIpcSender(event, 'viewer');
+  const next = viewerStore.recordTrafficSession(entry && typeof entry === 'object' ? entry : null);
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('airdesk:traffic-stats-updated', next);
+    } catch {}
+  }
+  return next;
+});
+
+ipcMain.handle('airdesk:viewer-clear-traffic-stats', (event) => {
+  validateIpcSender(event, 'viewer');
+  const next = viewerStore.clearTrafficStats();
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('airdesk:traffic-stats-updated', next);
+    } catch {}
+  }
+  return next;
 });
 
 ipcMain.handle('airdesk:viewer-save-last-endpoint', (event, patch) => {

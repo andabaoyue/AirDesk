@@ -41,6 +41,12 @@ import { createMachFrameReassembler } from './engines/mach/mach-packet.mjs';
 import { formatMachPipelineBadge } from './engines/mach/mach-negotiator.mjs';
 import { probeClientMachWebCodecsCaps } from './engines/mach/mach-capability-probe.mjs';
 import { createMachWebCodecsDecoder } from './engines/mach/mach-webcodecs-decoder.mjs';
+import {
+  createTrafficMeter,
+  formatTrafficBytes,
+  formatTrafficRate,
+  formatTrafficDuration,
+} from './modules/traffic-meter.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
@@ -203,6 +209,104 @@ function getActiveVideoDimensions() {
 function hasActiveVideoFrame() {
   const dim = getActiveVideoDimensions();
   return dim.width > 0 && dim.height > 0;
+}
+
+const viewerTrafficMeter = createTrafficMeter();
+let cachedTrafficStats = { lifetimeRxBytes: 0, lifetimeTxBytes: 0, sessions: [] };
+
+function updateLiveTrafficUi() {
+  const snap = viewerTrafficMeter.getSnapshot();
+  const hudEl = document.getElementById('vHudTraffic');
+  const rateEl = document.getElementById('vSideTrafficRate');
+  const totalEl = document.getElementById('vSideTrafficTotal');
+  if (hudEl) {
+    hudEl.textContent = snap.active
+      ? `↓ ${formatTrafficRate(snap.rxBytesPerSec)} · 本次 ${formatTrafficBytes(snap.totalBytes)}`
+      : '↓ -- · 本次 0 B';
+  }
+  if (rateEl) {
+    rateEl.textContent = snap.active
+      ? `↓ ${formatTrafficRate(snap.rxBytesPerSec)} · ↑ ${formatTrafficRate(snap.txBytesPerSec)}`
+      : '↓ 0 B/s · ↑ 0 B/s';
+  }
+  if (totalEl) {
+    totalEl.textContent = snap.active
+      ? `${formatTrafficBytes(snap.totalBytes)} (↓${formatTrafficBytes(snap.rxBytes)} / ↑${formatTrafficBytes(snap.txBytes)})`
+      : '0 B';
+  }
+}
+
+function renderTrafficStatsUi(stats) {
+  if (stats && typeof stats === 'object') {
+    cachedTrafficStats = {
+      lifetimeRxBytes: Number(stats.lifetimeRxBytes) || 0,
+      lifetimeTxBytes: Number(stats.lifetimeTxBytes) || 0,
+      sessions: Array.isArray(stats.sessions) ? stats.sessions : [],
+    };
+  }
+  const total = cachedTrafficStats.lifetimeRxBytes + cachedTrafficStats.lifetimeTxBytes;
+  const sideVal = document.getElementById('sidebarTotalTrafficVal');
+  if (sideVal) sideVal.textContent = formatTrafficBytes(total);
+  const summaryEl = document.getElementById('trafficModalSummary');
+  if (summaryEl) {
+    summaryEl.textContent = `累计总计 ${formatTrafficBytes(total)}（下行 ${formatTrafficBytes(cachedTrafficStats.lifetimeRxBytes)} · 上行 ${formatTrafficBytes(cachedTrafficStats.lifetimeTxBytes)}）`;
+  }
+  const listEl = document.getElementById('trafficModalList');
+  if (!listEl) return;
+  listEl.textContent = '';
+  if (!cachedTrafficStats.sessions.length) {
+    const empty = document.createElement('div');
+    empty.className = 'traffic-empty';
+    empty.textContent = '暂无连接流量记录';
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const s of cachedTrafficStats.sessions) {
+    const row = document.createElement('div');
+    row.className = 'traffic-session-row';
+    const main = document.createElement('div');
+    main.className = 'traffic-session-main';
+    const host = document.createElement('div');
+    host.className = 'traffic-session-host';
+    host.textContent = s.hostLabel || '远程电脑';
+    const meta = document.createElement('div');
+    meta.className = 'traffic-session-meta';
+    const dt = s.startedAtMs ? new Date(s.startedAtMs).toLocaleString() : '';
+    const dur = formatTrafficDuration((s.endedAtMs || s.startedAtMs || 0) - (s.startedAtMs || 0));
+    const modeLabel = s.engineMode === 'mach' ? '音爆' : '巡航';
+    const routePart = s.route ? ` · ${s.route}` : '';
+    meta.textContent = `${dt} · ${dur} · ${modeLabel}${routePart}`;
+    main.appendChild(host);
+    main.appendChild(meta);
+
+    const bytesBox = document.createElement('div');
+    bytesBox.className = 'traffic-session-bytes mono';
+    const totEl = document.createElement('div');
+    totEl.className = 'traffic-session-total';
+    totEl.textContent = formatTrafficBytes((s.rxBytes || 0) + (s.txBytes || 0));
+    const splitEl = document.createElement('div');
+    splitEl.className = 'traffic-session-split';
+    splitEl.textContent = `↓ ${formatTrafficBytes(s.rxBytes || 0)} · ↑ ${formatTrafficBytes(s.txBytes || 0)}`;
+    bytesBox.appendChild(totEl);
+    bytesBox.appendChild(splitEl);
+
+    row.appendChild(main);
+    row.appendChild(bytesBox);
+    listEl.appendChild(row);
+  }
+}
+
+function flushTrafficSessionToStore() {
+  const entry = viewerTrafficMeter.finishSession();
+  updateLiveTrafficUi();
+  // Respect ephemeral assist zero-disk-trace contract: never persist temporary session metadata/history.
+  if (activeSessionEphemeral) return;
+  if (entry && window.airdeskAPI && typeof window.airdeskAPI.viewerRecordTrafficSession === 'function') {
+    window.airdeskAPI
+      .viewerRecordTrafficSession(entry)
+      .then((next) => renderTrafficStatsUi(next))
+      .catch(() => {});
+  }
 }
 const STORAGE_KEY_REMAP_MODE = 'airdesk_viewer_key_remap_mode_v1';
 const localClientPlatform =
@@ -2335,6 +2439,7 @@ async function cleanupRtc() {
 
 async function disconnectViewer(reasonText = '已断开远程连接') {
   manualDisconnect = true;
+  flushTrafficSessionToStore();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -2470,6 +2575,25 @@ async function startRtc(
   });
   pc = peer;
   const isStale = () => manualDisconnect || rtcGen !== myRtcGen || pc !== peer;
+  const hostLabelForTraffic =
+    (activeEndpoint && (activeEndpoint.hostLabel || activeEndpoint.ip || activeEndpoint.hostId)) || '远程电脑';
+  const hostIdForTraffic = (activeEndpoint && activeEndpoint.hostId) || '';
+  if (!viewerTrafficMeter.getSnapshot().active) {
+    viewerTrafficMeter.startSession({
+      hostLabel: hostLabelForTraffic,
+      hostId: hostIdForTraffic,
+      engineMode: activeEngineMode,
+      route: latestIcePathLabel || (activeEndpoint && activeEndpoint.mode === 'relay' ? '中继' : '直连'),
+    });
+  } else {
+    viewerTrafficMeter.commitSegment();
+    viewerTrafficMeter.updateMeta({
+      hostLabel: hostLabelForTraffic,
+      hostId: hostIdForTraffic,
+      engineMode: activeEngineMode,
+    });
+  }
+  updateLiveTrafficUi();
 
   iceDiagTimer = setTimeout(() => {
     iceDiagTimer = null;
@@ -2990,7 +3114,14 @@ async function startRtc(
         );
         if (pathLabel) {
           latestIcePathLabel = pathLabel;
+          viewerTrafficMeter.updateMeta({ route: pathLabel, engineMode: activeEngineMode });
           maybeShowMachTrafficGuard(pathLabel);
+        }
+        const pairRx = Number(chosenPair.bytesReceived || 0);
+        const pairTx = Number(chosenPair.bytesSent || 0);
+        if (pairRx > 0 || pairTx > 0) {
+          viewerTrafficMeter.updateCounters(pairRx, pairTx, chosenPair.id || '');
+          updateLiveTrafficUi();
         }
       }
       if (!inStat) return;
@@ -3508,6 +3639,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
     if (pc && ep.sessionToken) {
       scheduleSilentWsReconnect();
     } else {
+      flushTrafficSessionToStore();
       cleanupRtc().catch(() => {});
       updateHudUi();
     }
@@ -3819,6 +3951,9 @@ async function startViewerConnect(options = {}) {
     return;
   }
 
+  // Flush any prior session (e.g. direct host switch A -> B or post involuntary drop)
+  // before activeEndpoint is overwritten so bytes from Host A never bleed into Host B.
+  flushTrafficSessionToStore();
   manualDisconnect = false;
   activeEndpoint = {
     mode,
@@ -4351,11 +4486,52 @@ async function initViewer() {
       state.prefs || {}
     );
     if (state.localHostname) localDeviceLabel = state.localHostname;
+    if (state.trafficStats) renderTrafficStatsUi(state.trafficStats);
     lastEndpoint = Object.assign(
       { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' },
       state.lastEndpoint || {}
     );
   } catch {}
+
+  const btnTrafficStats = document.getElementById('btnTrafficStats');
+  const trafficModal = document.getElementById('trafficStatsModal');
+  const btnCloseTrafficModal = document.getElementById('btnCloseTrafficModal');
+  const btnClearTrafficStats = document.getElementById('btnClearTrafficStats');
+  if (btnTrafficStats && trafficModal) {
+    btnTrafficStats.onclick = async () => {
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerGetTrafficStats === 'function') {
+        try {
+          const latest = await window.airdeskAPI.viewerGetTrafficStats();
+          renderTrafficStatsUi(latest);
+        } catch {}
+      }
+      trafficModal.style.display = 'flex';
+    };
+  }
+  if (btnCloseTrafficModal && trafficModal) {
+    btnCloseTrafficModal.onclick = () => {
+      trafficModal.style.display = 'none';
+    };
+  }
+  if (trafficModal) {
+    trafficModal.onclick = (ev) => {
+      if (ev.target === trafficModal) trafficModal.style.display = 'none';
+    };
+  }
+  if (btnClearTrafficStats) {
+    btnClearTrafficStats.onclick = async () => {
+      if (!window.confirm('确定清空全部累计流量和历史连接记录吗？此操作不可撤销。')) return;
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerClearTrafficStats === 'function') {
+        try {
+          const cleared = await window.airdeskAPI.viewerClearTrafficStats();
+          renderTrafficStatsUi(cleared);
+        } catch {}
+      }
+    };
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onTrafficStatsUpdated === 'function') {
+    window.airdeskAPI.onTrafficStatsUpdated((next) => renderTrafficStatsUi(next));
+  }
 
   populatePresetSelect();
   syncTuningSelectsFromPrefs();
@@ -4365,6 +4541,7 @@ async function initViewer() {
   }
   applyLastEndpointToForm();
   window.addEventListener('beforeunload', () => {
+    flushTrafficSessionToStore();
     clearWolPollTimer();
   });
   window.addEventListener('focus', async () => {

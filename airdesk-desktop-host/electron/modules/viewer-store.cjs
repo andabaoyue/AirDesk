@@ -115,6 +115,44 @@ function normalizeLastEndpoint(raw) {
   };
 }
 
+function defaultTrafficStats() {
+  return { lifetimeRxBytes: 0, lifetimeTxBytes: 0, sessions: [] };
+}
+
+function normalizeTrafficSession(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const rxBytes = Math.max(0, Math.round(Number(raw.rxBytes) || 0));
+  const txBytes = Math.max(0, Math.round(Number(raw.txBytes) || 0));
+  if (rxBytes + txBytes <= 0) return null;
+  const startedAtMs = Math.max(0, Math.round(Number(raw.startedAtMs) || 0));
+  const endedAtMs = Math.max(startedAtMs, Math.round(Number(raw.endedAtMs) || startedAtMs));
+  return {
+    id: typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim().slice(0, 64) : `${startedAtMs || Date.now()}`,
+    hostLabel:
+      typeof raw.hostLabel === 'string' && raw.hostLabel.trim()
+        ? raw.hostLabel.trim().slice(0, 64)
+        : '远程电脑',
+    hostId: normalizeHostId(raw.hostId).slice(0, 128),
+    startedAtMs,
+    endedAtMs,
+    engineMode: raw.engineMode === 'mach' ? 'mach' : 'cruise',
+    route: typeof raw.route === 'string' ? raw.route.trim().slice(0, 32) : '',
+    rxBytes,
+    txBytes,
+  };
+}
+
+function normalizeTrafficStats(raw) {
+  const base = defaultTrafficStats();
+  if (!raw || typeof raw !== 'object') return base;
+  const sessions = Array.isArray(raw.sessions)
+    ? raw.sessions.map(normalizeTrafficSession).filter(Boolean).slice(0, 100)
+    : [];
+  const lifetimeRxBytes = Math.max(0, Math.round(Number(raw.lifetimeRxBytes) || 0));
+  const lifetimeTxBytes = Math.max(0, Math.round(Number(raw.lifetimeTxBytes) || 0));
+  return { lifetimeRxBytes, lifetimeTxBytes, sessions };
+}
+
 function createViewerStore({ userDataDir, secretCodec } = {}) {
   const codec = secretCodec || createSecretCodec();
   const storePath = path.join(userDataDir, 'viewer-state.json');
@@ -131,6 +169,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
       hosts: [],
       tokens: {},
       lastEndpoint: defaultLastEndpoint(),
+      trafficStats: defaultTrafficStats(),
       prefs: {
         preset: 'smooth',
         preferHevc: false,
@@ -179,6 +218,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
             : [],
           tokens: decodedTokens,
           lastEndpoint: normalizeLastEndpoint(parsed.lastEndpoint),
+          trafficStats: normalizeTrafficStats(parsed.trafficStats),
           prefs: {
             preset:
               parsed.prefs && typeof parsed.prefs.preset === 'string' && VALID_PRESETS.has(parsed.prefs.preset.trim())
@@ -246,6 +286,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         hosts: state.hosts,
         tokens: diskTokens,
         lastEndpoint: state.lastEndpoint,
+        trafficStats: state.trafficStats || defaultTrafficStats(),
         prefs: state.prefs,
       };
       const tmp = `${storePath}.tmp.${process.pid}`;
@@ -530,6 +571,37 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
     return getPrefs();
   }
 
+  function getTrafficStats() {
+    const st = ensureLoaded().trafficStats || defaultTrafficStats();
+    return {
+      lifetimeRxBytes: st.lifetimeRxBytes,
+      lifetimeTxBytes: st.lifetimeTxBytes,
+      sessions: st.sessions.map((s) => ({ ...s })),
+    };
+  }
+
+  function recordTrafficSession(rawEntry) {
+    const entry = normalizeTrafficSession(rawEntry);
+    if (!entry) return getTrafficStats();
+    const state = ensureLoaded();
+    if (!state.trafficStats) state.trafficStats = defaultTrafficStats();
+    state.trafficStats.lifetimeRxBytes += entry.rxBytes;
+    state.trafficStats.lifetimeTxBytes += entry.txBytes;
+    state.trafficStats.sessions.unshift(entry);
+    if (state.trafficStats.sessions.length > 100) {
+      state.trafficStats.sessions = state.trafficStats.sessions.slice(0, 100);
+    }
+    persist();
+    return getTrafficStats();
+  }
+
+  function clearTrafficStats() {
+    const state = ensureLoaded();
+    state.trafficStats = defaultTrafficStats();
+    persist();
+    return getTrafficStats();
+  }
+
   return {
     listHosts,
     upsertHost,
@@ -541,6 +613,9 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
     updatePrefs,
     getLastEndpoint,
     saveLastEndpoint,
+    getTrafficStats,
+    recordTrafficSession,
+    clearTrafficStats,
   };
 }
 

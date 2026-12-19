@@ -18,6 +18,7 @@ import 'scrypt_helper.dart';
 import 'sdp_helper.dart';
 import 'storage_service.dart';
 import 'tablet_layout.dart';
+import 'traffic_meter.dart';
 
 enum SessionPhase {
   idle,
@@ -131,6 +132,19 @@ class WebRtcSessionService extends ChangeNotifier {
   HostVideoEncoders? hostVideoEncoders;
   String remoteHostPlatform = '';
   Map<String, dynamic>? hostMachNative;
+  final TrafficMeter _trafficMeter = TrafficMeter();
+  int get sessionRxBytes => _trafficMeter.rxBytes;
+  int get sessionTxBytes => _trafficMeter.txBytes;
+  int get sessionTotalTrafficBytes => _trafficMeter.totalBytes;
+  double get currentRxBytesPerSec => _trafficMeter.rxBytesPerSec;
+  double get currentTxBytesPerSec => _trafficMeter.txBytesPerSec;
+
+  Future<void> _flushTrafficSession() async {
+    final rec = _trafficMeter.finishSession();
+    if (rec != null) {
+      await storage.recordTrafficSession(rec);
+    }
+  }
   int? machNativeTextureId;
   int machNativeWidth = 0;
   int machNativeHeight = 0;
@@ -812,6 +826,7 @@ class WebRtcSessionService extends ChangeNotifier {
           wsGen: myWsGen,
         ).catchError((Object err, StackTrace _) async {
           if (_manualDisconnect || _ws != sock || _wsGen != myWsGen) return;
+          await _flushTrafficSession();
           await _cleanupRtc();
           _setPhase(SessionPhase.error, '信令处理异常：$err');
         });
@@ -847,6 +862,7 @@ class WebRtcSessionService extends ChangeNotifier {
           return;
         }
         if (!_manualDisconnect && phase != SessionPhase.error) {
+          unawaited(_flushTrafficSession());
           _cleanupRtc();
           _setPhase(SessionPhase.disconnected, '信令连接已断开');
         }
@@ -886,6 +902,7 @@ class WebRtcSessionService extends ChangeNotifier {
       _pendingIceRestartAfterWs = false;
       _pendingIceRestartTimer?.cancel();
       _pendingIceRestartTimer = null;
+      unawaited(_flushTrafficSession());
       unawaited(_cleanupRtc().then((_) {
         if (!_manualDisconnect) {
           _setPhase(SessionPhase.disconnected, '信令连接已断开');
@@ -1464,6 +1481,7 @@ class WebRtcSessionService extends ChangeNotifier {
       notifyListeners();
     } else if (type == 'session:closed') {
       final reason = (msg['reason'] ?? '电脑端已关闭共享').toString();
+      await _flushTrafficSession();
       await _cleanupRtc();
       _setPhase(SessionPhase.disconnected, reason);
     }
@@ -1663,6 +1681,22 @@ class WebRtcSessionService extends ChangeNotifier {
     );
     if (isStale()) return;
     _fileTransfer.attachChannel(fileDc, isStale: isStale);
+
+    if (!_trafficMeter.active) {
+      _trafficMeter.startSession(
+        hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
+        hostId: _activeHostId ?? '',
+        engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+        route: telemetry.routeTransport,
+      );
+    } else {
+      _trafficMeter.commitSegment();
+      _trafficMeter.updateMeta(
+        hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
+        hostId: _activeHostId ?? '',
+        engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+      );
+    }
 
     final wantsMachNative = engineMode == EngineMode.mach &&
         hostMachNative?['supported'] == true &&
@@ -2020,12 +2054,74 @@ class WebRtcSessionService extends ChangeNotifier {
     try {
       final stats = await _pc!.getStats();
       StatsReport? inStat;
+      String? selectedPairId;
+      StatsReport? activePair;
+      final localCands = <String, Map<dynamic, dynamic>>{};
+      final remoteCands = <String, Map<dynamic, dynamic>>{};
+      final candidatePairs = <String, StatsReport>{};
       for (final s in stats) {
         if (s.type == 'inbound-rtp') {
           final kind = (s.values['kind'] ?? s.values['mediaType'] ?? '').toString();
           if (kind == 'video') {
             inStat = s;
-            break;
+          }
+        } else if (s.type == 'transport') {
+          final spid = (s.values['selectedCandidatePairId'] ?? '').toString();
+          if (spid.isNotEmpty) selectedPairId = spid;
+        } else if (s.type == 'local-candidate') {
+          localCands[s.id] = s.values;
+        } else if (s.type == 'remote-candidate') {
+          remoteCands[s.id] = s.values;
+        } else if (s.type == 'candidate-pair') {
+          candidatePairs[s.id] = s;
+          final state = (s.values['state'] ?? '').toString();
+          final nominated = s.values['nominated'] == true || s.values['selected'] == true;
+          if (state == 'succeeded' && (nominated || activePair == null)) {
+            activePair = s;
+          }
+        }
+      }
+
+      final chosenPair =
+          (selectedPairId != null ? candidatePairs[selectedPairId] : null) ?? activePair;
+
+      final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+      String routeTransport = telemetry.routeTransport;
+      if (chosenPair != null) {
+        try {
+          final lc = localCands[(chosenPair.values['localCandidateId'] ?? '').toString()];
+          final rc = remoteCands[(chosenPair.values['remoteCandidateId'] ?? '').toString()];
+          final lType = (lc?['candidateType'] ?? '').toString().toLowerCase();
+          final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
+          final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
+          final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
+          if (lType == 'relay' || rType == 'relay') {
+            routeTransport = 'TURN 中继';
+          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
+            routeTransport = 'Tailscale';
+          } else if (!isRelayConn) {
+            routeTransport = 'LAN 直连';
+          } else {
+            routeTransport = 'P2P 直连';
+          }
+        } catch (_) {}
+
+        final pairRx = (chosenPair.values['bytesReceived'] as num?)?.toInt() ?? 0;
+        final pairTx = (chosenPair.values['bytesSent'] as num?)?.toInt() ?? 0;
+        if (pairRx > 0 || pairTx > 0) {
+          _trafficMeter.updateMeta(
+            engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+            route: routeTransport,
+          );
+          _trafficMeter.updateCounters(pairRx, pairTx, pairId: chosenPair.id);
+          if (inStat == null) {
+            if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
+              unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
+            }
+            if (routeTransport != telemetry.routeTransport) {
+              telemetry = telemetry.copyWithRx(routeTransport: routeTransport);
+            }
+            notifyListeners();
           }
         }
       }
@@ -2102,7 +2198,6 @@ class WebRtcSessionService extends ChangeNotifier {
       final roundedRxFps = rxFps != null ? double.parse(rxFps.toStringAsFixed(1)) : null;
       final roundedDecodeMs = decodeMs != null ? double.parse(decodeMs.toStringAsFixed(2)) : null;
 
-      final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
       final isOverlayConn = !isRelayConn && _activeHostIp != null && isOverlayHost(_activeHostIp!);
       final isWanPath = isRelayConn || isOverlayConn;
       final jbDecision = _jbGuard.evaluate(
@@ -2138,42 +2233,6 @@ class WebRtcSessionService extends ChangeNotifier {
           }
         }
       }
-
-      String routeTransport = telemetry.routeTransport;
-      try {
-        StatsReport? activePair;
-        final localCands = <String, Map<dynamic, dynamic>>{};
-        final remoteCands = <String, Map<dynamic, dynamic>>{};
-        for (final s in stats) {
-          if (s.type == 'local-candidate') {
-            localCands[s.id] = s.values;
-          } else if (s.type == 'remote-candidate') {
-            remoteCands[s.id] = s.values;
-          } else if (s.type == 'candidate-pair') {
-            if (s.values['nominated'] == true || s.values['state'] == 'succeeded') {
-              activePair ??= s;
-              if (s.values['nominated'] == true) activePair = s;
-            }
-          }
-        }
-        if (activePair != null) {
-          final lc = localCands[(activePair.values['localCandidateId'] ?? '').toString()];
-          final rc = remoteCands[(activePair.values['remoteCandidateId'] ?? '').toString()];
-          final lType = (lc?['candidateType'] ?? '').toString().toLowerCase();
-          final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
-          final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
-          final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
-          if (lType == 'relay' || rType == 'relay') {
-            routeTransport = 'TURN 中继';
-          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
-            routeTransport = 'Tailscale';
-          } else if (!isRelayConn) {
-            routeTransport = 'LAN 直连';
-          } else {
-            routeTransport = 'P2P 直连';
-          }
-        }
-      } catch (_) {}
 
       if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
         unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
@@ -2573,6 +2632,7 @@ class WebRtcSessionService extends ChangeNotifier {
       _ws = null;
     }
     await _cleanupRtc();
+    await _flushTrafficSession();
     unawaited(NativeBridge.setNetworkFilterMode(dropTailscaleTunForTurn: false));
     unawaited(NativeBridge.clearClipboardImageCache());
     if (!silent) {

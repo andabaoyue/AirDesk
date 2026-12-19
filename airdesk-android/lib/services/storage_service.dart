@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/airdesk_models.dart';
+import 'traffic_meter.dart';
 
 class RecentHostEntry {
   final String ip;
@@ -33,6 +34,7 @@ class RecentHostEntry {
 class StorageService {
   static const _kTokensMap = 'airdesk_trusted_tokens_v1';
   static const _kRelayHostIdsMap = 'airdesk_relay_host_ids_v1';
+  static const _kTrafficStatsJson = 'airdesk_traffic_stats_v1';
   static const _kRecentHosts = 'airdesk_recent_hosts_v1';
   static const _kRemoteHosts = 'airdesk_remote_hosts_v1';
   static const _kSavedHostProfiles = 'airdesk_saved_host_profiles_v1';
@@ -719,5 +721,39 @@ class StorageService {
   Future<void> setMachTrafficGuardEnabled(bool enabled) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kMachTrafficGuardEnabled, enabled);
+  }
+
+  Future<TrafficStatsStoreData> getTrafficStats() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kTrafficStatsJson);
+    if (raw == null || raw.isEmpty) return const TrafficStatsStoreData();
+    try {
+      return TrafficStatsStoreData.fromJson(jsonDecode(raw));
+    } catch (_) {
+      return const TrafficStatsStoreData();
+    }
+  }
+
+  Future<TrafficStatsStoreData> recordTrafficSession(TrafficSessionRecord entry) async {
+    if (entry.totalBytes <= 0) return getTrafficStats();
+    final cur = await getTrafficStats();
+    final nextSessions = <TrafficSessionRecord>[entry, ...cur.sessions];
+    if (nextSessions.length > 100) {
+      nextSessions.removeRange(100, nextSessions.length);
+    }
+    final next = TrafficStatsStoreData(
+      lifetimeRxBytes: cur.lifetimeRxBytes + entry.rxBytes,
+      lifetimeTxBytes: cur.lifetimeTxBytes + entry.txBytes,
+      sessions: nextSessions,
+    );
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kTrafficStatsJson, jsonEncode(next.toJson()));
+    return next;
+  }
+
+  Future<TrafficStatsStoreData> clearTrafficStats() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kTrafficStatsJson);
+    return const TrafficStatsStoreData();
   }
 }
