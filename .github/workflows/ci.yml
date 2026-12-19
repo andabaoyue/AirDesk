@@ -56,6 +56,11 @@ jobs:
       - run: npm run prebuild:mach-win
       - run: native\airdesk-mach-encoder.exe --self-test
       - run: native\airdesk-mach-encoder.exe --probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airdesk-mach-encoder-win-x64
+          path: airdesk-desktop-host/native/airdesk-mach-encoder.exe
+          retention-days: 7
 
   desktop-mac-check:
     name: Desktop macOS Tests & Apple Silicon Helper Build
