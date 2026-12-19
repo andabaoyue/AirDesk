@@ -435,6 +435,63 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:mac-permission-status', listener);
     return () => ipcRenderer.removeListener('airdesk:mac-permission-status', listener);
   },
+  machNativeProbe: (opts) =>
+    ipcRenderer.invoke('airdesk:mach-native-probe', opts && typeof opts === 'object' ? opts : {}),
+  machNativeStart: (opts) =>
+    ipcRenderer.invoke('airdesk:mach-native-start', opts && typeof opts === 'object' ? opts : {}),
+  machNativeStop: (reason) =>
+    ipcRenderer.invoke('airdesk:mach-native-stop', typeof reason === 'string' ? reason : 'stopped'),
+  machNativeReconfigure: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:mach-native-reconfigure',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  machNativeRequestIdr: (reason) =>
+    ipcRenderer.invoke('airdesk:mach-native-idr', typeof reason === 'string' ? reason : 'pli'),
+  viewerGetTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-get-traffic-stats'),
+  viewerRecordTrafficSession: (entry) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-record-traffic-session',
+      entry && typeof entry === 'object' ? entry : {}
+    ),
+  viewerClearTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-clear-traffic-stats'),
+  onTrafficStatsUpdated: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:traffic-stats-updated', listener);
+    return () => ipcRenderer.removeListener('airdesk:traffic-stats-updated', listener);
+  },
+  onMachNativeEvent: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:mach-native-event', listener);
+    return () => ipcRenderer.removeListener('airdesk:mach-native-event', listener);
+  },
+  onMachVideoFrame: (cb) => {
+    machVideoFrameListeners.add(cb);
+    return () => machVideoFrameListeners.delete(cb);
+  },
+});
+
+const machVideoFrameListeners = new Set();
+let activeMachVideoPort = null;
+ipcRenderer.on('airdesk:mach-video-port', (event) => {
+  const port = event.ports && event.ports[0];
+  if (!port) return;
+  if (activeMachVideoPort) {
+    try {
+      activeMachVideoPort.close();
+    } catch {}
+  }
+  activeMachVideoPort = port;
+  port.onmessage = (msgEvt) => {
+    const data = msgEvt && msgEvt.data;
+    if (!data) return;
+    for (const fn of machVideoFrameListeners) {
+      try {
+        fn(data);
+      } catch {}
+    }
+  };
+  port.start();
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);

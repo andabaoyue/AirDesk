@@ -293,6 +293,7 @@ export const VIEWER_DC_LABELS = Object.freeze({
   unreliable: 'input-unreliable',
   file: 'file-transfer',
   agent: 'agent-rpc',
+  machVideo: 'mach-video',
 });
 
 export const VIEWER_LATENCY_MODES = Object.freeze({

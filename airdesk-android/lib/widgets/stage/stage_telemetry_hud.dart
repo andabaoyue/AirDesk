@@ -2,6 +2,7 @@ import 'dart:math' as math;
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
+import '../../services/traffic_meter.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 
@@ -61,6 +62,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
           final pathTag = t.routeTransport.isNotEmpty ? ' · ${t.routeTransport}' : '';
           final jbTag = t.jbBloated ? ' · JB自愈' : '';
           final isMach = widget.session.engineMode == EngineMode.mach;
+          final machPipelineBadge = isMach ? widget.session.machPipelineBadgeLabel : null;
           final encodeHot = t.isEncodeBottlenecked;
           final effectiveCapReason = t.txCapReason.isNotEmpty
               ? t.txCapReason
@@ -130,7 +132,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                                       borderRadius: BorderRadius.circular(4),
                                     ),
                                     child: Text(
-                                      isMach ? '音爆' : '巡航',
+                                      isMach ? (machPipelineBadge ?? '音爆') : '巡航',
                                       style: TextStyle(
                                         fontSize: 10,
                                         fontWeight: FontWeight.w700,
@@ -169,7 +171,7 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                               ),
                               const SizedBox(height: 2),
                               Text(
-                                line2,
+                                '$line2 · ↓${formatTrafficRate(widget.session.currentRxBytesPerSec)} · 本次 ${formatTrafficBytes(widget.session.sessionTotalTrafficBytes)}',
                                 style: const TextStyle(color: Color(0xFF9CA3AF)),
                               ),
                             ],
@@ -189,7 +191,9 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                             if (isMach) ...[
                               const SizedBox(width: 5),
                               Text(
-                                '音爆',
+                                widget.session.machActivePipeline == 'mach_native'
+                                    ? '音爆·原生'
+                                    : '音爆',
                                 style: TextStyle(
                                   fontSize: 10.5,
                                   fontWeight: FontWeight.w700,

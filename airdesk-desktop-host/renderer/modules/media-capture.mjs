@@ -373,6 +373,7 @@ export function createMediaCaptureManager({
     cancelIdleCaptureRelease();
     const existingTrack = localStream ? localStream.getVideoTracks()[0] : null;
     if (existingTrack && existingTrack.readyState === 'live') {
+      existingTrack.enabled = true;
       return localStream;
     }
     if (captureInitPromise) {

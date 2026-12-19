@@ -158,10 +158,76 @@ class StageVideoLayer extends StatelessWidget {
     this.engineMode = EngineMode.cruise,
     this.casLevel = CruiseCasLevel.off,
     this.casImageFilter,
+    this.nativeTextureId,
+    this.nativeVideoWidth,
+    this.nativeVideoHeight,
   });
+
+  final int? nativeTextureId;
+  final int? nativeVideoWidth;
+  final int? nativeVideoHeight;
 
   @override
   Widget build(BuildContext context) {
+    if (engineMode == EngineMode.mach && nativeTextureId != null) {
+      final rect = computeStageVideoRect(
+        stageSize: stageSize,
+        renderer: renderer,
+        scaleMode: scaleMode,
+        fillRatio: fillRatio,
+        fallbackTxW: nativeVideoWidth ?? fallbackTxW,
+        fallbackTxH: nativeVideoHeight ?? fallbackTxH,
+        videoW: (nativeVideoWidth != null && nativeVideoWidth! > 0)
+            ? nativeVideoWidth!.toDouble()
+            : null,
+        videoH: (nativeVideoHeight != null && nativeVideoHeight! > 0)
+            ? nativeVideoHeight!.toDouble()
+            : null,
+        rotation: 0,
+      );
+      return ColoredBox(
+        color: Colors.black,
+        child: Stack(
+          children: [
+            Positioned(
+              left: rect.left,
+              top: rect.top,
+              width: rect.width,
+              height: rect.height,
+              child: RepaintBoundary(
+                child: Texture(
+                  textureId: nativeTextureId!,
+                  filterQuality: FilterQuality.medium,
+                ),
+              ),
+            ),
+            if (inputMode == InputControlMode.touchpad)
+              ValueListenableBuilder<Offset?>(
+                valueListenable: localCursorNorm,
+                builder: (_, norm, _) {
+                  if (norm == null) return const SizedBox.shrink();
+                  final cx = rect.left + norm.dx.clamp(0.0, 1.0) * rect.width;
+                  final cy = rect.top + norm.dy.clamp(0.0, 1.0) * rect.height;
+                  return Positioned(
+                    left: cx - 10,
+                    top: cy - 10,
+                    child: IgnorePointer(
+                      child: Container(
+                        width: 20,
+                        height: 20,
+                        decoration: BoxDecoration(
+                          shape: BoxShape.circle,
+                          border: Border.all(color: Colors.white, width: 2),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+      );
+    }
     return ValueListenableBuilder<RTCVideoValue>(
       valueListenable: renderer,
       builder: (context, value, _) {

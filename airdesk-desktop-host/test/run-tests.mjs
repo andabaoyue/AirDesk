@@ -2590,7 +2590,7 @@ async function runViewerControlRegressionTests() {
   // cleanupRtc genuinely resets it — if that ever changes, the restore above
   // becomes dead code and this guard should be revisited deliberately.
   assert.ok(
-    /cleanupRtc[\s\S]{0,2000}?controlEnabled = false;/.test(viewerSrc),
+    /cleanupRtc[\s\S]{0,2600}?controlEnabled = false;/.test(viewerSrc),
     'cleanupRtc is expected to reset controlEnabled; startRtc compensates for it'
   );
 
@@ -9681,6 +9681,636 @@ async function runV027TabletAndMacOsTests() {
 
 await runV027TabletAndMacOsTests();
 
+async function runV028MachPacketAndNegotiatorTests() {
+  const pktMod = await import('../renderer/engines/mach/mach-packet.mjs');
+  const negMod = await import('../renderer/engines/mach/mach-negotiator.mjs');
+
+  // 1. AMF1 multi-fragment roundtrip + out-of-order reassembly
+  const payload = new Uint8Array(35000);
+  for (let i = 0; i < payload.length; i++) payload[i] = (i * 31 + 7) & 0xff;
+  const flags = pktMod.encodeAmf1Flags({
+    keyframe: true,
+    hasConfig: true,
+    chroma444: true,
+    bitDepth10: false,
+    codec: 'hevc',
+  });
+  const chunks = pktMod.fragmentMachFrame(payload, {
+    frameId: 42,
+    ptsUs: 123456789,
+    width: 2560,
+    height: 1440,
+    flags,
+    maxPayloadBytes: pktMod.computeSafeMaxPayloadBytes(16384),
+  });
+  assert.equal(chunks.length, 3);
+  assert.equal(chunks[0][0], 0x41);
+  assert.equal(chunks[0][1], 0x4d);
+
+  let now = 1000;
+  const pliEvents = [];
+  let stormCount = 0;
+  const reassembler = pktMod.createMachFrameReassembler({
+    nowFn: () => now,
+    onRequestPli: (e) => pliEvents.push(e.reason),
+    onPliStorm: () => {
+      stormCount += 1;
+    },
+  });
+  assert.equal(reassembler.pushPacket(chunks[2]), null);
+  assert.equal(reassembler.pushPacket(chunks[0]), null);
+  const frame = reassembler.pushPacket(chunks[1]);
+  assert.ok(frame);
+  assert.equal(frame.frameId, 42);
+  assert.equal(frame.keyframe, true);
+  assert.equal(frame.chroma444, true);
+  assert.equal(frame.codec, 'hevc');
+  assert.equal(frame.width, 2560);
+  assert.equal(frame.height, 1440);
+  assert.deepEqual(frame.data, payload);
+
+  // 2. Frame gap triggers PLI & PLI storm trips after 6 PLIs within 10s
+  for (let n = 0; n < 6; n++) {
+    now += 300;
+    const gapDelta = pktMod.fragmentMachFrame(new Uint8Array([0, 0, 0, 1, 0x02]), {
+      frameId: 50 + n * 2,
+      ptsUs: 200000 + n * 16000,
+      width: 2560,
+      height: 1440,
+      flags: pktMod.encodeAmf1Flags({ keyframe: false, codec: 'hevc' }),
+    });
+    // First re-arm with a keyframe so delta isn't skipped by awaitingKeyframe
+    const keyPkt = pktMod.fragmentMachFrame(new Uint8Array([0, 0, 0, 1, 0x26]), {
+      frameId: 48 + n * 2,
+      ptsUs: 199000 + n * 16000,
+      width: 2560,
+      height: 1440,
+      flags: pktMod.encodeAmf1Flags({ keyframe: true, codec: 'hevc' }),
+    });
+    assert.ok(reassembler.pushPacket(keyPkt[0]));
+    assert.equal(reassembler.pushPacket(gapDelta[0]), null);
+  }
+  assert.ok(pliEvents.length >= 6);
+  assert.ok(stormCount >= 1);
+
+  // 3. Negotiator priority & fallback matrix
+  const host444 = {
+    supported: true,
+    vendor: 'nvidia',
+    captureApis: ['dxgi_dd', 'wgc'],
+    hevc444: true,
+    hevc10: true,
+    hevc420: true,
+    h264420: true,
+    maxFps: 120,
+  };
+  const desktop444 = { supported: true, hevc444: true, hevc10: true, hevc420: true, h264420: true };
+  const android420 = { supported: true, hevc444: false, hevc10: true, hevc420: true, h264420: true };
+
+  const resDesktop = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: desktop444, hostPlatform: 'win32' });
+  assert.equal(resDesktop.accepted, true);
+  assert.equal(resDesktop.codec, 'hevc');
+  assert.equal(resDesktop.chroma, '444');
+  assert.equal(resDesktop.bitDepth, 10);
+  assert.equal(negMod.formatMachPipelineBadge(resDesktop), 'Mach Native (4:4:4 · 10-bit)');
+
+  const resAndroid = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: android420, hostPlatform: 'win32' });
+  assert.equal(resAndroid.accepted, true);
+  assert.equal(resAndroid.chroma, '420');
+  assert.equal(resAndroid.bitDepth, 10);
+
+  const resMacHost = negMod.negotiateMachPipeline({ hostCaps: host444, clientCaps: desktop444, hostPlatform: 'darwin' });
+  assert.equal(resMacHost.accepted, false);
+  assert.equal(resMacHost.fallbackReason, 'host_non_windows');
+
+  const resLowRelay = negMod.negotiateMachPipeline({
+    hostCaps: host444,
+    clientCaps: desktop444,
+    hostPlatform: 'win32',
+    routeIsRelay: true,
+    relayMaxBitrateKbps: 6000,
+  });
+  assert.equal(resLowRelay.accepted, false);
+  assert.equal(resLowRelay.fallbackReason, 'relay_cap_too_low');
+}
+
+await runV028MachPacketAndNegotiatorTests();
+
+async function runV028MachNativeManagerTests() {
+  const { createMachNativeManager } = require('../electron/modules/mach-native-manager.cjs');
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const pktMod = await import('../renderer/engines/mach/mach-packet.mjs');
+
+  // 1. Graceful fallback when sidecar binary is missing
+  const missingMgr = createMachNativeManager({
+    platform: 'win32',
+    binaryPathOverride: path.join(rootDir, 'native', '__nonexistent_mach_sidecar__.exe'),
+  });
+  const probeMissing = await missingMgr.probeCapabilities({ force: true });
+  assert.equal(probeMissing.supported, false);
+  assert.equal(probeMissing.reason, 'sidecar_binary_missing');
+
+  // 2. Host pipeline backpressure: drops delta > 512KB, steps down bitrate > 1.5MB, forwards IDR
+  const sentBufs = [];
+  let fakeBuffered = 0;
+  let steppedBitrate = null;
+  let idrCount = 0;
+  const fakeDc = {
+    readyState: 'open',
+    get bufferedAmount() {
+      return fakeBuffered;
+    },
+    send(buf) {
+      sentBufs.push(buf);
+    },
+  };
+  const pipe = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    getSctpMaxMessageSize: () => 16384,
+    onRequestIdr: () => {
+      idrCount += 1;
+    },
+    onReconfigureBitrate: (kbps) => {
+      steppedBitrate = kbps;
+    },
+  });
+  pipe.configure({ bitrateKbps: 50000, minKbps: 8000 });
+
+  const makeSidecarFrame = (keyframe, payloadSize) => {
+    const flags = pktMod.encodeAmf1Flags({ keyframe, hasConfig: keyframe, chroma444: true, codec: 'hevc' });
+    const raw = new Uint8Array(24 + payloadSize);
+    raw[0] = 0x41;
+    raw[1] = 0x4d;
+    raw[2] = 0x01;
+    raw[3] = flags;
+    const view = new DataView(raw.buffer);
+    view.setBigUint64(12, 10000n, true);
+    view.setUint16(20, 1920, true);
+    view.setUint16(22, 1080, true);
+    return raw;
+  };
+
+  const okRes = pipe.handleSidecarFrame(makeSidecarFrame(true, 1000));
+  assert.equal(okRes.sent, true);
+  assert.equal(sentBufs.length, 1);
+
+  fakeBuffered = 1600 * 1024;
+  const dropDelta = pipe.handleSidecarFrame(makeSidecarFrame(false, 1000));
+  assert.equal(dropDelta.sent, false);
+  assert.equal(dropDelta.reason, 'backpressure_drop_delta');
+  assert.equal(steppedBitrate, 40000);
+
+  fakeBuffered = 0;
+  const afterDrain = pipe.handleSidecarFrame(makeSidecarFrame(true, 1000));
+  assert.equal(afterDrain.sent, true);
+  assert.ok(idrCount >= 1);
+
+  // 3. Static security guard: preload-viewer.cjs must NOT expose machNative*
+  const preloadViewerSrc = fs.readFileSync(path.join(rootDir, 'electron', 'preload-viewer.cjs'), 'utf8');
+  assert.ok(!preloadViewerSrc.includes('machNative'), 'preload-viewer.cjs must never expose Host machNative IPC');
+}
+
+await runV028MachNativeManagerTests();
+
+async function runV028ViewerWebCodecsTests() {
+  const { probeClientMachWebCodecsCaps } = await import('../renderer/engines/mach/mach-capability-probe.mjs');
+  const { createMachWebCodecsDecoder } = await import('../renderer/engines/mach/mach-webcodecs-decoder.mjs');
+
+  // 1. Capability probe with mock VideoDecoder
+  const mockCaps = await probeClientMachWebCodecsCaps({
+    VideoDecoderCtor: {
+      async isConfigSupported(cfg) {
+        return { supported: cfg.codec.startsWith('hev1.4.10') || cfg.codec.startsWith('avc1.64') };
+      },
+    },
+  });
+  assert.equal(mockCaps.supported, true);
+  assert.equal(mockCaps.hevc444, true);
+  assert.equal(mockCaps.hevc10, true);
+  assert.equal(mockCaps.h264420, true);
+
+  // 2. WebCodecs decoder keyframe gating, canvas draw & VideoFrame.close() 100% guarantee
+  let closedCount = 0;
+  let drawCount = 0;
+  let firstFrameCalled = false;
+  let pliReason = '';
+  const fakeCanvas = {
+    width: 0,
+    height: 0,
+    getContext() {
+      return {
+        drawImage() {
+          drawCount += 1;
+        },
+      };
+    },
+  };
+  class MockEncodedVideoChunk {
+    constructor(init) {
+      this.chunkType = init.type;
+      this.timestamp = init.timestamp;
+      this.data = init.data;
+    }
+  }
+  class MockVideoDecoder {
+    constructor({ output, error }) {
+      this._output = output;
+      this._error = error;
+      this.state = 'unconfigured';
+      this.decodeQueueSize = 0;
+    }
+    configure(cfg) {
+      this.cfg = cfg;
+      this.state = 'configured';
+    }
+    decode(chunk) {
+      this._output({
+        displayWidth: 2560,
+        displayHeight: 1440,
+        close() {
+          closedCount += 1;
+        },
+      });
+    }
+    reset() {
+      this.state = 'unconfigured';
+    }
+    close() {
+      this.state = 'closed';
+    }
+  }
+
+  const dec = createMachWebCodecsDecoder({
+    canvas: fakeCanvas,
+    VideoDecoderCtor: MockVideoDecoder,
+    EncodedVideoChunkCtor: MockEncodedVideoChunk,
+    onFirstFrame: () => {
+      firstFrameCalled = true;
+    },
+    onRequestPli: (r) => {
+      pliReason = r;
+    },
+  });
+  assert.equal(dec.configure({ codec: 'hevc', chroma: '444', bitDepth: 8, width: 2560, height: 1440 }), true);
+  // Delta before first keyframe must be ignored
+  assert.equal(dec.decodeFrame({ keyframe: false, ptsUs: 1000, data: new Uint8Array([1, 2]) }), false);
+  // Keyframe decodes & closes VideoFrame
+  assert.equal(dec.decodeFrame({ keyframe: true, ptsUs: 2000, data: new Uint8Array([0, 0, 0, 1]) }), true);
+  assert.equal(firstFrameCalled, true);
+  assert.equal(drawCount, 1);
+  assert.equal(closedCount, 1);
+  assert.equal(fakeCanvas.width, 2560);
+  dec.close();
+
+  // Phase 1 lifecycle & safety regression guards
+  const hostRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const viewerSrc = fs.readFileSync(path.join(hostRoot, 'renderer', 'viewer.js'), 'utf8');
+  const cleanupIdx = viewerSrc.indexOf('async function cleanupRtc()');
+  assert.ok(cleanupIdx > 0, 'cleanupRtc() must exist in viewer.js');
+  const cleanupSlice = viewerSrc.slice(cleanupIdx, cleanupIdx + 800);
+  assert.ok(
+    cleanupSlice.includes("deactivateMachNativePipeline('rtc_cleanup', false)"),
+    'cleanupRtc() must deactivate Mach Native pipeline to avoid canvas/decoder leak'
+  );
+  assert.ok(cleanupSlice.includes('machVideoDc.close()'), 'cleanupRtc() must close machVideoDc');
+  assert.ok(
+    viewerSrc.includes('const hasVideo = hasActiveVideoFrame();') &&
+      viewerSrc.includes("activeMediaMode !== 'data_only' && !hasActiveVideoFrame()"),
+    'viewer.js must use hasActiveVideoFrame() for fallback snapshot and ICE diagnostics'
+  );
+
+  const mainSrc = fs.readFileSync(path.join(hostRoot, 'electron', 'main.cjs'), 'utf8');
+  const emergencyIdx = mainSrc.indexOf('function triggerEmergencyStop(reason)');
+  assert.ok(
+    mainSrc.slice(emergencyIdx, emergencyIdx + 400).includes('machNativeManager.stopSession'),
+    'triggerEmergencyStop must stop Mach Native sidecar'
+  );
+  const sessionActiveIdx = mainSrc.indexOf("ipcMain.handle('airdesk:set-session-active'");
+  const sessionActiveSlice = mainSrc.slice(sessionActiveIdx, sessionActiveIdx + 2400);
+  assert.ok(
+    sessionActiveSlice.includes("machNativeManager.stopSession('session_inactive')") &&
+      sessionActiveSlice.includes("machNativeManager.stopSession('session_data_only')"),
+    'airdesk:set-session-active must stop Mach Native sidecar on inactive or data_only'
+  );
+
+  const hostSrc = fs.readFileSync(path.join(hostRoot, 'renderer', 'host.js'), 'utf8');
+  assert.ok(
+    hostSrc.includes('pauseWebRtcVideoForMachNative()') &&
+      hostSrc.includes('resumeWebRtcVideoAfterMachFallback()'),
+    'host.js must pause Chromium WebRTC video on Mach Native start and restore on fallback'
+  );
+}
+
+await runV028ViewerWebCodecsTests();
+
+async function runTrafficMeterAndStoreTests() {
+  const {
+    formatTrafficBytes,
+    formatTrafficRate,
+    formatTrafficDuration,
+    createTrafficMeter,
+  } = await import('../renderer/modules/traffic-meter.mjs');
+
+  assert.equal(formatTrafficBytes(0), '0 B');
+  assert.equal(formatTrafficBytes(512), '512 B');
+  assert.equal(formatTrafficBytes(1536), '1.5 KB');
+  assert.equal(formatTrafficBytes(1024 * 1024 * 12.5), '12.50 MB');
+  assert.equal(formatTrafficBytes(1024 * 1024 * 1024 * 1.25), '1.25 GB');
+
+  assert.equal(formatTrafficRate(0), '0 B/s');
+  assert.equal(formatTrafficRate(2048), '2.0 KB/s');
+  assert.equal(formatTrafficRate(2.5 * 1024 * 1024), '2.50 MB/s');
+
+  assert.equal(formatTrafficDuration(45000), '45秒');
+  assert.equal(formatTrafficDuration(125000), '2分5秒');
+  assert.equal(formatTrafficDuration(3665000), '1小时1分');
+
+  // Monotonic accumulation across segment banking & counter drops (ICE restart / Cruise<->Mach switch)
+  let fakeNow = 1000;
+  const meter = createTrafficMeter({ nowFn: () => fakeNow });
+  meter.startSession({ hostLabel: 'DeskPC', engineMode: 'cruise', route: 'lan' });
+  fakeNow = 2000;
+  let snap = meter.updateCounters(10000, 2000);
+  assert.equal(snap.rxBytes, 10000);
+  assert.equal(snap.txBytes, 2000);
+  assert.equal(snap.totalBytes, 12000);
+
+  fakeNow = 4000;
+  snap = meter.updateCounters(30000, 6000);
+  assert.equal(snap.rxBytes, 30000);
+  assert.equal(snap.txBytes, 6000);
+  assert.equal(snap.rxBytesPerSec, 10000);
+  assert.equal(snap.txBytesPerSec, 2000);
+
+  // Explicit commitSegment (e.g. Cruise -> Mach rebuild)
+  meter.commitSegment();
+  meter.updateMeta({ engineMode: 'mach', route: 'tailscale' });
+  fakeNow = 5000;
+  snap = meter.updateCounters(5000, 1000);
+  assert.equal(snap.rxBytes, 35000, 'rxBytes must keep prior banked segment');
+  assert.equal(snap.txBytes, 7000, 'txBytes must keep prior banked segment');
+
+  // Implicit counter drop (ICE restart without commitSegment) -> banks previous segment and resets rate
+  fakeNow = 6000;
+  snap = meter.updateCounters(2000, 500);
+  assert.equal(snap.rxBytes, 37000, 'implicit drop must bank previous segment');
+  assert.equal(snap.txBytes, 7500);
+  assert.equal(snap.rxBytesPerSec, 0, 'rate must reset to 0 on counter drop');
+  assert.equal(snap.txBytesPerSec, 0);
+
+  // Multi-candidate-pair jitter (pair-A -> pair-B -> pair-A) must NOT double-count pair-A
+  meter.commitSegment();
+  fakeNow = 7000;
+  snap = meter.updateCounters(100000, 10000, 'pair-A');
+  assert.equal(snap.rxBytes, 137000);
+  fakeNow = 8000;
+  snap = meter.updateCounters(1000, 100, 'pair-B');
+  assert.equal(snap.rxBytes, 138000);
+  fakeNow = 9000;
+  snap = meter.updateCounters(105000, 11000, 'pair-A');
+  assert.equal(snap.rxBytes, 143000, 'returning to pair-A must only add delta (+5000), never double-count');
+  assert.equal(snap.txBytes, 18600);
+
+  fakeNow = 11000;
+  const summary = meter.finishSession();
+  assert.ok(summary);
+  assert.equal(summary.hostLabel, 'DeskPC');
+  assert.equal(summary.engineMode, 'mach');
+  assert.equal(summary.route, 'tailscale');
+  assert.equal(summary.rxBytes, 143000);
+  assert.equal(summary.txBytes, 18600);
+  assert.equal(summary.startedAtMs, 1000);
+  assert.equal(summary.endedAtMs, 11000);
+
+  // Guard: theme.css must never reference undefined --bg-surface / --bg-subtle tokens
+  const themeCssSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'theme.css'), 'utf8');
+  assert.ok(!themeCssSrc.includes('var(--bg-surface)'), 'theme.css must use --surface-1 instead of undefined --bg-surface');
+  assert.ok(!themeCssSrc.includes('var(--bg-subtle)'), 'theme.css must use --surface-2 instead of undefined --bg-subtle');
+
+  // Guard: Mach Native startup race & JitterBuffer low-latency fixes
+  const viewerSrcLatency = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  const hostSrcLatency = fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(viewerSrcLatency.includes('clientMachWebCodecsCapsPromise'), 'viewer.js must await clientMachWebCodecsCapsPromise before mach:hello');
+  assert.ok(viewerSrcLatency.includes("reason: 'mach_config_ready'"), 'viewer.js must request IDR immediately after mach:config configure');
+  assert.ok(viewerSrcLatency.includes('postConnectJbDrained'), 'viewer.js must include one-shot post-connect jitter buffer drain');
+  assert.ok(
+    viewerSrcLatency.includes('const baseMs = activeEngineMode === ENGINE_MODES.MACH ? 0 :'),
+    'applyReceiverLatencyHint must force 0ms in Mach mode'
+  );
+  assert.ok(hostSrcLatency.includes("machHostPipeline.handlePli('mach_dc_open')"), 'host.js must trigger IDR when machVideoDc opens');
+
+  // Guard: startRtc() must never shadow module-level rtcStartedAtMs (prevents TDZ ReferenceError)
+  const startRtcIdx = viewerSrcLatency.indexOf('async function startRtc(');
+  const startRtcEnd = viewerSrcLatency.indexOf('function scheduleSilentWsReconnect(');
+  assert.ok(startRtcIdx > 0 && startRtcEnd > startRtcIdx);
+  const startRtcBody = viewerSrcLatency.slice(startRtcIdx, startRtcEnd);
+  assert.ok(
+    !/\b(const|let|var)\s+rtcStartedAtMs\b/.test(startRtcBody),
+    'startRtc() must not redeclare rtcStartedAtMs'
+  );
+
+  // Guard: pc_cleanup & ensureLocalCaptureReady must restore track.enabled = true
+  const mediaCapSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'modules', 'media-capture.mjs'), 'utf8');
+  assert.ok(mediaCapSrc.includes('existingTrack.enabled = true;'), 'ensureLocalCaptureReady must unmute reused track');
+  const stopMachIdx = hostSrcLatency.indexOf('function stopMachNativeSession(');
+  assert.ok(
+    hostSrcLatency.slice(stopMachIdx, stopMachIdx + 1200).includes('track.enabled = true;'),
+    'stopMachNativeSession pc_cleanup must restore track.enabled = true'
+  );
+
+  // Behavioral test: MachFrameReassembler keyframe WAN slow-start (126ms) + zombie-slot prevention
+  const {
+    createMachFrameReassembler,
+    fragmentMachFrame,
+    encodeAmf1Flags,
+  } = await import('../renderer/engines/mach/mach-packet.mjs');
+  let machClock = 1000;
+  let machPliCount = 0;
+  const machFrames = [];
+  const reasm = createMachFrameReassembler({
+    nowFn: () => machClock,
+    onFrame: (f) => machFrames.push(f),
+    onRequestPli: () => {
+      machPliCount += 1;
+    },
+  });
+  const keyPayload = new Uint8Array(160 * 1024);
+  keyPayload.fill(0xab);
+  const keyFlags = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  const keyPkts = fragmentMachFrame(keyPayload, {
+    frameId: 1,
+    ptsUs: 1000,
+    width: 2560,
+    height: 1600,
+    flags: keyFlags,
+    maxPayloadBytes: 16000,
+  });
+  assert.ok(keyPkts.length >= 10);
+  for (let i = 0; i < keyPkts.length; i += 1) {
+    machClock = 1000 + i * 14; // 10+ fragments spread across ~126-140ms (42ms RTT slow start)
+    reasm.pushPacket(keyPkts[i]);
+  }
+  assert.equal(machFrames.length, 1, 'WAN keyframe spread over ~140ms must reassemble cleanly');
+  assert.equal(machPliCount, 0, 'WAN keyframe under keyframeTimeoutMs must not trigger false PLI');
+
+  // Expired frame late fragment must NOT resurrect a zombie slot
+  const stalePkts = fragmentMachFrame(keyPayload, {
+    frameId: 2,
+    ptsUs: 2000,
+    width: 2560,
+    height: 1600,
+    flags: keyFlags,
+    maxPayloadBytes: 16000,
+  });
+  machClock = 2000;
+  reasm.pushPacket(stalePkts[0]);
+  machClock = 2600; // > 450ms keyframeTimeoutMs -> frameId 2 pruned & marked expired
+  reasm.pushPacket(stalePkts[1]);
+  assert.equal(reasm.getStats().pendingSlots, 0, 'late fragment of expired frameId must not resurrect zombie slot');
+
+  // Behavioral test: machHostPipeline must NOT send delta frames after a backpressure drop until an IDR arrives
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const fakeDc = { readyState: 'open', bufferedAmount: 600 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  let hostPliReason = '';
+  const hp = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    onRequestIdr: (r) => { hostPliReason = r; },
+  });
+  hp.configure({ bitrateKbps: 20000, minKbps: 8000 });
+  const makeSidecarBuf = (isKey) => {
+    const b = new Uint8Array(24 + 64);
+    b[0] = 0x41; b[1] = 0x4d; b[2] = 0x01;
+    b[3] = encodeAmf1Flags({ keyframe: isKey, hasConfig: isKey, codec: 'hevc' });
+    return b;
+  };
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).reason, 'backpressure_drop_delta');
+  fakeDc.bufferedAmount = 0; // drained, but still awaiting IDR
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).reason, 'awaiting_idr_after_drop');
+  assert.equal(hostPliReason, 'backpressure_drain');
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(true)).sent, true, 'keyframe clears awaiting_idr_after_drop');
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).sent, true, 'delta resumes cleanly after keyframe');
+
+  // Behavioral test: machHostPipeline RTT bufferbloat step-down & recovery
+  let rttClock = 10000;
+  const reconfigCalls = [];
+  const hpRtt = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    nowFn: () => rttClock,
+    onReconfigureBitrate: (kbps) => reconfigCalls.push(kbps),
+  });
+  hpRtt.configure({ bitrateKbps: 20000, minKbps: 1500 });
+  assert.equal(hpRtt.handleRttFeedback(48), null); // sets baseline ~48ms
+  rttClock += 2500;
+  const stepDown = hpRtt.handleRttFeedback(180); // > 100ms & > 1.8x baseline
+  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 14000);
+  assert.equal(reconfigCalls[0], 14000);
+  // 3 healthy ticks after 4s cooldown -> gentle step-up
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(52);
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(50);
+  rttClock += 2000;
+  const stepUp = hpRtt.handleRttFeedback(50);
+  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 16100);
+  // WAN soft-start: initialBitrateKbps starts at 3500 and can step down toward 1500
+  hpRtt.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500 });
+  assert.equal(hpRtt.getStats().currentBitrateKbps, 3500);
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(48);
+  rttClock += 2000;
+  const wanDown = hpRtt.handleRttFeedback(180);
+  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2450);
+
+  // Fast LAN ramp-up: RTT <= 12ms doubles bitrate on 1 healthy tick after 1s cooldown
+  hpRtt.configure({ bitrateKbps: 40000, initialBitrateKbps: 2500, minKbps: 1500 });
+  rttClock += 1500;
+  const lanUp = hpRtt.handleRttFeedback(4);
+  assert.ok(lanUp && lanUp.action === 'step_up' && lanUp.bitrateKbps === 5000);
+
+  // Static contract: sidecar encoder enforces 1500 kbps floor + MaxBitRate peak cap + VBV buffer
+  const encMfSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'encoder_mf.cpp'),
+    'utf8'
+  );
+  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap LowDelayVBR peak bitrate');
+  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonBufferSize'), 'encoder_mf.cpp must configure tight VBV buffer');
+  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 1500'), 'encoder_mf.cpp must allow 1500 kbps WAN floor');
+  const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
+
+  // Static contract: DXGI capture composites hardware cursor (COLOR, MASKED_COLOR, MONOCHROME) & viewer uses active dims
+  const dxgiSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'capture_dxgi.cpp'),
+    'utf8'
+  );
+  assert.ok(dxgiSrc.includes('GetFramePointerShape'), 'capture_dxgi.cpp must read DXGI pointer shape');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR'), 'capture_dxgi.cpp must composite COLOR cursors');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR'), 'capture_dxgi.cpp must composite MASKED_COLOR cursors');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME'), 'capture_dxgi.cpp must composite MONOCHROME cursors');
+  const viewerSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(viewerSrcCheck.includes('const activeDims = getActiveVideoDimensions()'), 'viewer.js must use active dimensions for m:abs');
+
+  // Zero-byte session returns null so failed dials do not pollute history
+  fakeNow = 20000;
+  meter.startSession({ hostLabel: 'EmptyHost' });
+  fakeNow = 25000;
+  assert.equal(meter.finishSession(), null);
+
+  // ViewerStore migration, accumulation, 100-session cap & clear
+  const { createViewerStore } = require('../electron/modules/viewer-store.cjs');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-traffic-store-'));
+  try {
+    // Legacy state file without trafficStats must migrate cleanly
+    fs.writeFileSync(
+      path.join(tmpDir, 'viewer-state.json'),
+      JSON.stringify({ hosts: [], tokens: {}, prefs: { resolution: '1080p' } }),
+      'utf8'
+    );
+    const store = createViewerStore({ userDataDir: tmpDir });
+    const initial = store.getTrafficStats();
+    assert.equal(initial.lifetimeRxBytes, 0);
+    assert.equal(initial.lifetimeTxBytes, 0);
+    assert.equal(initial.sessions.length, 0);
+
+    // Record 105 sessions -> sessions capped at 100, lifetime totals retain all 105
+    for (let i = 1; i <= 105; i += 1) {
+      store.recordTrafficSession({
+        id: `s-${i}`,
+        hostLabel: `Host-${i}`,
+        startedAtMs: 1700000000000 + i * 1000,
+        endedAtMs: 1700000005000 + i * 1000,
+        durationMs: 5000,
+        engineMode: i % 2 === 0 ? 'mach' : 'cruise',
+        route: 'lan',
+        rxBytes: 1000,
+        txBytes: 200,
+      });
+    }
+    const stats = store.getTrafficStats();
+    assert.equal(stats.lifetimeRxBytes, 105 * 1000);
+    assert.equal(stats.lifetimeTxBytes, 105 * 200);
+    assert.equal(stats.sessions.length, 100, 'session list must cap at 100 entries');
+    assert.equal(stats.sessions[0].id, 's-105', 'newest session must be first');
+
+    // Reload from disk to verify persistence
+    const store2 = createViewerStore({ userDataDir: tmpDir });
+    const reloaded = store2.getTrafficStats();
+    assert.equal(reloaded.lifetimeRxBytes, 105 * 1000);
+    assert.equal(reloaded.lifetimeTxBytes, 105 * 200);
+    assert.equal(reloaded.sessions.length, 100);
+
+    // Clear resets lifetime + history
+    const cleared = store2.clearTrafficStats();
+    assert.equal(cleared.lifetimeRxBytes, 0);
+    assert.equal(cleared.lifetimeTxBytes, 0);
+    assert.equal(cleared.sessions.length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+await runTrafficMeterAndStoreTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store.`
 );

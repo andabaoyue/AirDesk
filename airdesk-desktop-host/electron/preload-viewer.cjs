@@ -36,6 +36,18 @@ const viewerOnlyAPI = Object.freeze({
       'airdesk:viewer-save-last-endpoint',
       patch && typeof patch === 'object' ? patch : {}
     ),
+  viewerGetTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-get-traffic-stats'),
+  viewerRecordTrafficSession: (entry) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-record-traffic-session',
+      entry && typeof entry === 'object' ? entry : {}
+    ),
+  viewerClearTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-clear-traffic-stats'),
+  onTrafficStatsUpdated: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:traffic-stats-updated', listener);
+    return () => ipcRenderer.removeListener('airdesk:traffic-stats-updated', listener);
+  },
   viewerComputePasswordProof: (opts) =>
     ipcRenderer.invoke(
       'airdesk:viewer-compute-password-proof',

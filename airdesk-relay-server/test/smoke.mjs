@@ -2096,6 +2096,62 @@ async function run() {
 
         platClient.close();
         platHost.close();
+
+        // 21. v0.28.0 hostMachNative forwarding, whitelist sanitization & legacy omission
+        const machHost = await openWs(cappedWs);
+        const machCreatedP = nextMsg(machHost, (m) => m.type === 'host:created');
+        machHost.send(
+          JSON.stringify({
+            type: 'host:create',
+            accessKey: 'dual-mode-key',
+            hostLabel: 'Nvenc444Host',
+            protoVersion: 2,
+            hostPlatform: 'win32',
+            hostMachNative: {
+              supported: true,
+              vendor: 'NVIDIA',
+              captureApis: ['dxgi_dd', 'wgc', 'evil_api'],
+              hevc444: true,
+              hevc10: true,
+              hevc420: true,
+              h264420: true,
+              maxFps: 120,
+              junkField: 'x'.repeat(512),
+            },
+          })
+        );
+        const machCreated = await machCreatedP;
+        const machClient = await openWs(cappedWs);
+        const machReqP = nextMsg(machHost, (m) => m.type === 'host:approval_request');
+        machClient.send(
+          JSON.stringify({
+            type: 'client:join',
+            code: machCreated.code,
+            deviceLabel: 'DesktopViewer444',
+            protoVersion: 2,
+          })
+        );
+        await machReqP;
+        const machAppP = nextMsg(machClient, (m) => m.type === 'client:approved');
+        machHost.send(JSON.stringify({ type: 'host:approval_decision', approved: true, mode: 'full_control' }));
+        const machApp = await machAppP;
+        assert.deepEqual(machApp.hostMachNative, {
+          supported: true,
+          vendor: 'nvidia',
+          captureApis: ['dxgi_dd', 'wgc'],
+          hevc444: true,
+          hevc10: true,
+          hevc420: true,
+          av1444: false,
+          av1420: false,
+          h264444: false,
+          h264420: true,
+          maxFps: 120,
+        });
+        assert.equal('hostMachNative' in legacyApp, false);
+
+        machClient.close();
+        machHost.close();
         cLegacy.close();
         hWs2.close();
         hWs.close();
@@ -2104,7 +2160,7 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_20_CHECKS_PASSED');
+    console.log('RELAY_SMOKE_TEST_ALL_21_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

@@ -5,6 +5,7 @@ import '../../services/engines/cruise_cas_shader.dart';
 import '../../services/keyboard_remap.dart';
 import '../../services/storage_service.dart';
 import '../../services/tablet_layout.dart';
+import '../../services/traffic_meter.dart';
 import '../../theme/airdesk_theme.dart';
 import 'engine_mode_slash_circle.dart';
 
@@ -92,6 +93,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   bool _refreshingOverlay = false;
   KeyRemapMode _keyRemapMode = KeyRemapMode.auto;
   int _tabletNavIndex = 0;
+  TrafficStatsStoreData _trafficStats = const TrafficStatsStoreData();
 
   @override
   void initState() {
@@ -115,12 +117,188 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     final casWire = await widget.storage.getCruiseCasLevelWire();
     final smartHevc = await widget.storage.getCruiseSmartHevcEnabled();
     final keyRemapWire = await widget.storage.getKeyRemapMode();
+    final traffic = await widget.storage.getTrafficStats();
     if (!mounted) return;
     setState(() {
       _cruiseCasLevel = CruiseCasLevel.fromWire(casWire);
       _cruiseSmartHevc = smartHevc;
       _keyRemapMode = KeyRemapMode.fromWire(keyRemapWire);
+      _trafficStats = traffic;
     });
+  }
+
+  Future<void> _showTrafficDetailsSheet() async {
+    final latest = await widget.storage.getTrafficStats();
+    if (!mounted) return;
+    setState(() => _trafficStats = latest);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: context.adColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final c = ctx.adColors;
+            final st = _trafficStats;
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.72,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '流量消耗统计',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w600,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '累计 ${formatTrafficBytes(st.lifetimeTotalBytes)}（下行 ${formatTrafficBytes(st.lifetimeRxBytes)} · 上行 ${formatTrafficBytes(st.lifetimeTxBytes)}）',
+                                  style: TextStyle(fontSize: 12, color: c.textSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: st.lifetimeTotalBytes == 0 && st.sessions.isEmpty
+                                ? null
+                                : () async {
+                                    final confirmed = await showDialog<bool>(
+                                      context: ctx,
+                                      builder: (dlgCtx) => AlertDialog(
+                                        title: const Text('清空流量记录'),
+                                        content: const Text('确定清空全部累计流量和历史连接记录吗？此操作不可撤销。'),
+                                        actions: [
+                                          TextButton(
+                                            onPressed: () => Navigator.of(dlgCtx).pop(false),
+                                            child: const Text('取消'),
+                                          ),
+                                          TextButton(
+                                            onPressed: () => Navigator.of(dlgCtx).pop(true),
+                                            child: const Text('清空'),
+                                          ),
+                                        ],
+                                      ),
+                                    );
+                                    if (confirmed != true) return;
+                                    final cleared = await widget.storage.clearTrafficStats();
+                                    if (!mounted) return;
+                                    setState(() => _trafficStats = cleared);
+                                    if (ctx.mounted) setSheetState(() {});
+                                  },
+                            child: const Text('清空'),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      if (st.sessions.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 28),
+                          child: Center(
+                            child: Text(
+                              '暂无连接流量记录',
+                              style: TextStyle(fontSize: 13, color: c.textSecondary),
+                            ),
+                          ),
+                        )
+                      else
+                        Flexible(
+                          child: ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: st.sessions.length,
+                            separatorBuilder: (_, _) => const SizedBox(height: 8),
+                            itemBuilder: (_, idx) {
+                              final s = st.sessions[idx];
+                              String dateStr = '未知时间';
+                              if (s.startedAtMs > 0) {
+                                final dt = DateTime.fromMillisecondsSinceEpoch(s.startedAtMs);
+                                dateStr =
+                                    '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')} ${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}';
+                              }
+                              final dur = formatTrafficDuration(s.endedAtMs - s.startedAtMs);
+                              final mode = s.engineMode == 'mach' ? '音爆' : '巡航';
+                              final route = s.route.isNotEmpty ? ' · ${s.route}' : '';
+                              return Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: c.surfaceSubtle,
+                                  borderRadius: BorderRadius.circular(10),
+                                  border: Border.all(color: c.divider),
+                                ),
+                                child: Row(
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            s.hostLabel,
+                                            style: TextStyle(
+                                              fontSize: 13.5,
+                                              fontWeight: FontWeight.w600,
+                                              color: c.textPrimary,
+                                            ),
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '$dateStr · $dur · $mode$route',
+                                            style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Column(
+                                      crossAxisAlignment: CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          formatTrafficBytes(s.totalBytes),
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: c.textPrimary,
+                                          ),
+                                        ),
+                                        Text(
+                                          '↓${formatTrafficBytes(s.rxBytes)} · ↑${formatTrafficBytes(s.txBytes)}',
+                                          style: TextStyle(fontSize: 11, color: c.textSecondary),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   Future<void> _setKeyRemapMode(KeyRemapMode mode) async {
@@ -781,12 +959,39 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
             ),
             ListTile(
               minTileHeight: 54,
+              onTap: _showTrafficDetailsSheet,
+              title: Text(
+                '累计流量消耗',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                '点击查看最近 ${_trafficStats.sessions.length} 次连接明细',
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    formatTrafficBytes(_trafficStats.lifetimeTotalBytes),
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: c.textPrimary,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(Icons.chevron_right_rounded, size: 18, color: c.textSecondary),
+                ],
+              ),
+            ),
+            ListTile(
+              minTileHeight: 54,
               title: Text(
                 '关于 AirDesk',
                 style: TextStyle(fontSize: 15, color: c.textPrimary),
               ),
               trailing: Text(
-                'v0.27.0',
+                'v0.28.0',
                 style: TextStyle(
                   fontSize: 13.5,
                   color: c.textSecondary,

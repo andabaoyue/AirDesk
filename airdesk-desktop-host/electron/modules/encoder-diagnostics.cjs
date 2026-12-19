@@ -23,6 +23,11 @@ const EMPTY = {
   abrState: null,
   qualityLimitationReason: null,
   contentHint: null,
+  pipeline: null, // 'mach_native' | 'mach_webrtc' | 'cruise_webrtc'
+  chroma: null, // '444' | '420'
+  bitDepth: null, // 8 | 10
+  captureApi: null, // 'dxgi' | 'wgc' | 'chromium'
+  fallbackReason: null,
   rx: null, // 接收端回传的解码/缓冲遥测（rxFps/decodeMs/decoder/hw/jbMs/jbTargetMs/jbMinMs/dropped/freezes/rxKbps/rttMs）
 };
 
@@ -97,6 +102,11 @@ function appendTelemetryRecord(snap) {
       abrKbps: snap.abrKbps,
       abr: snap.abrState,
       limit: snap.qualityLimitationReason,
+      pipeline: snap.pipeline,
+      chroma: snap.chroma,
+      bitDepth: snap.bitDepth,
+      captureApi: snap.captureApi,
+      fallbackReason: snap.fallbackReason,
       rx: snap.rx,
     };
     fs.appendFileSync(telemetryLogPath, JSON.stringify(entry) + '\n', 'utf8');
@@ -137,6 +147,11 @@ function updateEncoderDiagnostics(payload) {
     abrState: strOrNull(payload.abrState, 32),
     qualityLimitationReason: strOrNull(payload.limit),
     contentHint: strOrNull(payload.contentHint),
+    pipeline: strOrNull(payload.pipeline, 32),
+    chroma: strOrNull(payload.chroma, 16),
+    bitDepth: isNum(payload.bitDepth) ? Math.round(payload.bitDepth) : null,
+    captureApi: strOrNull(payload.captureApi, 32),
+    fallbackReason: strOrNull(payload.fallbackReason, 64),
     rx: sanitizeRxDiag(payload.rx),
   };
   appendTelemetryRecord(snapshot);

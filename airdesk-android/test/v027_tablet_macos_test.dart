@@ -161,7 +161,7 @@ void main() {
 
       await tester.tap(find.text('运行与关于'));
       await tester.pumpAndSettle();
-      expect(find.text('v0.27.0'), findsOneWidget);
+      expect(find.text('v0.28.0'), findsOneWidget);
     });
 
     testWidgets('HomeSettingsPage falls back cleanly to single-pane at 420x800 split-screen',
@@ -188,11 +188,11 @@ void main() {
       expect(find.text('外接键盘 Cmd ↔ Ctrl 映射'), findsOneWidget);
 
       await tester.scrollUntilVisible(
-        find.text('v0.27.0'),
+        find.text('v0.28.0'),
         300,
         scrollable: scrollable,
       );
-      expect(find.text('v0.27.0'), findsOneWidget);
+      expect(find.text('v0.28.0'), findsOneWidget);
     });
   });
 }

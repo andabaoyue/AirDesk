@@ -32,9 +32,11 @@ jobs:
         working-directory: airdesk-relay-server
         run: npm ci
       - run: npm test
-      - name: Build Windows Installer (runs prebuild:win automatically)
+      - name: Build Windows Installer (runs prebuild:win + prebuild:mach-win)
         if: matrix.os == 'windows-latest'
-        run: npm run build:win
+        run: |
+          npm run prebuild:mach-win
+          npm run build:win
       - name: Build macOS DMG (runs prebuild:mac automatically)
         if: matrix.os == 'macos-latest'
         env:

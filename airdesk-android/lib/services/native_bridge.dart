@@ -317,6 +317,53 @@ class NativeBridge {
     return (ok: false, savedName: fileName, displayPath: '', error: 'Unknown save error');
   }
 
+  static const BasicMessageChannel<ByteData?> _machVideoFramesChannel =
+      BasicMessageChannel<ByteData?>('dev.airdesk.app/mach_video_frames', BinaryCodec());
+
+  static Future<int?> machDecoderStart({
+    required String codec,
+    required int width,
+    required int height,
+  }) async {
+    try {
+      final id = await _method.invokeMethod<dynamic>('machDecoderStart', {
+        'codec': codec,
+        'width': width,
+        'height': height,
+      });
+      return (id as num?)?.toInt();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> machDecoderStop() async {
+    try {
+      await _method.invokeMethod<void>('machDecoderStop');
+    } catch (_) {}
+  }
+
+  static Future<void> machDecoderFlush() async {
+    try {
+      await _method.invokeMethod<void>('machDecoderFlush');
+    } catch (_) {}
+  }
+
+  static Future<Map<String, dynamic>> machDecoderGetStats() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('machDecoderGetStats');
+      if (raw is Map) return Map<String, dynamic>.from(raw);
+    } catch (_) {}
+    return const {};
+  }
+
+  static Future<void> sendMachVideoFrame(Uint8List envelope) async {
+    try {
+      final bd = ByteData.sublistView(envelope);
+      await _machVideoFramesChannel.send(bd);
+    } catch (_) {}
+  }
+
   static Future<String?> scanQrCode() async {
     try {
       final raw = await _method.invokeMethod<String>('scanQrCode');
