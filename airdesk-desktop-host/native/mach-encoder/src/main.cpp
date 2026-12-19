@@ -191,16 +191,15 @@ void runEncodeLoop(
     return;
   }
 
+  {
   airdesk::DxgiCapture capture;
   airdesk::D3D11ColorConverter csc;
   airdesk::MfHardwareEncoder encoder;
 
   std::string err;
-  if (!capture.init(params.bounds, err)) {
+  bool pipelineReady = capture.init(params.bounds, err);
+  if (!pipelineReady) {
     emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
-    MFShutdown();
-    if (SUCCEEDED(comHr)) CoUninitialize();
-    return;
   }
 
   auto initPipeline = [&]() -> bool {
@@ -223,26 +222,31 @@ void runEncodeLoop(
     return true;
   };
 
-  if (!initPipeline()) {
-    capture.shutdown();
-    MFShutdown();
-    if (SUCCEEDED(comHr)) CoUninitialize();
-    return;
+  if (pipelineReady) {
+    pipelineReady = initPipeline();
   }
 
   const uint32_t targetFps = params.fps >= 30 && params.fps <= 240 ? params.fps : 60;
   const uint64_t frameIntervalUs = 1000000ULL / targetFps;
-  uint8_t codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
+  uint8_t codecIdBits = pipelineReady
+      ? static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5)
+      : 0;
 
-  HANDLE hTimer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  HANDLE hTimer = pipelineReady
+      ? CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+      : nullptr;
   uint32_t frameId = 0;
   uint32_t framesInSec = 0;
   uint64_t bytesInSec = 0;
+  uint32_t capOkInSec = 0;
+  uint32_t cscOkInSec = 0;
+  uint32_t cscFailInSec = 0;
+  uint32_t encCallsInSec = 0;
   bool inSecureDesktop = false;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
 
-  while (running.load()) {
+  while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
 
     const uint32_t nextBr = pendingBitrateKbps.exchange(0);
@@ -253,7 +257,9 @@ void runEncodeLoop(
       encoder.requestIdr();
     }
 
-    const auto status = capture.acquireFrame(inSecureDesktop ? 250 : 8);
+    const uint32_t acqTimeout = inSecureDesktop ? 250 : (capture.hasValidFrame() ? 8 : 50);
+    const auto status = capture.acquireFrame(acqTimeout);
+    if (status == airdesk::CaptureStatus::Ok) ++capOkInSec;
     if (status == airdesk::CaptureStatus::SecureDesktop) {
       if (!inSecureDesktop) {
         inSecureDesktop = true;
@@ -278,11 +284,13 @@ void runEncodeLoop(
 
     if (capture.hasValidFrame() && capture.currentBgraTexture()) {
       if (csc.convertBgraToNv12(capture.currentBgraTexture())) {
+        ++cscOkInSec;
         const auto now = std::chrono::steady_clock::now();
         const uint64_t ptsUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(now - startClock).count());
         std::vector<airdesk::EncodedPacket> pkts;
         bool pipeFailed = false;
+        ++encCallsInSec;
         if (encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, frameIntervalUs, pkts)) {
           for (const auto& pkt : pkts) {
             if (pkt.data.empty()) continue;
@@ -311,6 +319,8 @@ void runEncodeLoop(
           }
         }
         if (pipeFailed) break;
+      } else {
+        ++cscFailInSec;
       }
     }
 
@@ -323,10 +333,21 @@ void runEncodeLoop(
           << ",\"kbps\":" << static_cast<uint32_t>(kbps)
           << ",\"width\":" << csc.width()
           << ",\"height\":" << csc.height()
-          << ",\"codec\":\"" << encoder.activeCodec() << "\"}";
+          << ",\"codec\":\"" << encoder.activeCodec() << "\""
+          << ",\"capOk\":" << capOkInSec
+          << ",\"cscOk\":" << cscOkInSec
+          << ",\"cscFail\":" << cscFailInSec
+          << ",\"encCalls\":" << encCallsInSec
+          << ",\"async\":" << (encoder.isAsync() ? "true" : "false")
+          << ",\"d3dMgr\":" << (encoder.usingD3dManager() ? "true" : "false")
+          << ",\"lastErr\":\"" << encoder.lastError() << "\"}";
       emitJsonLine(oss.str());
       framesInSec = 0;
       bytesInSec = 0;
+      capOkInSec = 0;
+      cscOkInSec = 0;
+      cscFailInSec = 0;
+      encCallsInSec = 0;
       lastStatsAt = now;
     }
 
@@ -349,6 +370,7 @@ void runEncodeLoop(
   encoder.shutdown();
   csc.shutdown();
   capture.shutdown();
+  }
   MFShutdown();
   if (SUCCEEDED(comHr)) CoUninitialize();
 }

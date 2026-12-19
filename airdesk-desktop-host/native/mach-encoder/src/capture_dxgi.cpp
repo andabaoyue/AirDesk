@@ -169,7 +169,7 @@ bool DxgiCapture::ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
   td.Format = fmt;
   td.SampleDesc.Count = 1;
   td.Usage = D3D11_USAGE_DEFAULT;
-  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
   return SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &stagingCopy_));
 }
 

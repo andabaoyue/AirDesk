@@ -2,6 +2,7 @@
 
 #include <mferror.h>
 #include <propvarutil.h>
+#include <cstdio>
 #include <cstring>
 
 using Microsoft::WRL::ComPtr;
@@ -14,6 +15,12 @@ GUID codecToMfSubtype(const std::string& codec) {
   if (codec == "hevc" || codec == "h265") return MFVideoFormat_HEVC;
   if (codec == "av1") return MFVideoFormat_AV1;
   return MFVideoFormat_H264;
+}
+
+std::string hrTag(const char* prefix, HRESULT hr) {
+  char buf[64];
+  std::snprintf(buf, sizeof(buf), "%s:0x%08X", prefix, static_cast<unsigned int>(hr));
+  return std::string(buf);
 }
 
 void setVariantUInt32(ICodecAPI* api, const GUID& key, UINT32 val) {
@@ -66,7 +73,13 @@ void MfHardwareEncoder::shutdown() {
   codecApi_.Reset();
   mft_.Reset();
   dxgiMgr_.Reset();
+  cpuStagingNv12_.Reset();
+  context_.Reset();
+  device_ = nullptr;
+  width_ = 0;
+  height_ = 0;
   isAsync_ = false;
+  useD3dManager_ = false;
   providesSamples_ = false;
   pendingNeedInputCount_ = 0;
   outBufSize_ = 0;
@@ -79,7 +92,13 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
     return false;
   }
 
+  device_ = device;
+  device_->GetImmediateContext(&context_);
+  width_ = cfg.width;
+  height_ = cfg.height;
   activeCodec_ = cfg.codec;
+  lastError_.clear();
+
   const GUID outSubtype = codecToMfSubtype(cfg.codec);
   MFT_REGISTER_TYPE_INFO outInfo = { MFMediaType_Video, outSubtype };
   IMFActivate** activates = nullptr;
@@ -118,10 +137,13 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
     }
   }
 
-  // Bind D3D11 device manager for zero-copy GPU NV12 input
+  // Bind D3D11 device manager for zero-copy GPU NV12 input; track whether MFT accepted it
   if (SUCCEEDED(MFCreateDXGIDeviceManager(&resetToken_, &dxgiMgr_)) && dxgiMgr_) {
-    if (SUCCEEDED(dxgiMgr_->ResetDevice(device, resetToken_))) {
-      mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiMgr_.Get()));
+    if (SUCCEEDED(dxgiMgr_->ResetDevice(device_, resetToken_))) {
+      HRESULT hrD3d = mft_->ProcessMessage(
+          MFT_MESSAGE_SET_D3D_MANAGER,
+          reinterpret_cast<ULONG_PTR>(dxgiMgr_.Get()));
+      useD3dManager_ = SUCCEEDED(hrD3d);
     }
   }
 
@@ -166,7 +188,7 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
   hr = mft_->SetOutputType(outStreamId_, outType.Get(), 0);
   if (FAILED(hr)) {
-    errOut = "mf_set_output_type_failed";
+    errOut = hrTag("mf_set_output_type", hr);
     return false;
   }
 
@@ -183,7 +205,7 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
   hr = mft_->SetInputType(inStreamId_, inType.Get(), 0);
   if (FAILED(hr)) {
-    errOut = "mf_set_input_type_failed";
+    errOut = hrTag("mf_set_input_type", hr);
     return false;
   }
 
@@ -211,6 +233,91 @@ bool MfHardwareEncoder::updateBitrateKbps(uint32_t bitrateKbps) {
   return true;
 }
 
+bool MfHardwareEncoder::createInputSample(
+    ID3D11Texture2D* nv12Tex,
+    uint64_t ptsUs,
+    uint64_t durationUs,
+    ComPtr<IMFSample>& sampleOut) {
+  ComPtr<IMFMediaBuffer> mediaBuf;
+  if (useD3dManager_) {
+    HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12Tex, 0, FALSE, &mediaBuf);
+    if (SUCCEEDED(hr) && mediaBuf) {
+      ComPtr<IMF2DBuffer> buf2d;
+      if (SUCCEEDED(mediaBuf.As(&buf2d)) && buf2d) {
+        DWORD len = 0;
+        if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
+          mediaBuf->SetCurrentLength(len);
+        }
+      }
+    } else {
+      useD3dManager_ = false;
+      mediaBuf.Reset();
+    }
+  }
+
+  if (!mediaBuf) {
+    // Fallback: stage NV12 texture to CPU memory buffer for MFTs that decline D3D manager
+    if (!device_ || !context_) {
+      lastError_ = "no_d3d_ctx";
+      return false;
+    }
+    if (!cpuStagingNv12_) {
+      D3D11_TEXTURE2D_DESC td{};
+      td.Width = width_;
+      td.Height = height_;
+      td.MipLevels = 1;
+      td.ArraySize = 1;
+      td.Format = DXGI_FORMAT_NV12;
+      td.SampleDesc.Count = 1;
+      td.Usage = D3D11_USAGE_STAGING;
+      td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+      if (FAILED(device_->CreateTexture2D(&td, nullptr, &cpuStagingNv12_))) {
+        lastError_ = "staging_nv12_failed";
+        return false;
+      }
+    }
+    context_->CopyResource(cpuStagingNv12_.Get(), nv12Tex);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr = context_->Map(cpuStagingNv12_.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr) || !mapped.pData) {
+      lastError_ = hrTag("map_nv12", hr);
+      return false;
+    }
+    const DWORD nv12Bytes = width_ * height_ * 3 / 2;
+    hr = MFCreateMemoryBuffer(nv12Bytes, &mediaBuf);
+    if (FAILED(hr) || !mediaBuf) {
+      context_->Unmap(cpuStagingNv12_.Get(), 0);
+      lastError_ = hrTag("alloc_nv12", hr);
+      return false;
+    }
+    BYTE* dst = nullptr;
+    if (SUCCEEDED(mediaBuf->Lock(&dst, nullptr, nullptr)) && dst) {
+      const uint8_t* srcY = static_cast<const uint8_t*>(mapped.pData);
+      for (uint32_t y = 0; y < height_; ++y) {
+        std::memcpy(dst + y * width_, srcY + y * mapped.RowPitch, width_);
+      }
+      const uint8_t* srcUv = srcY + height_ * mapped.RowPitch;
+      uint8_t* dstUv = dst + width_ * height_;
+      for (uint32_t y = 0; y < height_ / 2; ++y) {
+        std::memcpy(dstUv + y * width_, srcUv + y * mapped.RowPitch, width_);
+      }
+      mediaBuf->Unlock();
+      mediaBuf->SetCurrentLength(nv12Bytes);
+    }
+    context_->Unmap(cpuStagingNv12_.Get(), 0);
+  }
+
+  HRESULT hr = MFCreateSample(&sampleOut);
+  if (FAILED(hr) || !sampleOut) {
+    lastError_ = hrTag("create_sample", hr);
+    return false;
+  }
+  sampleOut->AddBuffer(mediaBuf.Get());
+  sampleOut->SetSampleTime(static_cast<LONGLONG>(ptsUs * 10));
+  sampleOut->SetSampleDuration(static_cast<LONGLONG>(durationUs * 10));
+  return true;
+}
+
 bool MfHardwareEncoder::extractSampleBytes(IMFSample* sample, EncodedPacket& outPacket) {
   if (!sample) return false;
   ComPtr<IMFMediaBuffer> buf;
@@ -235,43 +342,50 @@ bool MfHardwareEncoder::extractSampleBytes(IMFSample* sample, EncodedPacket& out
 }
 
 bool MfHardwareEncoder::drainOutputSync(EncodedPacket& outPacket) {
-  MFT_OUTPUT_DATA_BUFFER outData{};
-  outData.dwStreamID = outStreamId_;
-  ComPtr<IMFSample> allocatedSample;
-  if (!providesSamples_) {
-    if (FAILED(MFCreateSample(&allocatedSample))) return false;
-    ComPtr<IMFMediaBuffer> mb;
-    if (FAILED(MFCreateMemoryBuffer(outBufSize_ > 0 ? outBufSize_ : (2 * 1024 * 1024), &mb))) return false;
-    allocatedSample->AddBuffer(mb.Get());
-    outData.pSample = allocatedSample.Get();
-  }
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    MFT_OUTPUT_DATA_BUFFER outData{};
+    outData.dwStreamID = outStreamId_;
+    ComPtr<IMFSample> allocatedSample;
+    if (!providesSamples_) {
+      if (FAILED(MFCreateSample(&allocatedSample))) return false;
+      ComPtr<IMFMediaBuffer> mb;
+      if (FAILED(MFCreateMemoryBuffer(outBufSize_ > 0 ? outBufSize_ : (2 * 1024 * 1024), &mb))) return false;
+      allocatedSample->AddBuffer(mb.Get());
+      outData.pSample = allocatedSample.Get();
+    }
 
-  DWORD status = 0;
-  HRESULT hr = mft_->ProcessOutput(0, 1, &outData, &status);
-  if (outData.pEvents) {
-    outData.pEvents->Release();
-    outData.pEvents = nullptr;
-  }
-  if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-    ComPtr<IMFMediaType> newType;
-    if (SUCCEEDED(mft_->GetOutputAvailableType(outStreamId_, 0, &newType)) && newType) {
-      mft_->SetOutputType(outStreamId_, newType.Get(), 0);
+    DWORD status = 0;
+    HRESULT hr = mft_->ProcessOutput(0, 1, &outData, &status);
+    if (outData.pEvents) {
+      outData.pEvents->Release();
+      outData.pEvents = nullptr;
     }
-    MFT_OUTPUT_STREAM_INFO info{};
-    if (SUCCEEDED(mft_->GetOutputStreamInfo(outStreamId_, &info))) {
-      providesSamples_ = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
-      if (info.cbSize > 0) outBufSize_ = info.cbSize;
+    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+      ComPtr<IMFMediaType> newType;
+      if (SUCCEEDED(mft_->GetOutputAvailableType(outStreamId_, 0, &newType)) && newType) {
+        mft_->SetOutputType(outStreamId_, newType.Get(), 0);
+      }
+      MFT_OUTPUT_STREAM_INFO info{};
+      if (SUCCEEDED(mft_->GetOutputStreamInfo(outStreamId_, &info))) {
+        providesSamples_ = (info.dwFlags & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES)) != 0;
+        if (info.cbSize > 0) outBufSize_ = info.cbSize;
+      }
+      continue;
     }
-    return false;
+    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+      return false;
+    }
+    if (FAILED(hr) || !outData.pSample) {
+      lastError_ = hrTag("proc_out", hr);
+      return false;
+    }
+    bool ok = extractSampleBytes(outData.pSample, outPacket);
+    if (providesSamples_) {
+      outData.pSample->Release();
+    }
+    return ok;
   }
-  if (FAILED(hr) || !outData.pSample) {
-    return false;
-  }
-  bool ok = extractSampleBytes(outData.pSample, outPacket);
-  if (providesSamples_) {
-    outData.pSample->Release();
-  }
-  return ok;
+  return false;
 }
 
 bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<EncodedPacket>& outPackets) {
@@ -284,7 +398,6 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     }
   };
 
-  // 1. Non-blocking drain of any pending events so NeedInput credits and outputs are never lost
   for (int i = 0; i < 16; ++i) {
     ComPtr<IMFMediaEvent> evt;
     HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
@@ -296,11 +409,13 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     } else if (met == METransformHaveOutput) {
       drainOne();
     } else if (met == MEError) {
+      HRESULT statusHr = S_OK;
+      evt->GetStatus(&statusHr);
+      lastError_ = hrTag("me_err", statusHr);
       return false;
     }
   }
 
-  // 2. If we have no NeedInput credit yet, wait for the next NeedInput (while draining any Output)
   for (int waitIter = 0; pendingNeedInputCount_ <= 0 && waitIter < 8; ++waitIter) {
     ComPtr<IMFMediaEvent> evt;
     HRESULT hr = eventGen_->GetEvent(0, &evt);
@@ -312,19 +427,25 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     } else if (met == METransformHaveOutput) {
       drainOne();
     } else if (met == MEError) {
+      HRESULT statusHr = S_OK;
+      evt->GetStatus(&statusHr);
+      lastError_ = hrTag("me_err", statusHr);
       return false;
     }
   }
 
-  // 3. Submit input frame if credit is available
   if (pendingNeedInputCount_ > 0) {
     HRESULT hr = mft_->ProcessInput(inStreamId_, inputSample, 0);
     if (SUCCEEDED(hr)) {
       --pendingNeedInputCount_;
+    } else {
+      lastError_ = hrTag("proc_in", hr);
+      if (useD3dManager_) {
+        useD3dManager_ = false;
+      }
     }
   }
 
-  // 4. Non-blocking check for output produced by this or an earlier pipelined frame
   for (int i = 0; i < 8; ++i) {
     ComPtr<IMFMediaEvent> evt;
     HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
@@ -336,6 +457,9 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     } else if (met == METransformHaveOutput) {
       drainOne();
     } else if (met == MEError) {
+      HRESULT statusHr = S_OK;
+      evt->GetStatus(&statusHr);
+      lastError_ = hrTag("me_err", statusHr);
       return false;
     }
   }
@@ -355,30 +479,23 @@ bool MfHardwareEncoder::encodeNv12Texture(
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
   }
 
-  ComPtr<IMFMediaBuffer> dxgiBuf;
-  HRESULT hr = MFCreateDXGISurfaceBuffer(__uuidof(ID3D11Texture2D), nv12Tex, 0, FALSE, &dxgiBuf);
-  if (FAILED(hr) || !dxgiBuf) return false;
-
-  ComPtr<IMF2DBuffer> buf2d;
-  if (SUCCEEDED(dxgiBuf.As(&buf2d)) && buf2d) {
-    DWORD len = 0;
-    if (SUCCEEDED(buf2d->GetContiguousLength(&len))) {
-      dxgiBuf->SetCurrentLength(len);
-    }
-  }
-
   ComPtr<IMFSample> sample;
-  if (FAILED(MFCreateSample(&sample)) || !sample) return false;
-  sample->AddBuffer(dxgiBuf.Get());
-  sample->SetSampleTime(static_cast<LONGLONG>(ptsUs * 10));
-  sample->SetSampleDuration(static_cast<LONGLONG>(durationUs * 10));
+  if (!createInputSample(nv12Tex, ptsUs, durationUs, sample)) {
+    return false;
+  }
 
   if (isAsync_) {
     return processAsyncFrame(sample.Get(), outPackets);
   }
 
-  hr = mft_->ProcessInput(inStreamId_, sample.Get(), 0);
-  if (FAILED(hr)) return false;
+  HRESULT hr = mft_->ProcessInput(inStreamId_, sample.Get(), 0);
+  if (FAILED(hr)) {
+    lastError_ = hrTag("proc_in", hr);
+    if (useD3dManager_) {
+      useD3dManager_ = false;
+    }
+    return false;
+  }
   EncodedPacket pkt;
   if (drainOutputSync(pkt) && !pkt.data.empty()) {
     outPackets.push_back(std::move(pkt));

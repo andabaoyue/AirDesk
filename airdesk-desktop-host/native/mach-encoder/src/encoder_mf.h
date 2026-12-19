@@ -49,12 +49,19 @@ class MfHardwareEncoder {
   void requestIdr();
   bool updateBitrateKbps(uint32_t bitrateKbps);
   const std::string& activeCodec() const { return activeCodec_; }
+  const std::string& lastError() const { return lastError_; }
+  bool isAsync() const { return isAsync_; }
+  bool usingD3dManager() const { return useD3dManager_; }
 
  private:
+  bool createInputSample(ID3D11Texture2D* nv12Tex, uint64_t ptsUs, uint64_t durationUs, Microsoft::WRL::ComPtr<IMFSample>& sampleOut);
   bool drainOutputSync(EncodedPacket& outPacket);
   bool processAsyncFrame(IMFSample* inputSample, std::vector<EncodedPacket>& outPackets);
   bool extractSampleBytes(IMFSample* sample, EncodedPacket& outPacket);
 
+  ID3D11Device* device_ = nullptr;
+  Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> cpuStagingNv12_;
   Microsoft::WRL::ComPtr<IMFTransform> mft_;
   Microsoft::WRL::ComPtr<ICodecAPI> codecApi_;
   Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgiMgr_;
@@ -63,11 +70,15 @@ class MfHardwareEncoder {
   UINT resetToken_ = 0;
   DWORD inStreamId_ = 0;
   DWORD outStreamId_ = 0;
+  uint32_t width_ = 0;
+  uint32_t height_ = 0;
   bool isAsync_ = false;
+  bool useD3dManager_ = false;
   bool providesSamples_ = false;
   int pendingNeedInputCount_ = 0;
   uint32_t outBufSize_ = 0;
   std::string activeCodec_ = "h264";
+  std::string lastError_;
   std::atomic<bool> forceIdrPending_{ true };
 };
 
