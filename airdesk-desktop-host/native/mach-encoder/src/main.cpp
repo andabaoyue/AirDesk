@@ -244,8 +244,10 @@ void runEncodeLoop(
   uint32_t encCallsInSec = 0;
   uint32_t initialFailStreak = 0;
   bool inSecureDesktop = false;
+  bool pendingIdrFlush = true;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
+  auto lastEncodedAt = startClock;
 
   while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
@@ -256,9 +258,12 @@ void runEncodeLoop(
     }
     if (idrRequested.exchange(false)) {
       encoder.requestIdr();
+      pendingIdrFlush = true;
     }
 
-    const uint32_t acqTimeout = inSecureDesktop ? 250 : (capture.hasValidFrame() ? 8 : 50);
+    // Keep short acquireFrame timeout (16ms) even when idle so any 1-pixel desktop change
+    // wakes DXGI immediately with zero wakeup latency, while skipping redundant re-encodes.
+    const uint32_t acqTimeout = inSecureDesktop ? 250 : (capture.hasValidFrame() ? 16 : 50);
     const auto status = capture.acquireFrame(acqTimeout);
     if (status == airdesk::CaptureStatus::Ok) ++capOkInSec;
     if (status == airdesk::CaptureStatus::SecureDesktop) {
@@ -272,6 +277,7 @@ void runEncodeLoop(
     if (inSecureDesktop) {
       inSecureDesktop = false;
       encoder.requestIdr();
+      pendingIdrFlush = true;
     }
     if (status == airdesk::CaptureStatus::FatalError) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"dxgi_capture_fatal\"}");
@@ -281,12 +287,23 @@ void runEncodeLoop(
       if (!initPipeline()) break;
       codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
       encoder.requestIdr();
+      pendingIdrFlush = true;
     }
 
-    if (capture.hasValidFrame() && capture.currentBgraTexture()) {
+    const auto preEncodeNow = std::chrono::steady_clock::now();
+    const auto idleSinceEncodeMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastEncodedAt).count();
+    const bool skipIdleReencode =
+        (status == airdesk::CaptureStatus::Timeout) &&
+        (frameId > 0) &&
+        !pendingIdrFlush &&
+        (idleSinceEncodeMs < 200);
+
+    if (!skipIdleReencode && capture.hasValidFrame() && capture.currentBgraTexture()) {
       if (csc.convertBgraToNv12(capture.currentBgraTexture())) {
         ++cscOkInSec;
         const auto now = std::chrono::steady_clock::now();
+        lastEncodedAt = now;
         const uint64_t ptsUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(now - startClock).count());
         std::vector<airdesk::EncodedPacket> pkts;
@@ -314,6 +331,9 @@ void runEncodeLoop(
               emitJsonLine("{\"event\":\"error\",\"reason\":\"pipe_write_failed\"}");
               pipeFailed = true;
               break;
+            }
+            if (pkt.keyframe) {
+              pendingIdrFlush = false;
             }
             ++framesInSec;
             bytesInSec += pkt.data.size();

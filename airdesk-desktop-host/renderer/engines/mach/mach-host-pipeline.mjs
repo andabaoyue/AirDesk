@@ -90,9 +90,14 @@ export function createMachHostPipeline({
       return { sent: false, reason: 'backpressure_drop_idr' };
     }
 
-    if (needIdrAfterDrain && buffered < drainResumeThresholdBytes) {
-      needIdrAfterDrain = false;
-      handlePli('backpressure_drain');
+    if (needIdrAfterDrain) {
+      if (buffered < drainResumeThresholdBytes) {
+        handlePli('backpressure_drain');
+      }
+      if (!meta.keyframe) {
+        droppedDeltaFrames += 1;
+        return { sent: false, reason: 'awaiting_idr_after_drop' };
+      }
     }
 
     frameSeq = (frameSeq + 1) >>> 0;
@@ -112,6 +117,9 @@ export function createMachHostPipeline({
     try {
       for (let i = 0; i < packets.length; i++) {
         dc.send(packets[i]);
+      }
+      if (meta.keyframe) {
+        needIdrAfterDrain = false;
       }
       sentFrames += 1;
       return { sent: true, frameId: frameSeq, fragments: packets.length };

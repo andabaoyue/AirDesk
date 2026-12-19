@@ -10168,6 +10168,28 @@ async function runTrafficMeterAndStoreTests() {
   reasm.pushPacket(stalePkts[1]);
   assert.equal(reasm.getStats().pendingSlots, 0, 'late fragment of expired frameId must not resurrect zombie slot');
 
+  // Behavioral test: machHostPipeline must NOT send delta frames after a backpressure drop until an IDR arrives
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const fakeDc = { readyState: 'open', bufferedAmount: 600 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  let hostPliReason = '';
+  const hp = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    onRequestIdr: (r) => { hostPliReason = r; },
+  });
+  hp.configure({ bitrateKbps: 20000, minKbps: 8000 });
+  const makeSidecarBuf = (isKey) => {
+    const b = new Uint8Array(24 + 64);
+    b[0] = 0x41; b[1] = 0x4d; b[2] = 0x01;
+    b[3] = encodeAmf1Flags({ keyframe: isKey, hasConfig: isKey, codec: 'hevc' });
+    return b;
+  };
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).reason, 'backpressure_drop_delta');
+  fakeDc.bufferedAmount = 0; // drained, but still awaiting IDR
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).reason, 'awaiting_idr_after_drop');
+  assert.equal(hostPliReason, 'backpressure_drain');
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(true)).sent, true, 'keyframe clears awaiting_idr_after_drop');
+  assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).sent, true, 'delta resumes cleanly after keyframe');
+
   // Zero-byte session returns null so failed dials do not pollute history
   fakeNow = 20000;
   meter.startSession({ hostLabel: 'EmptyHost' });

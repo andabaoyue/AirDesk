@@ -28,9 +28,12 @@ function createMachNativeManager({
   let pipeAuthed = false;
   let pipeConnected = false;
   let pipeFramesIn = 0;
+  let pipeFramesDroppedOverload = 0;
+  let awaitingKeyframeAfterDrop = false;
   let lastEvent = null;
   let lastStopReason = '';
-  let rxBuf = Buffer.alloc(0);
+  let rxChunks = [];
+  let rxTotalBytes = 0;
   let lastStats = null;
 
   function resolveBinaryPath() {
@@ -130,14 +133,36 @@ function createMachNativeManager({
     });
   }
 
+  function takeRxBytes(n) {
+    if (rxTotalBytes < n) return null;
+    const flat = rxChunks.length === 1 ? rxChunks[0] : Buffer.concat(rxChunks, rxTotalBytes);
+    const out = Buffer.from(flat.subarray(0, n));
+    const rem = flat.subarray(n);
+    rxChunks = rem.length > 0 ? [rem] : [];
+    rxTotalBytes = rem.length;
+    return out;
+  }
+
+  function peekRxUint32LE() {
+    if (rxTotalBytes < 4) return -1;
+    if (rxChunks[0].length >= 4) return rxChunks[0].readUInt32LE(0);
+    const flat = Buffer.concat(rxChunks, rxTotalBytes);
+    rxChunks = [flat];
+    return flat.readUInt32LE(0);
+  }
+
   function handlePipeData(chunk, onFrame) {
-    rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : Buffer.from(chunk);
+    if (chunk && chunk.length > 0) {
+      rxChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      rxTotalBytes += chunk.length;
+    }
 
     if (!pipeAuthed) {
-      if (rxBuf.length < PIPE_SECRET_BYTES) return;
-      const receivedSecret = rxBuf.subarray(0, PIPE_SECRET_BYTES);
+      if (rxTotalBytes < PIPE_SECRET_BYTES) return;
+      const receivedSecret = takeRxBytes(PIPE_SECRET_BYTES);
       if (
         !expectedSecretBuf ||
+        !receivedSecret ||
         receivedSecret.length !== expectedSecretBuf.length ||
         !crypto.timingSafeEqual(receivedSecret, expectedSecretBuf)
       ) {
@@ -146,20 +171,38 @@ function createMachNativeManager({
         return;
       }
       pipeAuthed = true;
-      rxBuf = rxBuf.subarray(PIPE_SECRET_BYTES);
     }
 
-    while (rxBuf.length >= 4) {
-      const frameLen = rxBuf.readUInt32LE(0);
+    let framesThisTick = 0;
+    while (rxTotalBytes >= 4) {
+      const frameLen = peekRxUint32LE();
       if (frameLen < MIN_PIPE_FRAME_BYTES || frameLen > MAX_PIPE_FRAME_BYTES) {
         stopSession('sidecar_protocol_error');
         sendHostEvent('airdesk:mach-native-event', { event: 'error', reason: 'sidecar_protocol_error' });
         return;
       }
-      if (rxBuf.length < 4 + frameLen) break;
-      const frameBuf = Buffer.from(rxBuf.subarray(4, 4 + frameLen));
-      rxBuf = rxBuf.subarray(4 + frameLen);
+      if (rxTotalBytes < 4 + frameLen) break;
+      const packet = takeRxBytes(4 + frameLen);
+      const frameBuf = packet.subarray(4);
       pipeFramesIn += 1;
+      framesThisTick += 1;
+
+      const isKeyframe = (frameBuf[3] & 1) !== 0;
+      if (awaitingKeyframeAfterDrop) {
+        if (!isKeyframe) {
+          pipeFramesDroppedOverload += 1;
+          continue;
+        }
+        awaitingKeyframeAfterDrop = false;
+      } else if (!isKeyframe && (framesThisTick > 3 || rxTotalBytes > 1024 * 1024)) {
+        // Main-process overload protection: never drop an isolated delta without requesting
+        // a fresh IDR, otherwise the WebCodecs decoder will corrupt or fall back.
+        pipeFramesDroppedOverload += 1;
+        awaitingKeyframeAfterDrop = true;
+        requestIdr('main_overload_drop');
+        continue;
+      }
+
       if (typeof onFrame === 'function') {
         onFrame(frameBuf);
       } else if (activePortMain) {
@@ -175,9 +218,11 @@ function createMachNativeManager({
     sessionActive = false;
     pipeAuthed = false;
     pipeConnected = false;
+    awaitingKeyframeAfterDrop = false;
     lastStopReason = String(reason || 'stopped');
     expectedSecretBuf = null;
-    rxBuf = Buffer.alloc(0);
+    rxChunks = [];
+    rxTotalBytes = 0;
 
     if (activeProc && !activeProc.killed) {
       try {
@@ -237,9 +282,12 @@ function createMachNativeManager({
     pipeAuthed = false;
     pipeConnected = false;
     pipeFramesIn = 0;
+    pipeFramesDroppedOverload = 0;
+    awaitingKeyframeAfterDrop = false;
     lastEvent = null;
     lastStats = null;
-    rxBuf = Buffer.alloc(0);
+    rxChunks = [];
+    rxTotalBytes = 0;
 
     return new Promise((resolve) => {
       const server = net.createServer((sock) => {
@@ -354,6 +402,7 @@ function createMachNativeManager({
       pipeConnected,
       pipeAuthed,
       pipeFramesIn,
+      pipeFramesDroppedOverload,
       lastEvent,
       lastStats,
       lastStopReason,

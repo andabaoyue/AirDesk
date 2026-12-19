@@ -3646,6 +3646,10 @@ async function handleOffer(remoteSdp) {
             activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
               ? Number(activeDisp.scaleFactor)
               : 1;
+          const isWanMachPath = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
+          const effectiveMachFps = isWanMachPath
+            ? Math.min(activeSessionTargetFps || 60, 60)
+            : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 120);
           const fullMachBitrateKbps = activeTargetBitrateKbps || 40000;
           const initialMachBitrateKbps = Math.min(fullMachBitrateKbps, 15000);
           const startRes = await window.airdeskAPI.machNativeStart({
@@ -3653,7 +3657,7 @@ async function handleOffer(remoteSdp) {
             chroma: decision.chroma,
             bitDepth: decision.bitDepth,
             captureApi: decision.captureApi,
-            fps: getActiveDisplayRefreshRateHz(),
+            fps: effectiveMachFps,
             bitrateKbps: initialMachBitrateKbps,
             ...(activeDisp && activeDisp.bounds
               ? {
@@ -3687,7 +3691,7 @@ async function handleOffer(remoteSdp) {
                 chroma: decision.chroma,
                 bitDepth: decision.bitDepth,
                 captureApi: decision.captureApi,
-                fps: getActiveDisplayRefreshRateHz(),
+                fps: effectiveMachFps,
                 bitrateKbps: activeTargetBitrateKbps || 40000,
                 fallbackReason: '',
               })
