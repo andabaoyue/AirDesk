@@ -560,6 +560,7 @@ const lanServerManager = createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes: MAX_FILE_TRANSFER_BYTES,
   buildEmbeddedMobileClientHtml,
+  getMachNativeDiagnostics: () => (machNativeManager ? machNativeManager.getDiagnostics() : null),
   onWakeHostForReconnect: () => wakeHostForReconnect(),
 });
 

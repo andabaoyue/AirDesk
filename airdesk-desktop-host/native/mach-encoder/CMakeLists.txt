@@ -38,4 +38,6 @@ target_link_libraries(airdesk-mach-encoder PRIVATE
   ole32.lib
   oleaut32.lib
   advapi32.lib
+  gdi32.lib
+  user32.lib
 )

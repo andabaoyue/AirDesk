@@ -26,6 +26,10 @@ function createMachNativeManager({
   let sessionActive = false;
   let expectedSecretBuf = null;
   let pipeAuthed = false;
+  let pipeConnected = false;
+  let pipeFramesIn = 0;
+  let lastEvent = null;
+  let lastStopReason = '';
   let rxBuf = Buffer.alloc(0);
   let lastStats = null;
 
@@ -155,6 +159,7 @@ function createMachNativeManager({
       if (rxBuf.length < 4 + frameLen) break;
       const frameBuf = Buffer.from(rxBuf.subarray(4, 4 + frameLen));
       rxBuf = rxBuf.subarray(4 + frameLen);
+      pipeFramesIn += 1;
       if (typeof onFrame === 'function') {
         onFrame(frameBuf);
       } else if (activePortMain) {
@@ -169,6 +174,8 @@ function createMachNativeManager({
     const wasActive = sessionActive;
     sessionActive = false;
     pipeAuthed = false;
+    pipeConnected = false;
+    lastStopReason = String(reason || 'stopped');
     expectedSecretBuf = null;
     rxBuf = Buffer.alloc(0);
 
@@ -228,6 +235,10 @@ function createMachNativeManager({
     expectedSecretBuf = crypto.randomBytes(PIPE_SECRET_BYTES);
     const secretHex = expectedSecretBuf.toString('hex');
     pipeAuthed = false;
+    pipeConnected = false;
+    pipeFramesIn = 0;
+    lastEvent = null;
+    lastStats = null;
     rxBuf = Buffer.alloc(0);
 
     return new Promise((resolve) => {
@@ -237,6 +248,7 @@ function createMachNativeManager({
           return;
         }
         activePipeSocket = sock;
+        pipeConnected = true;
         sock.on('data', (chunk) => handlePipeData(chunk, onFrame));
         sock.on('error', () => {});
       });
@@ -280,6 +292,7 @@ function createMachNativeManager({
               if (!line) continue;
               try {
                 const evt = JSON.parse(line);
+                lastEvent = evt;
                 if (evt.event === 'stats') lastStats = evt;
                 sendHostEvent('airdesk:mach-native-event', evt);
               } catch {}
@@ -336,6 +349,15 @@ function createMachNativeManager({
     requestIdr,
     isActive: () => sessionActive,
     getLastStats: () => lastStats,
+    getDiagnostics: () => ({
+      active: sessionActive,
+      pipeConnected,
+      pipeAuthed,
+      pipeFramesIn,
+      lastEvent,
+      lastStats,
+      lastStopReason,
+    }),
     MAX_PIPE_FRAME_BYTES,
   };
 }

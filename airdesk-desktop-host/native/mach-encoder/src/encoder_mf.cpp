@@ -438,10 +438,12 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     HRESULT hr = mft_->ProcessInput(inStreamId_, inputSample, 0);
     if (SUCCEEDED(hr)) {
       --pendingNeedInputCount_;
+      lastError_.clear();
     } else {
       lastError_ = hrTag("proc_in", hr);
       if (useD3dManager_) {
         useD3dManager_ = false;
+        mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
       }
     }
   }
@@ -493,9 +495,11 @@ bool MfHardwareEncoder::encodeNv12Texture(
     lastError_ = hrTag("proc_in", hr);
     if (useD3dManager_) {
       useD3dManager_ = false;
+      mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
     }
     return false;
   }
+  lastError_.clear();
   EncodedPacket pkt;
   if (drainOutputSync(pkt) && !pkt.data.empty()) {
     outPackets.push_back(std::move(pkt));

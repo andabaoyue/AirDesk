@@ -242,6 +242,7 @@ void runEncodeLoop(
   uint32_t cscOkInSec = 0;
   uint32_t cscFailInSec = 0;
   uint32_t encCallsInSec = 0;
+  uint32_t initialFailStreak = 0;
   bool inSecureDesktop = false;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
@@ -316,11 +317,21 @@ void runEncodeLoop(
             }
             ++framesInSec;
             bytesInSec += pkt.data.size();
+            initialFailStreak = 0;
+          }
+        } else if (frameId == 0 && !encoder.lastError().empty()) {
+          if (++initialFailStreak >= 30) {
+            emitJsonLine("{\"event\":\"error\",\"reason\":\"encode_or_csc_failed:" + encoder.lastError() + "\"}");
+            break;
           }
         }
         if (pipeFailed) break;
       } else {
         ++cscFailInSec;
+        if (frameId == 0 && ++initialFailStreak >= 30) {
+          emitJsonLine("{\"event\":\"error\",\"reason\":\"encode_or_csc_failed:csc_convert_failed\"}");
+          break;
+        }
       }
     }
 
@@ -378,6 +389,19 @@ void runEncodeLoop(
 } // namespace
 
 int main(int argc, char** argv) {
+  // Declare Per-Monitor DPI awareness so GDI BitBlt fallback uses physical pixel
+  // coordinates matching DXGI DesktopCoordinates on scaled displays (125%/150%/200%).
+  if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+    using SetDpiCtxFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
+    auto setDpiCtx = reinterpret_cast<SetDpiCtxFn>(
+        GetProcAddress(user32, "SetProcessDpiAwarenessContext"));
+    if (!setDpiCtx || !setDpiCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)) {
+      SetProcessDPIAware();
+    }
+  } else {
+    SetProcessDPIAware();
+  }
+
   std::string mode;
   std::string pipeName;
   std::string secretHex;

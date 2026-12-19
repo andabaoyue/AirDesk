@@ -20,6 +20,8 @@ void DxgiCapture::shutdown() {
   device_.Reset();
   width_ = 0;
   height_ = 0;
+  consecutiveTimeouts_ = 0;
+  outputRect_ = {};
   hasFrame_ = false;
 }
 
@@ -55,6 +57,7 @@ bool DxgiCapture::init(const DisplayBounds& targetBounds, std::string& errOut) {
       if (!targetBounds.hasBounds) {
         chosenAdapter = adapter;
         chosenOutput1 = out1;
+        outputRect_ = oDesc.DesktopCoordinates;
         bestScore = 0;
         break;
       }
@@ -72,6 +75,7 @@ bool DxgiCapture::init(const DisplayBounds& targetBounds, std::string& errOut) {
         bestScore = score;
         chosenAdapter = adapter;
         chosenOutput1 = out1;
+        outputRect_ = oDesc.DesktopCoordinates;
       }
     }
     if (!targetBounds.hasBounds && chosenOutput1) break;
@@ -147,8 +151,50 @@ bool DxgiCapture::recreateDuplication(std::string& errOut) {
   duplication_->GetDesc(&desc);
   width_ = desc.ModeDesc.Width;
   height_ = desc.ModeDesc.Height;
+  consecutiveTimeouts_ = 0;
   hasFrame_ = false;
   return ensureCopyTexture(width_, height_, DXGI_FORMAT_B8G8R8A8_UNORM);
+}
+
+bool DxgiCapture::seedInitialFrameViaGdi() {
+  if (!context_ || !stagingCopy_ || width_ == 0 || height_ == 0) return false;
+  D3D11_TEXTURE2D_DESC td{};
+  stagingCopy_->GetDesc(&td);
+  if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM || td.Width != width_ || td.Height != height_) {
+    return false;
+  }
+  HDC screenDc = GetDC(nullptr);
+  if (!screenDc) return false;
+  HDC memDc = CreateCompatibleDC(screenDc);
+  if (!memDc) {
+    ReleaseDC(nullptr, screenDc);
+    return false;
+  }
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = static_cast<LONG>(width_);
+  bmi.bmiHeader.biHeight = -static_cast<LONG>(height_); // top-down BGRA
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+  void* bits = nullptr;
+  HBITMAP dib = CreateDIBSection(memDc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  bool ok = false;
+  if (dib && bits) {
+    HGDIOBJ prev = SelectObject(memDc, dib);
+    const int srcX = outputRect_.left;
+    const int srcY = outputRect_.top;
+    if (BitBlt(memDc, 0, 0, static_cast<int>(width_), static_cast<int>(height_), screenDc, srcX, srcY, SRCCOPY | CAPTUREBLT)) {
+      context_->UpdateSubresource(stagingCopy_.Get(), 0, nullptr, bits, width_ * 4, 0);
+      hasFrame_ = true;
+      ok = true;
+    }
+    SelectObject(memDc, prev);
+  }
+  if (dib) DeleteObject(dib);
+  DeleteDC(memDc);
+  ReleaseDC(nullptr, screenDc);
+  return ok;
 }
 
 bool DxgiCapture::ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
@@ -186,8 +232,15 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
   ComPtr<IDXGIResource> desktopRes;
   HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
   if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+    if (!hasFrame_ && ++consecutiveTimeouts_ >= 3) {
+      consecutiveTimeouts_ = 0;
+      if (seedInitialFrameViaGdi()) {
+        return CaptureStatus::Ok;
+      }
+    }
     return CaptureStatus::Timeout;
   }
+  consecutiveTimeouts_ = 0;
   if (hr == E_ACCESSDENIED) {
     duplication_.Reset();
     return CaptureStatus::SecureDesktop;

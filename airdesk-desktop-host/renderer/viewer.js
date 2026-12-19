@@ -123,6 +123,7 @@ let remoteHostVideoEncoders = null;
 let remoteHostPlatform = '';
 let remoteHostMachNative = null;
 let clientMachWebCodecsCaps = null;
+let clientMachWebCodecsCapsPromise = null;
 let machVideoDc = null;
 let machNativeActive = false;
 let machNativeMeta = {
@@ -146,11 +147,12 @@ const machFrameReassembler = createMachFrameReassembler({
   },
 });
 
-probeClientMachWebCodecsCaps()
+clientMachWebCodecsCapsPromise = probeClientMachWebCodecsCaps()
   .then((caps) => {
     clientMachWebCodecsCaps = caps;
+    return caps;
   })
-  .catch(() => {});
+  .catch(() => null);
 
 function updateMachPipelineBadgeUi() {
   const badgeEl = document.getElementById('vMachHudPipelineBadge');
@@ -1527,7 +1529,8 @@ function applyReceiverLatencyHint(opts = {}) {
   const lat = VIEWER_LATENCY_MODES[viewerPrefs.latencyMode] || VIEWER_LATENCY_MODES.balanced;
   const hasOverride =
     typeof cfg.targetMsOverride === 'number' && Number.isFinite(cfg.targetMsOverride) && cfg.targetMsOverride >= 0;
-  const targetMs = hasOverride ? Math.round(cfg.targetMsOverride) : Math.round(lat.playoutDelayHintSec * 1000);
+  const baseMs = activeEngineMode === ENGINE_MODES.MACH ? 0 : Math.round(lat.playoutDelayHintSec * 1000);
+  const targetMs = hasOverride ? Math.round(cfg.targetMsOverride) : baseMs;
   const hintSec = targetMs / 1000;
   const receivers = cfg.videoOnly ? [videoReceiver] : [videoReceiver, audioReceiver];
   if (videoReceiver) {
@@ -2906,25 +2909,27 @@ async function startRtc(
       .catch(() => {});
   };
 
-  reliableDc.onopen = () => {
+  reliableDc.onopen = async () => {
     if (isStale()) return;
     sendCurrentPolicy();
-    if (
-      activeEngineMode === ENGINE_MODES.MACH &&
-      activeMediaMode !== 'data_only' &&
-      remoteHostMachNative &&
-      remoteHostMachNative.supported &&
-      clientMachWebCodecsCaps &&
-      clientMachWebCodecsCaps.supported
-    ) {
-      const pipeSel = document.getElementById('vMachPipelineSelect');
-      const chromaSel = document.getElementById('vMachChromaSelect');
-      sendReliable({
-        t: 'mach:hello',
-        clientCaps: clientMachWebCodecsCaps,
-        pipelinePref: pipeSel ? pipeSel.value : 'auto',
-        chromaPref: chromaSel ? chromaSel.value : 'auto',
-      });
+    if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
+      if (!clientMachWebCodecsCaps && clientMachWebCodecsCapsPromise) {
+        await Promise.race([
+          clientMachWebCodecsCapsPromise,
+          new Promise((resolve) => setTimeout(resolve, 1500)),
+        ]).catch(() => {});
+        if (isStale()) return;
+      }
+      if (clientMachWebCodecsCaps && clientMachWebCodecsCaps.supported) {
+        const pipeSel = document.getElementById('vMachPipelineSelect');
+        const chromaSel = document.getElementById('vMachChromaSelect');
+        sendReliable({
+          t: 'mach:hello',
+          clientCaps: clientMachWebCodecsCaps,
+          pipelinePref: pipeSel ? pipeSel.value : 'auto',
+          chromaPref: chromaSel ? chromaSel.value : 'auto',
+        });
+      }
     }
     updateHudUi();
   };
@@ -2975,11 +2980,19 @@ async function startRtc(
             viewerMachCanvas.classList.add('is-active');
             if (viewerVideo) viewerVideo.classList.add('is-mach-backing');
             updateMachPipelineBadgeUi();
+            // Request an immediate IDR after decoder is active, with a 300ms retry
+            // in case an earlier mach_dc_open PLI hit the host's 200ms PLI throttle.
+            sendReliable({ t: 'video:pli', reason: 'mach_config_ready' });
+            setTimeout(() => {
+              if (!isStale() && machNativeActive && (!machWebCodecsDecoder || machWebCodecsDecoder.getStats().decodedFrames === 0)) {
+                sendReliable({ t: 'video:pli', reason: 'mach_config_retry' });
+              }
+            }, 300);
             machFirstFrameTimer = setTimeout(() => {
               if (machNativeActive && (!machWebCodecsDecoder || machWebCodecsDecoder.getStats().decodedFrames === 0)) {
                 deactivateMachNativePipeline('first_frame_timeout', true);
               }
-            }, 3000);
+            }, 5000);
           } else {
             deactivateMachNativePipeline('decoder_configure_failed', true);
           }
@@ -3079,6 +3092,9 @@ async function startRtc(
   lastRxBytes = 0;
   lastRxStatsAt = Date.now();
   prevInSnap = null;
+  let postConnectJbDrained = false;
+  let lastMachDecodedFrames = 0;
+  let lastMachStatsAt = 0;
   statsTimer = setInterval(async () => {
     if (isStale()) return;
     try {
@@ -3123,6 +3139,46 @@ async function startRtc(
           viewerTrafficMeter.updateCounters(pairRx, pairTx, chosenPair.id || '');
           updateLiveTrafficUi();
         }
+      }
+      if (machNativeActive && machWebCodecsDecoder) {
+        const nowMach = Date.now();
+        const mStats = machWebCodecsDecoder.getStats();
+        let mFps = latestFps || 0;
+        if (lastMachStatsAt > 0 && nowMach > lastMachStatsAt) {
+          const dFrames = Math.max(0, mStats.decodedFrames - lastMachDecodedFrames);
+          mFps = Math.round((dFrames / ((nowMach - lastMachStatsAt) / 1000)) * 10) / 10;
+        }
+        lastMachDecodedFrames = mStats.decodedFrames;
+        lastMachStatsAt = nowMach;
+        const tSnap = viewerTrafficMeter.getSnapshot();
+        latestFps = mFps;
+        latestDecodeMs = mStats.lastDecodeMs;
+        latestDrops = mStats.droppedQueueFrames;
+        latestJbMs = 0;
+        latestJbTargetMs = 0;
+        latestKbps = Math.round((tSnap.rxBytesPerSec * 8) / 1000);
+        if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
+        updateHudUi();
+        sendReliable({
+          t: 'diag:rx',
+          rxFps: mFps,
+          decodeMs: mStats.lastDecodeMs,
+          decoder: 'WebCodecs',
+          hw: true,
+          jbMs: 0,
+          jbTargetMs: 0,
+          jbMinMs: 0,
+          jbSettingMs: 0,
+          jbBloated: false,
+          jbHealCount: 0,
+          dropped: mStats.droppedQueueFrames,
+          freezes: 0,
+          w: mStats.videoWidth || 0,
+          h: mStats.videoHeight || 0,
+          rttMs: latestRttMs,
+          rxKbps: latestKbps,
+        });
+        return;
       }
       if (!inStat) return;
 
@@ -3188,6 +3244,24 @@ async function startRtc(
       if (typeof inStat.framesDropped === 'number') {
         latestDrops = inStat.framesDropped;
         if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
+      }
+
+      // One-shot post-connect drain: if an initial ICE RTT spike pinned Chromium's
+      // jitterBufferMinimumDelay at 200-250ms, flush it as soon as RTT settles.
+      if (
+        !postConnectJbDrained &&
+        rtcStartedAtMs > 0 &&
+        now - rtcStartedAtMs >= 2500 &&
+        now - rtcStartedAtMs <= 18000 &&
+        latestRttMs !== null &&
+        latestRttMs <= 120 &&
+        ((jbTargetMs !== null && jbTargetMs > 40) || (jbMinMs !== null && jbMinMs > 40))
+      ) {
+        postConnectJbDrained = true;
+        applyReceiverLatencyHint({
+          videoOnly: true,
+          resetNullFirst: true,
+        });
       }
 
       const jbAction = jbGuard.evaluate({
@@ -3442,12 +3516,17 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         agentBridge: resolvedAgentBridge,
         agentWssFallback: resolvedAgentWssFallback,
       };
-      await startRtc(iceServers, {
-        initialControlEnabled: msg.mode === 'full_control',
-        mediaMode: resolvedMediaMode,
-        agentBridge: resolvedAgentBridge,
-        agentWssFallback: resolvedAgentWssFallback,
-      });
+      try {
+        await startRtc(iceServers, {
+          initialControlEnabled: msg.mode === 'full_control',
+          mediaMode: resolvedMediaMode,
+          agentBridge: resolvedAgentBridge,
+          agentWssFallback: resolvedAgentWssFallback,
+        });
+      } catch (err) {
+        console.error('[AirDesk Viewer] startRtc failed:', err);
+        setViewerStatus('建立媒体通道异常：' + (err && err.message ? err.message : String(err)), true);
+      }
     } else if (msg.type === 'session:engine_ready') {
       if (msg.ok === false && msg.busyMcp === true) {
         const forceOk = window.confirm(
@@ -3485,6 +3564,9 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         if (msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux') {
           remoteHostPlatform = msg.hostPlatform;
         }
+        if (msg.hostMachNative && typeof msg.hostMachNative === 'object') {
+          remoteHostMachNative = msg.hostMachNative;
+        }
         cruiseRuntimeHevcBlocked = false;
         lastCruiseActiveCodecLabel = '';
         updateCruiseCodecStatusUi();
@@ -3494,7 +3576,13 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         syncMachControlsUi();
         await cleanupRtc();
         if (lastApprovedStartRtcOpts) {
-          await startRtc(lastApprovedIceServers, lastApprovedStartRtcOpts);
+          try {
+            await startRtc(lastApprovedIceServers, lastApprovedStartRtcOpts);
+          } catch (err) {
+            console.error('[AirDesk Viewer] startRtc failed on engine switch:', err);
+            setViewerStatus('切换引擎重建通道异常：' + (err && err.message ? err.message : String(err)), true);
+            return;
+          }
         }
         setViewerStatus(
           nextMode === ENGINE_MODES.MACH

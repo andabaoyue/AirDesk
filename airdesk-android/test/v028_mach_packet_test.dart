@@ -74,5 +74,49 @@ void main() {
       expect(pliReasons, contains('frame_gap'));
       expect(reassembler.awaitingKeyframe, true);
     });
+
+    test('tolerates 42ms WAN slow-start keyframes and ignores late fragments of expired frames', () {
+      var now = 1000;
+      var pliCount = 0;
+      final reassembler = MachFrameReassembler(
+        nowMs: () => now,
+        onRequestPli: (_, _) => pliCount += 1,
+      );
+
+      final keyPayload = Uint8List(160 * 1024);
+      final flags = amf1FlagKeyframe | amf1FlagHasConfig | (1 << 5);
+      final keyPkts = fragmentMachFrame(
+        keyPayload,
+        frameId: 1,
+        ptsUs: 1000,
+        width: 2560,
+        height: 1600,
+        flags: flags,
+        maxPayloadBytes: 16000,
+      );
+      AssembledMachFrame? assembled;
+      for (var i = 0; i < keyPkts.length; i++) {
+        now = 1000 + i * 14; // ~140ms across 10+ fragments
+        assembled = reassembler.pushPacket(keyPkts[i]);
+      }
+      expect(assembled, isNotNull);
+      expect(pliCount, 0);
+
+      // Expired frame late fragment must not resurrect a zombie slot
+      final stalePkts = fragmentMachFrame(
+        keyPayload,
+        frameId: 2,
+        ptsUs: 2000,
+        width: 2560,
+        height: 1600,
+        flags: flags,
+        maxPayloadBytes: 16000,
+      );
+      now = 2000;
+      expect(reassembler.pushPacket(stalePkts[0]), isNull);
+      now = 2600; // > 450ms keyframeTimeoutMs
+      expect(reassembler.pushPacket(stalePkts[1]), isNull);
+      expect(reassembler.droppedFrames, 1);
+    });
   });
 }

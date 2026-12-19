@@ -39,6 +39,7 @@ function createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes,
   buildEmbeddedMobileClientHtml,
+  getMachNativeDiagnostics = null,
   // Called when a client presents a still-valid trusted token but no room is
   // available yet (host just restarted, or auto-host has not run). The main
   // process uses this to wake the renderer into startHost(). Never called for
@@ -810,6 +811,7 @@ function createLanServerManager({
               hasActiveSession: getHasActiveSession(),
               input: getInputDiagnostics(),
               encoder: getEncoderDiagnostics(),
+              machNative: typeof getMachNativeDiagnostics === 'function' ? getMachNativeDiagnostics() : null,
               mainLoop: getMainLoopDiagnostics(),
             })
           );

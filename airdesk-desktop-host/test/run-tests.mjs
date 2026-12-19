@@ -10087,6 +10087,87 @@ async function runTrafficMeterAndStoreTests() {
   assert.ok(!themeCssSrc.includes('var(--bg-surface)'), 'theme.css must use --surface-1 instead of undefined --bg-surface');
   assert.ok(!themeCssSrc.includes('var(--bg-subtle)'), 'theme.css must use --surface-2 instead of undefined --bg-subtle');
 
+  // Guard: Mach Native startup race & JitterBuffer low-latency fixes
+  const viewerSrcLatency = fs.readFileSync(path.join(rootDir, 'renderer', 'viewer.js'), 'utf8');
+  const hostSrcLatency = fs.readFileSync(path.join(rootDir, 'renderer', 'host.js'), 'utf8');
+  assert.ok(viewerSrcLatency.includes('clientMachWebCodecsCapsPromise'), 'viewer.js must await clientMachWebCodecsCapsPromise before mach:hello');
+  assert.ok(viewerSrcLatency.includes("reason: 'mach_config_ready'"), 'viewer.js must request IDR immediately after mach:config configure');
+  assert.ok(viewerSrcLatency.includes('postConnectJbDrained'), 'viewer.js must include one-shot post-connect jitter buffer drain');
+  assert.ok(
+    viewerSrcLatency.includes('const baseMs = activeEngineMode === ENGINE_MODES.MACH ? 0 :'),
+    'applyReceiverLatencyHint must force 0ms in Mach mode'
+  );
+  assert.ok(hostSrcLatency.includes("machHostPipeline.handlePli('mach_dc_open')"), 'host.js must trigger IDR when machVideoDc opens');
+
+  // Guard: startRtc() must never shadow module-level rtcStartedAtMs (prevents TDZ ReferenceError)
+  const startRtcIdx = viewerSrcLatency.indexOf('async function startRtc(');
+  const startRtcEnd = viewerSrcLatency.indexOf('function scheduleSilentWsReconnect(');
+  assert.ok(startRtcIdx > 0 && startRtcEnd > startRtcIdx);
+  const startRtcBody = viewerSrcLatency.slice(startRtcIdx, startRtcEnd);
+  assert.ok(
+    !/\b(const|let|var)\s+rtcStartedAtMs\b/.test(startRtcBody),
+    'startRtc() must not redeclare rtcStartedAtMs'
+  );
+
+  // Guard: pc_cleanup & ensureLocalCaptureReady must restore track.enabled = true
+  const mediaCapSrc = fs.readFileSync(path.join(rootDir, 'renderer', 'modules', 'media-capture.mjs'), 'utf8');
+  assert.ok(mediaCapSrc.includes('existingTrack.enabled = true;'), 'ensureLocalCaptureReady must unmute reused track');
+  const stopMachIdx = hostSrcLatency.indexOf('function stopMachNativeSession(');
+  assert.ok(
+    hostSrcLatency.slice(stopMachIdx, stopMachIdx + 1200).includes('track.enabled = true;'),
+    'stopMachNativeSession pc_cleanup must restore track.enabled = true'
+  );
+
+  // Behavioral test: MachFrameReassembler keyframe WAN slow-start (126ms) + zombie-slot prevention
+  const {
+    createMachFrameReassembler,
+    fragmentMachFrame,
+    encodeAmf1Flags,
+  } = await import('../renderer/engines/mach/mach-packet.mjs');
+  let machClock = 1000;
+  let machPliCount = 0;
+  const machFrames = [];
+  const reasm = createMachFrameReassembler({
+    nowFn: () => machClock,
+    onFrame: (f) => machFrames.push(f),
+    onRequestPli: () => {
+      machPliCount += 1;
+    },
+  });
+  const keyPayload = new Uint8Array(160 * 1024);
+  keyPayload.fill(0xab);
+  const keyFlags = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  const keyPkts = fragmentMachFrame(keyPayload, {
+    frameId: 1,
+    ptsUs: 1000,
+    width: 2560,
+    height: 1600,
+    flags: keyFlags,
+    maxPayloadBytes: 16000,
+  });
+  assert.ok(keyPkts.length >= 10);
+  for (let i = 0; i < keyPkts.length; i += 1) {
+    machClock = 1000 + i * 14; // 10+ fragments spread across ~126-140ms (42ms RTT slow start)
+    reasm.pushPacket(keyPkts[i]);
+  }
+  assert.equal(machFrames.length, 1, 'WAN keyframe spread over ~140ms must reassemble cleanly');
+  assert.equal(machPliCount, 0, 'WAN keyframe under keyframeTimeoutMs must not trigger false PLI');
+
+  // Expired frame late fragment must NOT resurrect a zombie slot
+  const stalePkts = fragmentMachFrame(keyPayload, {
+    frameId: 2,
+    ptsUs: 2000,
+    width: 2560,
+    height: 1600,
+    flags: keyFlags,
+    maxPayloadBytes: 16000,
+  });
+  machClock = 2000;
+  reasm.pushPacket(stalePkts[0]);
+  machClock = 2600; // > 450ms keyframeTimeoutMs -> frameId 2 pruned & marked expired
+  reasm.pushPacket(stalePkts[1]);
+  assert.equal(reasm.getStats().pendingSlots, 0, 'late fragment of expired frameId must not resurrect zombie slot');
+
   // Zero-byte session returns null so failed dials do not pollute history
   fakeNow = 20000;
   meter.startSession({ hostLabel: 'EmptyHost' });

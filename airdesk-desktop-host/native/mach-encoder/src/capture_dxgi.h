@@ -46,8 +46,10 @@ class DxgiCapture {
  private:
   bool recreateDuplication(std::string& errOut);
   bool ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt);
+  bool seedInitialFrameViaGdi();
 
   DisplayBounds targetBounds_{};
+  RECT outputRect_{};
   Microsoft::WRL::ComPtr<ID3D11Device> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGIOutput1> output1_;
@@ -56,6 +58,7 @@ class DxgiCapture {
 
   uint32_t width_ = 0;
   uint32_t height_ = 0;
+  uint32_t consecutiveTimeouts_ = 0;
   bool hasFrame_ = false;
 };
 

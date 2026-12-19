@@ -222,6 +222,7 @@ class _FrameSlot {
 class MachFrameReassembler {
   final int maxSlots;
   final int frameTimeoutMs;
+  final int keyframeTimeoutMs;
   final int pliThrottleMs;
   final int pliStormWindowMs;
   final int pliStormThreshold;
@@ -229,7 +230,9 @@ class MachFrameReassembler {
   final void Function(String reason, int lastFrameId)? onRequestPli;
   final void Function(int count, String reason)? onPliStorm;
 
+  static const int _maxExpiredIds = 32;
   final Map<int, _FrameSlot> _slots = <int, _FrameSlot>{};
+  final Set<int> _expiredFrameIds = <int>{};
   int _lastCompletedFrameId = -1;
   bool _awaitingKeyframe = true;
   int _lastPliAtMs = 0;
@@ -241,6 +244,7 @@ class MachFrameReassembler {
   MachFrameReassembler({
     this.maxSlots = 4,
     this.frameTimeoutMs = 60,
+    this.keyframeTimeoutMs = 450,
     this.pliThrottleMs = 250,
     this.pliStormWindowMs = 10000,
     this.pliStormThreshold = 6,
@@ -251,6 +255,13 @@ class MachFrameReassembler {
 
   bool get awaitingKeyframe => _awaitingKeyframe;
   int get recentPliCount => _pliTimestamps.length;
+
+  void _markExpired(int fid) {
+    _expiredFrameIds.add(fid);
+    if (_expiredFrameIds.length > _maxExpiredIds) {
+      _expiredFrameIds.remove(_expiredFrameIds.first);
+    }
+  }
 
   void _triggerPli(String reason, int now) {
     _awaitingKeyframe = true;
@@ -269,12 +280,14 @@ class MachFrameReassembler {
   void _pruneStale(int now) {
     final expired = <int>[];
     _slots.forEach((fid, slot) {
-      if (now - slot.createdAtMs > frameTimeoutMs) {
+      final limit = slot.keyframe ? keyframeTimeoutMs : frameTimeoutMs;
+      if (now - slot.createdAtMs > limit) {
         expired.add(fid);
       }
     });
     for (final fid in expired) {
       _slots.remove(fid);
+      _markExpired(fid);
       droppedFrames += 1;
       _triggerPli('frame_timeout', now);
     }
@@ -292,6 +305,7 @@ class MachFrameReassembler {
       });
       if (oldestId == null) break;
       _slots.remove(oldestId);
+      _markExpired(oldestId!);
       droppedFrames += 1;
       _triggerPli('slot_evicted', now);
     }
@@ -303,6 +317,9 @@ class MachFrameReassembler {
     final pkt = parseAmf1Packet(raw);
     if (pkt == null) {
       invalidPackets += 1;
+      return null;
+    }
+    if (_expiredFrameIds.contains(pkt.frameId)) {
       return null;
     }
     if (_lastCompletedFrameId >= 0 && pkt.frameId <= _lastCompletedFrameId) {
@@ -395,6 +412,7 @@ class MachFrameReassembler {
 
   void reset() {
     _slots.clear();
+    _expiredFrameIds.clear();
     _lastCompletedFrameId = -1;
     _awaitingKeyframe = true;
     _lastPliAtMs = 0;

@@ -166,6 +166,7 @@ export function parseAmf1Packet(raw) {
 export function createMachFrameReassembler({
   maxSlots = 4,
   frameTimeoutMs = 60,
+  keyframeTimeoutMs = 450,
   pliThrottleMs = 250,
   pliStormWindowMs = 10000,
   pliStormThreshold = 6,
@@ -175,6 +176,8 @@ export function createMachFrameReassembler({
   onPliStorm = null,
 } = {}) {
   const slots = new Map();
+  const expiredFrameIds = new Set();
+  const MAX_EXPIRED_IDS = 32;
   let lastCompletedFrameId = -1;
   let awaitingKeyframe = true;
   let lastPliAt = 0;
@@ -182,6 +185,14 @@ export function createMachFrameReassembler({
   let droppedFrames = 0;
   let completedFrames = 0;
   let invalidPackets = 0;
+
+  function markExpired(fid) {
+    expiredFrameIds.add(fid);
+    if (expiredFrameIds.size > MAX_EXPIRED_IDS) {
+      const oldest = expiredFrameIds.values().next().value;
+      expiredFrameIds.delete(oldest);
+    }
+  }
 
   function triggerPli(reason, now) {
     awaitingKeyframe = true;
@@ -202,8 +213,10 @@ export function createMachFrameReassembler({
 
   function pruneStale(now) {
     for (const [fid, slot] of slots.entries()) {
-      if (now - slot.createdAt > frameTimeoutMs) {
+      const limit = slot.keyframe ? keyframeTimeoutMs : frameTimeoutMs;
+      if (now - slot.createdAt > limit) {
         slots.delete(fid);
+        markExpired(fid);
         droppedFrames += 1;
         triggerPli('frame_timeout', now);
       }
@@ -222,6 +235,7 @@ export function createMachFrameReassembler({
       }
       if (oldestId === null) break;
       slots.delete(oldestId);
+      markExpired(oldestId);
       droppedFrames += 1;
       triggerPli('slot_evicted', now);
     }
@@ -233,6 +247,9 @@ export function createMachFrameReassembler({
     const pkt = parseAmf1Packet(raw);
     if (!pkt) {
       invalidPackets += 1;
+      return null;
+    }
+    if (expiredFrameIds.has(pkt.frameId)) {
       return null;
     }
     if (lastCompletedFrameId >= 0 && pkt.frameId <= lastCompletedFrameId) {
@@ -338,6 +355,7 @@ export function createMachFrameReassembler({
 
   function reset() {
     slots.clear();
+    expiredFrameIds.clear();
     lastCompletedFrameId = -1;
     awaitingKeyframe = true;
     lastPliAt = 0;
