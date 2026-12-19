@@ -1,7 +1,9 @@
 #include "capture_dxgi.h"
 
 #include <d3d10.h>
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 
 using Microsoft::WRL::ComPtr;
@@ -14,7 +16,18 @@ DxgiCapture::~DxgiCapture() {
 
 void DxgiCapture::shutdown() {
   duplication_.Reset();
+  desktopCopy_.Reset();
   stagingCopy_.Reset();
+  cursorReadback_.Reset();
+  cursorReadbackW_ = 0;
+  cursorReadbackH_ = 0;
+  cursorReadbackFmt_ = DXGI_FORMAT_UNKNOWN;
+  pointerVisible_ = false;
+  pointerX_ = 0;
+  pointerY_ = 0;
+  pointerShapeInfo_ = {};
+  pointerShape_.clear();
+  cursorBlendBuf_.clear();
   output1_.Reset();
   context_.Reset();
   device_.Reset();
@@ -153,13 +166,15 @@ bool DxgiCapture::recreateDuplication(std::string& errOut) {
   height_ = desc.ModeDesc.Height;
   consecutiveTimeouts_ = 0;
   hasFrame_ = false;
+  pointerVisible_ = false;
+  pointerShape_.clear();
   return ensureCopyTexture(width_, height_, DXGI_FORMAT_B8G8R8A8_UNORM);
 }
 
 bool DxgiCapture::seedInitialFrameViaGdi() {
-  if (!context_ || !stagingCopy_ || width_ == 0 || height_ == 0) return false;
+  if (!context_ || !desktopCopy_ || !stagingCopy_ || width_ == 0 || height_ == 0) return false;
   D3D11_TEXTURE2D_DESC td{};
-  stagingCopy_->GetDesc(&td);
+  desktopCopy_->GetDesc(&td);
   if (td.Format != DXGI_FORMAT_B8G8R8A8_UNORM || td.Width != width_ || td.Height != height_) {
     return false;
   }
@@ -185,7 +200,8 @@ bool DxgiCapture::seedInitialFrameViaGdi() {
     const int srcX = outputRect_.left;
     const int srcY = outputRect_.top;
     if (BitBlt(memDc, 0, 0, static_cast<int>(width_), static_cast<int>(height_), screenDc, srcX, srcY, SRCCOPY | CAPTUREBLT)) {
-      context_->UpdateSubresource(stagingCopy_.Get(), 0, nullptr, bits, width_ * 4, 0);
+      context_->UpdateSubresource(desktopCopy_.Get(), 0, nullptr, bits, width_ * 4, 0);
+      context_->CopyResource(stagingCopy_.Get(), desktopCopy_.Get());
       hasFrame_ = true;
       ok = true;
     }
@@ -199,13 +215,14 @@ bool DxgiCapture::seedInitialFrameViaGdi() {
 
 bool DxgiCapture::ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
   if (w == 0 || h == 0) return false;
-  if (stagingCopy_) {
+  if (desktopCopy_ && stagingCopy_) {
     D3D11_TEXTURE2D_DESC existing{};
-    stagingCopy_->GetDesc(&existing);
+    desktopCopy_->GetDesc(&existing);
     if (existing.Width == w && existing.Height == h && existing.Format == fmt) {
       return true;
     }
   }
+  desktopCopy_.Reset();
   stagingCopy_.Reset();
   D3D11_TEXTURE2D_DESC td{};
   td.Width = w;
@@ -216,7 +233,203 @@ bool DxgiCapture::ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
   td.SampleDesc.Count = 1;
   td.Usage = D3D11_USAGE_DEFAULT;
   td.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-  return SUCCEEDED(device_->CreateTexture2D(&td, nullptr, &stagingCopy_));
+  if (FAILED(device_->CreateTexture2D(&td, nullptr, &desktopCopy_))) return false;
+  if (FAILED(device_->CreateTexture2D(&td, nullptr, &stagingCopy_))) {
+    desktopCopy_.Reset();
+    return false;
+  }
+  return true;
+}
+
+bool DxgiCapture::ensureCursorReadbackTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+  if (w == 0 || h == 0 || !device_) return false;
+  if (cursorReadback_ && cursorReadbackW_ >= w && cursorReadbackH_ >= h && cursorReadbackFmt_ == fmt) {
+    return true;
+  }
+  cursorReadback_.Reset();
+  const uint32_t allocW = (std::max)(w, 64u);
+  const uint32_t allocH = (std::max)(h, 64u);
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = allocW;
+  td.Height = allocH;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = fmt;
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_STAGING;
+  td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  if (FAILED(device_->CreateTexture2D(&td, nullptr, &cursorReadback_))) {
+    cursorReadbackW_ = 0;
+    cursorReadbackH_ = 0;
+    cursorReadbackFmt_ = DXGI_FORMAT_UNKNOWN;
+    return false;
+  }
+  cursorReadbackW_ = allocW;
+  cursorReadbackH_ = allocH;
+  cursorReadbackFmt_ = fmt;
+  return true;
+}
+
+void DxgiCapture::updatePointerState(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
+  if (frameInfo.LastMouseUpdateTime.QuadPart != 0) {
+    pointerVisible_ = (frameInfo.PointerPosition.Visible != FALSE);
+    pointerX_ = frameInfo.PointerPosition.Position.x;
+    pointerY_ = frameInfo.PointerPosition.Position.y;
+  }
+  if (frameInfo.PointerShapeBufferSize > 0 && duplication_) {
+    pointerShape_.resize(frameInfo.PointerShapeBufferSize);
+    UINT reqSize = 0;
+    HRESULT hr = duplication_->GetFramePointerShape(
+        frameInfo.PointerShapeBufferSize,
+        pointerShape_.data(),
+        &reqSize,
+        &pointerShapeInfo_);
+    if (FAILED(hr)) {
+      pointerShape_.clear();
+    }
+  }
+}
+
+void DxgiCapture::compositeCursorToStaging() {
+  if (!context_ || !desktopCopy_ || !stagingCopy_) return;
+  context_->CopyResource(stagingCopy_.Get(), desktopCopy_.Get());
+  if (!pointerVisible_ || pointerShape_.empty() || width_ == 0 || height_ == 0) return;
+
+  const bool isMono = (pointerShapeInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME);
+  const int shapeW = static_cast<int>(pointerShapeInfo_.Width);
+  const int shapeH = static_cast<int>(isMono ? (pointerShapeInfo_.Height / 2) : pointerShapeInfo_.Height);
+  if (shapeW <= 0 || shapeH <= 0) return;
+
+  const int dstLeft = (std::max)(0, pointerX_);
+  const int dstTop = (std::max)(0, pointerY_);
+  const int dstRight = (std::min)(static_cast<int>(width_), pointerX_ + shapeW);
+  const int dstBottom = (std::min)(static_cast<int>(height_), pointerY_ + shapeH);
+  if (dstRight <= dstLeft || dstBottom <= dstTop) return;
+
+  D3D11_TEXTURE2D_DESC desktopDesc{};
+  desktopCopy_->GetDesc(&desktopDesc);
+  if (desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
+      desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+    return;
+  }
+
+  const uint32_t copyW = static_cast<uint32_t>(dstRight - dstLeft);
+  const uint32_t copyH = static_cast<uint32_t>(dstBottom - dstTop);
+  if (!ensureCursorReadbackTexture(copyW, copyH, desktopDesc.Format)) return;
+
+  D3D11_BOX srcBox{};
+  srcBox.left = static_cast<UINT>(dstLeft);
+  srcBox.top = static_cast<UINT>(dstTop);
+  srcBox.front = 0;
+  srcBox.right = static_cast<UINT>(dstRight);
+  srcBox.bottom = static_cast<UINT>(dstBottom);
+  srcBox.back = 1;
+  context_->CopySubresourceRegion(cursorReadback_.Get(), 0, 0, 0, 0, desktopCopy_.Get(), 0, &srcBox);
+
+  D3D11_MAPPED_SUBRESOURCE mapped{};
+  if (FAILED(context_->Map(cursorReadback_.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) {
+    return;
+  }
+  const size_t dstRowBytes = static_cast<size_t>(copyW) * 4u;
+  cursorBlendBuf_.resize(dstRowBytes * static_cast<size_t>(copyH));
+  const auto* mappedBytes = static_cast<const uint8_t*>(mapped.pData);
+  for (uint32_t row = 0; row < copyH; ++row) {
+    std::memcpy(
+        cursorBlendBuf_.data() + static_cast<size_t>(row) * dstRowBytes,
+        mappedBytes + static_cast<size_t>(row) * mapped.RowPitch,
+        dstRowBytes);
+  }
+  context_->Unmap(cursorReadback_.Get(), 0);
+
+  const int srcOffX = dstLeft - pointerX_;
+  const int srcOffY = dstTop - pointerY_;
+  const uint32_t pitch = pointerShapeInfo_.Pitch;
+  const size_t shapeBytes = pointerShape_.size();
+
+  if (pointerShapeInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR) {
+    for (uint32_t y = 0; y < copyH; ++y) {
+      const size_t sy = static_cast<size_t>(srcOffY + static_cast<int>(y));
+      const size_t rowOff = sy * pitch;
+      if (rowOff + static_cast<size_t>(srcOffX + static_cast<int>(copyW)) * 4u > shapeBytes) break;
+      uint8_t* dp = cursorBlendBuf_.data() + static_cast<size_t>(y) * dstRowBytes;
+      const uint8_t* sp = pointerShape_.data() + rowOff + static_cast<size_t>(srcOffX) * 4u;
+      for (uint32_t x = 0; x < copyW; ++x, dp += 4, sp += 4) {
+        const uint32_t a = sp[3];
+        if (a == 255u) {
+          dp[0] = sp[0];
+          dp[1] = sp[1];
+          dp[2] = sp[2];
+          dp[3] = 255u;
+        } else if (a > 0u) {
+          const uint32_t inv = 255u - a;
+          dp[0] = static_cast<uint8_t>((sp[0] * a + dp[0] * inv) / 255u);
+          dp[1] = static_cast<uint8_t>((sp[1] * a + dp[1] * inv) / 255u);
+          dp[2] = static_cast<uint8_t>((sp[2] * a + dp[2] * inv) / 255u);
+          dp[3] = 255u;
+        }
+      }
+    }
+  } else if (pointerShapeInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR) {
+    for (uint32_t y = 0; y < copyH; ++y) {
+      const size_t sy = static_cast<size_t>(srcOffY + static_cast<int>(y));
+      const size_t rowOff = sy * pitch;
+      if (rowOff + static_cast<size_t>(srcOffX + static_cast<int>(copyW)) * 4u > shapeBytes) break;
+      uint8_t* dp = cursorBlendBuf_.data() + static_cast<size_t>(y) * dstRowBytes;
+      const uint8_t* sp = pointerShape_.data() + rowOff + static_cast<size_t>(srcOffX) * 4u;
+      for (uint32_t x = 0; x < copyW; ++x, dp += 4, sp += 4) {
+        if (sp[3] == 0u) {
+          dp[0] = sp[0];
+          dp[1] = sp[1];
+          dp[2] = sp[2];
+        } else {
+          dp[0] ^= sp[0];
+          dp[1] ^= sp[1];
+          dp[2] ^= sp[2];
+        }
+        dp[3] = 255u;
+      }
+    }
+  } else if (pointerShapeInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME) {
+    for (uint32_t y = 0; y < copyH; ++y) {
+      const size_t sy = static_cast<size_t>(srcOffY + static_cast<int>(y));
+      const size_t andOff = sy * pitch;
+      const size_t xorOff = (sy + static_cast<size_t>(shapeH)) * pitch;
+      if (xorOff + pitch > shapeBytes) break;
+      uint8_t* dp = cursorBlendBuf_.data() + static_cast<size_t>(y) * dstRowBytes;
+      const uint8_t* andRow = pointerShape_.data() + andOff;
+      const uint8_t* xorRow = pointerShape_.data() + xorOff;
+      for (uint32_t x = 0; x < copyW; ++x, dp += 4) {
+        const uint32_t sx = static_cast<uint32_t>(srcOffX + static_cast<int>(x));
+        const uint8_t bit = static_cast<uint8_t>(0x80u >> (sx & 7u));
+        const bool andSet = (andRow[sx >> 3] & bit) != 0;
+        const bool xorSet = (xorRow[sx >> 3] & bit) != 0;
+        if (!andSet && !xorSet) {
+          dp[0] = 0;
+          dp[1] = 0;
+          dp[2] = 0;
+        } else if (!andSet && xorSet) {
+          dp[0] = 255;
+          dp[1] = 255;
+          dp[2] = 255;
+        } else if (andSet && xorSet) {
+          dp[0] ^= 0xFF;
+          dp[1] ^= 0xFF;
+          dp[2] ^= 0xFF;
+        }
+        dp[3] = 255u;
+      }
+    }
+  } else {
+    return;
+  }
+
+  context_->UpdateSubresource(
+      stagingCopy_.Get(),
+      0,
+      &srcBox,
+      cursorBlendBuf_.data(),
+      static_cast<UINT>(dstRowBytes),
+      0);
 }
 
 CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
@@ -256,6 +469,9 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     return CaptureStatus::FatalError;
   }
 
+  // Must query pointer shape while the DXGI frame is acquired.
+  updatePointerState(frameInfo);
+
   ComPtr<ID3D11Texture2D> frameTex;
   hr = desktopRes.As(&frameTex);
   if (SUCCEEDED(hr) && frameTex) {
@@ -265,8 +481,13 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     width_ = desc.Width;
     height_ = desc.Height;
     if (ensureCopyTexture(width_, height_, desc.Format)) {
-      context_->CopyResource(stagingCopy_.Get(), frameTex.Get());
-      hasFrame_ = true;
+      if (frameInfo.LastPresentTime.QuadPart != 0 || !hasFrame_ || sizeChanged) {
+        context_->CopyResource(desktopCopy_.Get(), frameTex.Get());
+        hasFrame_ = true;
+      }
+      if (hasFrame_) {
+        compositeCursorToStaging();
+      }
     }
     duplication_->ReleaseFrame();
     return sizeChanged ? CaptureStatus::Reconfigured : CaptureStatus::Ok;

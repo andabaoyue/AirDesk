@@ -10238,6 +10238,18 @@ async function runTrafficMeterAndStoreTests() {
   const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
   assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
 
+  // Static contract: DXGI capture composites hardware cursor (COLOR, MASKED_COLOR, MONOCHROME) & viewer uses active dims
+  const dxgiSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'capture_dxgi.cpp'),
+    'utf8'
+  );
+  assert.ok(dxgiSrc.includes('GetFramePointerShape'), 'capture_dxgi.cpp must read DXGI pointer shape');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR'), 'capture_dxgi.cpp must composite COLOR cursors');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR'), 'capture_dxgi.cpp must composite MASKED_COLOR cursors');
+  assert.ok(dxgiSrc.includes('DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME'), 'capture_dxgi.cpp must composite MONOCHROME cursors');
+  const viewerSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  assert.ok(viewerSrcCheck.includes('const activeDims = getActiveVideoDimensions()'), 'viewer.js must use active dimensions for m:abs');
+
   // Zero-byte session returns null so failed dials do not pollute history
   fakeNow = 20000;
   meter.startSession({ hostLabel: 'EmptyHost' });

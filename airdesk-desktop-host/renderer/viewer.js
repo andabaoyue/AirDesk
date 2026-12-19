@@ -4171,12 +4171,13 @@ function wireStageInputHandlers() {
     if (pendingAbsClient) {
       const { clientX, clientY } = pendingAbsClient;
       pendingAbsClient = null;
+      const activeDims = getActiveVideoDimensions();
       const pt = computeNormalizedPoint({
         clientX,
         clientY,
         rect: getCachedVideoRect(reliable),
-        videoWidth: viewerVideo.videoWidth,
-        videoHeight: viewerVideo.videoHeight,
+        videoWidth: activeDims.width,
+        videoHeight: activeDims.height,
         scaleMode: normalizeViewerScaleMode(viewerPrefs.scaleMode),
       });
       if (pt) {

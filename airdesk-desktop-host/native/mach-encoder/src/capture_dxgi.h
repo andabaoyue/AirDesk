@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace airdesk {
 
@@ -46,7 +47,10 @@ class DxgiCapture {
  private:
   bool recreateDuplication(std::string& errOut);
   bool ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt);
+  bool ensureCursorReadbackTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt);
   bool seedInitialFrameViaGdi();
+  void updatePointerState(const DXGI_OUTDUPL_FRAME_INFO& frameInfo);
+  void compositeCursorToStaging();
 
   DisplayBounds targetBounds_{};
   RECT outputRect_{};
@@ -54,7 +58,19 @@ class DxgiCapture {
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<IDXGIOutput1> output1_;
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> desktopCopy_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingCopy_;
+  Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorReadback_;
+  uint32_t cursorReadbackW_ = 0;
+  uint32_t cursorReadbackH_ = 0;
+  DXGI_FORMAT cursorReadbackFmt_ = DXGI_FORMAT_UNKNOWN;
+
+  bool pointerVisible_ = false;
+  int pointerX_ = 0;
+  int pointerY_ = 0;
+  DXGI_OUTDUPL_POINTER_SHAPE_INFO pointerShapeInfo_{};
+  std::vector<uint8_t> pointerShape_;
+  std::vector<uint8_t> cursorBlendBuf_;
 
   uint32_t width_ = 0;
   uint32_t height_ = 0;
