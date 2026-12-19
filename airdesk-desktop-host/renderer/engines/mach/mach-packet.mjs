@@ -165,7 +165,7 @@ export function parseAmf1Packet(raw) {
 
 export function createMachFrameReassembler({
   maxSlots = 4,
-  frameTimeoutMs = 60,
+  frameTimeoutMs = 160,
   keyframeTimeoutMs = 450,
   pliThrottleMs = 250,
   pliStormWindowMs = 10000,

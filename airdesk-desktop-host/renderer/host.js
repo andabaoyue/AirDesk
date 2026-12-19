@@ -1479,6 +1479,9 @@ function startRtcStatsMonitor() {
         const rIp = (rc && (rc.address || rc.ip)) || '';
         const tsRe = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
         const viaOverlay = activePeerIsOverlay || tsRe.test(lIp) || tsRe.test(rIp);
+        if (viaOverlay && !activePeerIsOverlay) {
+          activePeerIsOverlay = true;
+        }
         if (lType === 'relay' || rType === 'relay') {
           iceLabel = 'TURN 中转 (relay · 注意流量)';
           color = 'var(--danger)';
@@ -1660,6 +1663,10 @@ function startRtcStatsMonitor() {
               restoreScale
             );
           }
+        }
+
+        if (activeMachNativeNegotiation && typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0) {
+          machHostPipeline.handleRttFeedback(rttMs);
         }
 
         const isStaticBoostActive = Boolean(cruiseSfb && cruiseSfb.isActive());
@@ -3476,6 +3483,9 @@ async function handleOffer(remoteSdp) {
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
+        if (activeMachNativeNegotiation && Number.isFinite(Number(data.rttMs))) {
+          machHostPipeline.handleRttFeedback(Number(data.rttMs));
+        }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
         await window.airdeskAPI.writeClipboard(data.text);
@@ -3649,9 +3659,16 @@ async function handleOffer(remoteSdp) {
           const isWanMachPath = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
           const effectiveMachFps = isWanMachPath
             ? Math.min(activeSessionTargetFps || 60, 60)
-            : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 120);
-          const fullMachBitrateKbps = activeTargetBitrateKbps || 40000;
-          const initialMachBitrateKbps = Math.min(fullMachBitrateKbps, 15000);
+            : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
+          const rawMachBitrateKbps = activeTargetBitrateKbps || 40000;
+          const fullMachBitrateKbps = isWanMachPath
+            ? Math.min(rawMachBitrateKbps, 20000)
+            : rawMachBitrateKbps;
+          // Always soft-start at 2.5 Mbps (paired with sidecar 1500 kbps floor + MaxBitRate cap)
+          // so 3-4 Mbps WAN/Tailscale uplinks never suffer initial bufferbloat or first_frame_timeout.
+          // True LAN links (RTT <= 12ms) automatically double up to full bitrate within ~4s via RTT ABR.
+          const initialMachBitrateKbps = Math.min(fullMachBitrateKbps, 2500);
+          const minMachBitrateKbps = 1500;
           const startRes = await window.airdeskAPI.machNativeStart({
             codec: decision.codec,
             chroma: decision.chroma,
@@ -3674,13 +3691,16 @@ async function handleOffer(remoteSdp) {
           if (startRes && startRes.ok) {
             activeMachNativeNegotiation = {
               ...decision,
+              isWanMachPath,
               fullBitrateKbps: fullMachBitrateKbps,
               initialBitrateKbps: initialMachBitrateKbps,
-              rampedUp: initialMachBitrateKbps >= fullMachBitrateKbps,
+              // Always let RTT/backpressure ABR ramp bitrate instead of a blind 500ms jump.
+              rampedUp: true,
             };
             machHostPipeline.configure({
               bitrateKbps: fullMachBitrateKbps,
-              minKbps: 8000,
+              initialBitrateKbps: initialMachBitrateKbps,
+              minKbps: minMachBitrateKbps,
             });
             reliableDc.send(
               JSON.stringify({

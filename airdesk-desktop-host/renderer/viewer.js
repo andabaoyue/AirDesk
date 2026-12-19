@@ -136,6 +136,7 @@ let machFirstFrameTimer = null;
 const viewerMachCanvas = document.getElementById('viewerMachCanvas');
 let machWebCodecsDecoder = null;
 const machFrameReassembler = createMachFrameReassembler({
+  pliStormThreshold: 10,
   onFrame: (assembled) => {
     if (machWebCodecsDecoder) machWebCodecsDecoder.decodeFrame(assembled);
   },
@@ -185,6 +186,17 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
     fallbackReason: clearFallbackReason ? '' : reason || machNativeMeta.fallbackReason || '',
   };
   updateMachPipelineBadgeUi();
+  if (wasActive && pc) {
+    // Drain any stale WebRTC jitterBufferMinimumDelay (e.g. 226ms) built up while
+    // the WebRTC video track was muted during Mach Native streaming.
+    jbGuard.reset();
+    applyReceiverLatencyHint({ videoOnly: true, targetMsOverride: 0, resetNullFirst: true });
+    setTimeout(() => {
+      if (pc && !machNativeActive) {
+        applyReceiverLatencyHint({ videoOnly: true, targetMsOverride: 0, resetNullFirst: true });
+      }
+    }, 1500);
+  }
   if (notifyHost && wasActive) {
     sendReliable({
       t: 'mach:fallback',
@@ -2737,7 +2749,7 @@ async function startRtc(
   if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
     machVideoDc = peer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
       ordered: false,
-      maxRetransmits: 0,
+      maxRetransmits: 1,
     });
     machVideoDc.binaryType = 'arraybuffer';
     machVideoDc.onmessage = (ev) => {

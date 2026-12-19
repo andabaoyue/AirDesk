@@ -243,7 +243,7 @@ class MachFrameReassembler {
 
   MachFrameReassembler({
     this.maxSlots = 4,
-    this.frameTimeoutMs = 60,
+    this.frameTimeoutMs = 160,
     this.keyframeTimeoutMs = 450,
     this.pliThrottleMs = 250,
     this.pliStormWindowMs = 10000,

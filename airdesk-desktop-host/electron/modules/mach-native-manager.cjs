@@ -219,7 +219,9 @@ function createMachNativeManager({
     pipeAuthed = false;
     pipeConnected = false;
     awaitingKeyframeAfterDrop = false;
-    lastStopReason = String(reason || 'stopped');
+    if (wasActive || !lastStopReason) {
+      lastStopReason = String(reason || 'stopped');
+    }
     expectedSecretBuf = null;
     rxChunks = [];
     rxTotalBytes = 0;
@@ -329,15 +331,18 @@ function createMachNativeManager({
         }
 
         sessionActive = true;
+        const procRef = activeProc;
         let outBuf = '';
-        if (activeProc.stdout) {
-          activeProc.stdout.on('data', (chunk) => {
+        if (procRef.stdout) {
+          procRef.stdout.on('data', (chunk) => {
+            if (!sessionActive || activeProc !== procRef) return;
             outBuf += chunk.toString('utf8');
             let nl;
             while ((nl = outBuf.indexOf('\n')) >= 0) {
               const line = outBuf.slice(0, nl).trim();
               outBuf = outBuf.slice(nl + 1);
               if (!line) continue;
+              if (!sessionActive || activeProc !== procRef) return;
               try {
                 const evt = JSON.parse(line);
                 lastEvent = evt;

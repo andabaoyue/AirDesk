@@ -10190,6 +10190,54 @@ async function runTrafficMeterAndStoreTests() {
   assert.equal(hp.handleSidecarFrame(makeSidecarBuf(true)).sent, true, 'keyframe clears awaiting_idr_after_drop');
   assert.equal(hp.handleSidecarFrame(makeSidecarBuf(false)).sent, true, 'delta resumes cleanly after keyframe');
 
+  // Behavioral test: machHostPipeline RTT bufferbloat step-down & recovery
+  let rttClock = 10000;
+  const reconfigCalls = [];
+  const hpRtt = createMachHostPipeline({
+    getDataChannel: () => fakeDc,
+    nowFn: () => rttClock,
+    onReconfigureBitrate: (kbps) => reconfigCalls.push(kbps),
+  });
+  hpRtt.configure({ bitrateKbps: 20000, minKbps: 1500 });
+  assert.equal(hpRtt.handleRttFeedback(48), null); // sets baseline ~48ms
+  rttClock += 2500;
+  const stepDown = hpRtt.handleRttFeedback(180); // > 100ms & > 1.8x baseline
+  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 14000);
+  assert.equal(reconfigCalls[0], 14000);
+  // 3 healthy ticks after 4s cooldown -> gentle step-up
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(52);
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(50);
+  rttClock += 2000;
+  const stepUp = hpRtt.handleRttFeedback(50);
+  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 16100);
+  // WAN soft-start: initialBitrateKbps starts at 3500 and can step down toward 1500
+  hpRtt.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500 });
+  assert.equal(hpRtt.getStats().currentBitrateKbps, 3500);
+  rttClock += 2000;
+  hpRtt.handleRttFeedback(48);
+  rttClock += 2000;
+  const wanDown = hpRtt.handleRttFeedback(180);
+  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2450);
+
+  // Fast LAN ramp-up: RTT <= 12ms doubles bitrate on 1 healthy tick after 1s cooldown
+  hpRtt.configure({ bitrateKbps: 40000, initialBitrateKbps: 2500, minKbps: 1500 });
+  rttClock += 1500;
+  const lanUp = hpRtt.handleRttFeedback(4);
+  assert.ok(lanUp && lanUp.action === 'step_up' && lanUp.bitrateKbps === 5000);
+
+  // Static contract: sidecar encoder enforces 1500 kbps floor + MaxBitRate peak cap + VBV buffer
+  const encMfSrc = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'encoder_mf.cpp'),
+    'utf8'
+  );
+  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap LowDelayVBR peak bitrate');
+  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonBufferSize'), 'encoder_mf.cpp must configure tight VBV buffer');
+  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 1500'), 'encoder_mf.cpp must allow 1500 kbps WAN floor');
+  const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
+
   // Zero-byte session returns null so failed dials do not pollute history
   fakeNow = 20000;
   meter.startSession({ hostLabel: 'EmptyHost' });

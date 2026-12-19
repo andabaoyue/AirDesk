@@ -1706,11 +1706,12 @@ class WebRtcSessionService extends ChangeNotifier {
         'mach-video',
         RTCDataChannelInit()
           ..ordered = false
-          ..maxRetransmits = 0,
+          ..maxRetransmits = 1,
       );
       if (isStale()) return;
       _machVideoDc = machDc;
       _machReassembler = MachFrameReassembler(
+        pliStormThreshold: 10,
         onRequestPli: (reason, lastFrameId) {
           sendReliable({
             't': 'video:pli',
