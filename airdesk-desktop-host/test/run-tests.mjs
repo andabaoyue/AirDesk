@@ -10311,6 +10311,224 @@ async function runTrafficMeterAndStoreTests() {
 
 await runTrafficMeterAndStoreTests();
 
+async function runInputGuardAndCursorUxTests() {
+  const {
+    createCursorStallDetector,
+    createHiddenCursorHintController,
+    resolveViewerCursorStyle,
+  } = await import('../renderer/modules/input-guard.mjs');
+  const { isViewerPointerLockHotkey } = await import('../renderer/modules/viewer-protocol.mjs');
+  const { recordSendInputError, getInputDiagnostics } = require('../electron/modules/input-router.cjs');
+
+  // 1. createCursorStallDetector (8 scenarios)
+  let clock = 1000;
+  const det = createCursorStallDetector({ nowFn: () => clock });
+  // (a) Normal movement: remote cursor follows -> idle
+  det.recordRemoteCursorPos(0.1, 0.1);
+  det.recordAbsSent(0.2, 0.1, { rttMs: 50 });
+  clock += 100;
+  det.recordRemoteCursorPos(0.2, 0.1);
+  det.recordAbsSent(0.3, 0.1, { rttMs: 50 });
+  clock += 100;
+  det.recordRemoteCursorPos(0.3, 0.1);
+  assert.equal(det.getState().stalled, false, 'normal remote cursor movement must not stall');
+
+  // (b) Stalled remote cursor with >= 3 fresh cursor:pos samples and >= 700ms duration -> stalled
+  det.reset();
+  clock = 2000;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  det.recordAbsSent(0.2, 0.2, { rttMs: 60 });
+  clock = 2050;
+  det.recordAbsSent(0.35, 0.2, { rttMs: 60 }); // enters probing
+  assert.equal(det.getState().status, 'probing');
+  clock = 2250;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  clock = 2500;
+  det.recordRemoteCursorPos(0.2005, 0.2);
+  clock = 2750;
+  det.recordRemoteCursorPos(0.2, 0.2005);
+  clock = 2800; // >= 700ms since 2050, 3 fresh samples, disp < 0.004
+  det.recordAbsSent(0.5, 0.2, { rttMs: 60 });
+  assert.equal(det.getState().stalled, true, 'motionless remote cursor with fresh pos must trigger stalled');
+
+  // (c) Recovery when remote cursor moves >= 0.008
+  clock = 2900;
+  det.recordRemoteCursorPos(0.25, 0.2);
+  assert.equal(det.getState().stalled, false, 'remote cursor recovery must clear stalled');
+
+  // (d) Physical mouse override / packet loss (no fresh cursor:pos during probe) -> no false positive
+  det.reset();
+  clock = 4000;
+  det.recordRemoteCursorPos(0.1, 0.1);
+  det.recordAbsSent(0.1, 0.1, { rttMs: 50 });
+  clock = 4050;
+  det.recordAbsSent(0.3, 0.1, { rttMs: 50 });
+  clock = 5000;
+  det.recordAbsSent(0.5, 0.1, { rttMs: 50 });
+  assert.equal(det.getState().stalled, false, 'missing cursor:pos samples must not trigger false stall');
+
+  // (e) ClipCursor edge drag (remote moves >= 0.008 even if short of target) -> clears probe
+  det.reset();
+  clock = 6000;
+  det.recordRemoteCursorPos(0.5, 0.5);
+  det.recordAbsSent(0.5, 0.5, { rttMs: 50 });
+  clock = 6050;
+  det.recordAbsSent(0.8, 0.5, { rttMs: 50 });
+  clock = 6200;
+  det.recordRemoteCursorPos(0.52, 0.5);
+  assert.equal(det.getState().status, 'idle', 'partial ClipCursor movement must reset probe');
+
+  // (f) Pointer Lock / view_only / secureDesktop immediately reset
+  det.reset();
+  clock = 7000;
+  det.recordRemoteCursorPos(0.1, 0.1);
+  det.recordAbsSent(0.1, 0.1, { rttMs: 50 });
+  clock = 7050;
+  det.recordAbsSent(0.3, 0.1, { rttMs: 50 });
+  det.recordAbsSent(0.4, 0.1, { rttMs: 50, pointerLocked: true });
+  assert.equal(det.getState().status, 'idle', 'pointerLock must reset stall detector');
+
+  // (g) Manual dismiss enters 60s cooldown and clears when cursor moves again
+  det.reset();
+  clock = 8000;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  det.recordAbsSent(0.2, 0.2, { rttMs: 50 });
+  clock = 8050;
+  det.recordAbsSent(0.4, 0.2, { rttMs: 50 });
+  clock = 8300;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  clock = 8550;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  clock = 8800;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  det.recordAbsSent(0.5, 0.2, { rttMs: 50 });
+  assert.equal(det.getState().stalled, true);
+  det.dismiss();
+  assert.equal(det.getState().status, 'cooldown');
+  clock = 10000;
+  det.recordRemoteCursorPos(0.3, 0.2);
+  assert.equal(det.getState().status, 'idle', 'recovery movement clears cooldown');
+
+  // 2. createHiddenCursorHintController (4 scenarios)
+  let hClock = 1000;
+  const hint = createHiddenCursorHintController({ nowFn: () => hClock });
+  // (a) 'none' without pointer activity (typing hide) -> stays hidden
+  hint.setRemoteShape('none', { controlEnabled: true, pointerLocked: false });
+  hClock = 2000;
+  hint.evaluate({ controlEnabled: true, pointerLocked: false });
+  assert.equal(hint.getState().visible, false, 'typing-hidden cursor without pointer activity must not show hint');
+
+  // (b) 'none' >= 450ms WITH pointer activity -> visible
+  hint.recordUserPointerActivity({ controlEnabled: true, pointerLocked: false });
+  assert.equal(hint.getState().visible, true, 'sustained hidden cursor + pointer activity must show hint');
+
+  // (c) Pointer lock hides hint immediately
+  hint.evaluate({ controlEnabled: true, pointerLocked: true });
+  assert.equal(hint.getState().visible, false, 'pointer lock must hide hidden-cursor hint');
+
+  // (d) Dismiss silences current 'none' cycle, re-arms after returning to 'default'
+  hint.evaluate({ controlEnabled: true, pointerLocked: false });
+  assert.equal(hint.getState().visible, true);
+  hint.dismiss();
+  assert.equal(hint.getState().visible, false);
+  hint.recordUserPointerActivity({ controlEnabled: true, pointerLocked: false });
+  assert.equal(hint.getState().visible, false, 'dismissed cycle must stay quiet');
+  hint.setRemoteShape('default', { controlEnabled: true, pointerLocked: false });
+  hClock = 3000;
+  hint.setRemoteShape('none', { controlEnabled: true, pointerLocked: false });
+  hClock = 3500;
+  hint.recordUserPointerActivity({ controlEnabled: true, pointerLocked: false });
+  assert.equal(hint.getState().visible, true, 'returning to default then none must re-arm hint');
+
+  // 3. resolveViewerCursorStyle (5 scenarios)
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+      showLocalCursorInMach: false,
+      lastRemoteCursorShape: 'pointer',
+    }),
+    'none',
+    'Mach Native after first frame defaults to single remote cursor (hides local)'
+  );
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      machNativeActive: true,
+      machFirstFrameRendered: false,
+      showLocalCursorInMach: false,
+      lastRemoteCursorShape: 'pointer',
+    }),
+    'pointer',
+    'before first frame must keep local cursor'
+  );
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+      showLocalCursorInMach: true,
+      lastRemoteCursorShape: 'text',
+    }),
+    'text',
+    'showLocalCursorInMach toggle restores local cursor'
+  );
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      inputStalled: true,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+      lastRemoteCursorShape: 'none',
+    }),
+    'default',
+    'stalled input forces visible default local cursor'
+  );
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: false,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+    }),
+    'default',
+    'view-only mode forces default cursor'
+  );
+
+  // 4. isViewerPointerLockHotkey
+  assert.equal(
+    isViewerPointerLockHotkey({ type: 'keydown', ctrlKey: true, altKey: true, shiftKey: true, metaKey: false, code: 'KeyL' }),
+    true
+  );
+  assert.equal(
+    isViewerPointerLockHotkey({ type: 'keyup', ctrlKey: true, altKey: true, shiftKey: true, metaKey: false, code: 'KeyL' }),
+    false
+  );
+  assert.equal(
+    isViewerPointerLockHotkey({ type: 'keydown', ctrlKey: true, altKey: true, shiftKey: true, metaKey: true, code: 'KeyL' }),
+    false
+  );
+  assert.equal(
+    isViewerPointerLockHotkey({ type: 'keydown', ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, code: 'KeyL' }),
+    false
+  );
+
+  // 5. input-router recordSendInputError diagnostics
+  const beforeDiag = getInputDiagnostics();
+  recordSendInputError({ failedCount: beforeDiag.sendInputFailCount + 3, lastError: 5 });
+  const afterDiag = getInputDiagnostics();
+  assert.equal(afterDiag.sendInputFailCount, beforeDiag.sendInputFailCount + 3);
+  assert.equal(afterDiag.lastSendInputError, 5);
+  assert.ok(typeof afterDiag.lastSendInputErrorAt === 'number' && afterDiag.lastSendInputErrorAt > 0);
+}
+
+await runInputGuardAndCursorUxTests();
+
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store.`
 );

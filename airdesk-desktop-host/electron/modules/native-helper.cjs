@@ -25,6 +25,7 @@ function createNativeHelperManager({
   onPhysicalOverride,
   onSecureDesktop = null,
   onDisplayModeEvent = null,
+  onSendInputError = null,
   activePressedKeys,
   activePressedMouseButtons,
   elevatedReconnectDelaysMs = [2000, 4000, 8000, 15000, 30000, 30000],
@@ -315,6 +316,12 @@ function createNativeHelperManager({
         win.webContents.send('airdesk:physical-override', {
           silencedUntil,
         });
+      }
+    } else if (evt.event === 'send_input_error') {
+      if (typeof onSendInputError === 'function') {
+        try {
+          onSendInputError(evt);
+        } catch {}
       }
     } else if (evt.event === 'permission_warning' && win && !win.isDestroyed()) {
       win.webContents.send('airdesk:inputs-released', {

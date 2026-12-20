@@ -267,6 +267,11 @@ const helperManager = createNativeHelperManager({
       displayModeManager.handleHelperEvent(evt);
     }
   },
+  onSendInputError: (evt) => {
+    if (typeof inputRouter !== 'undefined' && inputRouter && typeof inputRouter.recordSendInputError === 'function') {
+      inputRouter.recordSendInputError(evt);
+    }
+  },
   activePressedKeys,
   activePressedMouseButtons,
 });
@@ -804,6 +809,10 @@ function attachViewerHotkeyCapture(win) {
       event.preventDefault();
       return;
     }
+    // Always pass Ctrl+Alt+Shift+L through to renderer keydown so requestPointerLock keeps a valid user gesture
+    if (input.control && input.alt && input.shift && !input.meta && code === 'KeyL') {
+      return;
+    }
     const shouldIntercept =
       code === 'MetaLeft' ||
       code === 'MetaRight' ||
@@ -1253,7 +1262,14 @@ ipcMain.handle('airdesk:mach-native-probe', (event, opts) => {
 
 ipcMain.handle('airdesk:mach-native-start', (event, opts) => {
   validateIpcSender(event, 'host');
-  return machNativeManager.startSession(opts && typeof opts === 'object' ? opts : {});
+  const nextOpts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+  if (nextOpts.displayId && typeof resolvePhysicalDisplayBounds === 'function') {
+    const physBounds = resolvePhysicalDisplayBounds(String(nextOpts.displayId));
+    if (physBounds && physBounds.width > 0 && physBounds.height > 0) {
+      nextOpts.displayBounds = physBounds;
+    }
+  }
+  return machNativeManager.startSession(nextOpts);
 });
 
 ipcMain.handle('airdesk:mach-native-stop', (event, reason) => {

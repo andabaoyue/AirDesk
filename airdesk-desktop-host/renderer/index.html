@@ -953,6 +953,7 @@
         <div id="viewerHudBar" class="viewer-hud">
           <div class="hud-group">
             <span id="vHudModeBadge" class="pill waiting">只读观看</span>
+            <button id="vHudPointerModeBadge" type="button" class="secondary sm hud-pointer-mode-badge" title="点击或按 Ctrl+Alt+Shift+L 切换锁定鼠标（相对移动模式，按 ESC 退出）">绝对坐标</button>
             <span class="hud-stats-pill">
               <span id="vHudHealthDot" class="hud-health-dot" title="链路健康指示灯"></span>
               <span id="vHudStats" class="mono">RTT -- · --fps · --kbps</span>
@@ -1045,6 +1046,13 @@
                       <option value="444">4:4:4 优先（文字锐利）</option>
                       <option value="420">4:2:0（带宽优先）</option>
                     </select>
+                  </div>
+                  <div class="hud-quality-row">
+                    <span>音爆本机光标</span>
+                    <label class="hud-inline-check" title="音爆原生画面已合成远端硬件光标；默认隐藏本机光标以消除双光标，勾选后可同时显示本机光标">
+                      <input id="vMachShowLocalCursorCheck" type="checkbox" />
+                      <span>显示本机光标</span>
+                    </label>
                   </div>
                   <div id="vMachCapBadge" class="mach-cap-badge" style="display:none; margin-top:4px;"></div>
                   <div class="hud-quality-section-sep"></div>
@@ -1225,7 +1233,7 @@
                   </button>
                 </div>
                 <div id="vHudPowerNote" class="hud-quality-note">等待被控端回报电源策略…</div>
-                <div class="hud-quality-note">全屏逃生键：Ctrl+Alt+Shift+F · 切屏：Ctrl+Alt+Shift+1~9 / 0</div>
+                <div class="hud-quality-note">全屏逃生键：Ctrl+Alt+Shift+F · 切屏：Ctrl+Alt+Shift+1~9 / 0 · 锁鼠：Ctrl+Alt+Shift+L</div>
               </div>
             </div>
             <div class="hud-quality-wrap">
@@ -1274,6 +1282,13 @@
           </div>
         </div>
         <div id="vHudTransferBar" class="mono hud-transfer-bar" style="display:none;"></div>
+        <div id="vHudCursorHintBar" class="viewer-cursor-hint-bar" role="status" aria-live="polite" style="display:none;">
+          <span id="vHudCursorHintText">远端应用已隐藏系统光标，建议开启「锁定鼠标」使用相对移动</span>
+          <div class="hud-inline-actions">
+            <button id="vHudCursorHintLockBtn" type="button" class="primary sm" style="height:24px; padding:0 10px; font-size:11.5px;">锁定鼠标</button>
+            <button id="vHudCursorHintDismissBtn" type="button" class="secondary sm" style="height:24px; padding:0 8px; font-size:11.5px;">暂不提示</button>
+          </div>
+        </div>
         <div id="vHudScaleHint" class="viewer-scale-hint" role="button" tabindex="0" title="点击切回完整适配模式">当前为铺满模式，可能裁切远端画面边缘 · 点击一键切回「完整适配」</div>
         <div id="vHudDisplayConfirmBar" class="viewer-display-confirm-bar" style="display:none;">
           <span id="vHudDisplayConfirmText">已临时切换远端分辨率，15 秒后自动还原</span>

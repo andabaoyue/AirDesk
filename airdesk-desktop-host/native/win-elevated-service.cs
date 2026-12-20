@@ -1416,6 +1416,31 @@ namespace AirDeskElevatedService
             }
         }
 
+        private static long _sendInputFailCount = 0;
+        private static long _lastSendErrorEmitMs = 0;
+
+        private static void InvokeSendInput(NativeApi.INPUT[] inputs)
+        {
+            if (inputs == null || inputs.Length == 0) return;
+            uint sent = NativeApi.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            if (sent < inputs.Length)
+            {
+                int err = Marshal.GetLastWin32Error();
+                long failCount = Interlocked.Increment(ref _sendInputFailCount);
+                long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long prevEmit = Interlocked.Read(ref _lastSendErrorEmitMs);
+                if (now - prevEmit >= 2000 && Interlocked.CompareExchange(ref _lastSendErrorEmitMs, now, prevEmit) == prevEmit)
+                {
+                    EmitPipeEvent(
+                        "{\"event\":\"send_input_error\",\"failedCount\":" + failCount +
+                        ",\"lastError\":" + err +
+                        ",\"sent\":" + sent +
+                        ",\"expected\":" + inputs.Length + "}"
+                    );
+                }
+            }
+        }
+
         private static void SendMouse(int dx, int dy, uint flags, uint mouseData = 0)
         {
             NativeApi.INPUT[] inputs = new NativeApi.INPUT[1];
@@ -1425,7 +1450,7 @@ namespace AirDeskElevatedService
                 dx = dx, dy = dy, mouseData = mouseData,
                 dwFlags = flags, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
             };
-            NativeApi.SendInput(1, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            InvokeSendInput(inputs);
         }
 
         private static void SendRelativeMouseSmooth(int totalDx, int totalDy)
@@ -1457,7 +1482,7 @@ namespace AirDeskElevatedService
                     dwFlags = NativeApi.MOUSEEVENTF_MOVE, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
                 };
             }
-            NativeApi.SendInput((uint)steps, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            InvokeSendInput(inputs);
         }
 
         private static void SendVirtualKey(ushort vk, bool isExtended, bool keyUp)
@@ -1471,7 +1496,7 @@ namespace AirDeskElevatedService
                 wVk = vk, wScan = scan, dwFlags = flags,
                 time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
             };
-            NativeApi.SendInput(1, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            InvokeSendInput(inputs);
         }
 
         private static void SendUnicodeText(string text)
@@ -1483,7 +1508,7 @@ namespace AirDeskElevatedService
                 list.Add(new NativeApi.INPUT { type = NativeApi.INPUT_KEYBOARD, u = new NativeApi.InputUnion { ki = new NativeApi.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = NativeApi.KEYEVENTF_UNICODE, dwExtraInfo = NativeApi.AIRDESK_MAGIC } } });
                 list.Add(new NativeApi.INPUT { type = NativeApi.INPUT_KEYBOARD, u = new NativeApi.InputUnion { ki = new NativeApi.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = NativeApi.KEYEVENTF_UNICODE | NativeApi.KEYEVENTF_KEYUP, dwExtraInfo = NativeApi.AIRDESK_MAGIC } } });
             }
-            NativeApi.SendInput((uint)list.Count, list.ToArray(), Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            InvokeSendInput(list.ToArray());
         }
 
         private static bool TryMapCodeToVk(string code, out ushort vk, out bool isExtended)

@@ -203,6 +203,26 @@ export function parseViewerDisplaySwitchHotkey(input) {
   return null;
 }
 
+/**
+ * Matches the local Pointer Lock toggle hotkey: Ctrl+Alt+Shift+L (keydown).
+ * Works with both Electron before-input-event objects and DOM KeyboardEvent objects.
+ */
+export function isViewerPointerLockHotkey(input) {
+  if (!input || typeof input !== 'object') return false;
+  const isKeyDown =
+    input.type === undefined || input.type === 'keyDown' || input.type === 'keydown';
+  if (!isKeyDown) return false;
+  const ctrl = !!(input.control || input.ctrlKey);
+  const alt = !!(input.alt || input.altKey);
+  const shift = !!(input.shift || input.shiftKey);
+  const meta = !!(input.meta || input.metaKey);
+  if (!ctrl || !alt || !shift || meta) return false;
+  const code = typeof input.code === 'string' ? input.code : '';
+  if (code === 'KeyL') return true;
+  const key = typeof input.key === 'string' ? input.key : '';
+  return key.toLowerCase() === 'l';
+}
+
 export function computeNormalizedPoint({
   clientX,
   clientY,

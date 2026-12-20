@@ -1,0 +1,324 @@
+// Pure UI/input state machines for viewer cursor UX & stall/anti-cheat detection.
+// Zero DOM dependencies; safe to import in both Electron renderer and Node tests.
+
+function hypot2(dx, dy) {
+  return Math.hypot(Number(dx) || 0, Number(dy) || 0);
+}
+
+/**
+ * Detects when the viewer continuously sends absolute mouse movements (`m:abs`)
+ * and receives fresh `cursor:pos` telemetry from the host, yet the remote OS
+ * cursor stays motionless (typical of kernel anti-cheat like Vanguard/ACE
+ * silently dropping user-mode SendInput, or games requiring relative Pointer Lock).
+ */
+export function createCursorStallDetector({
+  nowFn = () => Date.now(),
+  onStateChange = null,
+  minAbsTravel = 0.08,
+  minDistanceFromRemote = 0.04,
+  remoteMoveClearThreshold = 0.008,
+  remoteStallMaxJitter = 0.004,
+  minFreshPosSamples = 3,
+  idleExpireMs = 1500,
+  cooldownMs = 60000,
+} = {}) {
+  let status = 'idle'; // 'idle' | 'probing' | 'stalled' | 'cooldown'
+  let lastRemotePos = null; // { x, y, at }
+  let probeStartAt = 0;
+  let probeBaseRemote = null;
+  let probeFreshSamples = 0;
+  let probeMaxRemoteDisp = 0;
+  let probeAbsTravel = 0;
+  let lastAbsPoint = null;
+  let lastAbsAt = 0;
+  let cooldownUntil = 0;
+
+  function emitState() {
+    if (typeof onStateChange === 'function') {
+      try {
+        onStateChange(getState());
+      } catch {}
+    }
+  }
+
+  function setStatus(next) {
+    if (status === next) return;
+    status = next;
+    emitState();
+  }
+
+  function clearProbe() {
+    probeStartAt = 0;
+    probeBaseRemote = null;
+    probeFreshSamples = 0;
+    probeMaxRemoteDisp = 0;
+    probeAbsTravel = 0;
+    lastAbsPoint = null;
+    lastAbsAt = 0;
+  }
+
+  function reset() {
+    clearProbe();
+    lastRemotePos = null;
+    cooldownUntil = 0;
+    setStatus('idle');
+  }
+
+  function dismiss() {
+    const now = nowFn();
+    clearProbe();
+    cooldownUntil = now + cooldownMs;
+    setStatus('cooldown');
+  }
+
+  function recordRemoteCursorPos(x, y) {
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return getState();
+    const now = nowFn();
+    const prevRemote = lastRemotePos;
+    lastRemotePos = { x: nx, y: ny, at: now };
+
+    if (status === 'stalled' || status === 'cooldown') {
+      const ref = probeBaseRemote || prevRemote;
+      if (ref && hypot2(nx - ref.x, ny - ref.y) >= remoteMoveClearThreshold) {
+        clearProbe();
+        cooldownUntil = 0;
+        setStatus('idle');
+      }
+      return getState();
+    }
+
+    if (status === 'probing') {
+      if (now - lastAbsAt > idleExpireMs) {
+        clearProbe();
+        setStatus('idle');
+        return getState();
+      }
+      if (!probeBaseRemote) {
+        probeBaseRemote = { x: nx, y: ny };
+        probeFreshSamples = 1;
+        return getState();
+      }
+      const disp = hypot2(nx - probeBaseRemote.x, ny - probeBaseRemote.y);
+      if (disp > probeMaxRemoteDisp) probeMaxRemoteDisp = disp;
+      probeFreshSamples += 1;
+      if (disp >= remoteMoveClearThreshold) {
+        clearProbe();
+        setStatus('idle');
+      }
+    }
+    return getState();
+  }
+
+  function recordAbsSent(
+    x,
+    y,
+    { rttMs = 60, controlEnabled = true, pointerLocked = false, secureDesktop = false } = {}
+  ) {
+    if (!controlEnabled || pointerLocked || secureDesktop) {
+      if (status !== 'idle') {
+        clearProbe();
+        cooldownUntil = 0;
+        setStatus('idle');
+      } else {
+        clearProbe();
+      }
+      return getState();
+    }
+    const nx = Number(x);
+    const ny = Number(y);
+    if (!Number.isFinite(nx) || !Number.isFinite(ny)) return getState();
+
+    const now = nowFn();
+    if (status === 'cooldown') {
+      if (now >= cooldownUntil) {
+        cooldownUntil = 0;
+        setStatus('idle');
+      } else {
+        return getState();
+      }
+    }
+    if (status === 'stalled') {
+      lastAbsPoint = { x: nx, y: ny };
+      lastAbsAt = now;
+      return getState();
+    }
+
+    if (lastAbsAt > 0 && now - lastAbsAt > idleExpireMs) {
+      clearProbe();
+      setStatus('idle');
+    }
+
+    if (lastAbsPoint) {
+      probeAbsTravel += hypot2(nx - lastAbsPoint.x, ny - lastAbsPoint.y);
+    }
+    lastAbsPoint = { x: nx, y: ny };
+    lastAbsAt = now;
+
+    if (!lastRemotePos) return getState();
+
+    const distFromRemote = hypot2(nx - lastRemotePos.x, ny - lastRemotePos.y);
+    if (status === 'idle') {
+      if (probeAbsTravel >= minAbsTravel && distFromRemote >= minDistanceFromRemote) {
+        probeStartAt = now;
+        probeBaseRemote = { x: lastRemotePos.x, y: lastRemotePos.y };
+        probeFreshSamples = 0;
+        probeMaxRemoteDisp = 0;
+        setStatus('probing');
+      }
+      return getState();
+    }
+
+    if (status === 'probing') {
+      const safeRtt = Number.isFinite(Number(rttMs)) && Number(rttMs) > 0 ? Number(rttMs) : 60;
+      const durationGateMs = Math.min(1800, Math.max(700, 3 * safeRtt));
+      if (
+        now - probeStartAt >= durationGateMs &&
+        probeFreshSamples >= minFreshPosSamples &&
+        probeMaxRemoteDisp < remoteStallMaxJitter &&
+        distFromRemote >= minDistanceFromRemote
+      ) {
+        setStatus('stalled');
+      }
+    }
+    return getState();
+  }
+
+  function getState() {
+    return {
+      status,
+      stalled: status === 'stalled',
+    };
+  }
+
+  return {
+    recordAbsSent,
+    recordRemoteCursorPos,
+    dismiss,
+    reset,
+    getState,
+  };
+}
+
+/**
+ * Manages the non-intrusive hint bar when the remote app hides the OS cursor
+ * (`cursor:shape === 'none'`, common in games using custom in-game cursors).
+ * Requires both sustained 'none' (>= 450ms) and local pointer activity so
+ * Windows "hide pointer while typing" never triggers false positives.
+ */
+export function createHiddenCursorHintController({
+  nowFn = () => Date.now(),
+  onStateChange = null,
+  sustainMs = 450,
+} = {}) {
+  let shape = 'default';
+  let noneSinceMs = 0;
+  let pointerMovedDuringNone = false;
+  let dismissedForCurrentNone = false;
+  let visible = false;
+
+  function emitState() {
+    if (typeof onStateChange === 'function') {
+      try {
+        onStateChange(getState());
+      } catch {}
+    }
+  }
+
+  function setVisible(next) {
+    const v = Boolean(next);
+    if (visible === v) return;
+    visible = v;
+    emitState();
+  }
+
+  function evaluate({ controlEnabled = true, pointerLocked = false, secureDesktop = false } = {}) {
+    if (!controlEnabled || pointerLocked || secureDesktop || shape !== 'none' || dismissedForCurrentNone) {
+      setVisible(false);
+      return getState();
+    }
+    const now = nowFn();
+    if (pointerMovedDuringNone && noneSinceMs > 0 && now - noneSinceMs >= sustainMs) {
+      setVisible(true);
+    }
+    return getState();
+  }
+
+  function setRemoteShape(nextShape, ctx = {}) {
+    const normalized = typeof nextShape === 'string' && nextShape ? nextShape : 'default';
+    if (normalized !== 'none') {
+      shape = normalized;
+      noneSinceMs = 0;
+      pointerMovedDuringNone = false;
+      dismissedForCurrentNone = false;
+      setVisible(false);
+      return getState();
+    }
+    if (shape !== 'none') {
+      shape = 'none';
+      noneSinceMs = nowFn();
+      pointerMovedDuringNone = false;
+      dismissedForCurrentNone = false;
+    }
+    return evaluate(ctx);
+  }
+
+  function recordUserPointerActivity(ctx = {}) {
+    if (shape !== 'none') return getState();
+    pointerMovedDuringNone = true;
+    return evaluate(ctx);
+  }
+
+  function dismiss() {
+    dismissedForCurrentNone = true;
+    setVisible(false);
+    return getState();
+  }
+
+  function reset() {
+    shape = 'default';
+    noneSinceMs = 0;
+    pointerMovedDuringNone = false;
+    dismissedForCurrentNone = false;
+    setVisible(false);
+    return getState();
+  }
+
+  function getState() {
+    return { visible, shape };
+  }
+
+  return {
+    setRemoteShape,
+    recordUserPointerActivity,
+    evaluate,
+    dismiss,
+    reset,
+    getState,
+  };
+}
+
+/**
+ * Unified single-source-of-truth priority table for `viewerVideo.style.cursor`.
+ * Returns `null` when pointerLock is active (caller should not overwrite CSS).
+ */
+export function resolveViewerCursorStyle({
+  connected = false,
+  controlEnabled = false,
+  pointerLocked = false,
+  inputStalled = false,
+  machNativeActive = false,
+  machFirstFrameRendered = false,
+  showLocalCursorInMach = false,
+  lastRemoteCursorShape = 'default',
+  normalizeShape = (s) => (typeof s === 'string' && s ? s : 'default'),
+} = {}) {
+  if (!connected || !controlEnabled) return 'default';
+  if (pointerLocked) return null;
+  if (inputStalled) return 'default';
+  if (machNativeActive && machFirstFrameRendered && !showLocalCursorInMach) {
+    return 'none';
+  }
+  return normalizeShape(lastRemoteCursorShape);
+}

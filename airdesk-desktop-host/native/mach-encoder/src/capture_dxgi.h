@@ -43,6 +43,8 @@ class DxgiCapture {
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   bool hasValidFrame() const { return hasFrame_; }
+  bool cursorFormatUnsupported() const { return cursorFormatUnsupported_; }
+  uint32_t desktopFormat() const { return desktopFormat_; }
 
  private:
   bool recreateDuplication(std::string& errOut);
@@ -76,6 +78,8 @@ class DxgiCapture {
   uint32_t height_ = 0;
   uint32_t consecutiveTimeouts_ = 0;
   bool hasFrame_ = false;
+  bool cursorFormatUnsupported_ = false;
+  uint32_t desktopFormat_ = 0;
 };
 
 } // namespace airdesk

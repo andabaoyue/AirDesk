@@ -166,8 +166,8 @@ bool DxgiCapture::recreateDuplication(std::string& errOut) {
   height_ = desc.ModeDesc.Height;
   consecutiveTimeouts_ = 0;
   hasFrame_ = false;
-  pointerVisible_ = false;
-  pointerShape_.clear();
+  // Preserve last cached pointerShape_ across DXGI_ERROR_ACCESS_LOST (e.g. fullscreen switch)
+  // so hardware cursors remain visible even if the driver does not immediately re-send shape bytes.
   return ensureCopyTexture(width_, height_, DXGI_FORMAT_B8G8R8A8_UNORM);
 }
 
@@ -308,10 +308,13 @@ void DxgiCapture::compositeCursorToStaging() {
 
   D3D11_TEXTURE2D_DESC desktopDesc{};
   desktopCopy_->GetDesc(&desktopDesc);
+  desktopFormat_ = static_cast<uint32_t>(desktopDesc.Format);
   if (desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
       desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+    cursorFormatUnsupported_ = true;
     return;
   }
+  cursorFormatUnsupported_ = false;
 
   const uint32_t copyW = static_cast<uint32_t>(dstRight - dstLeft);
   const uint32_t copyH = static_cast<uint32_t>(dstBottom - dstTop);

@@ -26,10 +26,28 @@ const inputDiagnostics = {
   lastAt: null, // 最后一次收到输入的时间
   lastType: null, // 最后一次输入类型
   lastDropReason: null, // 最后一次被丢弃的原因
+  sendInputFailCount: 0, // Helper SendInput 实际失败次数
+  lastSendInputError: null, // Helper 最近一次 Win32 错误码
+  lastSendInputErrorAt: null, // Helper 最近一次 SendInput 失败时间
 };
 
 function bumpDiag(key) {
   if (typeof inputDiagnostics[key] === 'number') inputDiagnostics[key] += 1;
+}
+
+function recordSendInputError(evt) {
+  if (!evt || typeof evt !== 'object') return;
+  const reportedCount = Number(evt.failedCount);
+  if (Number.isFinite(reportedCount) && reportedCount > inputDiagnostics.sendInputFailCount) {
+    inputDiagnostics.sendInputFailCount = Math.round(reportedCount);
+  } else {
+    inputDiagnostics.sendInputFailCount += 1;
+  }
+  const errCode = Number(evt.lastError);
+  if (Number.isFinite(errCode)) {
+    inputDiagnostics.lastSendInputError = Math.round(errCode);
+  }
+  inputDiagnostics.lastSendInputErrorAt = Date.now();
 }
 
 function getInputDiagnostics() {
@@ -228,10 +246,12 @@ function createInputRouter({
     clearCursorSyncTimer,
     handleValidatedInput,
     getInputDiagnostics,
+    recordSendInputError,
   };
 }
 
 module.exports = {
   createInputRouter,
   getInputDiagnostics,
+  recordSendInputError,
 };

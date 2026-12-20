@@ -67,8 +67,14 @@ import {
   normalizeResolution,
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
+  isViewerPointerLockHotkey,
   parseViewerDisplaySwitchHotkey,
 } from './modules/viewer-protocol.mjs';
+import {
+  createCursorStallDetector,
+  createHiddenCursorHintController,
+  resolveViewerCursorStyle,
+} from './modules/input-guard.mjs';
 import {
   canRenegotiateInPlace,
   createAgentRpcTransport,
@@ -126,6 +132,10 @@ let clientMachWebCodecsCaps = null;
 let clientMachWebCodecsCapsPromise = null;
 let machVideoDc = null;
 let machNativeActive = false;
+let machFirstFrameRendered = false;
+let showLocalCursorInMach = false;
+let lastRemoteCursorShape = 'default';
+let remoteSecureDesktopActive = false;
 let machNativeMeta = {
   pipeline: 'mach_webrtc',
   chroma: '420',
@@ -164,6 +174,103 @@ function updateMachPipelineBadgeUi() {
     : label;
 }
 
+const cursorStallDetector = createCursorStallDetector({
+  onStateChange: () => {
+    syncViewerCursorStyle();
+    renderCursorHintBar();
+  },
+});
+
+const hiddenCursorHint = createHiddenCursorHintController({
+  onStateChange: () => {
+    renderCursorHintBar();
+  },
+});
+
+function getCursorGuardContext() {
+  return {
+    rttMs: latestRttMs,
+    controlEnabled: Boolean(controlEnabled),
+    pointerLocked: Boolean(viewerVideo && document.pointerLockElement === viewerVideo),
+    secureDesktop: Boolean(remoteSecureDesktopActive),
+  };
+}
+
+function syncViewerCursorStyle() {
+  if (!viewerVideo) return;
+  const next = resolveViewerCursorStyle({
+    connected: Boolean(pc),
+    controlEnabled: Boolean(controlEnabled),
+    pointerLocked: Boolean(document.pointerLockElement === viewerVideo),
+    inputStalled: cursorStallDetector.getState().stalled,
+    machNativeActive: Boolean(machNativeActive),
+    machFirstFrameRendered: Boolean(machFirstFrameRendered),
+    showLocalCursorInMach: Boolean(showLocalCursorInMach),
+    lastRemoteCursorShape,
+    normalizeShape: normalizeCursorShape,
+  });
+  if (next !== null) {
+    viewerVideo.style.cursor = next;
+  }
+}
+
+function renderCursorHintBar() {
+  if (!vHudCursorHintBar || !vHudCursorHintText) return;
+  const stallState = cursorStallDetector.getState();
+  const hiddenState = hiddenCursorHint.getState();
+  if (!pc || !controlEnabled || (viewerVideo && document.pointerLockElement === viewerVideo)) {
+    vHudCursorHintBar.style.display = 'none';
+    vHudCursorHintBar.classList.remove('is-warn');
+    return;
+  }
+  if (stallState.stalled) {
+    vHudCursorHintText.textContent =
+      '远程鼠标未响应：当前前台窗口可能启用了内核反作弊/输入保护（如 Vanguard/ACE），或游戏要求「锁定鼠标」相对输入';
+    if (vHudCursorHintLockBtn) vHudCursorHintLockBtn.textContent = '尝试锁定鼠标';
+    if (vHudCursorHintDismissBtn) vHudCursorHintDismissBtn.textContent = '忽略';
+    vHudCursorHintBar.classList.add('is-warn');
+    vHudCursorHintBar.style.display = 'flex';
+    return;
+  }
+  if (hiddenState.visible) {
+    vHudCursorHintText.textContent =
+      '远端应用已隐藏系统光标（游戏/自绘光标模式），建议开启「锁定鼠标」使用相对移动（Ctrl+Alt+Shift+L）';
+    if (vHudCursorHintLockBtn) vHudCursorHintLockBtn.textContent = '开启锁定鼠标';
+    if (vHudCursorHintDismissBtn) vHudCursorHintDismissBtn.textContent = '暂不提示';
+    vHudCursorHintBar.classList.remove('is-warn');
+    vHudCursorHintBar.style.display = 'flex';
+    return;
+  }
+  vHudCursorHintBar.style.display = 'none';
+  vHudCursorHintBar.classList.remove('is-warn');
+}
+
+function toggleViewerPointerLock() {
+  if (!viewerVideo || !pc || !controlEnabled) return;
+  if (document.pointerLockElement === viewerVideo) {
+    try {
+      document.exitPointerLock();
+    } catch {}
+    return;
+  }
+  if (typeof viewerVideo.requestPointerLock === 'function') {
+    try {
+      const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
+      if (maybePromise && typeof maybePromise.catch === 'function') {
+        maybePromise.catch(() => {
+          try {
+            viewerVideo.requestPointerLock();
+          } catch {}
+        });
+      }
+    } catch {
+      try {
+        viewerVideo.requestPointerLock();
+      } catch {}
+    }
+  }
+}
+
 function deactivateMachNativePipeline(reason = '', notifyHost = false) {
   if (machFirstFrameTimer) {
     clearTimeout(machFirstFrameTimer);
@@ -171,6 +278,7 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
   }
   const wasActive = machNativeActive;
   machNativeActive = false;
+  machFirstFrameRendered = false;
   machFrameReassembler.reset();
   if (machWebCodecsDecoder) {
     machWebCodecsDecoder.close();
@@ -186,6 +294,7 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
     fallbackReason: clearFallbackReason ? '' : reason || machNativeMeta.fallbackReason || '',
   };
   updateMachPipelineBadgeUi();
+  if (typeof syncViewerCursorStyle === 'function') syncViewerCursorStyle();
   if (wasActive && pc) {
     // Drain any stale WebRTC jitterBufferMinimumDelay (e.g. 226ms) built up while
     // the WebRTC video track was muted during Mach Native streaming.
@@ -530,6 +639,12 @@ const vHudClipPushBtn = el('vHudClipPushBtn');
 const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
+const vHudPointerModeBadge = el('vHudPointerModeBadge');
+const vMachShowLocalCursorCheck = el('vMachShowLocalCursorCheck');
+const vHudCursorHintBar = el('vHudCursorHintBar');
+const vHudCursorHintText = el('vHudCursorHintText');
+const vHudCursorHintLockBtn = el('vHudCursorHintLockBtn');
+const vHudCursorHintDismissBtn = el('vHudCursorHintDismissBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
 const vHudAudioPopover = el('vHudAudioPopover');
 const vHudAudioVolSlider = el('vHudAudioVolSlider');
@@ -1058,10 +1173,17 @@ function updateHudUi() {
       }
     }
   }
-  if (vHudPointerLockBtn) {
+  if (vHudPointerLockBtn || vHudPointerModeBadge) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
-    vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (ESC)' : '锁定鼠标';
-    vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
+    if (vHudPointerLockBtn) {
+      vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (ESC)' : '锁定鼠标';
+      vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
+    }
+    if (vHudPointerModeBadge) {
+      vHudPointerModeBadge.textContent = locked ? '锁鼠相对 (ESC)' : '绝对坐标';
+      vHudPointerModeBadge.classList.toggle('is-locked', locked);
+      vHudPointerModeBadge.disabled = !pc || !controlEnabled;
+    }
   }
   if (vHudStats) {
     const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
@@ -1505,7 +1627,16 @@ function applyViewerScaleMode() {
     }
   }
   if (viewerMachCanvas) {
-    viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+    if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
+      const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+      viewerMachCanvas.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
+      viewerMachCanvas.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
+      viewerMachCanvas.style.objectFit = 'none';
+    } else {
+      viewerMachCanvas.style.width = '';
+      viewerMachCanvas.style.height = '';
+      viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+    }
   }
   if (vHudScaleModeSelect) {
     vHudScaleModeSelect.value = mode;
@@ -2384,6 +2515,12 @@ async function cleanupRtc() {
     viewerVideo.srcObject = null;
     viewerVideo.style.cursor = 'default';
   }
+  machFirstFrameRendered = false;
+  lastRemoteCursorShape = 'default';
+  remoteSecureDesktopActive = false;
+  cursorStallDetector.reset();
+  hiddenCursorHint.reset();
+  renderCursorHintBar();
   if (viewerAudio) {
     try {
       viewerAudio.pause();
@@ -2789,8 +2926,12 @@ async function startRtc(
     if (isStale() || typeof evt.data !== 'string') return;
     try {
       const msg = JSON.parse(evt.data);
-      if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
-        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
+      if (msg.t === 'cursor:pos') {
+        cursorStallDetector.recordRemoteCursorPos(msg.x, msg.y);
+      } else if (msg.t === 'cursor:shape') {
+        lastRemoteCursorShape = normalizeCursorShape(msg.shape);
+        hiddenCursorHint.setRemoteShape(lastRemoteCursorShape, getCursorGuardContext());
+        syncViewerCursorStyle();
       }
     } catch {}
   };
@@ -2951,6 +3092,12 @@ async function startRtc(
       const msg = JSON.parse(evt.data);
       if (msg.t === 'perm') {
         controlEnabled = Boolean(msg.controlEnabled);
+        if (!controlEnabled) {
+          cursorStallDetector.reset();
+        }
+        hiddenCursorHint.evaluate(getCursorGuardContext());
+        syncViewerCursorStyle();
+        renderCursorHintBar();
         if (vHudHostModeApplyBtn) {
           vHudHostModeApplyBtn.disabled = !controlEnabled || !vHudHostModeSelect || !vHudHostModeSelect.value;
         }
@@ -2973,6 +3120,8 @@ async function startRtc(
                 clearTimeout(machFirstFrameTimer);
                 machFirstFrameTimer = null;
               }
+              machFirstFrameRendered = true;
+              syncViewerCursorStyle();
               stopFallbackSnapshotPreview({ clearImage: true });
               if (typeof clearIceDiagUi === 'function') clearIceDiagUi();
             },
@@ -3012,8 +3161,15 @@ async function startRtc(
           deactivateMachNativePipeline(msg.fallbackReason || 'host_declined', false);
         }
       } else if (msg.t === 'mach:state') {
-        if (msg.pausedReason === 'secure_desktop') {
+        remoteSecureDesktopActive = msg.pausedReason === 'secure_desktop';
+        if (remoteSecureDesktopActive) {
+          cursorStallDetector.reset();
+          hiddenCursorHint.evaluate(getCursorGuardContext());
+          renderCursorHintBar();
           setViewerStatus('远端进入安全桌面，等待恢复画面...');
+        } else {
+          hiddenCursorHint.evaluate(getCursorGuardContext());
+          renderCursorHintBar();
         }
       } else if (msg.t === 'mach:fallback') {
         deactivateMachNativePipeline(msg.reason || 'host_fallback', false);
@@ -3080,8 +3236,12 @@ async function startRtc(
             setViewerStatus(`远程电源操作被拒绝：${msg.error}`, true);
           }
         }
-      } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
-        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
+      } else if (msg.t === 'cursor:pos') {
+        cursorStallDetector.recordRemoteCursorPos(msg.x, msg.y);
+      } else if (msg.t === 'cursor:shape') {
+        lastRemoteCursorShape = normalizeCursorShape(msg.shape);
+        hiddenCursorHint.setRemoteShape(lastRemoteCursorShape, getCursorGuardContext());
+        syncViewerCursorStyle();
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
         lastAutoSyncedClip = msg.text;
         await window.airdeskAPI.viewerWriteClipboard(msg.text);
@@ -4183,6 +4343,9 @@ function wireStageInputHandlers() {
       if (pt) {
         if (reliable) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
         else sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
+        const guardCtx = getCursorGuardContext();
+        cursorStallDetector.recordAbsSent(pt.x, pt.y, guardCtx);
+        hiddenCursorHint.recordUserPointerActivity(guardCtx);
         sent = true;
       }
     }
@@ -4235,6 +4398,7 @@ function wireStageInputHandlers() {
     viewerStage.focus();
     const button = mapMouseButton(e.button);
     if (!button) return;
+    hiddenCursorHint.recordUserPointerActivity(getCursorGuardContext());
     pressedMouseButtons.add(button);
     if (document.pointerLockElement !== viewerVideo) {
       if (typeof viewerVideo.setPointerCapture === 'function') {
@@ -4316,6 +4480,12 @@ function wireStageInputHandlers() {
       switchRemoteDisplayByIndex(dispHotkey.targetIndex);
       return;
     }
+    if (isViewerPointerLockHotkey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleViewerPointerLock();
+      return;
+    }
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
@@ -4350,11 +4520,18 @@ function wireStageInputHandlers() {
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === viewerVideo) {
       pointerLockEnteredAt = performance.now();
+      cursorStallDetector.reset();
     } else {
       pointerLockEnteredAt = 0;
       clearPendingPointerFlush();
     }
+    hiddenCursorHint.evaluate(getCursorGuardContext());
+    syncViewerCursorStyle();
+    renderCursorHintBar();
     updateHudUi();
+  });
+  document.addEventListener('pointerlockerror', () => {
+    setViewerStatus('锁定鼠标失败：请先点击远程画面获取焦点后重试', true);
   });
   window.addEventListener('resize', clampPeekHandlePosition);
   document.addEventListener('fullscreenchange', () => {
@@ -5442,25 +5619,35 @@ async function initViewer() {
   }
   if (vHudPointerLockBtn) {
     vHudPointerLockBtn.onclick = () => {
-      if (!viewerVideo) return;
-      if (document.pointerLockElement === viewerVideo) {
-        document.exitPointerLock();
-      } else if (typeof viewerVideo.requestPointerLock === 'function') {
-        try {
-          const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
-          if (maybePromise && typeof maybePromise.catch === 'function') {
-            maybePromise.catch(() => {
-              try {
-                viewerVideo.requestPointerLock();
-              } catch {}
-            });
-          }
-        } catch {
-          try {
-            viewerVideo.requestPointerLock();
-          } catch {}
-        }
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudPointerModeBadge) {
+    vHudPointerModeBadge.onclick = () => {
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudCursorHintLockBtn) {
+    vHudCursorHintLockBtn.onclick = () => {
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudCursorHintDismissBtn) {
+    vHudCursorHintDismissBtn.onclick = () => {
+      if (cursorStallDetector.getState().stalled) {
+        cursorStallDetector.dismiss();
+      } else {
+        hiddenCursorHint.dismiss();
       }
+      syncViewerCursorStyle();
+      renderCursorHintBar();
+    };
+  }
+  if (vMachShowLocalCursorCheck) {
+    vMachShowLocalCursorCheck.checked = showLocalCursorInMach;
+    vMachShowLocalCursorCheck.onchange = () => {
+      showLocalCursorInMach = Boolean(vMachShowLocalCursorCheck.checked);
+      syncViewerCursorStyle();
     };
   }
   if (vHudPopoutBtn && window.airdeskAPI && window.airdeskAPI.viewerOpenWindow) {

@@ -459,6 +459,54 @@ const machHostPipeline = createMachHostPipeline({
 
 let machNativeWebRtcPaused = false;
 let machNativeProbePromise = null;
+let machDisplaySwitchSeq = 0;
+
+async function restartMachNativeForDisplay(displayId) {
+  if (!activeMachNativeNegotiation || activeMachNativeNegotiation.pipeline !== 'mach_native') return;
+  if (!window.airdeskAPI || typeof window.airdeskAPI.machNativeStart !== 'function') return;
+  const seq = ++machDisplaySwitchSeq;
+  const neg = activeMachNativeNegotiation;
+  const targetId = String(displayId || (displaySelect ? displaySelect.value : '') || '');
+  const activeDisp =
+    Array.isArray(screenSources)
+      ? screenSources.find((s) => String(s.displayId || s.id) === targetId) || screenSources[0] || null
+      : null;
+  const dispScale =
+    activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
+      ? Number(activeDisp.scaleFactor)
+      : 1;
+  const effectiveMachFps = neg.isWanMachPath
+    ? Math.min(activeSessionTargetFps || 60, 60)
+    : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
+  try {
+    const startRes = await window.airdeskAPI.machNativeStart({
+      codec: neg.codec,
+      chroma: neg.chroma,
+      bitDepth: neg.bitDepth,
+      captureApi: neg.captureApi,
+      fps: effectiveMachFps,
+      bitrateKbps: neg.initialBitrateKbps || 2500,
+      ...(activeDisp && activeDisp.bounds
+        ? {
+            displayId: String(activeDisp.displayId || activeDisp.id || ''),
+            displayBounds: {
+              x: Math.round((Number(activeDisp.bounds.x) || 0) * dispScale),
+              y: Math.round((Number(activeDisp.bounds.y) || 0) * dispScale),
+              width: Math.round((Number(activeDisp.bounds.width) || 0) * dispScale),
+              height: Math.round((Number(activeDisp.bounds.height) || 0) * dispScale),
+            },
+          }
+        : targetId
+          ? { displayId: targetId }
+          : {}),
+    });
+    if (seq !== machDisplaySwitchSeq || !activeMachNativeNegotiation) return;
+    if (startRes && startRes.ok) {
+      pauseWebRtcVideoForMachNative();
+      machHostPipeline.handlePli('display_switch');
+    }
+  } catch {}
+}
 
 function pauseWebRtcVideoForMachNative() {
   if (machNativeWebRtcPaused) return;
@@ -3366,6 +3414,7 @@ async function handleOffer(remoteSdp) {
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'pong', ts: data.ts }));
       } else if (data.t === 'display:switch' && data.displayId) {
         await mediaCapture.switchActiveDisplay(data.displayId);
+        await restartMachNativeForDisplay(data.displayId);
       } else if (data.t === 'policy') {
         const isMachPolicy =
           data.engineMode === ENGINE_MODES.MACH ||
@@ -4432,6 +4481,7 @@ async function init() {
         displaySelect.value = nextId;
         if (mediaCapture.getLocalStream()) {
           await mediaCapture.switchActiveDisplay(nextId);
+          await restartMachNativeForDisplay(nextId);
         }
         showNotice('快捷键切屏：已切换至 ' + next.name);
       }
@@ -4492,9 +4542,12 @@ async function init() {
 
   displaySelect.onchange = () => {
     if (mediaCapture.getLocalStream()) {
-      mediaCapture.switchActiveDisplay(displaySelect.value).catch((err) => {
-        showNotice('切换显示器失败：' + err.message);
-      });
+      mediaCapture
+        .switchActiveDisplay(displaySelect.value)
+        .then(() => restartMachNativeForDisplay(displaySelect.value))
+        .catch((err) => {
+          showNotice('切换显示器失败：' + err.message);
+        });
     }
   };
 

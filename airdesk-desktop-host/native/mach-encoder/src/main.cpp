@@ -371,6 +371,8 @@ void runEncodeLoop(
           << ",\"encCalls\":" << encCallsInSec
           << ",\"async\":" << (encoder.isAsync() ? "true" : "false")
           << ",\"d3dMgr\":" << (encoder.usingD3dManager() ? "true" : "false")
+          << ",\"cursorFmtSkip\":" << (capture.cursorFormatUnsupported() ? "true" : "false")
+          << ",\"dxgiFmt\":" << capture.desktopFormat()
           << ",\"lastErr\":\"" << encoder.lastError() << "\"}";
       emitJsonLine(oss.str());
       framesInSec = 0;

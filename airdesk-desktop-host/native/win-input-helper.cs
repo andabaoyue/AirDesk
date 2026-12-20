@@ -340,6 +340,9 @@ namespace AirDeskWinHelper
         private static volatile bool _secureDesktopStopping = false;
         private static readonly ManualResetEvent _secureDesktopStopEvent = new ManualResetEvent(false);
         private static long _lastSendErrorLogMs = 0;
+        private static long _lastSendErrorEmitMs = 0;
+        private static long _sendInputFailCount = 0;
+        private static int _lastSendInputError = 0;
 
         private static int _cachedVx = 0;
         private static int _cachedVy = 0;
@@ -1121,7 +1124,19 @@ namespace AirDeskWinHelper
             if (sent < inputs.Length)
             {
                 int err = Marshal.GetLastWin32Error();
+                long failCount = Interlocked.Increment(ref _sendInputFailCount);
+                _lastSendInputError = err;
                 long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                long prevEmit = Interlocked.Read(ref _lastSendErrorEmitMs);
+                if (now - prevEmit >= 2000 && Interlocked.CompareExchange(ref _lastSendErrorEmitMs, now, prevEmit) == prevEmit)
+                {
+                    EmitJsonLine(
+                        "{\"event\":\"send_input_error\",\"failedCount\":" + failCount +
+                        ",\"lastError\":" + err +
+                        ",\"sent\":" + sent +
+                        ",\"expected\":" + inputs.Length + "}"
+                    );
+                }
                 long prev = Interlocked.Read(ref _lastSendErrorLogMs);
                 if (now - prev >= 5000 && Interlocked.CompareExchange(ref _lastSendErrorLogMs, now, prev) == prev)
                 {
