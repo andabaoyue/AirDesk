@@ -74,6 +74,7 @@ import {
   createCursorStallDetector,
   createHiddenCursorHintController,
   resolveViewerCursorStyle,
+  shouldCompositeRemoteCursor,
 } from './modules/input-guard.mjs';
 import {
   canRenegotiateInPlace,
@@ -130,10 +131,19 @@ let remoteHostPlatform = '';
 let remoteHostMachNative = null;
 let clientMachWebCodecsCaps = null;
 let clientMachWebCodecsCapsPromise = null;
+const STORAGE_MACH_LOCAL_CURSOR_KEY = 'airdesk.viewer.machLocalCursorMode';
 let machVideoDc = null;
 let machNativeActive = false;
 let machFirstFrameRendered = false;
-let showLocalCursorInMach = false;
+let showLocalCursorMode = (() => {
+  try {
+    const raw = localStorage.getItem(STORAGE_MACH_LOCAL_CURSOR_KEY);
+    return raw === 'show' || raw === 'hide' ? raw : 'auto';
+  } catch {
+    return 'auto';
+  }
+})();
+let lastSentCursorComposite = null;
 let lastRemoteCursorShape = 'default';
 let remoteSecureDesktopActive = false;
 let machNativeMeta = {
@@ -198,19 +208,34 @@ function getCursorGuardContext() {
 
 function syncViewerCursorStyle() {
   if (!viewerVideo) return;
+  const pointerLocked = Boolean(document.pointerLockElement === viewerVideo);
   const next = resolveViewerCursorStyle({
     connected: Boolean(pc),
     controlEnabled: Boolean(controlEnabled),
-    pointerLocked: Boolean(document.pointerLockElement === viewerVideo),
+    pointerLocked,
     inputStalled: cursorStallDetector.getState().stalled,
     machNativeActive: Boolean(machNativeActive),
     machFirstFrameRendered: Boolean(machFirstFrameRendered),
-    showLocalCursorInMach: Boolean(showLocalCursorInMach),
+    showLocalCursorMode,
+    rttMs: latestRttMs,
     lastRemoteCursorShape,
     normalizeShape: normalizeCursorShape,
   });
   if (next !== null) {
     viewerVideo.style.cursor = next;
+  }
+  if (pc && machNativeActive && reliableDc && reliableDc.readyState === 'open') {
+    const wantComposite = shouldCompositeRemoteCursor({
+      machNativeActive: Boolean(machNativeActive),
+      pointerLocked,
+      rttMs: latestRttMs,
+      showLocalCursorMode,
+      lastRemoteCursorShape,
+    });
+    if (wantComposite !== lastSentCursorComposite) {
+      lastSentCursorComposite = wantComposite;
+      sendReliable({ t: 'policy', cursorComposite: wantComposite, cursorOnly: true });
+    }
   }
 }
 
@@ -1939,18 +1964,24 @@ function unlockBrowserKeyboard() {
   }
 }
 
-function syncHotkeyCaptureState() {
-  const wantCapture = Boolean(
+function isSystemHotkeyCaptureActive() {
+  const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+  const inPointerLock = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+  return Boolean(
     pc &&
       controlEnabled &&
       viewerPrefs.captureSystemKeys !== false &&
-      viewerStage &&
-      document.fullscreenElement === viewerStage
+      (inFullscreen || inPointerLock)
   );
+}
+
+function syncHotkeyCaptureState() {
+  const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+  const wantCapture = isSystemHotkeyCaptureActive();
   if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
     window.airdeskAPI.viewerSetHotkeyCapture(wantCapture).catch(() => {});
   }
-  if (wantCapture) {
+  if (wantCapture && inFullscreen) {
     if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
       navigator.keyboard
         .lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape', 'F11'])
@@ -2516,6 +2547,7 @@ async function cleanupRtc() {
     viewerVideo.style.cursor = 'default';
   }
   machFirstFrameRendered = false;
+  lastSentCursorComposite = null;
   lastRemoteCursorShape = 'default';
   remoteSecureDesktopActive = false;
   cursorStallDetector.reset();
@@ -3160,6 +3192,14 @@ async function startRtc(
         } else {
           deactivateMachNativePipeline(msg.fallbackReason || 'host_declined', false);
         }
+      } else if (msg.t === 'host:secure_desktop') {
+        remoteSecureDesktopActive = Boolean(msg.active);
+        if (remoteSecureDesktopActive) {
+          cursorStallDetector.reset();
+        }
+        hiddenCursorHint.evaluate(getCursorGuardContext());
+        syncViewerCursorStyle();
+        renderCursorHintBar();
       } else if (msg.t === 'mach:state') {
         remoteSecureDesktopActive = msg.pausedReason === 'secure_desktop';
         if (remoteSecureDesktopActive) {
@@ -3192,6 +3232,7 @@ async function startRtc(
         }
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
         latestRttMs = Math.max(0, Date.now() - msg.ts);
+        syncViewerCursorStyle();
         updateHudUi();
       } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
         remoteDisplays = msg.displays;
@@ -4472,23 +4513,47 @@ function wireStageInputHandlers() {
     { passive: false }
   );
 
+  window.addEventListener('keydown', (e) => {
+    if (!pc || !controlEnabled) return;
+    if (isViewerPointerLockHotkey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      releaseAllRemoteKeys('local_pointer_lock_hotkey');
+      toggleViewerPointerLock();
+    }
+  });
+
   viewerStage.addEventListener('keydown', (e) => {
     const dispHotkey = parseViewerDisplaySwitchHotkey(e);
     if (dispHotkey) {
       e.preventDefault();
       e.stopPropagation();
+      releaseAllRemoteKeys('local_display_switch_hotkey');
       switchRemoteDisplayByIndex(dispHotkey.targetIndex);
       return;
     }
     if (isViewerPointerLockHotkey(e)) {
       e.preventDefault();
       e.stopPropagation();
+      releaseAllRemoteKeys('local_pointer_lock_hotkey');
       toggleViewerPointerLock();
       return;
     }
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
+    const captureActive = isSystemHotkeyCaptureActive();
+    // In windowed / non-captured mode, never leak OS Meta/Win or Alt+Tab combos to the remote host
+    // (prevents Win+Tab Task View, stray Start Menu on blur, or stuck Win modifier on remote).
+    if (!captureActive) {
+      if (e.code === 'MetaLeft' || e.code === 'MetaRight' || e.metaKey) {
+        return;
+      }
+      if (e.altKey && (e.code === 'Tab' || e.code === 'F4' || e.code === 'Space')) {
+        releaseAllRemoteKeys('local_os_hotkey');
+        return;
+      }
+    }
     e.preventDefault();
     const wireCode = mapViewerKeyCode(e.code);
     if (!pressedCodes.has(wireCode) || (e.repeat && !isModifierKeyCode(e.code))) {
@@ -4501,6 +4566,9 @@ function wireStageInputHandlers() {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
+    if (!isSystemHotkeyCaptureActive() && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
+      return;
+    }
     e.preventDefault();
     const wireCode = mapViewerKeyCode(e.code);
     pressedCodes.delete(wireCode);
@@ -4526,6 +4594,7 @@ function wireStageInputHandlers() {
       clearPendingPointerFlush();
     }
     hiddenCursorHint.evaluate(getCursorGuardContext());
+    syncHotkeyCaptureState();
     syncViewerCursorStyle();
     renderCursorHintBar();
     updateHudUi();
@@ -4858,10 +4927,15 @@ async function initViewer() {
       if (evt.type === 'escape') {
         unlockBrowserKeyboard();
         releaseAllRemoteKeys('escape_hotkey');
+        if (document.pointerLockElement === viewerVideo) {
+          try {
+            document.exitPointerLock();
+          } catch {}
+        }
         if (document.fullscreenElement === viewerStage) {
           document.exitFullscreen().catch(() => {});
         }
-        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏与快捷键透传');
+        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏、锁鼠与快捷键透传');
         return;
       }
       if (!controlEnabled || !evt.code) return;
@@ -5644,9 +5718,12 @@ async function initViewer() {
     };
   }
   if (vMachShowLocalCursorCheck) {
-    vMachShowLocalCursorCheck.checked = showLocalCursorInMach;
+    vMachShowLocalCursorCheck.checked = showLocalCursorMode === 'show';
     vMachShowLocalCursorCheck.onchange = () => {
-      showLocalCursorInMach = Boolean(vMachShowLocalCursorCheck.checked);
+      showLocalCursorMode = vMachShowLocalCursorCheck.checked ? 'show' : 'auto';
+      try {
+        localStorage.setItem(STORAGE_MACH_LOCAL_CURSOR_KEY, showLocalCursorMode);
+      } catch {}
       syncViewerCursorStyle();
     };
   }

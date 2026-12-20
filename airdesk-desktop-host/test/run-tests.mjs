@@ -10316,6 +10316,7 @@ async function runInputGuardAndCursorUxTests() {
     createCursorStallDetector,
     createHiddenCursorHintController,
     resolveViewerCursorStyle,
+    shouldCompositeRemoteCursor,
   } = await import('../renderer/modules/input-guard.mjs');
   const { isViewerPointerLockHotkey } = await import('../renderer/modules/viewer-protocol.mjs');
   const { recordSendInputError, getInputDiagnostics } = require('../electron/modules/input-router.cjs');
@@ -10525,6 +10526,87 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(afterDiag.sendInputFailCount, beforeDiag.sendInputFailCount + 3);
   assert.equal(afterDiag.lastSendInputError, 5);
   assert.ok(typeof afterDiag.lastSendInputErrorAt === 'number' && afterDiag.lastSendInputErrorAt > 0);
+
+  // 6. WAN auto zero-latency local cursor + remote cursor composite toggle
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+      showLocalCursorMode: 'auto',
+      rttMs: 60,
+      lastRemoteCursorShape: 'pointer',
+    }),
+    'pointer',
+    'WAN RTT > 25ms in auto mode must show zero-latency local cursor'
+  );
+  assert.equal(
+    shouldCompositeRemoteCursor({
+      machNativeActive: true,
+      pointerLocked: false,
+      rttMs: 60,
+      showLocalCursorMode: 'auto',
+      lastRemoteCursorShape: 'pointer',
+    }),
+    false,
+    'WAN local-cursor mode must disable remote DXGI cursor compositing to eliminate double cursor & readback stall'
+  );
+  assert.equal(
+    shouldCompositeRemoteCursor({
+      machNativeActive: true,
+      pointerLocked: true,
+      rttMs: 60,
+      showLocalCursorMode: 'auto',
+      lastRemoteCursorShape: 'pointer',
+    }),
+    true,
+    'Pointer Lock must keep remote cursor compositing enabled'
+  );
+  assert.equal(
+    shouldCompositeRemoteCursor({
+      machNativeActive: true,
+      pointerLocked: false,
+      rttMs: 8,
+      showLocalCursorMode: 'auto',
+      lastRemoteCursorShape: 'default',
+    }),
+    true,
+    'LAN RTT <= 25ms must keep remote single-cursor compositing enabled'
+  );
+
+  // 7. Stall detector must NOT false-positive if cursor:pos stops arriving (physical_mouse_override after early packets)
+  det.reset();
+  clock = 20000;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  det.recordAbsSent(0.2, 0.2, { rttMs: 60 });
+  clock = 20050;
+  det.recordAbsSent(0.4, 0.2, { rttMs: 60 });
+  clock = 20130;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  clock = 20160;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  clock = 20190;
+  det.recordRemoteCursorPos(0.2, 0.2);
+  // Now silence cursor:pos for > 300ms (simulating physical_mouse_override)
+  clock = 20850;
+  det.recordAbsSent(0.6, 0.2, { rttMs: 60 });
+  assert.equal(det.getState().stalled, false, 'stale cursor:pos > 300ms must not trigger false anti-cheat stall');
+
+  // 8. machHostPipeline WAN dynamic SCTP backpressure threshold (~26KB at 3.5 Mbps instead of 256KB)
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const { encodeAmf1Flags } = await import('../renderer/engines/mach/mach-packet.mjs');
+  const wanDc = { readyState: 'open', bufferedAmount: 48 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  const wanPipe = createMachHostPipeline({ getDataChannel: () => wanDc });
+  wanPipe.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500, isWanPath: true });
+  const deltaBuf = new Uint8Array(24 + 64);
+  deltaBuf[0] = 0x41; deltaBuf[1] = 0x4d; deltaBuf[2] = 0x01;
+  deltaBuf[3] = encodeAmf1Flags({ keyframe: false, hasConfig: false, codec: 'hevc' });
+  assert.equal(
+    wanPipe.handleSidecarFrame(deltaBuf).reason,
+    'backpressure_drop_delta',
+    'WAN 3.5Mbps must drop delta when SCTP buffer reaches 48KB (preventing >100ms queue bloat)'
+  );
 }
 
 await runInputGuardAndCursorUxTests();

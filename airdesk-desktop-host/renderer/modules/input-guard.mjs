@@ -31,6 +31,7 @@ export function createCursorStallDetector({
   let probeAbsTravel = 0;
   let lastAbsPoint = null;
   let lastAbsAt = 0;
+  let lastRttMs = 60;
   let cooldownUntil = 0;
 
   function emitState() {
@@ -97,12 +98,14 @@ export function createCursorStallDetector({
       }
       if (!probeBaseRemote) {
         probeBaseRemote = { x: nx, y: ny };
-        probeFreshSamples = 1;
         return getState();
       }
       const disp = hypot2(nx - probeBaseRemote.x, ny - probeBaseRemote.y);
       if (disp > probeMaxRemoteDisp) probeMaxRemoteDisp = disp;
-      probeFreshSamples += 1;
+      const rttSettleMs = Math.max(60, Math.min(200, lastRttMs));
+      if (now - probeStartAt >= rttSettleMs) {
+        probeFreshSamples += 1;
+      }
       if (disp >= remoteMoveClearThreshold) {
         clearProbe();
         setStatus('idle');
@@ -172,9 +175,12 @@ export function createCursorStallDetector({
 
     if (status === 'probing') {
       const safeRtt = Number.isFinite(Number(rttMs)) && Number(rttMs) > 0 ? Number(rttMs) : 60;
+      lastRttMs = safeRtt;
       const durationGateMs = Math.min(1800, Math.max(700, 3 * safeRtt));
+      const posIsFresh = lastRemotePos && now - lastRemotePos.at <= 300;
       if (
         now - probeStartAt >= durationGateMs &&
+        posIsFresh &&
         probeFreshSamples >= minFreshPosSamples &&
         probeMaxRemoteDisp < remoteStallMaxJitter &&
         distFromRemote >= minDistanceFromRemote
@@ -300,6 +306,48 @@ export function createHiddenCursorHintController({
 }
 
 /**
+ * Decides whether the viewer should display the zero-latency local OS cursor
+ * in Mach Native mode (WAN RTT > 25ms by default to avoid 100ms+ cursor lag feel,
+ * or whenever explicitly enabled by the user).
+ */
+export function shouldShowLocalCursorInMach({
+  rttMs = null,
+  showLocalCursorInMach = null,
+  showLocalCursorMode = 'auto',
+  lastRemoteCursorShape = 'default',
+} = {}) {
+  if (lastRemoteCursorShape === 'none') return false;
+  if (showLocalCursorMode === 'show' || showLocalCursorInMach === true) return true;
+  if (showLocalCursorMode === 'hide' || showLocalCursorInMach === false) return false;
+  const rtt = Number(rttMs);
+  return Number.isFinite(rtt) && rtt > 25;
+}
+
+/**
+ * Decides whether the remote Mach Native sidecar should composite the Windows
+ * hardware cursor into the encoded video stream. Disabling remote compositing
+ * when the viewer already renders the zero-latency local OS cursor eliminates
+ * both double-cursors and the per-frame DXGI GPU->CPU readback stall.
+ */
+export function shouldCompositeRemoteCursor({
+  machNativeActive = false,
+  pointerLocked = false,
+  rttMs = null,
+  showLocalCursorInMach = null,
+  showLocalCursorMode = 'auto',
+  lastRemoteCursorShape = 'default',
+} = {}) {
+  if (!machNativeActive) return true;
+  if (pointerLocked || lastRemoteCursorShape === 'none') return true;
+  return !shouldShowLocalCursorInMach({
+    rttMs,
+    showLocalCursorInMach,
+    showLocalCursorMode,
+    lastRemoteCursorShape,
+  });
+}
+
+/**
  * Unified single-source-of-truth priority table for `viewerVideo.style.cursor`.
  * Returns `null` when pointerLock is active (caller should not overwrite CSS).
  */
@@ -310,15 +358,23 @@ export function resolveViewerCursorStyle({
   inputStalled = false,
   machNativeActive = false,
   machFirstFrameRendered = false,
-  showLocalCursorInMach = false,
+  showLocalCursorInMach = null,
+  showLocalCursorMode = 'auto',
+  rttMs = null,
   lastRemoteCursorShape = 'default',
   normalizeShape = (s) => (typeof s === 'string' && s ? s : 'default'),
 } = {}) {
   if (!connected || !controlEnabled) return 'default';
   if (pointerLocked) return null;
   if (inputStalled) return 'default';
-  if (machNativeActive && machFirstFrameRendered && !showLocalCursorInMach) {
-    return 'none';
+  if (machNativeActive && machFirstFrameRendered) {
+    const showLocal = shouldShowLocalCursorInMach({
+      rttMs,
+      showLocalCursorInMach,
+      showLocalCursorMode,
+      lastRemoteCursorShape,
+    });
+    if (!showLocal) return 'none';
   }
   return normalizeShape(lastRemoteCursorShape);
 }

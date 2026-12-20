@@ -2,6 +2,7 @@
 
 #include <mferror.h>
 #include <propvarutil.h>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
@@ -458,21 +459,34 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     }
   }
 
-  for (int i = 0; i < 8; ++i) {
-    ComPtr<IMFMediaEvent> evt;
-    HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
-    if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !evt) break;
-    MediaEventType met = MEUnknown;
-    evt->GetType(&met);
-    if (met == METransformNeedInput) {
-      ++pendingNeedInputCount_;
-    } else if (met == METransformHaveOutput) {
-      drainOne();
-    } else if (met == MEError) {
-      HRESULT statusHr = S_OK;
-      evt->GetStatus(&statusHr);
-      lastError_ = hrTag("me_err", statusHr);
-      return false;
+  // Wait up to ~6ms in short slices for METransformHaveOutput so NVENC's 1-3ms
+  // encoded packet is drained immediately on this frame instead of sleeping a full
+  // 16.7ms frame interval before retrieval.
+  const auto drainDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(6);
+  for (int pollRound = 0; pollRound < 24; ++pollRound) {
+    bool gotEvent = false;
+    for (int i = 0; i < 8; ++i) {
+      ComPtr<IMFMediaEvent> evt;
+      HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
+      if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !evt) break;
+      gotEvent = true;
+      MediaEventType met = MEUnknown;
+      evt->GetType(&met);
+      if (met == METransformNeedInput) {
+        ++pendingNeedInputCount_;
+      } else if (met == METransformHaveOutput) {
+        drainOne();
+      } else if (met == MEError) {
+        HRESULT statusHr = S_OK;
+        evt->GetStatus(&statusHr);
+        lastError_ = hrTag("me_err", statusHr);
+        return false;
+      }
+    }
+    if (!outPackets.empty()) break;
+    if (!gotEvent) {
+      if (std::chrono::steady_clock::now() >= drainDeadline) break;
+      Sleep(1);
     }
   }
 

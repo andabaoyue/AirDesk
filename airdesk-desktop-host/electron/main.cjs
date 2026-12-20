@@ -643,6 +643,19 @@ function toggleAuthoritativeControlFromHotkey() {
   dispatchHotkeyAction('toggle-control', { controlEnabled: authoritativeControlEnabled });
 }
 
+function setViewerHotkeyCaptureActive(next) {
+  const want = Boolean(next);
+  if (viewerHotkeyCaptureActive === want) return;
+  viewerHotkeyCaptureActive = want;
+  try {
+    if (want) {
+      globalShortcut.unregisterAll();
+    } else if (!isQuitting) {
+      registerGlobalShortcuts();
+    }
+  } catch {}
+}
+
 function registerGlobalShortcuts() {
   const definitions = [
     {
@@ -798,7 +811,7 @@ function attachViewerHotkeyCapture(win) {
     // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
     if (input.control && input.alt && input.shift && code === 'KeyF') {
       if (input.type === 'keyDown') {
-        viewerHotkeyCaptureActive = false;
+        setViewerHotkeyCaptureActive(false);
         if (!win.isDestroyed()) {
           win.webContents.send('airdesk:viewer-captured-key', {
             type: 'escape',
@@ -814,11 +827,25 @@ function attachViewerHotkeyCapture(win) {
       return;
     }
     const shouldIntercept =
+      input.meta ||
       code === 'MetaLeft' ||
       code === 'MetaRight' ||
       code === 'F11' ||
-      (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) ||
-      (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab'));
+      (input.alt &&
+        (code === 'Tab' ||
+          code === 'F4' ||
+          code === 'Escape' ||
+          code === 'Space' ||
+          code === 'Enter')) ||
+      (input.control &&
+        (code === 'KeyW' ||
+          code === 'KeyR' ||
+          code === 'KeyT' ||
+          code === 'Tab' ||
+          code === 'Equal' ||
+          code === 'Minus' ||
+          code === 'Digit0' ||
+          (input.shift && code === 'KeyI')));
     if (!shouldIntercept) return;
     event.preventDefault();
     if (!win.isDestroyed()) {
@@ -830,10 +857,10 @@ function attachViewerHotkeyCapture(win) {
   });
 
   win.on('blur', () => {
-    viewerHotkeyCaptureActive = false;
+    setViewerHotkeyCaptureActive(false);
   });
   win.on('leave-full-screen', () => {
-    viewerHotkeyCaptureActive = false;
+    setViewerHotkeyCaptureActive(false);
   });
 }
 
@@ -868,6 +895,9 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
       backgroundThrottling: false,
     },
   });
+  if (process.platform !== 'darwin') {
+    viewerPopoutWindow.setMenu(null);
+  }
   viewerPopoutWindow.setMenuBarVisibility(false);
 
   viewerPopoutWindow.webContents.on('will-navigate', (e, url) => {
@@ -883,7 +913,7 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
     }
   });
   targetWin.on('closed', () => {
-    viewerHotkeyCaptureActive = false;
+    setViewerHotkeyCaptureActive(false);
     if (viewerPopoutWindow === targetWin) {
       viewerPopoutWindow = null;
     }
@@ -928,6 +958,10 @@ function createWindow(startHidden = false) {
       backgroundThrottling: true,
     },
   });
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    mainWindow.setMenu(null);
+  }
   mainWindow.setMenuBarVisibility(false);
 
   mainWindow.webContents.on('will-navigate', (e, url) => {
@@ -2250,7 +2284,7 @@ ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
 
 ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event, 'viewer');
-  viewerHotkeyCaptureActive = Boolean(active);
+  setViewerHotkeyCaptureActive(active);
   return { ok: true, active: viewerHotkeyCaptureActive };
 });
 

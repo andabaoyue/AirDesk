@@ -45,6 +45,8 @@ class DxgiCapture {
   bool hasValidFrame() const { return hasFrame_; }
   bool cursorFormatUnsupported() const { return cursorFormatUnsupported_; }
   uint32_t desktopFormat() const { return desktopFormat_; }
+  void setCursorCompositeEnabled(bool enabled) { cursorCompositeEnabled_ = enabled; }
+  bool cursorCompositeEnabled() const { return cursorCompositeEnabled_; }
 
  private:
   bool recreateDuplication(std::string& errOut);
@@ -78,6 +80,7 @@ class DxgiCapture {
   uint32_t height_ = 0;
   uint32_t consecutiveTimeouts_ = 0;
   bool hasFrame_ = false;
+  bool cursorCompositeEnabled_ = true;
   bool cursorFormatUnsupported_ = false;
   uint32_t desktopFormat_ = 0;
 };

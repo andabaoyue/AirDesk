@@ -2470,9 +2470,9 @@ body.viewer-popout-mode #vHudCollapseBtn,
 
 .viewer-video-wrap[data-scale-mode="native"] .viewer-mach-canvas {
   inset: auto;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
+  top: 0;
+  left: 0;
+  transform: none;
   width: auto;
   height: auto;
   max-width: none;

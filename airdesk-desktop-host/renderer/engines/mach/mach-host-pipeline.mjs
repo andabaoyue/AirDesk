@@ -29,6 +29,7 @@ export function createMachHostPipeline({
   let maxBitrateKbps = 40000;
   let currentBitrateKbps = 40000;
   let minBitrateKbps = 1500;
+  let isWanPath = false;
   let baselineRttMs = null;
   let healthyRttStreak = 0;
   let lastRttAdjustAt = 0;
@@ -36,9 +37,10 @@ export function createMachHostPipeline({
   let droppedDeltaFrames = 0;
   let droppedIdrFrames = 0;
 
-  function configure({ bitrateKbps = 40000, initialBitrateKbps = null, minKbps = 1500 } = {}) {
+  function configure({ bitrateKbps = 40000, initialBitrateKbps = null, minKbps = 1500, isWanPath: wan = false } = {}) {
     maxBitrateKbps = Math.max(1500, Math.round(Number(bitrateKbps) || 40000));
     minBitrateKbps = Math.max(1500, Math.min(maxBitrateKbps, Math.round(Number(minKbps) || 1500)));
+    isWanPath = Boolean(wan);
     const initVal = Number(initialBitrateKbps);
     currentBitrateKbps =
       Number.isFinite(initVal) && initVal > 0
@@ -134,13 +136,26 @@ export function createMachHostPipeline({
     const height = view.getUint16(22, true);
     const payload = bytes.subarray(AMF1_HEADER_BYTES);
 
+    // On WAN links (e.g. 3.5 Mbps), clamp SCTP buffer thresholds to ~60-90ms of current bitrate
+    // so queued packets never accumulate 200-500ms of latency behind static LAN thresholds.
+    const bytesPerSec = (currentBitrateKbps * 1000) / 8;
+    const effDeltaDrop = isWanPath
+      ? Math.min(deltaDropThresholdBytes, Math.max(24 * 1024, Math.round(bytesPerSec * 0.06)))
+      : deltaDropThresholdBytes;
+    const effStepDown = isWanPath
+      ? Math.min(bitrateStepDownThresholdBytes, Math.max(36 * 1024, Math.round(bytesPerSec * 0.09)))
+      : bitrateStepDownThresholdBytes;
+    const effDrainResume = isWanPath
+      ? Math.min(drainResumeThresholdBytes, Math.max(12 * 1024, Math.round(effDeltaDrop * 0.5)))
+      : drainResumeThresholdBytes;
+
     const buffered = Number(dc.bufferedAmount) || 0;
-    if (buffered > bitrateStepDownThresholdBytes && currentBitrateKbps > minBitrateKbps) {
+    if (buffered > effStepDown && currentBitrateKbps > minBitrateKbps) {
       currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 0.8));
       onReconfigureBitrate(currentBitrateKbps);
     }
 
-    if (!meta.keyframe && buffered > deltaDropThresholdBytes) {
+    if (!meta.keyframe && buffered > effDeltaDrop) {
       droppedDeltaFrames += 1;
       needIdrAfterDrain = true;
       return { sent: false, reason: 'backpressure_drop_delta' };
@@ -152,7 +167,7 @@ export function createMachHostPipeline({
     }
 
     if (needIdrAfterDrain) {
-      if (buffered < drainResumeThresholdBytes) {
+      if (buffered < effDrainResume) {
         handlePli('backpressure_drain');
       }
       if (!meta.keyframe) {

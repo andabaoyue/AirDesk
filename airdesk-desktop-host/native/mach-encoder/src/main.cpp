@@ -174,6 +174,7 @@ struct SessionParams {
   std::string codec = "hevc";
   uint32_t fps = 60;
   uint32_t bitrateKbps = 40000;
+  bool cursorComposite = true;
   airdesk::DisplayBounds bounds{};
 };
 
@@ -181,6 +182,7 @@ void runEncodeLoop(
     std::atomic<bool>& running,
     std::atomic<bool>& idrRequested,
     std::atomic<uint32_t>& pendingBitrateKbps,
+    std::atomic<int>& pendingCursorComposite,
     const SessionParams& params,
     airdesk::PipeTransport& pipe) {
   HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -197,6 +199,7 @@ void runEncodeLoop(
   airdesk::MfHardwareEncoder encoder;
 
   std::string err;
+  capture.setCursorCompositeEnabled(params.cursorComposite);
   bool pipelineReady = capture.init(params.bounds, err);
   if (!pipelineReady) {
     emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
@@ -251,6 +254,11 @@ void runEncodeLoop(
 
   while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
+
+    const int nextCursorComp = pendingCursorComposite.exchange(-1);
+    if (nextCursorComp == 0 || nextCursorComp == 1) {
+      capture.setCursorCompositeEnabled(nextCursorComp == 1);
+    }
 
     const uint32_t nextBr = pendingBitrateKbps.exchange(0);
     if (nextBr > 0) {
@@ -372,6 +380,7 @@ void runEncodeLoop(
           << ",\"async\":" << (encoder.isAsync() ? "true" : "false")
           << ",\"d3dMgr\":" << (encoder.usingD3dManager() ? "true" : "false")
           << ",\"cursorFmtSkip\":" << (capture.cursorFormatUnsupported() ? "true" : "false")
+          << ",\"cursorComp\":" << (capture.cursorCompositeEnabled() ? "true" : "false")
           << ",\"dxgiFmt\":" << capture.desktopFormat()
           << ",\"lastErr\":\"" << encoder.lastError() << "\"}";
       emitJsonLine(oss.str());
@@ -484,6 +493,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> workerRunning{ false };
   std::atomic<bool> idrRequested{ false };
   std::atomic<uint32_t> pendingBitrateKbps{ 0 };
+  std::atomic<int> pendingCursorComposite{ -1 };
   std::thread workerThread;
 
   auto stopWorker = [&]() {
@@ -504,6 +514,9 @@ int main(int argc, char** argv) {
       sp.codec = extractJsonString(line, "codec", "hevc");
       sp.fps = static_cast<uint32_t>(extractJsonInt(line, "fps", 60));
       sp.bitrateKbps = static_cast<uint32_t>(extractJsonInt(line, "bitrateKbps", 40000));
+      if (line.find("\"cursorComposite\":false") != std::string::npos) {
+        sp.cursorComposite = false;
+      }
       const size_t dbPos = line.find("\"displayBounds\"");
       if (dbPos != std::string::npos) {
         const size_t braceStart = line.find('{', dbPos);
@@ -519,11 +532,13 @@ int main(int argc, char** argv) {
       }
       workerRunning.store(true);
       idrRequested.store(true);
+      pendingCursorComposite.store(-1);
       workerThread = std::thread(
           runEncodeLoop,
           std::ref(workerRunning),
           std::ref(idrRequested),
           std::ref(pendingBitrateKbps),
+          std::ref(pendingCursorComposite),
           sp,
           std::ref(pipe));
     } else if (cmd == "request_idr" || line.find("\"request_idr\"") != std::string::npos) {
@@ -532,6 +547,11 @@ int main(int argc, char** argv) {
     } else if (cmd == "reconfigure" || line.find("\"reconfigure\"") != std::string::npos) {
       const int br = extractJsonInt(line, "bitrateKbps", 0);
       if (br > 0) pendingBitrateKbps.store(static_cast<uint32_t>(br));
+      if (line.find("\"cursorComposite\":false") != std::string::npos) {
+        pendingCursorComposite.store(0);
+      } else if (line.find("\"cursorComposite\":true") != std::string::npos) {
+        pendingCursorComposite.store(1);
+      }
       emitJsonLine("{\"event\":\"reconfigured\"}");
     }
   }

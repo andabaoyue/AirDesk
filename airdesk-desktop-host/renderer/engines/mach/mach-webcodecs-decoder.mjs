@@ -13,7 +13,7 @@ export function createMachWebCodecsDecoder({
   onRequestPli = null,
   onSlowDecode = null,
   onError = null,
-  maxQueueSize = 2,
+  maxQueueSize = 1,
   slowDecodeThresholdMs = 12,
   slowDecodeWindowMs = 3000,
 } = {}) {

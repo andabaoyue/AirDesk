@@ -502,14 +502,26 @@ async function restartMachNativeForDisplay(displayId) {
     });
     if (seq !== machDisplaySwitchSeq || !activeMachNativeNegotiation) return;
     if (startRes && startRes.ok) {
-      pauseWebRtcVideoForMachNative();
+      pauseWebRtcVideoForMachNative(true);
+      machHostPipeline.configure({
+        bitrateKbps: neg.fullBitrateKbps || activeTargetBitrateKbps || 40000,
+        initialBitrateKbps: neg.initialBitrateKbps || 2500,
+        minKbps: 1500,
+        isWanPath: Boolean(neg.isWanMachPath),
+      });
       machHostPipeline.handlePli('display_switch');
+    } else {
+      stopMachNativeSession('display_switch_failed', true);
     }
-  } catch {}
+  } catch {
+    if (seq === machDisplaySwitchSeq && activeMachNativeNegotiation) {
+      stopMachNativeSession('display_switch_error', true);
+    }
+  }
 }
 
-function pauseWebRtcVideoForMachNative() {
-  if (machNativeWebRtcPaused) return;
+function pauseWebRtcVideoForMachNative(force = false) {
+  if (machNativeWebRtcPaused && !force) return;
   machNativeWebRtcPaused = true;
   const stream = mediaCapture.getLocalStream();
   if (stream && typeof stream.getVideoTracks === 'function') {
@@ -3416,6 +3428,19 @@ async function handleOffer(remoteSdp) {
         await mediaCapture.switchActiveDisplay(data.displayId);
         await restartMachNativeForDisplay(data.displayId);
       } else if (data.t === 'policy') {
+        if (typeof data.cursorComposite === 'boolean') {
+          if (
+            activeMachNativeNegotiation &&
+            activeMachNativeNegotiation.pipeline === 'mach_native' &&
+            window.airdeskAPI &&
+            typeof window.airdeskAPI.machNativeReconfigure === 'function'
+          ) {
+            window.airdeskAPI
+              .machNativeReconfigure({ cursorComposite: data.cursorComposite })
+              .catch(() => {});
+          }
+          if (data.cursorOnly === true) return;
+        }
         const isMachPolicy =
           data.engineMode === ENGINE_MODES.MACH ||
           Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
@@ -3750,6 +3775,7 @@ async function handleOffer(remoteSdp) {
               bitrateKbps: fullMachBitrateKbps,
               initialBitrateKbps: initialMachBitrateKbps,
               minKbps: minMachBitrateKbps,
+              isWanPath: isWanMachPath,
             });
             reliableDc.send(
               JSON.stringify({

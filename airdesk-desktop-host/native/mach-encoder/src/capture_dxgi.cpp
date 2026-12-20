@@ -293,7 +293,16 @@ void DxgiCapture::updatePointerState(const DXGI_OUTDUPL_FRAME_INFO& frameInfo) {
 void DxgiCapture::compositeCursorToStaging() {
   if (!context_ || !desktopCopy_ || !stagingCopy_) return;
   context_->CopyResource(stagingCopy_.Get(), desktopCopy_.Get());
-  if (!pointerVisible_ || pointerShape_.empty() || width_ == 0 || height_ == 0) return;
+  D3D11_TEXTURE2D_DESC desktopDesc{};
+  desktopCopy_->GetDesc(&desktopDesc);
+  desktopFormat_ = static_cast<uint32_t>(desktopDesc.Format);
+  const bool bgraFmt =
+      desktopDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+      desktopDesc.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+  cursorFormatUnsupported_ = !bgraFmt;
+  if (!cursorCompositeEnabled_ || !bgraFmt || !pointerVisible_ || pointerShape_.empty() || width_ == 0 || height_ == 0) {
+    return;
+  }
 
   const bool isMono = (pointerShapeInfo_.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME);
   const int shapeW = static_cast<int>(pointerShapeInfo_.Width);
@@ -305,16 +314,6 @@ void DxgiCapture::compositeCursorToStaging() {
   const int dstRight = (std::min)(static_cast<int>(width_), pointerX_ + shapeW);
   const int dstBottom = (std::min)(static_cast<int>(height_), pointerY_ + shapeH);
   if (dstRight <= dstLeft || dstBottom <= dstTop) return;
-
-  D3D11_TEXTURE2D_DESC desktopDesc{};
-  desktopCopy_->GetDesc(&desktopDesc);
-  desktopFormat_ = static_cast<uint32_t>(desktopDesc.Format);
-  if (desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM &&
-      desktopDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
-    cursorFormatUnsupported_ = true;
-    return;
-  }
-  cursorFormatUnsupported_ = false;
 
   const uint32_t copyW = static_cast<uint32_t>(dstRight - dstLeft);
   const uint32_t copyH = static_cast<uint32_t>(dstBottom - dstTop);
