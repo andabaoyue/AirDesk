@@ -100,6 +100,7 @@ export function createMachHostPipeline({
   let congestionCeilingUntilAt = 0;
   let lastBackpressurePliAt = 0;
   let lastOvershootAdjustAt = 0;
+  let lastKeyframeSentAt = 0;
   let txWindowStartAt = 0;
   let txWindowBytes = 0;
   let actualTxKbps = 0;
@@ -192,6 +193,7 @@ export function createMachHostPipeline({
     congestionCeilingUntilAt = 0;
     lastBackpressurePliAt = 0;
     lastOvershootAdjustAt = 0;
+    lastKeyframeSentAt = 0;
     txWindowStartAt = nowFn();
     txWindowBytes = 0;
     actualTxKbps = 0;
@@ -452,12 +454,16 @@ export function createMachHostPipeline({
         : maxBitrateKbps;
 
     if (rtt <= recoverThreshold && currentBitrateKbps < effectiveMaxKbps) {
-      // On WAN, avoid blind-ramping above the 2200 kbps baseline during static/idle desktop,
-      // but allow low-bitrate self-healing up to 2200 kbps once congestion ceiling has cleared cleanly.
+      // On WAN, avoid blind-ramping above the 2600 kbps steady baseline during static/idle desktop,
+      // while allowing clean zero-drop self-healing up to 2600 kbps and normal ramp-up on short office motion (>= 45% tx).
+      const WAN_STATIC_HEAL_CAP_KBPS = 2600;
       const isFastLan = !isWanPath && rtt <= 12 && baselineRttMs <= 12;
       const canStaticSelfHeal =
-        isWanPath && congestionCeilingKbps === null && currentBitrateKbps < 2200;
-      if (!isFastLan && !canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6) {
+        isWanPath &&
+        congestionCeilingKbps === null &&
+        totalDropsNow === cleanDropsBase &&
+        currentBitrateKbps < WAN_STATIC_HEAL_CAP_KBPS;
+      if (!isFastLan && !canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.45) {
         healthyRttStreak = 0;
         evaluateAdaptiveScaleTier(now, rtt);
         return null;
@@ -465,13 +471,13 @@ export function createMachHostPipeline({
       healthyRttStreak += 1;
       const neededStreak = isFastLan ? 1 : 2;
       const cooldownMs = isFastLan ? 1000 : 2500;
-      const factor = isFastLan ? 2.0 : 1.15;
+      const factor = isFastLan ? 2.0 : 1.12;
       if (healthyRttStreak >= neededStreak && now - lastRttAdjustAt >= cooldownMs) {
         healthyRttStreak = 0;
         lastRttAdjustAt = now;
         const stepCap =
-          canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6
-            ? Math.min(effectiveMaxKbps, 2200)
+          canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.45
+            ? Math.min(effectiveMaxKbps, WAN_STATIC_HEAL_CAP_KBPS)
             : effectiveMaxKbps;
         currentBitrateKbps = Math.min(stepCap, Math.round(currentBitrateKbps * factor));
         onReconfigureBitrate(currentBitrateKbps);
@@ -519,25 +525,32 @@ export function createMachHostPipeline({
     const height = view.getUint16(22, true);
     const payload = bytes.subarray(AMF1_HEADER_BYTES);
 
-    // On WAN links (e.g. 3.5 Mbps), clamp SCTP buffer thresholds tightly and ensure
-    // effStepDown <= effDeltaDrop so every backpressure drop also reduces encoder bitrate.
+    // On WAN links (e.g. 3.5 Mbps), leave headroom for a single ~52KB static clarity IDR + deltas
+    // (96KB drop / 80KB step-down, plus a 400ms keyframe grace window) while keeping sustained queues < 250ms.
     const now = nowFn();
     const bytesPerSec = (currentBitrateKbps * 1000) / 8;
-    const effDeltaDrop = isWanPath
-      ? Math.min(deltaDropThresholdBytes, Math.max(48 * 1024, Math.round(bytesPerSec * 0.08)))
+    const inKeyframeGrace = isWanPath && lastKeyframeSentAt > 0 && now - lastKeyframeSentAt < 400;
+    const baseDeltaDrop = isWanPath
+      ? Math.min(deltaDropThresholdBytes, Math.max(96 * 1024, Math.round(bytesPerSec * 0.14)))
       : deltaDropThresholdBytes;
+    const effDeltaDrop = inKeyframeGrace ? Math.max(baseDeltaDrop, 128 * 1024) : baseDeltaDrop;
     const effStepDown = isWanPath
-      ? Math.min(bitrateStepDownThresholdBytes, effDeltaDrop)
+      ? Math.min(bitrateStepDownThresholdBytes, Math.max(80 * 1024, Math.round(bytesPerSec * 0.12)))
       : bitrateStepDownThresholdBytes;
     const effIdrDrop = isWanPath ? Math.min(idrDropThresholdBytes, 256 * 1024) : idrDropThresholdBytes;
     const effDrainResume = isWanPath
-      ? Math.min(drainResumeThresholdBytes, 16 * 1024)
+      ? Math.min(drainResumeThresholdBytes, 24 * 1024)
       : drainResumeThresholdBytes;
 
     const buffered = Number(dc.bufferedAmount) || 0;
-    if (buffered > effStepDown && currentBitrateKbps > minBitrateKbps && (!isWanPath || now - lastRttAdjustAt >= 800)) {
+    if (
+      !inKeyframeGrace &&
+      buffered > effStepDown &&
+      currentBitrateKbps > minBitrateKbps &&
+      (!isWanPath || now - lastRttAdjustAt >= 2500)
+    ) {
       lastRttAdjustAt = now;
-      currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * (isWanPath ? 0.75 : 0.8)));
+      currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * (isWanPath ? 0.85 : 0.8)));
       onReconfigureBitrate(currentBitrateKbps);
     }
 
@@ -584,6 +597,7 @@ export function createMachHostPipeline({
       }
       if (meta.keyframe) {
         needIdrAfterDrain = false;
+        lastKeyframeSentAt = now;
       }
       sentFrames += 1;
       txWindowBytes += payload.byteLength;
@@ -593,15 +607,17 @@ export function createMachHostPipeline({
         hasTxSample = true;
         txWindowBytes = 0;
         txWindowStartAt = now;
-        // Guard against encoder VBR overshoot on WAN
+        // Guard against sustained encoder VBR overshoot on WAN without punishing single-frame IDR spikes
         if (
           isWanPath &&
+          !inKeyframeGrace &&
           actualTxKbps > currentBitrateKbps * 1.25 &&
           currentBitrateKbps > minBitrateKbps &&
-          now - lastOvershootAdjustAt >= 1500
+          now - lastOvershootAdjustAt >= 2500 &&
+          now - lastRttAdjustAt >= 2500
         ) {
           lastOvershootAdjustAt = now;
-          currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 0.75));
+          currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 0.85));
           onReconfigureBitrate(currentBitrateKbps);
         }
       }

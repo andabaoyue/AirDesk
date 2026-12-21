@@ -10593,10 +10593,10 @@ async function runInputGuardAndCursorUxTests() {
   det.recordAbsSent(0.6, 0.2, { rttMs: 60 });
   assert.equal(det.getState().stalled, false, 'stale cursor:pos > 300ms must not trigger false anti-cheat stall');
 
-  // 8. machHostPipeline WAN dynamic SCTP backpressure threshold (~48KB floor at 3.5 Mbps instead of 256KB)
+  // 8. machHostPipeline WAN dynamic SCTP backpressure threshold (~96KB floor + 0.85x gentle step-down)
   const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
   const { encodeAmf1Flags } = await import('../renderer/engines/mach/mach-packet.mjs');
-  const wanDc = { readyState: 'open', bufferedAmount: 72 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  const wanDc = { readyState: 'open', bufferedAmount: 120 * 1024, sent: [], send(b) { this.sent.push(b); } };
   const wanPipe = createMachHostPipeline({ getDataChannel: () => wanDc });
   wanPipe.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500, isWanPath: true });
   const deltaBuf = new Uint8Array(24 + 64);
@@ -10605,8 +10605,9 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(
     wanPipe.handleSidecarFrame(deltaBuf).reason,
     'backpressure_drop_delta',
-    'WAN 3.5Mbps must drop delta when SCTP buffer reaches 72KB (preventing >150ms queue bloat)'
+    'WAN 3.5Mbps must drop delta when SCTP buffer reaches 120KB (preventing sustained queue bloat)'
   );
+  assert.equal(wanPipe.getStats().currentBitrateKbps, 2975, 'WAN backpressure must gently step down 0.85x (3500 -> 2975)');
 
   // 9. WAN/LAN cursor hysteresis band (18ms..30ms preserves previous state)
   assert.equal(
@@ -10659,7 +10660,7 @@ async function runInputGuardAndCursorUxTests() {
     nowFn: () => idleClock,
     onReconfigureBitrate: (kbps) => idleReconfigs.push(kbps),
   });
-  idlePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2500, minKbps: 800, isWanPath: true });
+  idlePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2600, minKbps: 800, isWanPath: true });
   idlePipe.handleSidecarFrame(deltaBuf); // sends tiny ~64B frame -> actualTxKbps << 2500
   idleClock += 1500;
   idlePipe.handleSidecarFrame(deltaBuf);
@@ -10928,7 +10929,52 @@ async function runInputGuardAndCursorUxTests() {
   wavePipe.handleRttFeedback(48);
   waveClock += 3000;
   const selfHeal = wavePipe.handleRttFeedback(48);
-  assert.ok(selfHeal && selfHeal.action === 'step_up' && selfHeal.bitrateKbps > 900, 'clean static desktop < 2200 kbps must self-heal upward');
+  assert.ok(selfHeal && selfHeal.action === 'step_up' && selfHeal.bitrateKbps > 900, 'clean static desktop < 2600 kbps must self-heal upward');
+
+  // 19. IDR 400ms grace period + 2500ms backpressure cooldown + 2600 steady self-heal & 0.45x motion ramp
+  let graceClock = 200000;
+  const graceDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+  const gracePipe = createMachHostPipeline({
+    getDataChannel: () => graceDc,
+    nowFn: () => graceClock,
+  });
+  gracePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2600, minKbps: 800, isWanPath: true });
+  const idrBuf = new Uint8Array(24 + 52000);
+  idrBuf[0] = 0x41; idrBuf[1] = 0x4d; idrBuf[2] = 0x01;
+  idrBuf[3] = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  assert.equal(gracePipe.handleSidecarFrame(idrBuf).sent, true);
+  // 100ms after IDR with 72KB buffered: must NOT drop delta or slash bitrate
+  graceClock += 100;
+  graceDc.bufferedAmount = 72 * 1024;
+  assert.equal(gracePipe.handleSidecarFrame(deltaBuf).sent, true, 'within 400ms IDR grace, 72KB buffer must not drop');
+  assert.equal(gracePipe.getStats().currentBitrateKbps, 2600, 'within 400ms IDR grace, bitrate must stay untouched');
+  // Past 400ms grace with 112KB buffered: drops delta + 0.85x gentle step-down once, then 2500ms cooldown prevents double-tap
+  graceClock += 450;
+  graceDc.bufferedAmount = 112 * 1024;
+  assert.equal(gracePipe.handleSidecarFrame(deltaBuf).reason, 'backpressure_drop_delta');
+  assert.equal(gracePipe.getStats().currentBitrateKbps, 2210, 'post-grace backpressure must step down 0.85x (2600 -> 2210)');
+  graceClock += 1000;
+  gracePipe.handleSidecarFrame(deltaBuf);
+  assert.equal(gracePipe.getStats().currentBitrateKbps, 2210, '2500ms cooldown must prevent second backpressure cut');
+
+  // Short office motion (>= 45% tx) ramps above 2600 toward 3000+ kbps
+  let rampClock = 300000;
+  const rampPipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => rampClock,
+  });
+  rampPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2600, minKbps: 800, isWanPath: true });
+  const medFrame = new Uint8Array(24 + 170000); // ~1360 kbps (> 45% of 2600 = 1170)
+  medFrame[0] = 0x41; medFrame[1] = 0x4d; medFrame[2] = 0x01;
+  medFrame[3] = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  rampPipe.handleSidecarFrame(medFrame);
+  rampClock += 1000;
+  rampPipe.handleSidecarFrame(medFrame);
+  rampClock += 2600;
+  rampPipe.handleRttFeedback(48);
+  rampClock += 2600;
+  const rampUpRes = rampPipe.handleRttFeedback(48);
+  assert.ok(rampUpRes && rampUpRes.action === 'step_up' && rampUpRes.bitrateKbps === 2912, '45%+ short motion must ramp 2600 -> 2912 kbps');
 }
 
 await runInputGuardAndCursorUxTests();
