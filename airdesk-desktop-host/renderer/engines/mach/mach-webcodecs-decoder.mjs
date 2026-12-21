@@ -75,6 +75,8 @@ export function createMachWebCodecsDecoder({
   let glContextLostHandler = null;
   let glContextRestoredHandler = null;
   let casSharpness = Math.max(0, Math.min(1, Number(initialCasSharpness) || 0));
+  let targetBackingWidth = 0;
+  let targetBackingHeight = 0;
   let activeConfigKey = '';
   let decodedFrames = 0;
   let droppedQueueFrames = 0;
@@ -210,16 +212,28 @@ export function createMachWebCodecsDecoder({
     return ctx ? '2d' : 'none';
   }
 
-  function drawFrameWebGl2(frame, w, h) {
+  function syncCanvasBackingStore(srcW, srcH) {
+    if (!canvas) return { drawW: srcW, drawH: srcH };
+    const drawW = targetBackingWidth > 0 ? targetBackingWidth : srcW;
+    const drawH = targetBackingHeight > 0 ? targetBackingHeight : srcH;
+    if (drawW > 0 && drawH > 0 && (canvas.width !== drawW || canvas.height !== drawH)) {
+      canvas.width = drawW;
+      canvas.height = drawH;
+    }
+    return { drawW, drawH };
+  }
+
+  function drawFrameWebGl2(frame, srcW, srcH, drawW, drawH) {
     if (!gl || !glReady || glLost) return false;
     try {
-      gl.viewport(0, 0, w, h);
+      gl.viewport(0, 0, drawW, drawH);
       gl.useProgram(glProgram);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, glTexture);
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, frame);
       if (glUTextureLoc !== null) gl.uniform1i(glUTextureLoc, 0);
-      if (glUTexelSizeLoc !== null) gl.uniform2f(glUTexelSizeLoc, 1.0 / w, 1.0 / h);
+      // Sample 5-tap CAS neighborhood at source VideoFrame texel spacing while writing to physical backing pixels
+      if (glUTexelSizeLoc !== null) gl.uniform2f(glUTexelSizeLoc, 1.0 / srcW, 1.0 / srcH);
       if (glUSharpnessLoc !== null) gl.uniform1f(glUSharpnessLoc, casSharpness);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
       return true;
@@ -237,18 +251,16 @@ export function createMachWebCodecsDecoder({
       if (w > 0 && h > 0 && (w !== videoWidth || h !== videoHeight)) {
         videoWidth = w;
         videoHeight = h;
-        if (canvas) {
-          canvas.width = w;
-          canvas.height = h;
-        }
+        syncCanvasBackingStore(w, h);
         if (typeof onDimensions === 'function') onDimensions({ width: w, height: h });
       }
       if (w > 0 && h > 0) {
+        const { drawW, drawH } = syncCanvasBackingStore(w, h);
         const mode = ensureRenderer();
         if (mode === 'webgl2') {
-          drawFrameWebGl2(frame, w, h);
+          drawFrameWebGl2(frame, w, h, drawW, drawH);
         } else if (mode === '2d' && ctx) {
-          ctx.drawImage(frame, 0, 0, w, h);
+          ctx.drawImage(frame, 0, 0, drawW, drawH);
         }
       }
       decodedFrames += 1;
@@ -279,6 +291,18 @@ export function createMachWebCodecsDecoder({
     const n = Number(val);
     casSharpness = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
     return casSharpness;
+  }
+
+  function setRenderBackingSize(width, height) {
+    const bw = Math.max(0, Math.round(Number(width) || 0));
+    const bh = Math.max(0, Math.round(Number(height) || 0));
+    targetBackingWidth = bw;
+    targetBackingHeight = bh;
+    if (bw > 0 && bh > 0 && canvas && (canvas.width !== bw || canvas.height !== bh)) {
+      canvas.width = bw;
+      canvas.height = bh;
+    }
+    return { width: targetBackingWidth, height: targetBackingHeight };
   }
 
   function configure({ codec = 'hevc', chroma = '420', bitDepth = 8, width = 0, height = 0 } = {}) {
@@ -387,6 +411,7 @@ export function createMachWebCodecsDecoder({
     configure,
     decodeFrame,
     setCasSharpness,
+    setRenderBackingSize,
     close,
     getStats,
   };

@@ -14,7 +14,7 @@ bool D3D11ColorConverter::selfTestCompile(std::string& errOut) {
   desc.InputHeight = 1600;
   desc.OutputWidth = 1920;
   desc.OutputHeight = 1200;
-  desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+  desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
   if (desc.OutputWidth != 1920 || desc.OutputHeight != 1200) {
     errOut = "vp_desc_invalid";
     return false;
@@ -78,7 +78,7 @@ bool D3D11ColorConverter::init(
   contentDesc.OutputFrameRate.Denominator = 1;
   contentDesc.OutputWidth = width_;
   contentDesc.OutputHeight = height_;
-  contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
+  contentDesc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
 
   if (FAILED(videoDevice_->CreateVideoProcessorEnumerator(&contentDesc, &vpEnum_)) || !vpEnum_) {
     errOut = "csc_vp_enum_failed";

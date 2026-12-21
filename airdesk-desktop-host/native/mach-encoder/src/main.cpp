@@ -262,9 +262,11 @@ void runEncodeLoop(
   bool inSecureDesktop = false;
   bool pendingIdrFlush = true;
   uint32_t staticBoostFramesLeft = 0;
+  bool staticRefreshArmed = false;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
   auto lastEncodedAt = startClock;
+  auto lastMotionAt = startClock;
 
   while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
@@ -327,6 +329,8 @@ void runEncodeLoop(
     if (status == airdesk::CaptureStatus::Ok) {
       ++capOkInSec;
       staticBoostFramesLeft = 3;
+      staticRefreshArmed = true;
+      lastMotionAt = std::chrono::steady_clock::now();
     }
     if (status == airdesk::CaptureStatus::SecureDesktop) {
       if (!inSecureDesktop) {
@@ -376,6 +380,18 @@ void runEncodeLoop(
     }
 
     const auto preEncodeNow = std::chrono::steady_clock::now();
+    // Controlled one-shot static clarity refresh: 400ms after motion stops (when bitrate >= 1200 kbps),
+    // force a single clean intra-coded frame using the freshly drained VBV budget so blurred motion text
+    // snaps sharp instead of staying stuck on NVENC CBR Skip macroblocks.
+    if (status == airdesk::CaptureStatus::Timeout &&
+        staticRefreshArmed &&
+        frameId > 0 &&
+        activeBitrateKbps >= 1200 &&
+        std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastMotionAt).count() >= 400) {
+      staticRefreshArmed = false;
+      encoder.requestIdr();
+      pendingIdrFlush = true;
+    }
     const int64_t rawIdleUs =
         std::chrono::duration_cast<std::chrono::microseconds>(preEncodeNow - lastEncodedAt).count();
     const uint64_t idleSinceEncodeUs = rawIdleUs > 0 ? static_cast<uint64_t>(rawIdleUs) : 0ULL;

@@ -16,6 +16,7 @@ import {
 } from './engines/engine-contract.mjs';
 import {
   CAS_LEVELS,
+  computeCasCanvasBackingSize,
   createCasRenderPipeline,
   normalizeCasLevel,
 } from './engines/cruise/cas-render-pipeline.mjs';
@@ -712,6 +713,7 @@ const vMachCodecSelect = el('vMachCodecSelect');
 const vMachPipelineSelect = el('vMachPipelineSelect');
 const vMachChromaSelect = el('vMachChromaSelect');
 const vMachScalePolicySelect = el('vMachScalePolicySelect');
+const vMachCasLevelSelect = el('vMachCasLevelSelect');
 const vMachScaleModeBadge = el('vMachScaleModeBadge');
 const vMachCapBadge = el('vMachCapBadge');
 
@@ -734,6 +736,7 @@ function loadMachPrefs() {
     pipelinePreference: 'auto',
     chromaPreference: 'auto',
     scalePolicy: 'auto',
+    casLevel: 'auto',
   };
   try {
     const raw = localStorage.getItem(STORAGE_MACH_PREFS_KEY);
@@ -755,7 +758,10 @@ function loadMachPrefs() {
     const scalePolicy = ['auto', 'native'].includes(String(parsed.scalePolicy))
       ? String(parsed.scalePolicy)
       : 'auto';
-    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference, scalePolicy };
+    const casLevel = ['auto', 'text', 'standard', 'off'].includes(String(parsed.casLevel))
+      ? String(parsed.casLevel)
+      : 'auto';
+    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference, scalePolicy, casLevel };
   } catch {
     return defaults;
   }
@@ -863,6 +869,9 @@ function syncMachControlsUi() {
   if (vMachScalePolicySelect) {
     vMachScalePolicySelect.value = machPrefs.scalePolicy || 'auto';
   }
+  if (vMachCasLevelSelect) {
+    vMachCasLevelSelect.value = machPrefs.casLevel || 'auto';
+  }
   if (vMachScaleModeBadge) {
     vMachScaleModeBadge.textContent =
       machPrefs.scalePolicy === 'native' ? '1:1 原生锁' : 'LAN 原画 / WAN 自适应';
@@ -878,6 +887,19 @@ function syncMachCasSharpness(encodedW, encodedH) {
   const h = Number(encodedH) || 0;
   if (w <= 0 || h <= 0) {
     machWebCodecsDecoder.setCasSharpness(0.0);
+    return;
+  }
+  const level = machPrefs.casLevel || 'auto';
+  if (level === 'off') {
+    machWebCodecsDecoder.setCasSharpness(0.0);
+    return;
+  }
+  if (level === 'standard') {
+    machWebCodecsDecoder.setCasSharpness(0.45);
+    return;
+  }
+  if (level === 'text') {
+    machWebCodecsDecoder.setCasSharpness(0.8);
     return;
   }
   const activeId = vHudDisplaySelect ? String(vHudDisplaySelect.value || '') : '';
@@ -898,9 +920,11 @@ function syncMachCasSharpness(encodedW, encodedH) {
         ? Number(disp.width)
         : 0;
   const hostPhysicalW = rawLogicalW > 0 ? Math.round(rawLogicalW * scaleFactor) : 0;
-  // Bypass CAS completely at 1:1 native resolution; enable standard 0.45 CAS when WAN GPU-scaled.
-  const isScaled = hostPhysicalW > 0 && w < hostPhysicalW - 32;
-  machWebCodecsDecoder.setCasSharpness(isScaled ? 0.45 : 0.0);
+  const viewerPhysicalW = viewerMachCanvas && viewerMachCanvas.width > 0 ? viewerMachCanvas.width : 0;
+  // Auto-enable 0.65 CAS whenever EITHER the host GPU-downscaled OR the viewer display resamples to a different physical width.
+  const isHostScaled = hostPhysicalW > 0 && w < hostPhysicalW - 32;
+  const isClientResampled = viewerPhysicalW > 0 && Math.abs(w - viewerPhysicalW) > 32;
+  machWebCodecsDecoder.setCasSharpness(isHostScaled || isClientResampled ? 0.65 : 0.0);
 }
 
 function updateMachHudTelemetry(diag) {
@@ -1703,15 +1727,43 @@ function applyViewerScaleMode() {
     }
   }
   if (viewerMachCanvas) {
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
     if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
-      const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
       viewerMachCanvas.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
       viewerMachCanvas.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
       viewerMachCanvas.style.objectFit = 'none';
+      if (machWebCodecsDecoder && typeof machWebCodecsDecoder.setRenderBackingSize === 'function') {
+        machWebCodecsDecoder.setRenderBackingSize(activeDim.width, activeDim.height);
+      }
+    } else if (viewerVideoWrap && activeDim.width > 0 && activeDim.height > 0) {
+      const rect = viewerVideoWrap.getBoundingClientRect();
+      const geo = computeCasCanvasBackingSize({
+        cssWidth: rect.width,
+        cssHeight: rect.height,
+        videoWidth: activeDim.width,
+        videoHeight: activeDim.height,
+        scaleMode: mode,
+        dpr,
+      });
+      if (geo.backingWidth > 0 && geo.backingHeight > 0) {
+        viewerMachCanvas.style.width = `${Math.round(geo.cssWidth * 100) / 100}px`;
+        viewerMachCanvas.style.height = `${Math.round(geo.cssHeight * 100) / 100}px`;
+        viewerMachCanvas.style.objectFit = 'fill';
+        if (machWebCodecsDecoder && typeof machWebCodecsDecoder.setRenderBackingSize === 'function') {
+          machWebCodecsDecoder.setRenderBackingSize(geo.backingWidth, geo.backingHeight);
+        }
+      } else {
+        viewerMachCanvas.style.width = '';
+        viewerMachCanvas.style.height = '';
+        viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+      }
     } else {
       viewerMachCanvas.style.width = '';
       viewerMachCanvas.style.height = '';
       viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+    }
+    if (activeDim.width > 0 && activeDim.height > 0) {
+      syncMachCasSharpness(activeDim.width, activeDim.height);
     }
   }
   if (vHudScaleModeSelect) {
@@ -5997,6 +6049,20 @@ async function initViewer() {
         syncMachControlsUi();
         if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
           sendCurrentPolicy();
+        }
+      }
+    };
+  }
+  if (vMachCasLevelSelect) {
+    vMachCasLevelSelect.onchange = () => {
+      const nextLevel = String(vMachCasLevelSelect.value || 'auto');
+      if (['auto', 'text', 'standard', 'off'].includes(nextLevel)) {
+        machPrefs.casLevel = nextLevel;
+        saveMachPrefs();
+        syncMachControlsUi();
+        const dim = getActiveVideoDimensions();
+        if (dim.width > 0 && dim.height > 0) {
+          syncMachCasSharpness(dim.width, dim.height);
         }
       }
     };

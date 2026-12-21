@@ -10705,14 +10705,17 @@ async function runInputGuardAndCursorUxTests() {
   });
   scalePipe.configure({
     bitrateKbps: 12000,
-    initialBitrateKbps: 1800,
+    initialBitrateKbps: 1500,
     minKbps: 800,
     isWanPath: true,
     scalePolicy: 'auto',
     sourceWidth: 2560,
     sourceHeight: 1600,
   });
-  // Sustained < 2000 kbps: < 8s must NOT downscale
+  // Cold-start 5s protection: must NOT start downscale timer during first 5s
+  scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
+  scaleClock += 6000; // now past 5s cold start
+  // Sustained < 1650 kbps: < 8s must NOT downscale
   scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
   scaleClock += 7000;
   scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
@@ -10727,7 +10730,7 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(scaleChanges.length, 2, 'native policy must restore Tier 0 immediately');
   assert.deepEqual(scaleChanges[1], { width: 2560, height: 1600, tier: 0 });
 
-  // 14. P1 #1: Idle external RTT jitter must NOT crush bitrate to 800kbps or lock ceiling
+  // 14. P1 #1 + Death-spiral fix: single-sample 120ms spike ignored; 2nd consecutive spike applies gentle 0.8x backoff without ceiling
   let jitterClock = 10000;
   const jitterPipe = createMachHostPipeline({
     getDataChannel: () => idleDc,
@@ -10738,13 +10741,15 @@ async function runInputGuardAndCursorUxTests() {
   jitterPipe.handleSidecarFrame(deltaBuf); // tiny frame -> low actualTxKbps
   jitterClock += 1200;
   jitterPipe.handleSidecarFrame(deltaBuf);
+  assert.equal(jitterPipe.handleRttFeedback(120), null, 'single-sample moderate RTT spike must NOT trigger false brake');
+  jitterClock += 1000;
   const idleSpikeRes = jitterPipe.handleRttFeedback(120);
   assert.equal(idleSpikeRes.action, 'step_down');
   assert.equal(idleSpikeRes.saturated, false, 'low actualTxKbps must be classified as non-saturated jitter');
   assert.equal(idleSpikeRes.bitrateKbps, 2000, 'non-saturated jitter must do gentle 0.8x backoff (2500 -> 2000)');
   assert.equal(jitterPipe.getStats().congestionCeilingKbps, null, 'non-saturated jitter must NOT lock congestion ceiling');
 
-  // Saturated link RTT spike must still apply 0.65x brake + congestion ceiling
+  // Saturated link 2 consecutive RTT spikes must apply 0.65x brake + congestion ceiling, and clear ceiling after 20s clean
   let satClock = 20000;
   const satPipe = createMachHostPipeline({
     getDataChannel: () => idleDc,
@@ -10758,11 +10763,17 @@ async function runInputGuardAndCursorUxTests() {
   satPipe.handleSidecarFrame(bigFrame);
   satClock += 1000;
   satPipe.handleSidecarFrame(bigFrame);
+  assert.equal(satPipe.handleRttFeedback(120), null, '1st moderate spike waits for confirmation');
+  satClock += 1000;
   const satSpikeRes = satPipe.handleRttFeedback(120);
   assert.equal(satSpikeRes.action, 'step_down');
   assert.equal(satSpikeRes.saturated, true, 'high actualTxKbps must be classified as saturated');
   assert.ok(satSpikeRes.bitrateKbps <= 1650, 'saturated spike must apply hard 0.65x brake');
   assert.ok(satPipe.getStats().congestionCeilingKbps > 0, 'saturated spike must set congestion ceiling');
+  // 20s of zero-drop clean RTT must completely clear the congestion ceiling
+  satClock += 21000;
+  satPipe.handleRttFeedback(48);
+  assert.equal(satPipe.getStats().congestionCeilingKbps, null, '20s zero-drop clean RTT must clear congestion ceiling');
 
   // 15. input-router extended lastSendInputDetail diagnostics
   recordSendInputError({

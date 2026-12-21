@@ -13,9 +13,9 @@ import {
 export const MACH_SCALE_TIERS = Object.freeze([
   Object.freeze({ tier: 0, maxLongEdge: 0, downKbps: 8500, upKbps: Infinity }),
   Object.freeze({ tier: 1, maxLongEdge: 2560, downKbps: 5000, upKbps: 12000 }),
-  Object.freeze({ tier: 2, maxLongEdge: 1920, downKbps: 2000, upKbps: 7500 }),
-  Object.freeze({ tier: 3, maxLongEdge: 1600, downKbps: 1300, upKbps: 3200 }),
-  Object.freeze({ tier: 4, maxLongEdge: 1280, downKbps: 0, upKbps: 2000 }),
+  Object.freeze({ tier: 2, maxLongEdge: 1920, downKbps: 1650, upKbps: 7500 }),
+  Object.freeze({ tier: 3, maxLongEdge: 1600, downKbps: 1200, upKbps: 3000 }),
+  Object.freeze({ tier: 4, maxLongEdge: 1280, downKbps: 0, upKbps: 1900 }),
 ]);
 
 export function computeScaledDimensions(sourceWidth, sourceHeight, maxLongEdge = 0) {
@@ -90,7 +90,11 @@ export function createMachHostPipeline({
   let lastScaleChangeAt = 0;
   let baselineRttMs = null;
   let healthyRttStreak = 0;
+  let bloatStreak = 0;
   let wanRttStreak = 0;
+  let sessionStartAt = 0;
+  let cleanSinceAt = 0;
+  let cleanDropsBase = 0;
   let lastRttAdjustAt = 0;
   let congestionCeilingKbps = null;
   let congestionCeilingUntilAt = 0;
@@ -178,7 +182,11 @@ export function createMachHostPipeline({
         : maxBitrateKbps;
     baselineRttMs = null;
     healthyRttStreak = 0;
+    bloatStreak = 0;
     wanRttStreak = 0;
+    sessionStartAt = nowFn();
+    cleanSinceAt = sessionStartAt;
+    cleanDropsBase = 0;
     lastRttAdjustAt = 0;
     congestionCeilingKbps = null;
     congestionCeilingUntilAt = 0;
@@ -254,12 +262,16 @@ export function createMachHostPipeline({
       return null;
     }
 
+    // Protect first 5s cold-start IDR burst from triggering premature downscale
+    const inColdStart = sessionStartAt > 0 && now - sessionStartAt < 5000;
+
     const tierDef = MACH_SCALE_TIERS[currentScaleTier];
     // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s) under real load or congestion
     // (never downscale an idle static desktop merely because of external RTT jitter).
     const underRealLoadOrCongestion =
       !hasTxSample || actualTxKbps >= currentBitrateKbps * 0.5 || congestionCeilingKbps !== null;
     if (
+      !inColdStart &&
       currentScaleTier < MACH_SCALE_TIERS.length - 1 &&
       currentBitrateKbps < tierDef.downKbps &&
       underRealLoadOrCongestion
@@ -342,23 +354,31 @@ export function createMachHostPipeline({
     if (baselineRttMs === null) {
       baselineRttMs = rtt;
     } else if (rtt < baselineRttMs) {
-      baselineRttMs = Math.round(baselineRttMs * 0.7 + rtt * 0.3);
+      // Slow downward EMA so a single transient 28ms sample cannot collapse baseline & bloatThreshold
+      baselineRttMs = Math.round((baselineRttMs * 0.9 + rtt * 0.1) * 10) / 10;
     } else {
       // Very slow upward drift so initial spikes or congestion never raise the baseline
-      baselineRttMs = Math.min(baselineRttMs + 0.5, rtt);
+      baselineRttMs = Math.min(baselineRttMs + 0.3, rtt);
     }
 
-    const bloatThreshold = Math.min(
-      Math.max(100, baselineRttMs * 1.8),
-      baselineRttMs + Math.max(35, baselineRttMs * 0.5)
-    );
+    const bloatThreshold = Math.max(baselineRttMs + 45, baselineRttMs * 1.65);
     const recoverThreshold = isWanPath
-      ? Math.min(Math.max(80, baselineRttMs * 1.35), baselineRttMs + 18)
+      ? Math.max(80, baselineRttMs + 22)
       : Math.max(80, baselineRttMs * 1.35);
 
     if (rtt > bloatThreshold) {
       healthyRttStreak = 0;
-      if (now - lastRttAdjustAt >= 800 && currentBitrateKbps > minBitrateKbps) {
+      bloatStreak += 1;
+      const dc = getDataChannel();
+      const hasQueuePressure = Boolean(dc && Number(dc.bufferedAmount) > 32 * 1024);
+      const isSevereSpike = rtt > bloatThreshold + 50;
+      // Require 2 consecutive elevated samples, SCTP queue pressure, or severe spike (> +50ms over threshold)
+      // so isolated single-sample WAN jitter (e.g. 79ms) never triggers a death-spiral ceiling lock.
+      if (
+        (bloatStreak >= 2 || hasQueuePressure || isSevereSpike) &&
+        now - lastRttAdjustAt >= 800 &&
+        currentBitrateKbps > minBitrateKbps
+      ) {
         lastRttAdjustAt = now;
         const isIdleJitter = hasTxSample && actualTxKbps < currentBitrateKbps * 0.5;
         const isSaturated = !isIdleJitter;
@@ -370,7 +390,9 @@ export function createMachHostPipeline({
             minBitrateKbps,
             Math.round((actualTxKbps > 0 ? Math.min(currentBitrateKbps, actualTxKbps) : currentBitrateKbps) * 1.05)
           );
-          congestionCeilingUntilAt = now + 15000;
+          congestionCeilingUntilAt = now + 8000;
+          cleanSinceAt = now;
+          cleanDropsBase = droppedDeltaFrames + droppedIdrFrames;
         } else {
           // Idle/low-load external jitter: gentle backoff without locking a low ceiling
           currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 0.8));
@@ -389,15 +411,27 @@ export function createMachHostPipeline({
       return null;
     }
 
-    // Gradually relax congestion ceiling by +5% every 15s of clean operation
-    if (congestionCeilingKbps !== null && now >= congestionCeilingUntilAt) {
-      const relaxed = Math.round(congestionCeilingKbps * 1.05);
-      if (relaxed >= maxBitrateKbps) {
+    bloatStreak = 0;
+
+    // Fast congestion ceiling relaxation (+15% every 8s) and full clear after 20s of zero-drop clean RTT
+    const totalDropsNow = droppedDeltaFrames + droppedIdrFrames;
+    if (totalDropsNow > cleanDropsBase) {
+      cleanSinceAt = now;
+      cleanDropsBase = totalDropsNow;
+    }
+    if (congestionCeilingKbps !== null) {
+      if (now - cleanSinceAt >= 20000) {
         congestionCeilingKbps = null;
         congestionCeilingUntilAt = 0;
-      } else {
-        congestionCeilingKbps = relaxed;
-        congestionCeilingUntilAt = now + 15000;
+      } else if (now >= congestionCeilingUntilAt) {
+        const relaxed = Math.round(congestionCeilingKbps * 1.15);
+        if (relaxed >= maxBitrateKbps) {
+          congestionCeilingKbps = null;
+          congestionCeilingUntilAt = 0;
+        } else {
+          congestionCeilingKbps = relaxed;
+          congestionCeilingUntilAt = now + 8000;
+        }
       }
     }
 
@@ -416,8 +450,8 @@ export function createMachHostPipeline({
       }
       healthyRttStreak += 1;
       const neededStreak = isFastLan ? 1 : 2;
-      const cooldownMs = isFastLan ? 1000 : 3000;
-      const factor = isFastLan ? 2.0 : 1.12;
+      const cooldownMs = isFastLan ? 1000 : 2500;
+      const factor = isFastLan ? 2.0 : 1.15;
       if (healthyRttStreak >= neededStreak && now - lastRttAdjustAt >= cooldownMs) {
         healthyRttStreak = 0;
         lastRttAdjustAt = now;

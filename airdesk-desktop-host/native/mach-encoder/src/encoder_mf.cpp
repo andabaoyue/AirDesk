@@ -184,6 +184,7 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, maxBitrateBps);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, vbvBufferBytes);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, wanMode_ ? 50u : 30u);
+    setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncAdaptiveMode, eAVEncAdaptiveMode_Resolution);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, fps * 2);
   }
 

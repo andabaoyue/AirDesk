@@ -442,6 +442,7 @@ let machVideoDc = null;
 let activeMachNativeNegotiation = null;
 let lastMachScalePolicy = 'auto';
 let lastMachNativeStats = null;
+let lastMachIceRttAt = 0;
 const machHostPipeline = createMachHostPipeline({
   getDataChannel: () => machVideoDc,
   getSctpMaxMessageSize: () => (pc && pc.sctp ? pc.sctp.maxMessageSize : 16384),
@@ -645,6 +646,7 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
   if (reason === 'pc_cleanup') {
     lastMachCursorComposite = true;
     lastMachScalePolicy = 'auto';
+    lastMachIceRttAt = 0;
     machNativeWebRtcPaused = false;
     const stream = mediaCapture.getLocalStream();
     if (stream && typeof stream.getVideoTracks === 'function') {
@@ -1744,6 +1746,7 @@ function startRtcStatsMonitor() {
       const isMachSession = Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
       const cruiseSfb = isMachSession ? null : getCruiseStaticBoost();
       if (activeMachNativeNegotiation && typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0) {
+        lastMachIceRttAt = Date.now();
         machHostPipeline.handleRttFeedback(rttMs);
       }
       if (isMachSession) {
@@ -3695,7 +3698,12 @@ async function handleOffer(remoteSdp) {
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
-        if (activeMachNativeNegotiation && Number.isFinite(Number(data.rttMs))) {
+        // Only fall back to app-layer diag:rx.rttMs when clean WebRTC ICE RTT is unavailable (>6s stale)
+        if (
+          activeMachNativeNegotiation &&
+          Date.now() - lastMachIceRttAt > 6000 &&
+          Number.isFinite(Number(data.rttMs))
+        ) {
           machHostPipeline.handleRttFeedback(Number(data.rttMs));
         }
       } else if (data.t === 'clip:push') {
