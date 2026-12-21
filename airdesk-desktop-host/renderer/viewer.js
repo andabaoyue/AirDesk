@@ -712,6 +712,7 @@ const vMachCodecSelect = el('vMachCodecSelect');
 const vMachPipelineSelect = el('vMachPipelineSelect');
 const vMachChromaSelect = el('vMachChromaSelect');
 const vMachScalePolicySelect = el('vMachScalePolicySelect');
+const vMachScaleModeBadge = el('vMachScaleModeBadge');
 const vMachCapBadge = el('vMachCapBadge');
 
 const STORAGE_MACH_PREFS_KEY = 'airdesk.machPrefs';
@@ -862,6 +863,10 @@ function syncMachControlsUi() {
   if (vMachScalePolicySelect) {
     vMachScalePolicySelect.value = machPrefs.scalePolicy || 'auto';
   }
+  if (vMachScaleModeBadge) {
+    vMachScaleModeBadge.textContent =
+      machPrefs.scalePolicy === 'native' ? '1:1 原生锁' : 'LAN 原画 / WAN 自适应';
+  }
   const env = resolveMachBitrateEnvelopeForViewer();
   const fpsClamp = clampRefreshFps(machPrefs.fps, hz);
   updateMachCapBadge(env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null));
@@ -885,10 +890,14 @@ function syncMachCasSharpness(encodedW, encodedH) {
     disp && Number.isFinite(Number(disp.scaleFactor)) && Number(disp.scaleFactor) > 0
       ? Number(disp.scaleFactor)
       : 1;
-  const hostPhysicalW =
+  // displays:list flattens width/height at top-level (disp.width); keep disp.bounds.width fallback too.
+  const rawLogicalW =
     disp && disp.bounds && Number.isFinite(Number(disp.bounds.width))
-      ? Math.round(Number(disp.bounds.width) * scaleFactor)
-      : 0;
+      ? Number(disp.bounds.width)
+      : disp && Number.isFinite(Number(disp.width))
+        ? Number(disp.width)
+        : 0;
+  const hostPhysicalW = rawLogicalW > 0 ? Math.round(rawLogicalW * scaleFactor) : 0;
   // Bypass CAS completely at 1:1 native resolution; enable standard 0.45 CAS when WAN GPU-scaled.
   const isScaled = hostPhysicalW > 0 && w < hostPhysicalW - 32;
   machWebCodecsDecoder.setCasSharpness(isScaled ? 0.45 : 0.0);
@@ -3442,6 +3451,8 @@ async function startRtc(
           freezes: 0,
           w: mStats.videoWidth || 0,
           h: mStats.videoHeight || 0,
+          rendererMode: mStats.rendererMode || null,
+          casSharpness: typeof mStats.casSharpness === 'number' ? mStats.casSharpness : 0,
           rttMs: latestRttMs,
           rxKbps: latestKbps,
         });

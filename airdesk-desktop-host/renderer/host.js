@@ -465,11 +465,16 @@ const machHostPipeline = createMachHostPipeline({
       window.airdeskAPI.machNativeReconfigure({ targetWidth: width, targetHeight: height }).catch(() => {});
     }
   },
-  onWanPathChanged: (isWan) => {
+  onWanPathChanged: (isWan, scaleTarget = null) => {
     if (isWan && activeMachNativeNegotiation) {
       activeMachNativeNegotiation.isWanMachPath = true;
       if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
-        window.airdeskAPI.machNativeReconfigure({ wanMode: true }).catch(() => {});
+        const patch = { wanMode: true };
+        if (scaleTarget && scaleTarget.width >= 64 && scaleTarget.height >= 64) {
+          patch.targetWidth = scaleTarget.width;
+          patch.targetHeight = scaleTarget.height;
+        }
+        window.airdeskAPI.machNativeReconfigure(patch).catch(() => {});
       }
     }
   },
@@ -1859,35 +1864,72 @@ function startRtcStatsMonitor() {
       const effectiveScaleDiag = getEffectiveCruiseScaleDownBy();
       const staticBoostActiveDiag = Boolean(cruiseSfb && cruiseSfb.isActive());
 
+      const isMachNativeLive = Boolean(
+        activeMachNativeNegotiation && activeMachNativeNegotiation.pipeline === 'mach_native'
+      );
+      const machStatsDiag = isMachNativeLive ? machHostPipeline.getStats() : null;
+      const sidecarStatsDiag = isMachNativeLive ? lastMachNativeStats : null;
+      const diagW = isMachNativeLive
+        ? (sidecarStatsDiag && Number(sidecarStatsDiag.width)) ||
+          (machStatsDiag && machStatsDiag.currentEncodedWidth) ||
+          frameW
+        : frameW;
+      const diagH = isMachNativeLive
+        ? (sidecarStatsDiag && Number(sidecarStatsDiag.height)) ||
+          (machStatsDiag && machStatsDiag.currentEncodedHeight) ||
+          frameH
+        : frameH;
+      const diagTxFps =
+        isMachNativeLive && sidecarStatsDiag && Number.isFinite(Number(sidecarStatsDiag.fps))
+          ? Number(sidecarStatsDiag.fps)
+          : fps;
+      const diagTxKbps = isMachNativeLive && machStatsDiag ? machStatsDiag.actualTxKbps : txKbps;
+      const diagTxMbps =
+        typeof diagTxKbps === 'number' && Number.isFinite(diagTxKbps)
+          ? Math.round((diagTxKbps / 1000) * 100) / 100
+          : txMbps;
+
       if (reliableDc && reliableDc.readyState === 'open') {
         const activeVt = localStream && localStream.getVideoTracks()[0];
         reliableDc.send(
           JSON.stringify({
             t: 'diag:tx',
-            txFps: fps,
+            txFps: diagTxFps,
             targetFps: activeSessionTargetFps,
-            encodeMs,
-            encoder: encoderImpl,
-            hw: outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
-              ? outboundStat.powerEfficientEncoder
-              : null,
-            codec: codecMime,
-            profile: codecProfile,
-            txKbps,
-            txMbps,
-            targetKbps: isMachSession ? activeTargetBitrateKbps : abr.state.currentTargetKbps,
-            effectiveBitrateKbps: activeTargetBitrateKbps,
+            encodeMs: isMachNativeLive ? null : encodeMs,
+            encoder: isMachNativeLive ? 'AirDeskMachSidecar' : encoderImpl,
+            hw: isMachNativeLive
+              ? true
+              : (outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
+                ? outboundStat.powerEfficientEncoder
+                : null),
+            codec: isMachNativeLive ? (activeMachNativeNegotiation.codec || codecMime) : codecMime,
+            profile: isMachNativeLive ? null : codecProfile,
+            txKbps: diagTxKbps,
+            txMbps: diagTxMbps,
+            targetKbps: isMachNativeLive && machStatsDiag
+              ? machStatsDiag.currentBitrateKbps
+              : isMachSession
+                ? activeTargetBitrateKbps
+                : abr.state.currentTargetKbps,
+            effectiveBitrateKbps: isMachNativeLive && machStatsDiag
+              ? machStatsDiag.currentBitrateKbps
+              : activeTargetBitrateKbps,
             engineMode: activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE,
             capReason: activeSessionCapReason,
-            abrState: isMachSession ? 'mach_locked' : abr.state.state,
+            abrState: isMachNativeLive
+              ? (machStatsDiag && machStatsDiag.isWanPath ? 'mach_wan' : 'mach_lan')
+              : isMachSession
+                ? 'mach_locked'
+                : abr.state.state,
             scaleDownBy: effectiveScaleDiag,
             staticBoostActive: staticBoostActiveDiag,
             codecFallbackReason: isMachSession ? null : cruiseHevcFallbackReason,
-            w: frameW,
-            h: frameH,
-            sourceW: sourceWidth,
-            sourceH: sourceHeight,
-            limit: limitReason,
+            w: diagW,
+            h: diagH,
+            sourceW: (sidecarStatsDiag && Number(sidecarStatsDiag.srcW)) || sourceWidth,
+            sourceH: (sidecarStatsDiag && Number(sidecarStatsDiag.srcH)) || sourceHeight,
+            limit: isMachNativeLive ? 'none' : limitReason,
             rttMs,
             contentHint: (activeVt && activeVt.contentHint) || '',
           })
@@ -1897,9 +1939,6 @@ function startRtcStatsMonitor() {
       // Mirror the same observation into the host process so /api/health can
       // answer "which encoder is actually running, and is it hardware?".
       // Throttled: this only needs to be fresh enough to read by hand.
-      const isMachNativeLive = Boolean(
-        activeMachNativeNegotiation && activeMachNativeNegotiation.pipeline === 'mach_native'
-      );
       if (
         (outboundStat || isMachNativeLive) &&
         window.airdeskAPI &&
@@ -1908,14 +1947,8 @@ function startRtcStatsMonitor() {
       ) {
         lastEncoderDiagAt = Date.now();
         const activeVtDiag = localStream && localStream.getVideoTracks()[0];
-        const machStats = isMachNativeLive ? machHostPipeline.getStats() : null;
-        const sidecarStats = isMachNativeLive ? lastMachNativeStats : null;
-        const diagW = isMachNativeLive
-          ? (sidecarStats && Number(sidecarStats.width)) || (machStats && machStats.currentEncodedWidth) || frameW
-          : frameW;
-        const diagH = isMachNativeLive
-          ? (sidecarStats && Number(sidecarStats.height)) || (machStats && machStats.currentEncodedHeight) || frameH
-          : frameH;
+        const machStats = machStatsDiag;
+        const sidecarStats = sidecarStatsDiag;
         window.airdeskAPI
           .reportEncoderDiag({
             encoder: isMachNativeLive ? 'AirDeskMachSidecar' : (encoderImpl || null),

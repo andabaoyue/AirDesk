@@ -10803,6 +10803,93 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(casDec.setCasSharpness(2.5), 1.0);
   assert.equal(casDec.setCasSharpness(-1), 0.0);
   casDec.close();
+
+  // 17. Red-team regressions (P1 #2 WebGL2 shader fail -> onError; P1 #3 idle no-downscale & first-second brake; P1 #5 merged WAN switch)
+  let glFailErr = null;
+  const badGlCanvas = {
+    width: 0,
+    height: 0,
+    getContext(kind) {
+      if (kind === 'webgl2') {
+        return {
+          VERTEX_SHADER: 1,
+          COMPILE_STATUS: 2,
+          createShader() { return {}; },
+          shaderSource() {},
+          compileShader() {},
+          getShaderParameter() { return false; },
+          deleteShader() {},
+          texImage2D() {},
+        };
+      }
+      return null;
+    },
+  };
+  let capturedOutputCb = null;
+  class MockVideoDecoder {
+    constructor({ output }) { capturedOutputCb = output; this.state = 'unconfigured'; this.decodeQueueSize = 0; }
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  }
+  class MockEncodedVideoChunk { constructor(o) { Object.assign(this, o); } }
+  const badGlDec = createMachWebCodecsDecoder({
+    canvas: badGlCanvas,
+    VideoDecoderCtor: MockVideoDecoder,
+    EncodedVideoChunkCtor: MockEncodedVideoChunk,
+    onError: (e) => { glFailErr = e; },
+  });
+  badGlDec.configure({ codec: 'hevc', width: 1920, height: 1200 });
+  capturedOutputCb({ displayWidth: 1920, displayHeight: 1200, close() {} });
+  assert.ok(glFailErr && glFailErr.message === 'webgl2_pipeline_failed', 'WebGL2 compile failure must trigger onError instead of silent black screen');
+  badGlDec.close();
+
+  // P1 #3: Idle static desktop with settled low actualTxKbps must NOT downscale even after 10s
+  let idleScaleClock = 80000;
+  const idleScaleChanges = [];
+  const idleScalePipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => idleScaleClock,
+    onReconfigureResolution: (chg) => idleScaleChanges.push(chg),
+  });
+  idleScalePipe.configure({
+    bitrateKbps: 12000,
+    initialBitrateKbps: 1800,
+    minKbps: 800,
+    isWanPath: true,
+    scalePolicy: 'auto',
+    sourceWidth: 2560,
+    sourceHeight: 1600,
+  });
+  idleScalePipe.handleSidecarFrame(deltaBuf);
+  idleScaleClock += 1200;
+  idleScalePipe.handleSidecarFrame(deltaBuf); // settles hasTxSample=true with tiny actualTxKbps
+  idleScalePipe.evaluateAdaptiveScaleTier(idleScaleClock, 50);
+  idleScaleClock += 10000;
+  idleScalePipe.evaluateAdaptiveScaleTier(idleScaleClock, 50);
+  assert.equal(idleScaleChanges.length, 0, 'idle static desktop with low actualTxKbps and no congestion must NOT downscale');
+
+  // P1 #5: Late setWanPath(true) merges wanMode + Tier 2 scale into single callback without duplicate resolution emit
+  const wanEvents = [];
+  const dupScaleEvents = [];
+  const lateWanPipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    onWanPathChanged: (isWan, scaleTarget) => wanEvents.push({ isWan, scaleTarget }),
+    onReconfigureResolution: (chg) => dupScaleEvents.push(chg),
+  });
+  lateWanPipe.configure({
+    bitrateKbps: 40000,
+    initialBitrateKbps: 2500,
+    minKbps: 800,
+    isWanPath: false,
+    scalePolicy: 'auto',
+    sourceWidth: 2560,
+    sourceHeight: 1600,
+  });
+  lateWanPipe.setWanPath(true);
+  assert.equal(wanEvents.length, 1);
+  assert.deepEqual(wanEvents[0].scaleTarget, { width: 1920, height: 1200, tier: 2 });
+  assert.equal(dupScaleEvents.length, 0, 'setWanPath must merge scaleTarget instead of firing duplicate onReconfigureResolution');
 }
 
 await runInputGuardAndCursorUxTests();

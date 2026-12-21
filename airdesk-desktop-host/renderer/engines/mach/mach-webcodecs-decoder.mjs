@@ -165,22 +165,35 @@ export function createMachWebCodecsDecoder({
           desynchronized: true,
           powerPreference: 'high-performance',
         });
-        if (candidate && compileGlPipeline(candidate)) {
-          gl = candidate;
-          if (typeof canvas.addEventListener === 'function') {
-            glContextLostHandler = (e) => {
-              if (e && typeof e.preventDefault === 'function') e.preventDefault();
-              glLost = true;
-              teardownGl();
-            };
-            glContextRestoredHandler = () => {
-              glLost = false;
-              if (gl) compileGlPipeline(gl);
-            };
-            canvas.addEventListener('webglcontextlost', glContextLostHandler);
-            canvas.addEventListener('webglcontextrestored', glContextRestoredHandler);
+        const isRealWebGl2 = Boolean(
+          candidate && typeof candidate.createShader === 'function' && typeof candidate.texImage2D === 'function'
+        );
+        if (isRealWebGl2) {
+          if (compileGlPipeline(candidate)) {
+            gl = candidate;
+            if (typeof canvas.addEventListener === 'function') {
+              glContextLostHandler = (e) => {
+                if (e && typeof e.preventDefault === 'function') e.preventDefault();
+                glLost = true;
+                teardownGl();
+              };
+              glContextRestoredHandler = () => {
+                glLost = false;
+                if (gl) compileGlPipeline(gl);
+              };
+              canvas.addEventListener('webglcontextlost', glContextLostHandler);
+              canvas.addEventListener('webglcontextrestored', glContextRestoredHandler);
+            }
+            return 'webgl2';
           }
-          return 'webgl2';
+          // Per HTML Canvas spec, once getContext('webgl2') succeeds, getContext('2d') on the
+          // same canvas permanently returns null. Surface an explicit error instead of black-screening.
+          teardownGl();
+          gl = null;
+          if (typeof onError === 'function') {
+            onError(new Error('webgl2_pipeline_failed'));
+          }
+          return 'none';
         }
       } catch {
         teardownGl();

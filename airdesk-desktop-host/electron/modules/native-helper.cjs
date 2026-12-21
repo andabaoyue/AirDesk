@@ -323,6 +323,20 @@ function createNativeHelperManager({
           onSendInputError(evt);
         } catch {}
       }
+    } else if (evt.event === 'desktop_switch_failed') {
+      console.warn('[AirDesk] Elevated service SetThreadDesktop failed:', evt.desktop, 'err=' + evt.lastError);
+      if (typeof onSendInputError === 'function') {
+        try {
+          onSendInputError({
+            op: 'desktop_switch',
+            lastError: evt.lastError,
+            desktop: evt.desktop,
+            elevated: true,
+            sent: 0,
+            expected: 1,
+          });
+        } catch {}
+      }
     } else if (evt.event === 'permission_warning' && win && !win.isDestroyed()) {
       win.webContents.send('airdesk:inputs-released', {
         reason: evt.message || 'missing_os_permission',

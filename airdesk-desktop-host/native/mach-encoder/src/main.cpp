@@ -186,8 +186,7 @@ void runEncodeLoop(
     std::atomic<bool>& idrRequested,
     std::atomic<uint32_t>& pendingBitrateKbps,
     std::atomic<int>& pendingCursorComposite,
-    std::atomic<uint32_t>& pendingTargetWidth,
-    std::atomic<uint32_t>& pendingTargetHeight,
+    std::atomic<uint64_t>& pendingTargetSize,
     std::atomic<int>& pendingWanMode,
     const SessionParams& params,
     airdesk::PipeTransport& pipe) {
@@ -287,8 +286,9 @@ void runEncodeLoop(
     }
 
     bool needPipelineReinit = false;
-    const uint32_t reqW = pendingTargetWidth.exchange(0);
-    const uint32_t reqH = pendingTargetHeight.exchange(0);
+    const uint64_t packedTarget = pendingTargetSize.exchange(0);
+    const uint32_t reqW = static_cast<uint32_t>(packedTarget >> 32);
+    const uint32_t reqH = static_cast<uint32_t>(packedTarget & 0xFFFFFFFFu);
     if (reqW >= 64 && reqH >= 64) {
       const uint32_t srcW = capture.width() & ~1u;
       const uint32_t srcH = capture.height() & ~1u;
@@ -346,6 +346,25 @@ void runEncodeLoop(
       break;
     }
     if (status == airdesk::CaptureStatus::Reconfigured) {
+      if (activeTargetW >= 64 && activeTargetH >= 64) {
+        // Preserve aspect ratio if host display changed aspect ratio (e.g. 16:10 -> 16:9)
+        const uint32_t newSrcW = capture.width() & ~1u;
+        const uint32_t newSrcH = capture.height() & ~1u;
+        const uint32_t maxEdge = activeTargetW >= activeTargetH ? activeTargetW : activeTargetH;
+        const uint32_t srcMaxEdge = newSrcW >= newSrcH ? newSrcW : newSrcH;
+        if (srcMaxEdge <= maxEdge) {
+          activeTargetW = newSrcW;
+          activeTargetH = newSrcH;
+        } else if (newSrcW >= newSrcH) {
+          activeTargetW = maxEdge & ~1u;
+          activeTargetH = static_cast<uint32_t>(
+              (static_cast<uint64_t>(newSrcH) * activeTargetW + newSrcW / 2) / newSrcW) & ~1u;
+        } else {
+          activeTargetH = maxEdge & ~1u;
+          activeTargetW = static_cast<uint32_t>(
+              (static_cast<uint64_t>(newSrcW) * activeTargetH + newSrcH / 2) / newSrcH) & ~1u;
+        }
+      }
       if (!initPipeline()) break;
       codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
       encoder.requestIdr();
@@ -568,8 +587,7 @@ int main(int argc, char** argv) {
   std::atomic<bool> idrRequested{ false };
   std::atomic<uint32_t> pendingBitrateKbps{ 0 };
   std::atomic<int> pendingCursorComposite{ -1 };
-  std::atomic<uint32_t> pendingTargetWidth{ 0 };
-  std::atomic<uint32_t> pendingTargetHeight{ 0 };
+  std::atomic<uint64_t> pendingTargetSize{ 0 };
   std::atomic<int> pendingWanMode{ -1 };
   std::thread workerThread;
 
@@ -619,8 +637,7 @@ int main(int argc, char** argv) {
       workerRunning.store(true);
       idrRequested.store(true);
       pendingCursorComposite.store(-1);
-      pendingTargetWidth.store(0);
-      pendingTargetHeight.store(0);
+      pendingTargetSize.store(0);
       pendingWanMode.store(-1);
       workerThread = std::thread(
           runEncodeLoop,
@@ -628,8 +645,7 @@ int main(int argc, char** argv) {
           std::ref(idrRequested),
           std::ref(pendingBitrateKbps),
           std::ref(pendingCursorComposite),
-          std::ref(pendingTargetWidth),
-          std::ref(pendingTargetHeight),
+          std::ref(pendingTargetSize),
           std::ref(pendingWanMode),
           sp,
           std::ref(pipe));
@@ -642,8 +658,10 @@ int main(int argc, char** argv) {
       const int tw = extractJsonInt(line, "targetWidth", extractJsonInt(line, "width", 0));
       const int th = extractJsonInt(line, "targetHeight", extractJsonInt(line, "height", 0));
       if (tw >= 64 && th >= 64) {
-        pendingTargetWidth.store(static_cast<uint32_t>(tw));
-        pendingTargetHeight.store(static_cast<uint32_t>(th));
+        const uint64_t packed =
+            (static_cast<uint64_t>(static_cast<uint32_t>(tw)) << 32) |
+            static_cast<uint64_t>(static_cast<uint32_t>(th));
+        pendingTargetSize.store(packed);
       }
       if (line.find("\"wanMode\":false") != std::string::npos) {
         pendingWanMode.store(0);

@@ -64,6 +64,8 @@ function sanitizeRxDiag(rx) {
     freezes: isNum(rx.freezes) ? Math.round(rx.freezes) : null,
     rxKbps: isNum(rx.rxKbps) ? Math.round(rx.rxKbps) : null,
     rttMs: isNum(rx.rttMs) ? Math.round(rx.rttMs) : null,
+    rendererMode: strOrNull(rx.rendererMode, 16),
+    casSharpness: isNum(rx.casSharpness) ? Math.round(rx.casSharpness * 100) / 100 : null,
   };
 }
 

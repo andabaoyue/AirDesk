@@ -99,6 +99,7 @@ export function createMachHostPipeline({
   let txWindowStartAt = 0;
   let txWindowBytes = 0;
   let actualTxKbps = 0;
+  let hasTxSample = false;
   let sentFrames = 0;
   let droppedDeltaFrames = 0;
   let droppedIdrFrames = 0;
@@ -186,6 +187,7 @@ export function createMachHostPipeline({
     txWindowStartAt = nowFn();
     txWindowBytes = 0;
     actualTxKbps = 0;
+    hasTxSample = false;
     active = true;
     needIdrAfterDrain = false;
   }
@@ -219,10 +221,21 @@ export function createMachHostPipeline({
         currentBitrateKbps = maxBitrateKbps;
         onReconfigureBitrate(currentBitrateKbps);
       }
-      onWanPathChanged(true);
+      let scaleTarget = null;
       if (active && scalePolicy === 'auto' && currentScaleTier === 0 && Math.max(sourceWidth, sourceHeight) > 1920) {
-        applyScaleTier(2, nowFn(), { forceEmit: true });
+        const dims = computeScaledDimensions(sourceWidth, sourceHeight, MACH_SCALE_TIERS[2].maxLongEdge);
+        if (dims.width >= 64 && dims.height >= 64) {
+          currentScaleTier = 2;
+          currentEncodedWidth = dims.width;
+          currentEncodedHeight = dims.height;
+          lastScaleChangeAt = nowFn();
+          downscaleSinceAt = 0;
+          upscaleSinceAt = 0;
+          upscaleWindowDropsBase = droppedDeltaFrames + droppedIdrFrames;
+          scaleTarget = { width: dims.width, height: dims.height, tier: 2 };
+        }
       }
+      onWanPathChanged(true, scaleTarget);
     }
   }
 
@@ -242,8 +255,15 @@ export function createMachHostPipeline({
     }
 
     const tierDef = MACH_SCALE_TIERS[currentScaleTier];
-    // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s)
-    if (currentScaleTier < MACH_SCALE_TIERS.length - 1 && currentBitrateKbps < tierDef.downKbps) {
+    // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s) under real load or congestion
+    // (never downscale an idle static desktop merely because of external RTT jitter).
+    const underRealLoadOrCongestion =
+      !hasTxSample || actualTxKbps >= currentBitrateKbps * 0.5 || congestionCeilingKbps !== null;
+    if (
+      currentScaleTier < MACH_SCALE_TIERS.length - 1 &&
+      currentBitrateKbps < tierDef.downKbps &&
+      underRealLoadOrCongestion
+    ) {
       upscaleSinceAt = 0;
       if (downscaleSinceAt === 0) {
         downscaleSinceAt = now;
@@ -340,7 +360,7 @@ export function createMachHostPipeline({
       healthyRttStreak = 0;
       if (now - lastRttAdjustAt >= 800 && currentBitrateKbps > minBitrateKbps) {
         lastRttAdjustAt = now;
-        const isIdleJitter = sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.5;
+        const isIdleJitter = hasTxSample && actualTxKbps < currentBitrateKbps * 0.5;
         const isSaturated = !isIdleJitter;
         if (isSaturated) {
           const stepTarget = Math.round(currentBitrateKbps * 0.65);
@@ -518,6 +538,7 @@ export function createMachHostPipeline({
       const winElapsedMs = now - txWindowStartAt;
       if (winElapsedMs >= 1000) {
         actualTxKbps = Math.round((txWindowBytes * 8) / winElapsedMs);
+        hasTxSample = true;
         txWindowBytes = 0;
         txWindowStartAt = now;
         // Guard against encoder VBR overshoot on WAN
