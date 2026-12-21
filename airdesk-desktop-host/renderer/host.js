@@ -16,7 +16,8 @@ import {
   parseIceServerInput,
   hasTurnServerInIceList,
   shouldDropIceCandidate,
-  isNonLanAddress,
+  isOverlayAddress,
+  isWanCandidatePath,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
@@ -467,10 +468,10 @@ const machHostPipeline = createMachHostPipeline({
     }
   },
   onWanPathChanged: (isWan, scaleTarget = null) => {
-    if (isWan && activeMachNativeNegotiation) {
-      activeMachNativeNegotiation.isWanMachPath = true;
+    if (activeMachNativeNegotiation) {
+      activeMachNativeNegotiation.isWanMachPath = Boolean(isWan);
       if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
-        const patch = { wanMode: true };
+        const patch = { wanMode: Boolean(isWan) };
         if (scaleTarget && scaleTarget.width >= 64 && scaleTarget.height >= 64) {
           patch.targetWidth = scaleTarget.width;
           patch.targetHeight = scaleTarget.height;
@@ -514,6 +515,21 @@ async function restartMachNativeForDisplay(displayId) {
   const effectiveMachFps = neg.isWanMachPath
     ? Math.min(activeSessionTargetFps || 60, 60)
     : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
+  const curMachStats = machHostPipeline.getStats();
+  const effectiveFullBitrate = neg.isWanMachPath
+    ? Math.min(neg.fullBitrateKbps || activeTargetBitrateKbps || 12000, 12000)
+    : neg.fullBitrateKbps || activeTargetBitrateKbps || 40000;
+  const effectiveStartBitrate = Math.max(
+    800,
+    Math.min(
+      effectiveFullBitrate,
+      curMachStats && curMachStats.currentBitrateKbps > 0
+        ? curMachStats.currentBitrateKbps
+        : neg.isWanMachPath
+          ? 2500
+          : neg.initialBitrateKbps || 12000
+    )
+  );
   try {
     const startRes = await window.airdeskAPI.machNativeStart({
       codec: neg.codec,
@@ -521,7 +537,7 @@ async function restartMachNativeForDisplay(displayId) {
       bitDepth: neg.bitDepth,
       captureApi: neg.captureApi,
       fps: effectiveMachFps,
-      bitrateKbps: neg.initialBitrateKbps || 2500,
+      bitrateKbps: effectiveStartBitrate,
       cursorComposite: lastMachCursorComposite,
       wanMode: Boolean(neg.isWanMachPath),
       ...(initScale.width >= 64 && initScale.height >= 64
@@ -545,8 +561,8 @@ async function restartMachNativeForDisplay(displayId) {
     if (startRes && startRes.ok) {
       pauseWebRtcVideoForMachNative(true);
       machHostPipeline.configure({
-        bitrateKbps: neg.fullBitrateKbps || activeTargetBitrateKbps || 40000,
-        initialBitrateKbps: neg.initialBitrateKbps || 2500,
+        bitrateKbps: effectiveFullBitrate,
+        initialBitrateKbps: effectiveStartBitrate,
         minKbps: 800,
         isWanPath: Boolean(neg.isWanMachPath),
         scalePolicy: lastMachScalePolicy,
@@ -1609,13 +1625,23 @@ function startRtcStatsMonitor() {
         const rType = (rc && rc.candidateType) || '';
         const lIp = (lc && (lc.address || lc.ip)) || '';
         const rIp = (rc && (rc.address || rc.ip)) || '';
+        const isHardTransportWan =
+          lType === 'relay' ||
+          rType === 'relay' ||
+          isOverlayAddress(lIp) ||
+          isOverlayAddress(rIp);
         const viaOverlay =
           activePeerIsOverlay ||
-          isNonLanAddress(lIp) ||
-          isNonLanAddress(rIp);
+          isHardTransportWan ||
+          isWanCandidatePath({ localIp: lIp, remoteIp: rIp, localType: lType, remoteType: rType, rttMs });
         if (viaOverlay && !activePeerIsOverlay) {
-          activePeerIsOverlay = true;
-          machHostPipeline.setWanPath(true);
+          if (isHardTransportWan) {
+            activePeerIsOverlay = true;
+            const reason = lType === 'relay' || rType === 'relay' ? 'relay' : 'ice_overlay';
+            machHostPipeline.setWanPath(true, { reason, locked: true });
+          } else {
+            machHostPipeline.setWanPath(true, { reason: 'ice_public_rtt', locked: false });
+          }
         }
         if (lType === 'relay' || rType === 'relay') {
           iceLabel = 'TURN 中转 (relay · 注意流量)';
@@ -1990,6 +2016,7 @@ function startRtcStatsMonitor() {
             isWanPath: isMachNativeLive && machStats ? Boolean(machStats.isWanPath) : Boolean(activePeerIsOverlay),
             droppedDeltaFrames: isMachNativeLive && machStats ? machStats.droppedDeltaFrames : null,
             congestionCeilingKbps: isMachNativeLive && machStats ? machStats.congestionCeilingKbps : null,
+            machTimeline: isMachNativeLive ? machHostPipeline.getTimeline(120) : null,
             rx: lastClientDiag && Date.now() - lastClientDiagAt < 5000 ? lastClientDiag : null,
           })
           .catch(() => {});
@@ -3895,10 +3922,11 @@ async function handleOffer(remoteSdp) {
           const fullMachBitrateKbps = isWanMachPath
             ? Math.min(rawMachBitrateKbps, 12000)
             : rawMachBitrateKbps;
-          // Always soft-start at 2.5 Mbps (paired with sidecar 800 kbps floor + WAN CBR/MaxBitRate cap)
-          // so 3-4 Mbps WAN/Tailscale uplinks never suffer initial bufferbloat or first_frame_timeout.
-          // True LAN links (RTT <= 12ms) automatically double up to full bitrate within ~4s via RTT ABR.
-          const initialMachBitrateKbps = Math.min(fullMachBitrateKbps, 2500);
+          // Soft-start WAN/Overlay/Relay at 2.5 Mbps so 3-4 Mbps uplinks never suffer initial bufferbloat,
+          // while true LAN links start crisp at up to 12 Mbps and ramp quickly to full bitrate.
+          const initialMachBitrateKbps = isWanMachPath
+            ? Math.min(fullMachBitrateKbps, 2500)
+            : Math.min(fullMachBitrateKbps, 12000);
           const minMachBitrateKbps = 800;
           const startRes = await window.airdeskAPI.machNativeStart({
             codec: decision.codec,

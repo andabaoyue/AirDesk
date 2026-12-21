@@ -278,30 +278,114 @@ function renderCursorHintBar() {
   vHudCursorHintBar.classList.remove('is-warn');
 }
 
-function toggleViewerPointerLock() {
+let exclusiveModeActive = false;
+
+function requestViewerPointerLock() {
+  if (!viewerVideo || typeof viewerVideo.requestPointerLock !== 'function') return;
+  try {
+    const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch(() => {
+        try {
+          viewerVideo.requestPointerLock();
+        } catch {}
+      });
+    }
+  } catch {
+    try {
+      viewerVideo.requestPointerLock();
+    } catch {}
+  }
+}
+
+function forceRefreshVisibleLocalCursor() {
+  if (!viewerVideo) return;
+  viewerVideo.style.cursor = 'auto';
+  requestAnimationFrame(() => {
+    syncViewerCursorStyle();
+  });
+}
+
+function enterExclusiveMode({ requestLock = true } = {}) {
   if (!viewerVideo || !pc || !controlEnabled) return;
-  if (document.pointerLockElement === viewerVideo) {
+  if (qualityPopoverOpen) setQualityPopoverOpen(false);
+  if (keysPopoverOpen) setKeysPopoverOpen(false);
+  if (audioPopoverOpen) setAudioPopoverOpen(false);
+  if (morePopoverOpen) setMorePopoverOpen(false);
+  if (powerConfirmOpen) closePowerConfirmModal(true);
+  if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
+    try {
+      document.activeElement.blur();
+    } catch {}
+  }
+  if (viewerStage && typeof viewerStage.focus === 'function') {
+    try {
+      viewerStage.focus({ preventScroll: true });
+    } catch {}
+  }
+  exclusiveModeActive = true;
+  syncHotkeyCaptureState();
+  if (requestLock && document.pointerLockElement !== viewerVideo) {
+    requestViewerPointerLock();
+  }
+  setTransferBanner(
+    '已进入独占模式：所有系统键转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
+  );
+  if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+  sysKeyBannerTimer = setTimeout(() => {
+    sysKeyBannerTimer = null;
+    if (vHudTransferBar && vHudTransferBar.textContent.includes('独占模式')) {
+      setTransferBanner('');
+    }
+  }, 3500);
+  updateHudUi();
+}
+
+function exitExclusiveMode(reason = 'manual', { statusText = '' } = {}) {
+  const wasExclusive = exclusiveModeActive;
+  const wasLocked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+  cancelEscapeHoldExit();
+  exclusiveModeActive = false;
+  if (pc) releaseAllRemoteKeys(reason);
+  unlockBrowserKeyboard();
+  syncHotkeyCaptureState();
+  if (wasLocked) {
     try {
       document.exitPointerLock();
     } catch {}
-    return;
   }
-  if (typeof viewerVideo.requestPointerLock === 'function') {
-    try {
-      const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
-      if (maybePromise && typeof maybePromise.catch === 'function') {
-        maybePromise.catch(() => {
-          try {
-            viewerVideo.requestPointerLock();
-          } catch {}
-        });
-      }
-    } catch {
+  forceRefreshVisibleLocalCursor();
+  if (reason !== 'stage_blur' && reason !== 'window_blur' && reason !== 'cleanup') {
+    if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
       try {
-        viewerVideo.requestPointerLock();
+        document.activeElement.blur();
+      } catch {}
+    }
+    if (viewerStage && typeof viewerStage.focus === 'function') {
+      try {
+        viewerStage.focus({ preventScroll: true });
       } catch {}
     }
   }
+  hiddenCursorHint.evaluate(getCursorGuardContext());
+  renderCursorHintBar();
+  updateHudUi();
+  if (statusText && (wasExclusive || wasLocked)) {
+    setViewerStatus(statusText);
+  }
+}
+
+function toggleExclusiveMode() {
+  if (!viewerVideo || !pc || !controlEnabled) return;
+  if (exclusiveModeActive || document.pointerLockElement === viewerVideo) {
+    exitExclusiveMode('toggle_hotkey', { statusText: '已退出远控独占模式' });
+    return;
+  }
+  enterExclusiveMode({ requestLock: true });
+}
+
+function toggleViewerPointerLock() {
+  toggleExclusiveMode();
 }
 
 function deactivateMachNativePipeline(reason = '', notifyHost = false) {
@@ -1276,13 +1360,21 @@ function updateHudUi() {
   }
   if (vHudPointerLockBtn || vHudPointerModeBadge) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+    const inExclusive = Boolean(exclusiveModeActive || locked);
     if (vHudPointerLockBtn) {
-      vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (长按 Esc)' : '锁定鼠标';
-      vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
+      vHudPointerLockBtn.textContent = inExclusive ? '退出独占 (长按 Esc)' : '独占模式';
+      vHudPointerLockBtn.title = inExclusive
+        ? '点击或按 Ctrl+Alt+Shift+L / 长按 Esc 3.33 秒退出独占模式'
+        : '独占模式 (Ctrl+Alt+Shift+L / 长按 Esc 3.33 秒)';
+      vHudPointerLockBtn.classList.toggle('hud-btn-active', inExclusive);
     }
     if (vHudPointerModeBadge) {
-      vHudPointerModeBadge.textContent = locked ? '游戏锁鼠 (长按 Esc)' : '绝对坐标';
-      vHudPointerModeBadge.classList.toggle('is-locked', locked);
+      vHudPointerModeBadge.textContent = inExclusive
+        ? locked
+          ? '独占锁鼠 (长按 Esc)'
+          : '独占模式 (点击补锁)'
+        : '普通协同';
+      vHudPointerModeBadge.classList.toggle('is-locked', inExclusive);
       vHudPointerModeBadge.disabled = !pc || !controlEnabled;
     }
   }
@@ -2077,20 +2169,23 @@ function unlockBrowserKeyboard() {
   }
 }
 
+function isPointerLockGameModeActive() {
+  return Boolean(
+    pc &&
+      controlEnabled &&
+      (exclusiveModeActive || (viewerVideo && document.pointerLockElement === viewerVideo))
+  );
+}
+
 function isSystemHotkeyCaptureActive() {
   const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
-  const inPointerLock = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
-  if (pc && controlEnabled && inPointerLock) return true;
+  if (isPointerLockGameModeActive()) return true;
   return Boolean(
     pc &&
       controlEnabled &&
       viewerPrefs.captureSystemKeys !== false &&
       inFullscreen
   );
-}
-
-function isPointerLockGameModeActive() {
-  return Boolean(pc && controlEnabled && viewerVideo && document.pointerLockElement === viewerVideo);
 }
 
 const vHudEscHoldBar = el('vHudEscHoldBar');
@@ -2114,7 +2209,8 @@ function renderEscHoldProgressUi() {
   const pct = Math.max(0, Math.min(100, Math.round(st.progress * 1000) / 10));
   const remSec = Math.max(0, st.remainingMs / 1000).toFixed(1);
   if (vHudEscHoldText) {
-    vHudEscHoldText.textContent = `长按 Esc 退出游戏锁鼠模式 · 剩余 ${remSec}s`;
+    const label = st.mode === 'enter' ? '长按 Esc 开启独占模式' : '长按 Esc 退出独占模式';
+    vHudEscHoldText.textContent = `${label} · 剩余 ${remSec}s`;
   }
   if (vHudEscHoldFill) {
     vHudEscHoldFill.style.width = `${pct}%`;
@@ -2124,6 +2220,15 @@ function renderEscHoldProgressUi() {
   } else if (escHoldRafId !== null) {
     cancelAnimationFrame(escHoldRafId);
     escHoldRafId = null;
+  }
+}
+
+let shortTapEscUpTimer = null;
+
+function clearShortTapEscTimer() {
+  if (shortTapEscUpTimer !== null) {
+    clearTimeout(shortTapEscUpTimer);
+    shortTapEscUpTimer = null;
   }
 }
 
@@ -2146,31 +2251,30 @@ const escapeHoldController = createEscapeHoldExitController({
   onShortTapEscape: () => {
     if (!pc || !controlEnabled) return;
     const wireCode = mapViewerKeyCode('Escape');
+    pressedCodes.add(wireCode);
     sendReliable({ t: 'k:down', code: wireCode });
-    sendReliable({ t: 'k:up', code: wireCode });
+    clearShortTapEscTimer();
+    shortTapEscUpTimer = setTimeout(() => {
+      shortTapEscUpTimer = null;
+      pressedCodes.delete(wireCode);
+      if (pc && controlEnabled) {
+        sendReliable({ t: 'k:up', code: wireCode });
+      }
+    }, 45);
   },
-  onHoldExit: () => {
+  onHoldComplete: (mode) => {
     if (escHoldRafId !== null) {
       cancelAnimationFrame(escHoldRafId);
       escHoldRafId = null;
     }
     if (vHudEscHoldBar) vHudEscHoldBar.style.display = 'none';
     if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
-    releaseAllRemoteKeys('esc_hold_exit');
-    unlockBrowserKeyboard();
-    if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
-      const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
-      const keepCapture = Boolean(pc && controlEnabled && viewerPrefs.captureSystemKeys !== false && inFullscreen);
-      window.airdeskAPI
-        .viewerSetHotkeyCapture({ active: keepCapture, pointerLockGameMode: false })
-        .catch(() => {});
+    if (mode === 'enter') {
+      enterExclusiveMode({ requestLock: true });
+      setViewerStatus('已长按 Esc 3.33 秒开启远控独占模式');
+    } else {
+      exitExclusiveMode('esc_hold_exit', { statusText: '已长按 Esc 3.33 秒退出远控独占模式' });
     }
-    if (viewerVideo && document.pointerLockElement === viewerVideo) {
-      try {
-        document.exitPointerLock();
-      } catch {}
-    }
-    setViewerStatus('已长按 Esc 3.33 秒退出游戏锁鼠模式');
   },
 });
 
@@ -2186,25 +2290,12 @@ function cancelEscapeHoldExit() {
 
 function syncHotkeyCaptureState() {
   const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
-  const inPointerLock = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
   const wantCapture = isSystemHotkeyCaptureActive();
-  const wantGameMode = Boolean(pc && controlEnabled && inPointerLock);
+  const wantGameMode = isPointerLockGameModeActive();
   if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
     window.airdeskAPI
       .viewerSetHotkeyCapture({ active: wantCapture, pointerLockGameMode: wantGameMode })
       .catch(() => {});
-  }
-  if (wantGameMode) {
-    setTransferBanner(
-      '游戏锁鼠模式：键盘已独占转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
-    );
-    if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
-    sysKeyBannerTimer = setTimeout(() => {
-      sysKeyBannerTimer = null;
-      if (vHudTransferBar && vHudTransferBar.textContent.includes('游戏锁鼠模式')) {
-        setTransferBanner('');
-      }
-    }, 3500);
   }
   if ((wantCapture && inFullscreen) || wantGameMode) {
     if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
@@ -2257,6 +2348,7 @@ function releasePressedMouseButtons(sendRemoteUp = true) {
 }
 
 function releaseAllRemoteKeys(reason = 'viewer_blur') {
+  clearShortTapEscTimer();
   if (pressedCodes.size > 0) {
     for (const code of Array.from(pressedCodes)) {
       sendReliable({ t: 'k:up', code });
@@ -2694,6 +2786,8 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
 
 async function cleanupRtc() {
   cancelEscapeHoldExit();
+  clearShortTapEscTimer();
+  exclusiveModeActive = false;
   releaseAllRemoteKeys('cleanup');
   deactivateMachNativePipeline('rtc_cleanup', false);
   if (machVideoDc) {
@@ -3147,7 +3241,7 @@ async function startRtc(
   if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
     machVideoDc = peer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
       ordered: false,
-      maxRetransmits: 1,
+      maxRetransmits: 0,
     });
     machVideoDc.binaryType = 'arraybuffer';
     machVideoDc.onmessage = (ev) => {
@@ -3611,6 +3705,7 @@ async function startRtc(
         latestKbps = Math.round((tSnap.rxBytesPerSec * 8) / 1000);
         if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
         updateHudUi();
+        const rStats = machFrameReassembler.getStats();
         sendReliable({
           t: 'diag:rx',
           rxFps: mFps,
@@ -3629,6 +3724,11 @@ async function startRtc(
           h: mStats.videoHeight || 0,
           rendererMode: mStats.rendererMode || null,
           casSharpness: typeof mStats.casSharpness === 'number' ? mStats.casSharpness : 0,
+          reasmDrops: rStats.droppedFrames,
+          reasmPlis: rStats.recentPliCount,
+          decQueueDrops: mStats.droppedQueueFrames,
+          canvasW: viewerMachCanvas ? viewerMachCanvas.width : 0,
+          canvasH: viewerMachCanvas ? viewerMachCanvas.height : 0,
           rttMs: latestRttMs,
           rxKbps: latestKbps,
         });
@@ -4538,7 +4638,19 @@ function wireStageInputHandlers() {
   invalidateCachedVideoRect = invalidateVideoRect;
   if (typeof ResizeObserver !== 'undefined') {
     try {
-      new ResizeObserver(invalidateVideoRect).observe(viewerVideo);
+      let resizeRafId = null;
+      const onStageContainerResize = () => {
+        invalidateVideoRect();
+        if (resizeRafId !== null) return;
+        resizeRafId = requestAnimationFrame(() => {
+          resizeRafId = null;
+          invalidateVideoRect();
+          applyViewerScaleMode();
+        });
+      };
+      const ro = new ResizeObserver(onStageContainerResize);
+      if (viewerVideo) ro.observe(viewerVideo);
+      if (viewerVideoWrap && viewerVideoWrap !== viewerVideo) ro.observe(viewerVideoWrap);
     } catch {}
   }
   window.addEventListener('resize', () => {
@@ -4678,6 +4790,9 @@ function wireStageInputHandlers() {
     }
     if (!controlEnabled || !pc) return;
     viewerStage.focus();
+    if (exclusiveModeActive && document.pointerLockElement !== viewerVideo) {
+      requestViewerPointerLock();
+    }
     const button = mapMouseButton(e.button);
     if (!button) return;
     hiddenCursorHint.recordUserPointerActivity(getCursorGuardContext());
@@ -4789,7 +4904,6 @@ function wireStageInputHandlers() {
     }
     if (!controlEnabled || !pc || !e.code) return;
     if (
-      inGameLock &&
       e.code === 'Escape' &&
       !e.ctrlKey &&
       !e.altKey &&
@@ -4797,7 +4911,10 @@ function wireStageInputHandlers() {
       !e.metaKey
     ) {
       e.preventDefault();
-      escapeHoldController.handleKeyDown({ repeat: Boolean(e.repeat) });
+      escapeHoldController.handleKeyDown({
+        repeat: Boolean(e.repeat),
+        mode: inGameLock ? 'exit' : 'enter',
+      });
       return;
     }
     const captureActive = isSystemHotkeyCaptureActive();
@@ -4827,7 +4944,7 @@ function wireStageInputHandlers() {
       if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     }
     if (!controlEnabled || !pc || !e.code) return;
-    if (inGameLock && e.code === 'Escape') {
+    if (e.code === 'Escape' && (inGameLock || escapeHoldController.isHolding())) {
       escapeHoldController.handleKeyUp();
       if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
         e.preventDefault();
@@ -4844,14 +4961,22 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('blur', () => {
-    cancelEscapeHoldExit();
     clearPendingPointerFlush();
+    if (exclusiveModeActive) {
+      exitExclusiveMode('stage_blur');
+      return;
+    }
+    cancelEscapeHoldExit();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('stage_blur');
   });
   window.addEventListener('blur', () => {
-    cancelEscapeHoldExit();
     clearPendingPointerFlush();
+    if (exclusiveModeActive) {
+      exitExclusiveMode('window_blur');
+      return;
+    }
+    cancelEscapeHoldExit();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('window_blur');
   });
@@ -4876,9 +5001,12 @@ function wireStageInputHandlers() {
         } catch {}
       }
     } else {
-      cancelEscapeHoldExit();
       pointerLockEnteredAt = 0;
       clearPendingPointerFlush();
+      forceRefreshVisibleLocalCursor();
+      if (!exclusiveModeActive) {
+        cancelEscapeHoldExit();
+      }
     }
     hiddenCursorHint.evaluate(getCursorGuardContext());
     syncHotkeyCaptureState();
@@ -5211,24 +5339,33 @@ async function initViewer() {
         switchRemoteDisplayByIndex(Number(evt.targetIndex));
         return;
       }
+      if (evt.type === 'toggle_exclusive_hotkey') {
+        toggleExclusiveMode();
+        return;
+      }
       if (evt.type === 'escape') {
-        cancelEscapeHoldExit();
-        unlockBrowserKeyboard();
-        releaseAllRemoteKeys('escape_hotkey');
-        if (document.pointerLockElement === viewerVideo) {
-          try {
-            document.exitPointerLock();
-          } catch {}
-        }
+        exitExclusiveMode('escape_hotkey');
         if (document.fullscreenElement === viewerStage) {
           document.exitFullscreen().catch(() => {});
         }
-        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏、锁鼠与快捷键透传');
+        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出独占模式、锁鼠与全屏');
         return;
       }
       if (evt.type === 'game_escape_down') {
         if (isPointerLockGameModeActive()) {
-          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat) });
+          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat), mode: 'exit' });
+        } else if (isSystemHotkeyCaptureActive()) {
+          if (qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) {
+            if (!evt.isAutoRepeat) {
+              if (qualityPopoverOpen) setQualityPopoverOpen(false);
+              if (keysPopoverOpen) setKeysPopoverOpen(false);
+              if (audioPopoverOpen) setAudioPopoverOpen(false);
+              if (morePopoverOpen) setMorePopoverOpen(false);
+              if (powerConfirmOpen) closePowerConfirmModal(true);
+            }
+            return;
+          }
+          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat), mode: 'enter' });
         }
         return;
       }

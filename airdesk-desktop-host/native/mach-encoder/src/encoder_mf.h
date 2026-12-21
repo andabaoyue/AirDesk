@@ -83,6 +83,7 @@ class MfHardwareEncoder {
   bool useD3dManager_ = false;
   bool providesSamples_ = false;
   bool wanMode_ = false;
+  uint32_t lastBitrateKbps_ = 0;
   int pendingNeedInputCount_ = 0;
   uint32_t outBufSize_ = 0;
   HANDLE drainTimer_ = nullptr;

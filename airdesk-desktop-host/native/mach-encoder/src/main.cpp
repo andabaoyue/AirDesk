@@ -258,15 +258,26 @@ void runEncodeLoop(
   uint32_t cscOkInSec = 0;
   uint32_t cscFailInSec = 0;
   uint32_t encCallsInSec = 0;
+  uint32_t idrAutoInSec = 0;
+  uint32_t idrForcedInSec = 0;
+  uint32_t maxIdrBytesInSec = 0;
+  uint64_t deltaBytesInSec = 0;
+  uint32_t deltaFramesInSec = 0;
+  uint32_t bitrateUpdatesInSec = 0;
+  uint32_t reinitCountInSec = 0;
   uint32_t initialFailStreak = 0;
   bool inSecureDesktop = false;
   bool pendingIdrFlush = true;
+  bool forcedIdrPendingForStats = true;
   uint32_t staticBoostFramesLeft = 0;
   bool staticRefreshArmed = false;
+  bool inDesktopMotion = false;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
   auto lastEncodedAt = startClock;
-  auto lastMotionAt = startClock;
+  auto desktopMotionStartAt = startClock;
+  auto lastDesktopMotionAt = startClock;
+  auto lastStaticRefreshAt = startClock - std::chrono::seconds(10);
 
   while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
@@ -284,7 +295,9 @@ void runEncodeLoop(
     const uint32_t nextBr = pendingBitrateKbps.exchange(0);
     if (nextBr > 0) {
       activeBitrateKbps = nextBr;
-      encoder.updateBitrateKbps(nextBr);
+      if (encoder.updateBitrateKbps(nextBr)) {
+        ++bitrateUpdatesInSec;
+      }
     }
 
     bool needPipelineReinit = false;
@@ -312,14 +325,17 @@ void runEncodeLoop(
     }
     if (needPipelineReinit) {
       if (!initPipeline()) break;
+      ++reinitCountInSec;
       codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
       encoder.requestIdr();
       pendingIdrFlush = true;
+      forcedIdrPendingForStats = true;
     }
 
     if (idrRequested.exchange(false)) {
       encoder.requestIdr();
       pendingIdrFlush = true;
+      forcedIdrPendingForStats = true;
     }
 
     // Keep short acquireFrame timeout (16ms) even when idle so any 1-pixel desktop change
@@ -328,9 +344,20 @@ void runEncodeLoop(
     const auto status = capture.acquireFrame(acqTimeout);
     if (status == airdesk::CaptureStatus::Ok) {
       ++capOkInSec;
-      staticBoostFramesLeft = 3;
-      staticRefreshArmed = true;
-      lastMotionAt = std::chrono::steady_clock::now();
+      // B3: Ignore pure cursor-only wakeups so moving the mouse on a static desktop never arms a 70KB full IDR.
+      if (capture.lastFrameHadDesktopUpdate()) {
+        const auto motionNow = std::chrono::steady_clock::now();
+        if (!inDesktopMotion ||
+            std::chrono::duration_cast<std::chrono::milliseconds>(motionNow - lastDesktopMotionAt).count() > 250) {
+          inDesktopMotion = true;
+          desktopMotionStartAt = motionNow;
+        }
+        lastDesktopMotionAt = motionNow;
+        staticBoostFramesLeft = 3;
+        if (std::chrono::duration_cast<std::chrono::milliseconds>(motionNow - desktopMotionStartAt).count() >= 500) {
+          staticRefreshArmed = true;
+        }
+      }
     }
     if (status == airdesk::CaptureStatus::SecureDesktop) {
       if (!inSecureDesktop) {
@@ -344,6 +371,7 @@ void runEncodeLoop(
       inSecureDesktop = false;
       encoder.requestIdr();
       pendingIdrFlush = true;
+      forcedIdrPendingForStats = true;
     }
     if (status == airdesk::CaptureStatus::FatalError) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"dxgi_capture_fatal\"}");
@@ -370,9 +398,11 @@ void runEncodeLoop(
         }
       }
       if (!initPipeline()) break;
+      ++reinitCountInSec;
       codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
       encoder.requestIdr();
       pendingIdrFlush = true;
+      forcedIdrPendingForStats = true;
     }
 
     if (cursorCompToggled && status == airdesk::CaptureStatus::Timeout) {
@@ -380,17 +410,25 @@ void runEncodeLoop(
     }
 
     const auto preEncodeNow = std::chrono::steady_clock::now();
-    // Controlled one-shot static clarity refresh: 400ms after motion stops (when bitrate >= 1200 kbps),
-    // force a single clean intra-coded frame using the freshly drained VBV budget so blurred motion text
-    // snaps sharp instead of staying stuck on NVENC CBR Skip macroblocks.
-    if (status == airdesk::CaptureStatus::Timeout &&
-        staticRefreshArmed &&
-        frameId > 0 &&
-        activeBitrateKbps >= 1200 &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastMotionAt).count() >= 400) {
-      staticRefreshArmed = false;
-      encoder.requestIdr();
-      pendingIdrFlush = true;
+    // B3: Controlled one-shot static clarity refresh only after sustained real desktop motion (>= 500ms),
+    // with >= 4s cooldown and >= 2000 kbps budget, eliminating mouse-move IDR spikes and move-blur/stop-flash contrast.
+    if (status == airdesk::CaptureStatus::Timeout && staticRefreshArmed && frameId > 0) {
+      const auto idleAfterMotionMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastDesktopMotionAt).count();
+      const auto sinceLastRefreshMs =
+          std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastStaticRefreshAt).count();
+      if (idleAfterMotionMs >= 400 && activeBitrateKbps >= 2000 && sinceLastRefreshMs >= 4000) {
+        staticRefreshArmed = false;
+        inDesktopMotion = false;
+        lastStaticRefreshAt = preEncodeNow;
+        encoder.requestIdr();
+        pendingIdrFlush = true;
+        forcedIdrPendingForStats = true;
+      } else if (idleAfterMotionMs >= 1000) {
+        // Expire stale armed flag so a skipped refresh never fires unexpectedly on a long-static desktop.
+        staticRefreshArmed = false;
+        inDesktopMotion = false;
+      }
     }
     const int64_t rawIdleUs =
         std::chrono::duration_cast<std::chrono::microseconds>(preEncodeNow - lastEncodedAt).count();
@@ -448,6 +486,23 @@ void runEncodeLoop(
             }
             if (pkt.keyframe) {
               pendingIdrFlush = false;
+              // Any emitted IDR (PLI, reinit, or static refresh) already refreshes the frame; disarm stale static refresh.
+              staticRefreshArmed = false;
+              inDesktopMotion = false;
+              lastStaticRefreshAt = now;
+              if (forcedIdrPendingForStats) {
+                ++idrForcedInSec;
+                forcedIdrPendingForStats = false;
+              } else {
+                ++idrAutoInSec;
+              }
+              const uint32_t pktBytes = static_cast<uint32_t>(pkt.data.size());
+              if (pktBytes > maxIdrBytesInSec) {
+                maxIdrBytesInSec = pktBytes;
+              }
+            } else {
+              deltaBytesInSec += pkt.data.size();
+              ++deltaFramesInSec;
             }
             ++framesInSec;
             bytesInSec += pkt.data.size();
@@ -473,6 +528,8 @@ void runEncodeLoop(
     const auto statsElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - lastStatsAt).count();
     if (statsElapsedMs >= 1000) {
       const double kbps = (static_cast<double>(bytesInSec) * 8.0) / static_cast<double>(statsElapsedMs);
+      const uint32_t avgDeltaBytes =
+          deltaFramesInSec > 0 ? static_cast<uint32_t>(deltaBytesInSec / deltaFramesInSec) : 0u;
       std::ostringstream oss;
       oss << "{\"event\":\"stats\",\"fps\":" << framesInSec
           << ",\"kbps\":" << static_cast<uint32_t>(kbps)
@@ -486,6 +543,12 @@ void runEncodeLoop(
           << ",\"cscOk\":" << cscOkInSec
           << ",\"cscFail\":" << cscFailInSec
           << ",\"encCalls\":" << encCallsInSec
+          << ",\"idrAuto\":" << idrAutoInSec
+          << ",\"idrForced\":" << idrForcedInSec
+          << ",\"maxIdrBytes\":" << maxIdrBytesInSec
+          << ",\"avgDeltaBytes\":" << avgDeltaBytes
+          << ",\"bitrateUpdates\":" << bitrateUpdatesInSec
+          << ",\"reinitCount\":" << reinitCountInSec
           << ",\"async\":" << (encoder.isAsync() ? "true" : "false")
           << ",\"d3dMgr\":" << (encoder.usingD3dManager() ? "true" : "false")
           << ",\"cursorFmtSkip\":" << (capture.cursorFormatUnsupported() ? "true" : "false")
@@ -499,6 +562,13 @@ void runEncodeLoop(
       cscOkInSec = 0;
       cscFailInSec = 0;
       encCallsInSec = 0;
+      idrAutoInSec = 0;
+      idrForcedInSec = 0;
+      maxIdrBytesInSec = 0;
+      deltaBytesInSec = 0;
+      deltaFramesInSec = 0;
+      bitrateUpdatesInSec = 0;
+      reinitCountInSec = 0;
       lastStatsAt = now;
     }
 

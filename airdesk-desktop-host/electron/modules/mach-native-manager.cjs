@@ -194,7 +194,7 @@ function createMachNativeManager({
           continue;
         }
         awaitingKeyframeAfterDrop = false;
-      } else if (!isKeyframe && (framesThisTick > 3 || rxTotalBytes > 1024 * 1024)) {
+      } else if (!isKeyframe && (framesThisTick > 6 || rxTotalBytes > 1024 * 1024)) {
         // Main-process overload protection: never drop an isolated delta without requesting
         // a fresh IDR, otherwise the WebCodecs decoder will corrupt or fall back.
         pipeFramesDroppedOverload += 1;

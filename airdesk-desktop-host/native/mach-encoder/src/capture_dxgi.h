@@ -43,6 +43,7 @@ class DxgiCapture {
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   bool hasValidFrame() const { return hasFrame_; }
+  bool lastFrameHadDesktopUpdate() const { return lastFrameHadDesktopUpdate_; }
   bool cursorFormatUnsupported() const { return cursorFormatUnsupported_; }
   uint32_t desktopFormat() const { return desktopFormat_; }
   void setCursorCompositeEnabled(bool enabled) { cursorCompositeEnabled_ = enabled; }
@@ -81,6 +82,7 @@ class DxgiCapture {
   uint32_t height_ = 0;
   uint32_t consecutiveTimeouts_ = 0;
   bool hasFrame_ = false;
+  bool lastFrameHadDesktopUpdate_ = false;
   bool cursorCompositeEnabled_ = true;
   bool cursorFormatUnsupported_ = false;
   uint32_t desktopFormat_ = 0;

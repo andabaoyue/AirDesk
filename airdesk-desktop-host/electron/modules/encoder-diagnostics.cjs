@@ -35,6 +35,7 @@ const EMPTY = {
 };
 
 let snapshot = Object.assign({}, EMPTY);
+let machTimeline = [];
 let telemetryLogPath = null;
 let telemetryMaxBytes = 512 * 1024; // 默认上限 512KB（约 1.5 小时 2s 采样）
 let writeCount = 0;
@@ -66,6 +67,11 @@ function sanitizeRxDiag(rx) {
     rttMs: isNum(rx.rttMs) ? Math.round(rx.rttMs) : null,
     rendererMode: strOrNull(rx.rendererMode, 16),
     casSharpness: isNum(rx.casSharpness) ? Math.round(rx.casSharpness * 100) / 100 : null,
+    reasmDrops: isNum(rx.reasmDrops) ? Math.round(rx.reasmDrops) : null,
+    reasmPlis: isNum(rx.reasmPlis) ? Math.round(rx.reasmPlis) : null,
+    decQueueDrops: isNum(rx.decQueueDrops) ? Math.round(rx.decQueueDrops) : null,
+    canvasW: isNum(rx.canvasW) ? Math.round(rx.canvasW) : null,
+    canvasH: isNum(rx.canvasH) ? Math.round(rx.canvasH) : null,
   };
 }
 
@@ -165,6 +171,11 @@ function updateEncoderDiagnostics(payload) {
     congestionCeilingKbps: isNum(payload.congestionCeilingKbps) ? Math.round(payload.congestionCeilingKbps) : null,
     rx: sanitizeRxDiag(payload.rx),
   };
+  if (Array.isArray(payload.machTimeline)) {
+    machTimeline = payload.machTimeline.slice(-120);
+  } else if (payload.pipeline !== 'mach_native') {
+    machTimeline = [];
+  }
   appendTelemetryRecord(snapshot);
   return getEncoderDiagnostics();
 }
@@ -173,8 +184,13 @@ function getEncoderDiagnostics() {
   return Object.assign({}, snapshot, { logPath: telemetryLogPath });
 }
 
+function getMachTimeline() {
+  return machTimeline.slice();
+}
+
 function clearEncoderDiagnostics() {
   snapshot = Object.assign({}, EMPTY);
+  machTimeline = [];
   return getEncoderDiagnostics();
 }
 
@@ -182,5 +198,6 @@ module.exports = {
   configureTelemetryLog,
   updateEncoderDiagnostics,
   getEncoderDiagnostics,
+  getMachTimeline,
   clearEncoderDiagnostics,
 };

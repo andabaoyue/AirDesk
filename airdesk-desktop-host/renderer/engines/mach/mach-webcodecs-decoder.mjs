@@ -53,7 +53,7 @@ export function createMachWebCodecsDecoder({
   onRequestPli = null,
   onSlowDecode = null,
   onError = null,
-  maxQueueSize = 1,
+  maxQueueSize = 2,
   slowDecodeThresholdMs = 12,
   slowDecodeWindowMs = 3000,
   preferWebGl2 = true,

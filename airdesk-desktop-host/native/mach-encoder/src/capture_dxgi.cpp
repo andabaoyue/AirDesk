@@ -453,9 +453,11 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
   ComPtr<IDXGIResource> desktopRes;
   HRESULT hr = duplication_->AcquireNextFrame(timeoutMs, &frameInfo, &desktopRes);
   if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+    lastFrameHadDesktopUpdate_ = false;
     if (!hasFrame_ && ++consecutiveTimeouts_ >= 3) {
       consecutiveTimeouts_ = 0;
       if (seedInitialFrameViaGdi()) {
+        lastFrameHadDesktopUpdate_ = true;
         return CaptureStatus::Ok;
       }
     }
@@ -494,8 +496,10 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     }
     width_ = desc.Width;
     height_ = desc.Height;
+    const bool desktopUpdated = (frameInfo.LastPresentTime.QuadPart != 0 || !hasFrame_ || sizeChanged);
+    lastFrameHadDesktopUpdate_ = desktopUpdated;
     if (ensureCopyTexture(width_, height_, desc.Format)) {
-      if (frameInfo.LastPresentTime.QuadPart != 0 || !hasFrame_ || sizeChanged) {
+      if (desktopUpdated) {
         context_->CopyResource(desktopCopy_.Get(), frameTex.Get());
         hasFrame_ = true;
       }

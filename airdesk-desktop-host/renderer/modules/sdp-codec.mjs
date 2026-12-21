@@ -5,6 +5,12 @@ const TAILSCALE_IPV4_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
 const TAILSCALE_IPV6_RE = /^fd7a:115c:a1e0:/i;
 const PRIVATE_LAN_IPV4_RE = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/;
 
+export function isOverlayAddress(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  return TAILSCALE_IPV4_RE.test(ip) || TAILSCALE_IPV6_RE.test(ip);
+}
+
 /**
  * Returns true if an ICE candidate IP represents an overlay (Tailscale IPv4/IPv6)
  * or public internet address (IPv4 or global IPv6 2000::/3), i.e. NOT a local private LAN.
@@ -12,7 +18,7 @@ const PRIVATE_LAN_IPV4_RE = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127
 export function isNonLanAddress(rawIp) {
   const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
   if (!ip) return false;
-  if (TAILSCALE_IPV4_RE.test(ip) || TAILSCALE_IPV6_RE.test(ip)) return true;
+  if (isOverlayAddress(ip)) return true;
   if (ip.includes(':')) {
     const low = ip.toLowerCase();
     // Loopback, link-local (fe80::), or non-Tailscale ULA (fc00::/7) are local
@@ -21,6 +27,28 @@ export function isNonLanAddress(rawIp) {
   }
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
     return !PRIVATE_LAN_IPV4_RE.test(ip);
+  }
+  return false;
+}
+
+/**
+ * Classifies whether an active ICE candidate pair is a true WAN / Overlay / Relay path.
+ * Distinguishes dual-stack local LAN global IPv6 (e.g. 240e:: at 2-5ms RTT) from real WAN.
+ */
+export function isWanCandidatePath({
+  localIp = '',
+  remoteIp = '',
+  localType = '',
+  remoteType = '',
+  rttMs = null,
+} = {}) {
+  if (localType === 'relay' || remoteType === 'relay') return true;
+  if (isOverlayAddress(localIp) || isOverlayAddress(remoteIp)) return true;
+  if (isNonLanAddress(localIp) || isNonLanAddress(remoteIp)) {
+    if (rttMs === null || rttMs === undefined) return false;
+    const rtt = Number(rttMs);
+    if (!Number.isFinite(rtt) || rtt <= 0) return false;
+    return rtt > 18;
   }
   return false;
 }

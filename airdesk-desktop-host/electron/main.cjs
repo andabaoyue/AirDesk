@@ -29,6 +29,7 @@ const APP_VERSION = require('../package.json').version;
 const { buildEmbeddedMobileClientHtml } = require('./modules/web-client-template.cjs');
 const { createVirtualAudioManager } = require('./modules/virtual-audio.cjs');
 const { createNativeHelperManager } = require('./modules/native-helper.cjs');
+const { createViewerKbdHookManager } = require('./modules/viewer-kbd-hook.cjs');
 const { createMachNativeManager } = require('./modules/mach-native-manager.cjs');
 const { createInputRouter } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
@@ -553,6 +554,79 @@ const proxyTunHelper = createProxyTunHelper({
 });
 let viewerHotkeyCaptureActive = false;
 let viewerPointerLockGameMode = false;
+let activeCaptureWebContentsId = null;
+let activeCaptureHwndStr = '0';
+
+function getWindowHwndString(win) {
+  if (!win || win.isDestroyed() || process.platform !== 'win32') return '0';
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (!buf || !Buffer.isBuffer(buf)) return '0';
+    if (buf.length >= 8) return buf.readBigUInt64LE(0).toString();
+    if (buf.length >= 4) return String(buf.readUInt32LE(0));
+  } catch {}
+  return '0';
+}
+
+function getActiveCaptureWebContents() {
+  if (activeCaptureWebContentsId === null) return null;
+  const candidates = [viewerPopoutWindow, mainWindow];
+  for (const w of candidates) {
+    if (w && !w.isDestroyed() && w.webContents && w.webContents.id === activeCaptureWebContentsId) {
+      return w.webContents;
+    }
+  }
+  return null;
+}
+
+const viewerKbdHookManager = createViewerKbdHookManager({
+  app,
+  appRootDir: APP_ROOT_DIR,
+  onHookEvent: (evt) => {
+    if (!evt || typeof evt !== 'object') return;
+    const wc = getActiveCaptureWebContents();
+    if (evt.event === 'hotkey_emergency_exit') {
+      setViewerHotkeyCaptureActive(false);
+      if (wc && !wc.isDestroyed()) {
+        wc.send('airdesk:viewer-captured-key', { type: 'escape', code: 'KeyF' });
+      }
+      return;
+    }
+    if (!wc || wc.isDestroyed()) return;
+    if (evt.event === 'hotkey_toggle_exclusive') {
+      wc.send('airdesk:viewer-captured-key', { type: 'toggle_exclusive_hotkey', code: 'KeyL' });
+      return;
+    }
+    if (evt.event === 'game_escape_down') {
+      wc.send('airdesk:viewer-captured-key', {
+        type: 'game_escape_down',
+        code: 'Escape',
+        isAutoRepeat: Boolean(evt.repeat),
+      });
+      return;
+    }
+    if (evt.event === 'game_escape_up') {
+      wc.send('airdesk:viewer-captured-key', {
+        type: 'game_escape_up',
+        code: 'Escape',
+        isAutoRepeat: false,
+      });
+      return;
+    }
+    if (evt.event === 'key' && typeof evt.code === 'string' && evt.code) {
+      wc.send('airdesk:viewer-captured-key', {
+        type: evt.type === 'keyUp' ? 'keyUp' : 'keyDown',
+        code: evt.code,
+        isAutoRepeat: Boolean(evt.repeat),
+      });
+    }
+  },
+  log: (msg) => {
+    try {
+      console.warn(msg);
+    } catch {}
+  },
+});
 
 const lanServerManager = createLanServerManager({
   appVersion: APP_VERSION,
@@ -566,7 +640,12 @@ const lanServerManager = createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes: MAX_FILE_TRANSFER_BYTES,
   buildEmbeddedMobileClientHtml,
-  getMachNativeDiagnostics: () => (machNativeManager ? machNativeManager.getDiagnostics() : null),
+  getMachNativeDiagnostics: () =>
+    machNativeManager
+      ? Object.assign({}, machNativeManager.getDiagnostics(), {
+          timeline: encoderDiagnostics.getMachTimeline(),
+        })
+      : null,
   onWakeHostForReconnect: () => wakeHostForReconnect(),
 });
 
@@ -653,7 +732,7 @@ function syncHostGlobalShortcuts() {
   } catch {}
 }
 
-function setViewerHotkeyCaptureActive(next) {
+function setViewerHotkeyCaptureActive(next, senderMeta = null) {
   let wantCapture = false;
   let wantGameMode = false;
   if (next && typeof next === 'object') {
@@ -663,10 +742,33 @@ function setViewerHotkeyCaptureActive(next) {
     wantCapture = Boolean(next);
     wantGameMode = false;
   }
-  if (viewerHotkeyCaptureActive === wantCapture && viewerPointerLockGameMode === wantGameMode) return;
+  const nextWcId =
+    wantCapture || wantGameMode
+      ? senderMeta && typeof senderMeta.webContentsId === 'number'
+        ? senderMeta.webContentsId
+        : activeCaptureWebContentsId
+      : null;
+  const nextHwndStr =
+    wantCapture || wantGameMode
+      ? senderMeta && typeof senderMeta.hwndStr === 'string' && senderMeta.hwndStr
+        ? senderMeta.hwndStr
+        : activeCaptureHwndStr
+      : '0';
+  const changed =
+    viewerHotkeyCaptureActive !== wantCapture ||
+    viewerPointerLockGameMode !== wantGameMode ||
+    activeCaptureWebContentsId !== nextWcId ||
+    activeCaptureHwndStr !== nextHwndStr;
+  if (!changed) return;
   viewerHotkeyCaptureActive = wantCapture;
   viewerPointerLockGameMode = wantGameMode;
+  activeCaptureWebContentsId = nextWcId;
+  activeCaptureHwndStr = nextHwndStr;
   syncHostGlobalShortcuts();
+  viewerKbdHookManager.setExclusiveState({
+    enabled: viewerPointerLockGameMode,
+    hwndStr: activeCaptureHwndStr,
+  });
 }
 
 function registerGlobalShortcuts() {
@@ -846,7 +948,7 @@ function attachViewerHotkeyCapture(win) {
     // Pointer Lock Game Mode: intercept unmodified Escape BEFORE Chromium ExclusiveAccessManager
     // so short-tap Esc opens the remote game menu and 3.333s long-press exits Pointer Lock cleanly.
     // On keyUp, always emit game_escape_up even if a modifier was pressed mid-hold (prevents ghost exit).
-    if (viewerPointerLockGameMode && code === 'Escape') {
+    if ((viewerPointerLockGameMode || viewerHotkeyCaptureActive) && code === 'Escape') {
       const unmodified = !input.control && !input.alt && !input.shift && !input.meta;
       if (input.type === 'keyDown' && unmodified) {
         event.preventDefault();
@@ -907,11 +1009,14 @@ function attachViewerHotkeyCapture(win) {
     }
   });
 
+  const winWcId = win.webContents.id;
   win.on('blur', () => {
-    setViewerHotkeyCaptureActive(false);
+    if (winWcId === activeCaptureWebContentsId) {
+      setViewerHotkeyCaptureActive(false);
+    }
   });
   win.on('leave-full-screen', () => {
-    if (!viewerPointerLockGameMode) {
+    if (!viewerPointerLockGameMode && winWcId === activeCaptureWebContentsId) {
       setViewerHotkeyCaptureActive(false);
     }
   });
@@ -960,13 +1065,16 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
   attachViewerHotkeyCapture(viewerPopoutWindow);
 
   const targetWin = viewerPopoutWindow;
+  const popoutWebContentsId = targetWin.webContents.id;
   targetWin.webContents.once('did-finish-load', () => {
     if (!targetWin.isDestroyed()) {
       targetWin.webContents.send('airdesk:viewer-popout-connect', safeSpec);
     }
   });
   targetWin.on('closed', () => {
-    setViewerHotkeyCaptureActive(false);
+    if (popoutWebContentsId === activeCaptureWebContentsId) {
+      setViewerHotkeyCaptureActive(false);
+    }
     if (viewerPopoutWindow === targetWin) {
       viewerPopoutWindow = null;
     }
@@ -1197,6 +1305,7 @@ app.on('child-process-gone', (_event, details) => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  viewerKbdHookManager.stop();
 });
 
 app.on('will-quit', () => {
@@ -2338,7 +2447,11 @@ ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
 
 ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event, 'viewer');
-  setViewerHotkeyCaptureActive(active);
+  const senderWin = BrowserWindow.fromWebContents(event.sender);
+  setViewerHotkeyCaptureActive(active, {
+    webContentsId: event.sender.id,
+    hwndStr: getWindowHwndString(senderWin),
+  });
   return { ok: true, active: viewerHotkeyCaptureActive, pointerLockGameMode: viewerPointerLockGameMode };
 });
 

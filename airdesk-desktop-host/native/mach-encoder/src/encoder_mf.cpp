@@ -24,13 +24,44 @@ std::string hrTag(const char* prefix, HRESULT hr) {
   return std::string(buf);
 }
 
-void setVariantUInt32(ICodecAPI* api, const GUID& key, UINT32 val) {
-  if (!api) return;
+bool trySetVariantUInt32(ICodecAPI* api, const GUID& key, UINT32 val) {
+  if (!api) return false;
   VARIANT v;
   VariantInit(&v);
   v.vt = VT_UI4;
   v.ulVal = val;
-  api->SetValue(&key, &v);
+  return SUCCEEDED(api->SetValue(&key, &v));
+}
+
+bool trySetQpIfH26xRange(ICodecAPI* api, const GUID& key, UINT32 val) {
+  if (!api) return false;
+  VARIANT vMin, vMax, vDelta;
+  VariantInit(&vMin);
+  VariantInit(&vMax);
+  VariantInit(&vDelta);
+  HRESULT hr = api->GetParameterRange(&key, &vMin, &vMax, &vDelta);
+  bool okRange = false;
+  if (SUCCEEDED(hr)) {
+    uint64_t maxVal = 0;
+    if (vMax.vt == VT_UI4) {
+      maxVal = vMax.ulVal;
+    } else if (vMax.vt == VT_I4 && vMax.lVal > 0) {
+      maxVal = static_cast<uint64_t>(vMax.lVal);
+    } else if (vMax.vt == VT_UI8) {
+      maxVal = vMax.ullVal;
+    }
+    // Only apply 0..51 QP scale when driver explicitly reports max <= 51 (never AV1 0..255 qindex).
+    okRange = (maxVal > 0 && maxVal <= 51u);
+  }
+  VariantClear(&vMin);
+  VariantClear(&vMax);
+  VariantClear(&vDelta);
+  if (!okRange) return false;
+  return trySetVariantUInt32(api, key, val);
+}
+
+void setVariantUInt32(ICodecAPI* api, const GUID& key, UINT32 val) {
+  trySetVariantUInt32(api, key, val);
 }
 
 void setVariantBool(ICodecAPI* api, const GUID& key, bool val) {
@@ -82,6 +113,7 @@ void MfHardwareEncoder::shutdown() {
   isAsync_ = false;
   useD3dManager_ = false;
   providesSamples_ = false;
+  lastBitrateKbps_ = 0;
   pendingNeedInputCount_ = 0;
   outBufSize_ = 0;
 }
@@ -165,12 +197,14 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   const uint32_t fps = cfg.fps >= 30 && cfg.fps <= 240 ? cfg.fps : 60;
   wanMode_ = cfg.wanMode;
   const uint32_t effectiveKbps = cfg.bitrateKbps >= 800 ? (cfg.bitrateKbps > 100000 ? 100000 : cfg.bitrateKbps) : 40000;
+  lastBitrateKbps_ = effectiveKbps;
   const uint32_t bitrateBps = effectiveKbps * 1000u;
   const uint32_t maxBitrateBps = static_cast<uint32_t>(
-      static_cast<uint64_t>(bitrateBps) * (wanMode_ ? 105u : 115u) / 100u);
-  const uint32_t vbvBufferBytes = wanMode_
-      ? (bitrateBps / 8u) * 3u / 20u // ~150ms strict CBR VBV for WAN anti-bufferbloat
-      : (bitrateBps / 8u) / 4u;      // ~250ms VBV for LAN
+      static_cast<uint64_t>(bitrateBps) * 115u / 100u);
+  const uint32_t rawVbvBytes = wanMode_
+      ? static_cast<uint32_t>((static_cast<uint64_t>(bitrateBps) / 8u) * 350u / 1000u) // ~350ms VBV for WAN (0ms encode delay, prevents QP-51 smear)
+      : (bitrateBps / 8u) / 4u;                                                        // ~250ms VBV for LAN
+  const uint32_t vbvBufferBytes = rawVbvBytes < (128u * 1024u) ? (128u * 1024u) : rawVbvBytes;
 
   // Set ICodecAPI low-latency properties BEFORE SetOutputType (required by many HW MFTs)
   if (SUCCEEDED(mft_.As(&codecApi_)) && codecApi_) {
@@ -185,7 +219,15 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, vbvBufferBytes);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonQualityVsSpeed, wanMode_ ? 50u : 30u);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncAdaptiveMode, eAVEncAdaptiveMode_Resolution);
-    setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, fps * 2);
+    // Safe long GOP (60s -> 30s fallback) eliminates 2s periodic IDR breathing blur across all GPU vendors.
+    if (!trySetVariantUInt32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, fps * 60u)) {
+      trySetVariantUInt32(codecApi_.Get(), CODECAPI_AVEncMPVGOPSize, fps * 30u);
+    }
+    // Best-effort H.264/HEVC QP guardrails (never applied to AV1 0..255 qindex; range-verified <= 51).
+    if (outSubtype != MFVideoFormat_AV1) {
+      trySetQpIfH26xRange(codecApi_.Get(), CODECAPI_AVEncVideoMinQP, 14u);
+      trySetQpIfH26xRange(codecApi_.Get(), CODECAPI_AVEncVideoMaxQP, 42u);
+    }
   }
 
   ComPtr<IMFMediaType> outType;
@@ -247,15 +289,20 @@ void MfHardwareEncoder::requestIdr() {
 bool MfHardwareEncoder::updateBitrateKbps(uint32_t bitrateKbps) {
   if (!codecApi_) return false;
   const uint32_t clamped = bitrateKbps < 800 ? 800 : (bitrateKbps > 100000 ? 100000 : bitrateKbps);
+  // >= 5% deadband avoids frequent ICodecAPI::SetValue churn without skipping JS +8% recovery steps.
+  if (lastBitrateKbps_ > 0) {
+    const uint32_t diff = clamped >= lastBitrateKbps_ ? (clamped - lastBitrateKbps_) : (lastBitrateKbps_ - clamped);
+    if (static_cast<uint64_t>(diff) * 100u < static_cast<uint64_t>(lastBitrateKbps_) * 5u) {
+      return false;
+    }
+  }
+  lastBitrateKbps_ = clamped;
   const uint32_t bitrateBps = clamped * 1000u;
   const uint32_t maxBitrateBps = static_cast<uint32_t>(
-      static_cast<uint64_t>(bitrateBps) * (wanMode_ ? 105u : 115u) / 100u);
-  const uint32_t vbvBufferBytes = wanMode_
-      ? (bitrateBps / 8u) * 3u / 20u
-      : (bitrateBps / 8u) / 4u;
+      static_cast<uint64_t>(bitrateBps) * 115u / 100u);
+  // Never overwrite CODECAPI_AVEncCommonBufferSize at runtime (triggers VBV/RC reset on NVENC/QSV MFTs).
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, maxBitrateBps);
-  setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, vbvBufferBytes);
   return true;
 }
 

@@ -375,7 +375,12 @@ export function resolveViewerCursorStyle({
   if (!connected || !controlEnabled) return 'default';
   if (pointerLocked) return null;
   if (inputStalled) return 'default';
+  const normalizedShape = normalizeShape(lastRemoteCursorShape);
+  const remoteHidden = lastRemoteCursorShape === 'none' || normalizedShape === 'none';
   if (machNativeActive && machFirstFrameRendered) {
+    if (remoteHidden) {
+      return showLocalCursorMode === 'hide' || showLocalCursorInMach === false ? 'none' : 'default';
+    }
     const showLocal = shouldShowLocalCursorInMach({
       rttMs,
       showLocalCursorInMach,
@@ -385,15 +390,16 @@ export function resolveViewerCursorStyle({
     });
     if (!showLocal) return 'none';
   }
-  return normalizeShape(lastRemoteCursorShape);
+  if (remoteHidden) return 'default';
+  return normalizedShape;
 }
 
 /**
- * Pure state machine for Pointer-Lock Game Mode Escape handling:
- * - Short tap (< shortTapMaxMs, default 500ms): forwards a clean Escape tap to remote PC without exiting Pointer Lock.
- * - Mid-hold cancellation (shortTapMaxMs .. holdDurationMs - 1): hides progress overlay, cancels exit, does NOT fire remote Escape.
- * - Sustained hold (>= holdDurationMs, default 3333ms): triggers clean Pointer Lock / Game Mode exit without sending stuck Escape.
- * - Any cancel() (blur / disconnect / Ctrl+Alt+Shift+L/F / external unlock) clears all timers immediately.
+ * Pure state machine for symmetric Exclusive Mode Escape handling:
+ * - Short tap (< shortTapMaxMs, default 500ms): forwards a clean Escape tap to remote PC without toggling Exclusive Mode.
+ * - Mid-hold cancellation (shortTapMaxMs .. holdDurationMs - 1): hides progress overlay, cancels action, does NOT fire remote Escape.
+ * - Sustained hold (>= holdDurationMs, default 3333ms): triggers onHoldComplete(mode) ('enter' | 'exit') cleanly without sending stuck Escape.
+ * - Any cancel() (blur / disconnect / Ctrl+Alt+Shift+L/F) clears all timers immediately.
  */
 export function createEscapeHoldExitController({
   holdDurationMs = 3333,
@@ -405,10 +411,12 @@ export function createEscapeHoldExitController({
   onProgressStateChange = () => {},
   onShortTapEscape = () => {},
   onHoldExit = () => {},
+  onHoldComplete = null,
 } = {}) {
   let holding = false;
   let holdStartedAt = 0;
   let progressVisible = false;
+  let activeMode = 'exit';
   let showTimerId = null;
   let exitTimerId = null;
 
@@ -436,6 +444,7 @@ export function createEscapeHoldExitController({
       return {
         holding: false,
         visible: false,
+        mode: activeMode,
         elapsedMs: 0,
         remainingMs: holdDurationMs,
         progress: 0,
@@ -447,15 +456,17 @@ export function createEscapeHoldExitController({
     return {
       holding: true,
       visible: progressVisible,
+      mode: activeMode,
       elapsedMs,
       remainingMs,
       progress,
     };
   }
 
-  function handleKeyDown({ repeat = false } = {}) {
+  function handleKeyDown({ repeat = false, mode = 'exit' } = {}) {
     if (repeat || holding) return false;
     holding = true;
+    activeMode = mode === 'enter' ? 'enter' : 'exit';
     holdStartedAt = nowFn();
     progressVisible = false;
     clearTimers();
@@ -467,13 +478,21 @@ export function createEscapeHoldExitController({
     exitTimerId = setTimerFn(() => {
       exitTimerId = null;
       if (!holding) return;
+      const completedMode = activeMode;
       holding = false;
       holdStartedAt = 0;
       clearTimers();
       emitProgress(false);
-      try {
-        onHoldExit();
-      } catch {}
+      if (typeof onHoldComplete === 'function') {
+        try {
+          onHoldComplete(completedMode);
+        } catch {}
+      }
+      if (completedMode === 'exit') {
+        try {
+          onHoldExit();
+        } catch {}
+      }
     }, holdDurationMs);
     return true;
   }

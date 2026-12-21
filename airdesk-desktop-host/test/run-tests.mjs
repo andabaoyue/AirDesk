@@ -10198,27 +10198,26 @@ async function runTrafficMeterAndStoreTests() {
     nowFn: () => rttClock,
     onReconfigureBitrate: (kbps) => reconfigCalls.push(kbps),
   });
-  hpRtt.configure({ bitrateKbps: 20000, minKbps: 1500 });
+  hpRtt.configure({ bitrateKbps: 12000, minKbps: 1500, isWanPath: true });
   assert.equal(hpRtt.handleRttFeedback(48), null); // sets baseline ~48ms
   rttClock += 2500;
-  const stepDown = hpRtt.handleRttFeedback(180); // 2nd tick >20ms auto-switches to WAN (12000 cap) then steps down 0.65x -> 7800
-  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 7800);
-  assert.equal(reconfigCalls[0], 12000);
-  assert.equal(reconfigCalls[1], 7800);
-  // 2 healthy ticks after 3s cooldown -> gentle step-up bounded by 15s congestion ceiling (8190)
+  const stepDown = hpRtt.handleRttFeedback(180); // severe spike (> bloatThreshold + 50ms) steps down 0.68x -> 8160
+  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 8160);
+  assert.equal(reconfigCalls[0], 8160);
+  // 2 healthy ticks after 3s cooldown -> step-up bounded by congestion ceiling (8160 * 1.05 = 8568)
   rttClock += 2000;
   hpRtt.handleRttFeedback(52);
   rttClock += 2000;
   const stepUp = hpRtt.handleRttFeedback(50);
-  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 8190);
-  // WAN soft-start: initialBitrateKbps starts at 3500 and can step down toward 1500
-  hpRtt.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500 });
+  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 8568);
+  // WAN soft-start: initialBitrateKbps starts at 3500 and severe spike steps down 0.68x -> 2380
+  hpRtt.configure({ bitrateKbps: 12000, initialBitrateKbps: 3500, minKbps: 1500, isWanPath: true });
   assert.equal(hpRtt.getStats().currentBitrateKbps, 3500);
   rttClock += 2000;
   hpRtt.handleRttFeedback(48);
   rttClock += 2000;
   const wanDown = hpRtt.handleRttFeedback(180);
-  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2275);
+  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2380);
 
   // Fast LAN ramp-up: RTT <= 12ms doubles bitrate on 1 healthy tick after 1s cooldown
   hpRtt.configure({ bitrateKbps: 40000, initialBitrateKbps: 2500, minKbps: 1500 });
@@ -10647,7 +10646,7 @@ async function runInputGuardAndCursorUxTests() {
   const { createMachEngine } = await import('../renderer/engines/mach/mach-engine.mjs');
   const machEng = createMachEngine();
   const wanEnv = machEng.resolveBitrateEnvelope({ requestedMaxKbps: 60000, isOverlay: true });
-  assert.ok(wanEnv.maxKbps <= 8000, 'WAN Mach WebRTC envelope must cap maxKbps <= 8000');
+  assert.ok(wanEnv.maxKbps <= 12000, 'WAN Mach WebRTC envelope must cap maxKbps <= 12000');
   assert.ok(wanEnv.startKbps <= 2500, 'WAN Mach WebRTC envelope must cap startKbps <= 2500');
   assert.equal(wanEnv.minKbps, 800, 'WAN Mach WebRTC envelope must allow minKbps down to 800');
 
@@ -10713,9 +10712,9 @@ async function runInputGuardAndCursorUxTests() {
     sourceWidth: 2560,
     sourceHeight: 1600,
   });
-  // Cold-start 5s protection: must NOT start downscale timer during first 5s
+  // Cold-start 12s protection: must NOT start downscale timer during first 12s
   scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
-  scaleClock += 6000; // now past 5s cold start
+  scaleClock += 12500; // now past 12s cold start
   // Sustained < 1650 kbps: < 8s must NOT downscale
   scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
   scaleClock += 7000;
@@ -10769,7 +10768,7 @@ async function runInputGuardAndCursorUxTests() {
   const satSpikeRes = satPipe.handleRttFeedback(120);
   assert.equal(satSpikeRes.action, 'step_down');
   assert.equal(satSpikeRes.saturated, true, 'high actualTxKbps must be classified as saturated');
-  assert.ok(satSpikeRes.bitrateKbps <= 1650, 'saturated spike must apply hard 0.65x brake');
+  assert.ok(satSpikeRes.bitrateKbps <= 2100 && satSpikeRes.bitrateKbps >= 2000, 'moderate saturated spike with 0 drops must apply gentle 0.82x brake');
   assert.ok(satPipe.getStats().congestionCeilingKbps > 0, 'saturated spike must set congestion ceiling');
   // 20s of zero-drop clean RTT must completely clear the congestion ceiling
   satClock += 21000;
@@ -10912,9 +10911,9 @@ async function runInputGuardAndCursorUxTests() {
   wavePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 3800, minKbps: 800, isWanPath: true });
   wavePipe.handleRttFeedback(48);
   waveClock += 2600;
-  const firstBrake = wavePipe.handleRttFeedback(230); // severe spike -> 3800 * 0.65 = 2470
+  const firstBrake = wavePipe.handleRttFeedback(230); // severe spike -> 3800 * 0.68 = 2584
   assert.equal(firstBrake.action, 'step_down');
-  assert.equal(firstBrake.bitrateKbps, 2470);
+  assert.equal(firstBrake.bitrateKbps, 2584);
   // 1.2s later, still draining -> must NOT double-tap within 2500ms cooldown
   waveClock += 1200;
   assert.equal(wavePipe.handleRttFeedback(200), null, 'must not double-tap within 2500ms drain cooldown');
@@ -11067,12 +11066,308 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(shortTaps, 1);
   assert.equal(timers.size, 0);
 
-  // Static check: main.cjs supports viewerPointerLockGameMode + unmodified Escape interception
+  // (e) Symmetric mode: 'enter' 3333ms hold enters exclusive mode, 120ms short tap fires Escape, 2000ms cancels cleanly
+  const completedModes = [];
+  let symShortTaps = 0;
+  const symProgress = [];
+  const symCtrl = createEscapeHoldExitController({
+    holdDurationMs: 3333,
+    showProgressDelayMs: 300,
+    shortTapMaxMs: 500,
+    nowFn: () => escNow,
+    setTimerFn: fakeSetTimer,
+    clearTimerFn: fakeClearTimer,
+    onProgressStateChange: (st) => symProgress.push(st),
+    onShortTapEscape: () => { symShortTaps += 1; },
+    onHoldComplete: (mode) => completedModes.push(mode),
+  });
+
+  // enter short tap 120ms
+  assert.equal(symCtrl.handleKeyDown({ repeat: false, mode: 'enter' }), true);
+  advanceEscClock(120);
+  assert.equal(symCtrl.handleKeyUp(), 'short_tap');
+  assert.equal(symShortTaps, 1);
+  assert.equal(completedModes.length, 0);
+
+  // enter mid-hold cancel at 2000ms
+  assert.equal(symCtrl.handleKeyDown({ repeat: false, mode: 'enter' }), true);
+  advanceEscClock(300);
+  assert.equal(symProgress[symProgress.length - 1].mode, 'enter');
+  assert.equal(symProgress[symProgress.length - 1].visible, true);
+  advanceEscClock(1700);
+  assert.equal(symCtrl.handleKeyUp(), 'cancelled');
+  assert.equal(symShortTaps, 1);
+  assert.equal(completedModes.length, 0);
+
+  // enter full 3333ms hold
+  assert.equal(symCtrl.handleKeyDown({ repeat: false, mode: 'enter' }), true);
+  advanceEscClock(3333);
+  assert.deepEqual(completedModes, ['enter'], '3333ms hold in enter mode must fire onHoldComplete("enter")');
+
+  // exit full 3333ms hold
+  assert.equal(symCtrl.handleKeyDown({ repeat: false, mode: 'exit' }), true);
+  advanceEscClock(300);
+  assert.equal(symProgress[symProgress.length - 1].mode, 'exit');
+  advanceEscClock(3033);
+  assert.deepEqual(completedModes, ['enter', 'exit'], '3333ms hold in exit mode must fire onHoldComplete("exit")');
+
+  // (f) Non-pointerLocked lastRemoteCursorShape === 'none' must NEVER leave cursor invisible
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      pointerLocked: false,
+      machNativeActive: true,
+      machFirstFrameRendered: true,
+      showLocalCursorMode: 'auto',
+      rttMs: 10,
+      lastRemoteCursorShape: 'none',
+    }),
+    'default',
+    'Mach Native unlocked with remote shape=none must fall back to visible default cursor'
+  );
+  assert.equal(
+    resolveViewerCursorStyle({
+      connected: true,
+      controlEnabled: true,
+      pointerLocked: false,
+      machNativeActive: false,
+      lastRemoteCursorShape: 'none',
+    }),
+    'default',
+    'Cruise unlocked with remote shape=none must fall back to visible default cursor'
+  );
+
+  // Static check: main.cjs supports viewerPointerLockGameMode + unmodified Escape interception + multi-window blur isolation
   const mainCjsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
   assert.ok(mainCjsSrc.includes('viewerPointerLockGameMode'), 'main.cjs must track viewerPointerLockGameMode');
+  assert.ok(mainCjsSrc.includes('activeCaptureWebContentsId'), 'main.cjs must isolate multi-window blur by activeCaptureWebContentsId');
   assert.ok(mainCjsSrc.includes("type: 'game_escape_down'"), 'main.cjs must forward unmodified Escape down in game mode');
   assert.ok(mainCjsSrc.includes("type: 'game_escape_up'"), 'main.cjs must forward Escape up in game mode');
   assert.ok(mainCjsSrc.includes("code === 'AltLeft' || code === 'AltRight'"), 'main.cjs must symmetrically intercept AltLeft/AltRight in game mode');
+
+  // Static check: package.json prebuild:win compiles win-viewer-kbd-hook.cs & viewer-kbd-hook.cjs loads cleanly
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  assert.ok(
+    pkgJson.scripts && String(pkgJson.scripts['prebuild:win'] || '').includes('win-viewer-kbd-hook.cs'),
+    'package.json prebuild:win must compile win-viewer-kbd-hook.cs'
+  );
+  const { createViewerKbdHookManager } = require('../electron/modules/viewer-kbd-hook.cjs');
+  assert.equal(typeof createViewerKbdHookManager, 'function', 'viewer-kbd-hook.cjs must export createViewerKbdHookManager');
+
+  // 21. Mach Phase 2 Quality Oscillation Phase A (T1–T5 + 500ms Timeline)
+  const { isWanCandidatePath } = await import('../renderer/modules/sdp-codec.mjs');
+  const {
+    createMachFrameReassembler: createPhaseAReasm,
+    fragmentMachFrame: fragPhaseA,
+    encodeAmf1Flags: encFlagsA,
+  } = await import('../renderer/engines/mach/mach-packet.mjs');
+
+  // T1: 1080p WAN zero ping-pong — 1920x1080 + isWanPath + 8000kbps must stay Tier 2 (1920x1080) for 120s with 0 reconfigs
+  let t1Clock = 500000;
+  const t1ResChanges = [];
+  const t1Pipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => t1Clock,
+    onReconfigureResolution: (chg) => t1ResChanges.push(chg),
+  });
+  t1Pipe.configure({
+    bitrateKbps: 8000,
+    initialBitrateKbps: 7800,
+    minKbps: 800,
+    isWanPath: true,
+    scalePolicy: 'auto',
+    sourceWidth: 1920,
+    sourceHeight: 1080,
+  });
+  assert.equal(t1Pipe.getStats().currentScaleTier, 2, 'T1: 1080p WAN must start at effective top Tier 2');
+  for (let i = 0; i < 60; i++) {
+    t1Clock += 2000;
+    t1Pipe.handleRttFeedback(38);
+  }
+  assert.equal(t1ResChanges.length, 0, 'T1: 1080p WAN at 7800/8000 kbps must have 0 resolution ping-pong over 120s');
+  assert.equal(t1Pipe.getStats().currentEncodedWidth, 1920);
+  assert.equal(t1Pipe.getStats().currentEncodedHeight, 1080);
+  assert.ok(t1Pipe.getTimeline().length > 0, '500ms timeline ring buffer must record snapshots');
+
+  // T2: IDR-polluted window must NOT trigger overshoot cut, and overshoot shares lastRttAdjustAt cooldown
+  let t2Clock = 600000;
+  const t2Reconfigs = [];
+  const t2Dc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+  const t2Pipe = createMachHostPipeline({
+    getDataChannel: () => t2Dc,
+    nowFn: () => t2Clock,
+    onReconfigureBitrate: (kbps) => t2Reconfigs.push(kbps),
+  });
+  t2Pipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 3000, minKbps: 800, isWanPath: true });
+  const idr80k = new Uint8Array(24 + 80000);
+  idr80k[0] = 0x41; idr80k[1] = 0x4d; idr80k[2] = 0x01;
+  idr80k[3] = encFlagsA({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  t2Clock += 100;
+  t2Pipe.handleSidecarFrame(idr80k);
+  t2Clock += 550; // past 400ms grace and >= 500ms window, but IDR occurred inside this window
+  t2Pipe.handleSidecarFrame(deltaBuf);
+  assert.equal(t2Reconfigs.length, 0, 'T2: IDR in window must NOT trigger false overshoot cut');
+  // Now send 2 consecutive 500ms clean non-IDR overshoot windows (>1.3x of 3000 = >3900 kbps -> 280KB / 500ms = 4480 kbps)
+  const heavyDelta = new Uint8Array(24 + 280000);
+  heavyDelta[0] = 0x41; heavyDelta[1] = 0x4d; heavyDelta[2] = 0x01;
+  heavyDelta[3] = encFlagsA({ keyframe: false, hasConfig: false, codec: 'hevc' });
+  t2Clock += 500;
+  t2Pipe.handleSidecarFrame(heavyDelta); // window 1: 4480 kbps (> 3900), overshootStreak = 1
+  t2Clock += 500;
+  t2Pipe.handleSidecarFrame(heavyDelta); // window 2: 4480 kbps (> 3900), overshootStreak = 2 -> 0.90x cut (2700)
+  assert.equal(t2Reconfigs.length, 1, 'T2: 2 consecutive clean overshoot windows must apply gentle 0.90x cut');
+  assert.equal(t2Reconfigs[0], 2700);
+  // RTT spike 500ms later must be blocked by shared lastRttAdjustAt cooldown (no 0.55x double-tap)
+  t2Clock += 500;
+  assert.equal(t2Pipe.handleRttFeedback(250), null, 'T2: RTT spike within 2.5s of overshoot cut must not double-tap');
+
+  // T3: In-flight IDR with 60KB bufferedAmount must NOT bypass bloatStreak
+  let t3Clock = 700000;
+  const t3Dc = { readyState: 'open', bufferedAmount: 60 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  const t3Pipe = createMachHostPipeline({
+    getDataChannel: () => t3Dc,
+    nowFn: () => t3Clock,
+  });
+  t3Pipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 4000, minKbps: 800, isWanPath: true });
+  t3Pipe.handleRttFeedback(40);
+  t3Clock += 200;
+  t3Pipe.handleSidecarFrame(idr80k);
+  t3Clock += 150; // still inside 400ms keyframe grace, bufferedAmount=60KB
+  assert.equal(t3Pipe.handleRttFeedback(110), null, 'T3: single RTT spike with 60KB IDR in flight must NOT bypass bloatStreak');
+
+  // T4: Dual-stack LAN IPv6 at 4ms / 0ms / null RTT is NOT WAN; LAN requires 4x >30ms to enter WAN and recovers after 6x <=15ms
+  assert.equal(
+    isWanCandidatePath({ localIp: '240e:390:1234::1', remoteIp: '240e:390:1234::2', localType: 'host', remoteType: 'host', rttMs: 4 }),
+    false,
+    'T4: local dual-stack global IPv6 at 4ms RTT must stay LAN'
+  );
+  assert.equal(
+    isWanCandidatePath({ localIp: '240e:390:1234::1', remoteIp: '240e:390:1234::2', localType: 'host', remoteType: 'host', rttMs: 0 }),
+    false,
+    'T4: sub-ms gigabit LAN global IPv6 (rttMs=0) must stay LAN'
+  );
+  assert.equal(
+    isWanCandidatePath({ localIp: '240e:390:1234::1', remoteIp: '240e:390:1234::2', localType: 'host', remoteType: 'host', rttMs: null }),
+    false,
+    'T4: unsampled first-hop global IPv6 (rttMs=null) must not prematurely lock WAN'
+  );
+  assert.equal(
+    isWanCandidatePath({ localIp: '100.127.63.64', remoteIp: '100.80.1.2', localType: 'host', remoteType: 'host', rttMs: 4 }),
+    true,
+    'T4: Tailscale overlay address must still be classified as WAN'
+  );
+  let t4Clock = 800000;
+  const t4Pipe = createMachHostPipeline({ getDataChannel: () => idleDc, nowFn: () => t4Clock });
+  t4Pipe.configure({ bitrateKbps: 60000, initialBitrateKbps: 12000, minKbps: 800, isWanPath: false });
+  for (let i = 0; i < 3; i++) {
+    t4Clock += 2000;
+    t4Pipe.handleRttFeedback(35);
+  }
+  assert.equal(t4Pipe.getStats().isWanPath, false, 'T4: 3 samples >30ms must not prematurely lock LAN into WAN');
+  t4Clock += 2000;
+  t4Pipe.handleRttFeedback(35);
+  assert.equal(t4Pipe.getStats().isWanPath, true, 'T4: 4 consecutive >30ms samples promote to WAN');
+  for (let i = 0; i < 6; i++) {
+    t4Clock += 2000;
+    t4Pipe.handleRttFeedback(10);
+  }
+  assert.equal(t4Pipe.getStats().isWanPath, false, 'T4: 6 consecutive <=15ms clean samples reversibly recover LAN');
+
+  // T5: Micro-reorder grace (<=20ms) commits both frames in order with 0 PLI, and WebCodecs maxQueueSize=2 accepts 2 queued frames
+  let t5Clock = 900000;
+  const t5Frames = [];
+  const t5Plis = [];
+  const t5Reasm = createPhaseAReasm({
+    nowFn: () => t5Clock,
+    onFrame: (f) => t5Frames.push(f.frameId),
+    onRequestPli: (e) => t5Plis.push(e.reason),
+  });
+  const kfFlags = encFlagsA({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  const dfFlags = encFlagsA({ keyframe: false, hasConfig: false, codec: 'hevc' });
+  const f1Pkts = fragPhaseA(new Uint8Array(100), { frameId: 1, ptsUs: 1000, width: 1920, height: 1080, flags: kfFlags, maxPayloadBytes: 1200 });
+  t5Reasm.pushPacket(f1Pkts[0]); // commit keyframe 1
+  const f2Pkts = fragPhaseA(new Uint8Array(2400), { frameId: 2, ptsUs: 17000, width: 1920, height: 1080, flags: dfFlags, maxPayloadBytes: 1200 });
+  const f3Pkts = fragPhaseA(new Uint8Array(100), { frameId: 3, ptsUs: 33000, width: 1920, height: 1080, flags: dfFlags, maxPayloadBytes: 1200 });
+  t5Clock += 16;
+  t5Reasm.pushPacket(f2Pkts[0]); // Frame 2 frag 0/2 arrives
+  t5Clock += 5;
+  t5Reasm.pushPacket(f3Pkts[0]); // Frame 3 completes 5ms early -> held within <=20ms grace
+  t5Clock += 8;
+  t5Reasm.pushPacket(f2Pkts[1]); // Frame 2 frag 1/2 arrives (13ms < 20ms) -> commits Frame 2 then Frame 3 immediately
+  assert.deepEqual(t5Frames, [1, 2, 3], 'T5: micro-reordered frames within 20ms must flush in exact order');
+  assert.equal(t5Plis.length, 0, 'T5: micro-reordered frames within 20ms must emit 0 PLI');
+
+  // Verify default maxQueueSize=2 does not drop at decodeQueueSize===2
+  const t5PliDec = [];
+  class T5MockDecoder {
+    constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 2; }
+    configure() { this.state = 'configured'; }
+    decode() {}
+    close() { this.state = 'closed'; }
+  }
+  class T5MockChunk { constructor(o) { Object.assign(this, o); } }
+  const t5Dec = createMachWebCodecsDecoder({
+    canvas: { width: 0, height: 0, getContext: () => null },
+    VideoDecoderCtor: T5MockDecoder,
+    EncodedVideoChunkCtor: T5MockChunk,
+    onRequestPli: (r) => t5PliDec.push(r),
+  });
+  t5Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+  t5Dec.decodeFrame({ keyframe: true, ptsUs: 1000, data: new Uint8Array([0, 0, 0, 1, 0x40]) });
+  t5Dec.decodeFrame({ keyframe: false, ptsUs: 17000, data: new Uint8Array([0, 0, 0, 1, 0x02]) });
+  assert.equal(t5Dec.getStats().droppedQueueFrames, 0, 'T5: decodeQueueSize===2 must NOT trigger false decoder_queue_overflow');
+  assert.equal(t5PliDec.length, 0);
+
+  // T5b: Duplicate packet for a readyFrame must NOT create orphan slot; frame_gap/triggerPli clears readyFrames with zero double-PLI
+  let t5bClock = 950000;
+  const t5bPlis = [];
+  const t5bReasm = createPhaseAReasm({
+    nowFn: () => t5bClock,
+    setTimerFn: () => 1,
+    clearTimerFn: () => {},
+    onRequestPli: (e) => t5bPlis.push(e.reason),
+  });
+  const bf1 = fragPhaseA(new Uint8Array(100), { frameId: 10, ptsUs: 1000, width: 1920, height: 1080, flags: kfFlags, maxPayloadBytes: 1200 });
+  t5bReasm.pushPacket(bf1[0]);
+  const bf2 = fragPhaseA(new Uint8Array(2400), { frameId: 11, ptsUs: 17000, width: 1920, height: 1080, flags: dfFlags, maxPayloadBytes: 1200 });
+  const bf3 = fragPhaseA(new Uint8Array(100), { frameId: 12, ptsUs: 33000, width: 1920, height: 1080, flags: dfFlags, maxPayloadBytes: 1200 });
+  t5bClock += 10;
+  t5bReasm.pushPacket(bf2[0]); // Frame 11 frag 0/2
+  t5bClock += 4;
+  t5bReasm.pushPacket(bf3[0]); // Frame 12 enters readyFrames
+  t5bReasm.pushPacket(bf3[0]); // Duplicate Frame 12 packet -> must be ignored without creating orphan slot
+  assert.equal(t5bReasm.getStats().pendingSlots, 1, 'T5b: duplicate packet for readyFrame must not create orphan slot');
+  // Expire Frame 11 past 20ms grace and feed a new frame -> single frame_gap PLI, readyFrames cleared
+  t5bClock += 25;
+  const bf4 = fragPhaseA(new Uint8Array(100), { frameId: 13, ptsUs: 50000, width: 1920, height: 1080, flags: dfFlags, maxPayloadBytes: 1200 });
+  t5bReasm.pushPacket(bf4[0]);
+  assert.equal(t5bPlis.length, 1, 'T5b: frame_gap must emit exactly 1 PLI and clear readyFrames');
+
+  // Phase B static contract checks (B1 safe long GOP, B2 AV1-safe QP + no runtime AVEncCommonBufferSize + 5% deadband, B3 desktop-update gate)
+  const encMfPhaseB = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'encoder_mf.cpp'),
+    'utf8'
+  );
+  assert.ok(encMfPhaseB.includes('fps * 60u'), 'B1: encoder_mf.cpp must configure safe 60s long GOP');
+  assert.ok(!encMfPhaseB.includes('0xFFFFFFFFu'), 'B1: encoder_mf.cpp must not blindly pass 0xFFFFFFFFu to AVEncMPVGOPSize');
+  assert.ok(encMfPhaseB.includes('outSubtype != MFVideoFormat_AV1'), 'B2: encoder_mf.cpp must never apply 0..51 QP bounds to AV1');
+  assert.ok(encMfPhaseB.includes('GetParameterRange'), 'B2: encoder_mf.cpp must validate QP range <= 51 before setting');
+  const updateBrBlock = encMfPhaseB.slice(
+    encMfPhaseB.indexOf('bool MfHardwareEncoder::updateBitrateKbps'),
+    encMfPhaseB.indexOf('bool MfHardwareEncoder::createInputSample')
+  );
+  assert.ok(updateBrBlock.length > 0, 'B2: updateBitrateKbps block must exist');
+  assert.ok(
+    !updateBrBlock.includes('setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize'),
+    'B2: updateBitrateKbps must NOT overwrite CODECAPI_AVEncCommonBufferSize at runtime'
+  );
+  const mainCppPhaseB = fs.readFileSync(
+    path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'main.cpp'),
+    'utf8'
+  );
+  assert.ok(mainCppPhaseB.includes('lastFrameHadDesktopUpdate()'), 'B3: main.cpp must gate static clarity refresh on real desktop updates');
+  assert.ok(mainCppPhaseB.includes('\\"idrAuto\\"'), 'Phase B stats must emit idrAuto / idrForced / bitrateUpdates / reinitCount');
 }
 
 await runInputGuardAndCursorUxTests();

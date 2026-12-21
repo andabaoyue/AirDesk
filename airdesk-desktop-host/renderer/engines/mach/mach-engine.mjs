@@ -98,8 +98,8 @@ export function createMachEngine() {
         Math.min(120000, Math.round(Number(requestedMaxKbps) || 60000))
       );
       let capReason = null;
-      if (wanScoped && maxKbps > 8000) {
-        maxKbps = 8000;
+      if (wanScoped && maxKbps > 12000) {
+        maxKbps = 12000;
         capReason = 'wan_overlay_cap';
       }
       const relayCap = Number(relayMaxBitrateKbps);

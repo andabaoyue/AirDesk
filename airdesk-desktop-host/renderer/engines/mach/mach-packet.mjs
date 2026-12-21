@@ -167,15 +167,21 @@ export function createMachFrameReassembler({
   maxSlots = 4,
   frameTimeoutMs = 160,
   keyframeTimeoutMs = 450,
+  reorderGraceMs = 20,
   pliThrottleMs = 250,
   pliStormWindowMs = 10000,
   pliStormThreshold = 6,
   nowFn = () => Date.now(),
+  setTimerFn = (fn, ms) => setTimeout(fn, ms),
+  clearTimerFn = (id) => clearTimeout(id),
   onFrame = null,
   onRequestPli = null,
   onPliStorm = null,
 } = {}) {
   const slots = new Map();
+  const readyFrames = new Map();
+  const effReorderGraceMs = Math.max(0, Math.min(20, Math.round(Number(reorderGraceMs) || 0)));
+  let reorderTimerId = null;
   const expiredFrameIds = new Set();
   const MAX_EXPIRED_IDS = 32;
   let lastCompletedFrameId = -1;
@@ -186,6 +192,31 @@ export function createMachFrameReassembler({
   let completedFrames = 0;
   let invalidPackets = 0;
 
+  function clearReorderTimer() {
+    if (reorderTimerId !== null) {
+      clearTimerFn(reorderTimerId);
+      reorderTimerId = null;
+    }
+  }
+
+  function scheduleReorderTimerIfNeeded() {
+    if (readyFrames.size === 0 || effReorderGraceMs <= 0) {
+      clearReorderTimer();
+      return;
+    }
+    if (reorderTimerId !== null) return;
+    reorderTimerId = setTimerFn(() => {
+      reorderTimerId = null;
+      pruneStale(nowFn());
+      if (readyFrames.size > 0) {
+        scheduleReorderTimerIfNeeded();
+      }
+    }, effReorderGraceMs + 2);
+    if (reorderTimerId && typeof reorderTimerId.unref === 'function') {
+      reorderTimerId.unref();
+    }
+  }
+
   function markExpired(fid) {
     expiredFrameIds.add(fid);
     if (expiredFrameIds.size > MAX_EXPIRED_IDS) {
@@ -194,8 +225,28 @@ export function createMachFrameReassembler({
     }
   }
 
+  function dropQueuedReadyFrames(beforeId = Infinity) {
+    let dropped = 0;
+    for (const [rid] of readyFrames.entries()) {
+      if (rid < beforeId) {
+        readyFrames.delete(rid);
+        dropped += 1;
+      }
+    }
+    if (readyFrames.size === 0) {
+      clearReorderTimer();
+    }
+    return dropped;
+  }
+
   function triggerPli(reason, now) {
     awaitingKeyframe = true;
+    // Reference chain is broken once awaitingKeyframe=true; drop all queued ready deltas immediately.
+    if (readyFrames.size > 0) {
+      droppedFrames += dropQueuedReadyFrames(Infinity);
+    } else {
+      clearReorderTimer();
+    }
     if (now - lastPliAt < pliThrottleMs) return false;
     lastPliAt = now;
     pliTimestamps.push(now);
@@ -211,6 +262,53 @@ export function createMachFrameReassembler({
     return true;
   }
 
+  function commitSlot(slot) {
+    const assembled = new Uint8Array(slot.totalBytes);
+    let offset = 0;
+    for (let i = 0; i < slot.fragCount; i++) {
+      const part = slot.parts[i];
+      assembled.set(part, offset);
+      offset += part.byteLength;
+    }
+
+    lastCompletedFrameId = slot.frameId;
+    if (slot.keyframe) awaitingKeyframe = false;
+    completedFrames += 1;
+
+    const frame = {
+      frameId: slot.frameId,
+      flags: slot.flags,
+      keyframe: slot.keyframe,
+      hasConfig: slot.hasConfig,
+      chroma444: slot.chroma444,
+      bitDepth10: slot.bitDepth10,
+      fullRange: slot.fullRange,
+      codec: slot.codec,
+      ptsUs: slot.ptsUs,
+      width: slot.width,
+      height: slot.height,
+      data: assembled,
+    };
+    if (typeof onFrame === 'function') {
+      onFrame(frame);
+    }
+    return frame;
+  }
+
+  function flushInOrderReady() {
+    let lastFrame = null;
+    while (lastCompletedFrameId >= 0 && readyFrames.has(lastCompletedFrameId + 1)) {
+      const nextId = lastCompletedFrameId + 1;
+      const nextSlot = readyFrames.get(nextId);
+      readyFrames.delete(nextId);
+      lastFrame = commitSlot(nextSlot);
+    }
+    if (readyFrames.size === 0) {
+      clearReorderTimer();
+    }
+    return lastFrame;
+  }
+
   function pruneStale(now) {
     for (const [fid, slot] of slots.entries()) {
       const limit = slot.keyframe ? keyframeTimeoutMs : frameTimeoutMs;
@@ -219,6 +317,31 @@ export function createMachFrameReassembler({
         markExpired(fid);
         droppedFrames += 1;
         triggerPli('frame_timeout', now);
+      }
+    }
+    if (readyFrames.size > 0 && lastCompletedFrameId >= 0) {
+      let minReadyId = Infinity;
+      for (const rid of readyFrames.keys()) {
+        if (rid < minReadyId) minReadyId = rid;
+      }
+      let stillWithinGrace = true;
+      for (let missingId = lastCompletedFrameId + 1; missingId < minReadyId; missingId++) {
+        const pending = slots.get(missingId);
+        if (!pending || pending.receivedCount <= 0 || now - pending.createdAt >= effReorderGraceMs) {
+          stillWithinGrace = false;
+          break;
+        }
+      }
+      if (!stillWithinGrace) {
+        for (const [oldId] of slots.entries()) {
+          if (oldId < minReadyId) {
+            slots.delete(oldId);
+            markExpired(oldId);
+            droppedFrames += 1;
+          }
+        }
+        droppedFrames += dropQueuedReadyFrames(Infinity);
+        triggerPli('frame_gap', now);
       }
     }
   }
@@ -253,6 +376,9 @@ export function createMachFrameReassembler({
       return null;
     }
     if (lastCompletedFrameId >= 0 && pkt.frameId <= lastCompletedFrameId) {
+      return null;
+    }
+    if (readyFrames.has(pkt.frameId)) {
       return null;
     }
     if (awaitingKeyframe && !pkt.keyframe) {
@@ -301,60 +427,75 @@ export function createMachFrameReassembler({
       return null;
     }
 
-    // Frame complete! Check for gaps before committing
+    // Frame complete! Check for gaps / micro-reordering before committing
     slots.delete(pkt.frameId);
-    let hadGap = false;
-    if (lastCompletedFrameId >= 0 && pkt.frameId > lastCompletedFrameId + 1 && !pkt.keyframe) {
-      hadGap = true;
-    }
-    for (const [oldId] of slots.entries()) {
-      if (oldId < pkt.frameId) {
-        slots.delete(oldId);
-        droppedFrames += 1;
-        if (!pkt.keyframe) hadGap = true;
+
+    // Keyframe always bypasses reorder grace immediately (0ms IDR recovery)
+    if (pkt.keyframe) {
+      for (const [oldId] of slots.entries()) {
+        if (oldId < pkt.frameId) {
+          slots.delete(oldId);
+          droppedFrames += 1;
+        }
       }
+      droppedFrames += dropQueuedReadyFrames(pkt.frameId);
+      const committed = commitSlot(slot);
+      flushInOrderReady();
+      return committed;
     }
 
-    if (hadGap) {
+    const expectedNext = lastCompletedFrameId >= 0 ? lastCompletedFrameId + 1 : pkt.frameId;
+    if (pkt.frameId > expectedNext) {
+      // Micro-reorder grace: if every missing predecessor already has partial fragments
+      // and is younger than reorderGraceMs (<= 20ms), hold this completed frame briefly
+      // so the predecessor can arrive and both flush in order with zero PLI.
+      let canGraceHold = effReorderGraceMs > 0 && readyFrames.size < maxSlots;
+      if (canGraceHold) {
+        for (let missingId = expectedNext; missingId < pkt.frameId; missingId++) {
+          if (readyFrames.has(missingId)) continue;
+          const pending = slots.get(missingId);
+          if (!pending || pending.receivedCount <= 0 || now - pending.createdAt >= effReorderGraceMs) {
+            canGraceHold = false;
+            break;
+          }
+        }
+      }
+      if (canGraceHold) {
+        readyFrames.set(pkt.frameId, slot);
+        scheduleReorderTimerIfNeeded();
+        return null;
+      }
+
+      for (const [oldId] of slots.entries()) {
+        if (oldId < pkt.frameId) {
+          slots.delete(oldId);
+          markExpired(oldId);
+          droppedFrames += 1;
+        }
+      }
+      droppedFrames += dropQueuedReadyFrames(Infinity);
       droppedFrames += 1;
       triggerPli('frame_gap', now);
       return null;
     }
 
-    const assembled = new Uint8Array(slot.totalBytes);
-    let offset = 0;
-    for (let i = 0; i < slot.fragCount; i++) {
-      const part = slot.parts[i];
-      assembled.set(part, offset);
-      offset += part.byteLength;
+    for (const [oldId] of slots.entries()) {
+      if (oldId < pkt.frameId) {
+        slots.delete(oldId);
+        markExpired(oldId);
+        droppedFrames += 1;
+      }
     }
 
-    lastCompletedFrameId = pkt.frameId;
-    if (pkt.keyframe) awaitingKeyframe = false;
-    completedFrames += 1;
-
-    const frame = {
-      frameId: slot.frameId,
-      flags: slot.flags,
-      keyframe: slot.keyframe,
-      hasConfig: slot.hasConfig,
-      chroma444: slot.chroma444,
-      bitDepth10: slot.bitDepth10,
-      fullRange: slot.fullRange,
-      codec: slot.codec,
-      ptsUs: slot.ptsUs,
-      width: slot.width,
-      height: slot.height,
-      data: assembled,
-    };
-    if (typeof onFrame === 'function') {
-      onFrame(frame);
-    }
-    return frame;
+    const committed = commitSlot(slot);
+    flushInOrderReady();
+    return committed;
   }
 
   function reset() {
+    clearReorderTimer();
     slots.clear();
+    readyFrames.clear();
     expiredFrameIds.clear();
     lastCompletedFrameId = -1;
     awaitingKeyframe = true;
