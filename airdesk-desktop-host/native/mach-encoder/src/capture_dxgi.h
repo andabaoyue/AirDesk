@@ -47,6 +47,7 @@ class DxgiCapture {
   uint32_t desktopFormat() const { return desktopFormat_; }
   void setCursorCompositeEnabled(bool enabled) { cursorCompositeEnabled_ = enabled; }
   bool cursorCompositeEnabled() const { return cursorCompositeEnabled_; }
+  bool refreshStagingCursor();
 
  private:
   bool recreateDuplication(std::string& errOut);

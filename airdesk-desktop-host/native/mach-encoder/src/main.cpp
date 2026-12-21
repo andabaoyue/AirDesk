@@ -255,9 +255,14 @@ void runEncodeLoop(
   while (pipelineReady && running.load()) {
     const auto loopStart = std::chrono::steady_clock::now();
 
+    bool cursorCompToggled = false;
     const int nextCursorComp = pendingCursorComposite.exchange(-1);
     if (nextCursorComp == 0 || nextCursorComp == 1) {
-      capture.setCursorCompositeEnabled(nextCursorComp == 1);
+      const bool nextEnabled = (nextCursorComp == 1);
+      if (nextEnabled != capture.cursorCompositeEnabled()) {
+        capture.setCursorCompositeEnabled(nextEnabled);
+        cursorCompToggled = true;
+      }
     }
 
     const uint32_t nextBr = pendingBitrateKbps.exchange(0);
@@ -298,6 +303,10 @@ void runEncodeLoop(
       pendingIdrFlush = true;
     }
 
+    if (cursorCompToggled && status == airdesk::CaptureStatus::Timeout) {
+      capture.refreshStagingCursor();
+    }
+
     const auto preEncodeNow = std::chrono::steady_clock::now();
     const auto idleSinceEncodeMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastEncodedAt).count();
@@ -305,6 +314,7 @@ void runEncodeLoop(
         (status == airdesk::CaptureStatus::Timeout) &&
         (frameId > 0) &&
         !pendingIdrFlush &&
+        !cursorCompToggled &&
         (idleSinceEncodeMs < 200);
 
     if (!skipIdleReencode && capture.hasValidFrame() && capture.currentBgraTexture()) {

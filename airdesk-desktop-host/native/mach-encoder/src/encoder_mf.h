@@ -33,7 +33,13 @@ struct MfEncoderConfig {
 class MfHardwareEncoder {
  public:
   MfHardwareEncoder() = default;
-  ~MfHardwareEncoder() { shutdown(); }
+  ~MfHardwareEncoder() {
+    shutdown();
+    if (drainTimer_) {
+      CloseHandle(drainTimer_);
+      drainTimer_ = nullptr;
+    }
+  }
 
   static bool hasHardwareEncoder(const GUID& subtype);
 
@@ -77,6 +83,7 @@ class MfHardwareEncoder {
   bool providesSamples_ = false;
   int pendingNeedInputCount_ = 0;
   uint32_t outBufSize_ = 0;
+  HANDLE drainTimer_ = nullptr;
   std::string activeCodec_ = "h264";
   std::string lastError_;
   std::atomic<bool> forceIdrPending_{ true };

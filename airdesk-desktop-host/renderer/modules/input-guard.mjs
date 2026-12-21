@@ -315,12 +315,17 @@ export function shouldShowLocalCursorInMach({
   showLocalCursorInMach = null,
   showLocalCursorMode = 'auto',
   lastRemoteCursorShape = 'default',
+  prevShowLocal = null,
 } = {}) {
   if (lastRemoteCursorShape === 'none') return false;
   if (showLocalCursorMode === 'show' || showLocalCursorInMach === true) return true;
   if (showLocalCursorMode === 'hide' || showLocalCursorInMach === false) return false;
   const rtt = Number(rttMs);
-  return Number.isFinite(rtt) && rtt > 25;
+  if (!Number.isFinite(rtt)) return Boolean(prevShowLocal);
+  // Hysteresis band (18ms..30ms) prevents cursor flicker on borderline Wi-Fi links.
+  if (rtt > 30) return true;
+  if (rtt < 18) return false;
+  return typeof prevShowLocal === 'boolean' ? prevShowLocal : rtt > 25;
 }
 
 /**
@@ -336,6 +341,7 @@ export function shouldCompositeRemoteCursor({
   showLocalCursorInMach = null,
   showLocalCursorMode = 'auto',
   lastRemoteCursorShape = 'default',
+  prevShowLocal = null,
 } = {}) {
   if (!machNativeActive) return true;
   if (pointerLocked || lastRemoteCursorShape === 'none') return true;
@@ -344,6 +350,7 @@ export function shouldCompositeRemoteCursor({
     showLocalCursorInMach,
     showLocalCursorMode,
     lastRemoteCursorShape,
+    prevShowLocal,
   });
 }
 
@@ -362,6 +369,7 @@ export function resolveViewerCursorStyle({
   showLocalCursorMode = 'auto',
   rttMs = null,
   lastRemoteCursorShape = 'default',
+  prevShowLocal = null,
   normalizeShape = (s) => (typeof s === 'string' && s ? s : 'default'),
 } = {}) {
   if (!connected || !controlEnabled) return 'default';
@@ -373,6 +381,7 @@ export function resolveViewerCursorStyle({
       showLocalCursorInMach,
       showLocalCursorMode,
       lastRemoteCursorShape,
+      prevShowLocal,
     });
     if (!showLocal) return 'none';
   }

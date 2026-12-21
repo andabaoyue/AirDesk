@@ -140,13 +140,13 @@ export function createMachHostPipeline({
     // so queued packets never accumulate 200-500ms of latency behind static LAN thresholds.
     const bytesPerSec = (currentBitrateKbps * 1000) / 8;
     const effDeltaDrop = isWanPath
-      ? Math.min(deltaDropThresholdBytes, Math.max(24 * 1024, Math.round(bytesPerSec * 0.06)))
+      ? Math.min(deltaDropThresholdBytes, Math.max(48 * 1024, Math.round(bytesPerSec * 0.08)))
       : deltaDropThresholdBytes;
     const effStepDown = isWanPath
-      ? Math.min(bitrateStepDownThresholdBytes, Math.max(36 * 1024, Math.round(bytesPerSec * 0.09)))
+      ? Math.min(bitrateStepDownThresholdBytes, Math.max(64 * 1024, Math.round(bytesPerSec * 0.11)))
       : bitrateStepDownThresholdBytes;
     const effDrainResume = isWanPath
-      ? Math.min(drainResumeThresholdBytes, Math.max(12 * 1024, Math.round(effDeltaDrop * 0.5)))
+      ? Math.min(drainResumeThresholdBytes, Math.max(20 * 1024, Math.round(effDeltaDrop * 0.5)))
       : drainResumeThresholdBytes;
 
     const buffered = Number(dc.bufferedAmount) || 0;

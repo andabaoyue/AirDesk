@@ -225,6 +225,10 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   mft_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
   pendingNeedInputCount_ = 0;
   forceIdrPending_.store(true);
+  if (!drainTimer_) {
+    drainTimer_ = CreateWaitableTimerExW(
+        nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+  }
   return true;
 }
 
@@ -486,7 +490,17 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     if (!outPackets.empty()) break;
     if (!gotEvent) {
       if (std::chrono::steady_clock::now() >= drainDeadline) break;
-      Sleep(1);
+      if (drainTimer_) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -5000LL; // 500 microseconds (high-resolution timer, avoids 15.6ms Sleep granularity)
+        if (SetWaitableTimer(drainTimer_, &due, 0, nullptr, nullptr, FALSE)) {
+          WaitForSingleObject(drainTimer_, 2);
+        } else {
+          Sleep(1);
+        }
+      } else {
+        Sleep(1);
+      }
     }
   }
 

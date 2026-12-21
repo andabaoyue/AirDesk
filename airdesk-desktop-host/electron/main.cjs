@@ -643,17 +643,20 @@ function toggleAuthoritativeControlFromHotkey() {
   dispatchHotkeyAction('toggle-control', { controlEnabled: authoritativeControlEnabled });
 }
 
+function syncHostGlobalShortcuts() {
+  try {
+    globalShortcut.unregisterAll();
+    if (!isQuitting && !viewerHotkeyCaptureActive) {
+      registerGlobalShortcuts();
+    }
+  } catch {}
+}
+
 function setViewerHotkeyCaptureActive(next) {
   const want = Boolean(next);
   if (viewerHotkeyCaptureActive === want) return;
   viewerHotkeyCaptureActive = want;
-  try {
-    if (want) {
-      globalShortcut.unregisterAll();
-    } else if (!isQuitting) {
-      registerGlobalShortcuts();
-    }
-  } catch {}
+  syncHostGlobalShortcuts();
 }
 
 function registerGlobalShortcuts() {
@@ -697,6 +700,10 @@ function registerGlobalShortcuts() {
   ];
 
   registeredShortcuts = definitions.map((def) => {
+    const isSessionOnly = def.accelerator !== 'CommandOrControl+Alt+S';
+    if (isSessionOnly && !hasActiveSession) {
+      return { label: def.label, desc: def.desc, active: false };
+    }
     let ok = false;
     try {
       ok = globalShortcut.register(def.accelerator, def.handler);
@@ -1587,6 +1594,7 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
     activeSessionMediaMode = hasActiveSession ? mediaMode : 'av';
     mainLoopWatchdog.setSessionActive(hasActiveSession);
     syncBackgroundThrottling();
+    syncHostGlobalShortcuts();
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
     if (!hasActiveSession) {
       if (typeof machNativeManager !== 'undefined' && machNativeManager) {

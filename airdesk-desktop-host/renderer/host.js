@@ -460,6 +460,7 @@ const machHostPipeline = createMachHostPipeline({
 let machNativeWebRtcPaused = false;
 let machNativeProbePromise = null;
 let machDisplaySwitchSeq = 0;
+let lastMachCursorComposite = true;
 
 async function restartMachNativeForDisplay(displayId) {
   if (!activeMachNativeNegotiation || activeMachNativeNegotiation.pipeline !== 'mach_native') return;
@@ -486,6 +487,7 @@ async function restartMachNativeForDisplay(displayId) {
       captureApi: neg.captureApi,
       fps: effectiveMachFps,
       bitrateKbps: neg.initialBitrateKbps || 2500,
+      cursorComposite: lastMachCursorComposite,
       ...(activeDisp && activeDisp.bounds
         ? {
             displayId: String(activeDisp.displayId || activeDisp.id || ''),
@@ -575,6 +577,7 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
     window.airdeskAPI.machNativeStop(reason).catch(() => {});
   }
   if (reason === 'pc_cleanup') {
+    lastMachCursorComposite = true;
     machNativeWebRtcPaused = false;
     const stream = mediaCapture.getLocalStream();
     if (stream && typeof stream.getVideoTracks === 'function') {
@@ -3429,6 +3432,7 @@ async function handleOffer(remoteSdp) {
         await restartMachNativeForDisplay(data.displayId);
       } else if (data.t === 'policy') {
         if (typeof data.cursorComposite === 'boolean') {
+          lastMachCursorComposite = data.cursorComposite;
           if (
             activeMachNativeNegotiation &&
             activeMachNativeNegotiation.pipeline === 'mach_native' &&
@@ -3750,6 +3754,7 @@ async function handleOffer(remoteSdp) {
             captureApi: decision.captureApi,
             fps: effectiveMachFps,
             bitrateKbps: initialMachBitrateKbps,
+            cursorComposite: lastMachCursorComposite,
             ...(activeDisp && activeDisp.bounds
               ? {
                   displayId: String(activeDisp.displayId || activeDisp.id || ''),

@@ -434,6 +434,12 @@ void DxgiCapture::compositeCursorToStaging() {
       0);
 }
 
+bool DxgiCapture::refreshStagingCursor() {
+  if (!hasFrame_ || !context_ || !desktopCopy_ || !stagingCopy_) return false;
+  compositeCursorToStaging();
+  return true;
+}
+
 CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
   if (!duplication_) {
     std::string err;
@@ -480,6 +486,12 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     D3D11_TEXTURE2D_DESC desc{};
     frameTex->GetDesc(&desc);
     const bool sizeChanged = (desc.Width != width_ || desc.Height != height_);
+    // When remote cursor compositing is disabled (viewer uses zero-lag local cursor),
+    // ignore mouse-only DXGI wakeups on a static desktop so the 5fps idle throttle stays intact.
+    if (!cursorCompositeEnabled_ && frameInfo.LastPresentTime.QuadPart == 0 && hasFrame_ && !sizeChanged) {
+      duplication_->ReleaseFrame();
+      return CaptureStatus::Timeout;
+    }
     width_ = desc.Width;
     height_ = desc.Height;
     if (ensureCopyTexture(width_, height_, desc.Format)) {

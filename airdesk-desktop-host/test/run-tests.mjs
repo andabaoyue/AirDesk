@@ -10593,10 +10593,10 @@ async function runInputGuardAndCursorUxTests() {
   det.recordAbsSent(0.6, 0.2, { rttMs: 60 });
   assert.equal(det.getState().stalled, false, 'stale cursor:pos > 300ms must not trigger false anti-cheat stall');
 
-  // 8. machHostPipeline WAN dynamic SCTP backpressure threshold (~26KB at 3.5 Mbps instead of 256KB)
+  // 8. machHostPipeline WAN dynamic SCTP backpressure threshold (~48KB floor at 3.5 Mbps instead of 256KB)
   const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
   const { encodeAmf1Flags } = await import('../renderer/engines/mach/mach-packet.mjs');
-  const wanDc = { readyState: 'open', bufferedAmount: 48 * 1024, sent: [], send(b) { this.sent.push(b); } };
+  const wanDc = { readyState: 'open', bufferedAmount: 72 * 1024, sent: [], send(b) { this.sent.push(b); } };
   const wanPipe = createMachHostPipeline({ getDataChannel: () => wanDc });
   wanPipe.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500, isWanPath: true });
   const deltaBuf = new Uint8Array(24 + 64);
@@ -10605,7 +10605,33 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(
     wanPipe.handleSidecarFrame(deltaBuf).reason,
     'backpressure_drop_delta',
-    'WAN 3.5Mbps must drop delta when SCTP buffer reaches 48KB (preventing >100ms queue bloat)'
+    'WAN 3.5Mbps must drop delta when SCTP buffer reaches 72KB (preventing >150ms queue bloat)'
+  );
+
+  // 9. WAN/LAN cursor hysteresis band (18ms..30ms preserves previous state)
+  assert.equal(
+    shouldCompositeRemoteCursor({
+      machNativeActive: true,
+      pointerLocked: false,
+      rttMs: 24,
+      showLocalCursorMode: 'auto',
+      lastRemoteCursorShape: 'default',
+      prevShowLocal: true,
+    }),
+    false,
+    '24ms inside hysteresis band with prevShowLocal=true must keep local cursor'
+  );
+  assert.equal(
+    shouldCompositeRemoteCursor({
+      machNativeActive: true,
+      pointerLocked: false,
+      rttMs: 24,
+      showLocalCursorMode: 'auto',
+      lastRemoteCursorShape: 'default',
+      prevShowLocal: false,
+    }),
+    true,
+    '24ms inside hysteresis band with prevShowLocal=false must keep remote cursor'
   );
 }
 

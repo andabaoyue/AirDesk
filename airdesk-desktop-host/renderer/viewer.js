@@ -144,6 +144,7 @@ let showLocalCursorMode = (() => {
   }
 })();
 let lastSentCursorComposite = null;
+let lastAutoShowLocalCursor = null;
 let lastRemoteCursorShape = 'default';
 let remoteSecureDesktopActive = false;
 let machNativeMeta = {
@@ -219,6 +220,7 @@ function syncViewerCursorStyle() {
     showLocalCursorMode,
     rttMs: latestRttMs,
     lastRemoteCursorShape,
+    prevShowLocal: lastAutoShowLocalCursor,
     normalizeShape: normalizeCursorShape,
   });
   if (next !== null) {
@@ -231,7 +233,11 @@ function syncViewerCursorStyle() {
       rttMs: latestRttMs,
       showLocalCursorMode,
       lastRemoteCursorShape,
+      prevShowLocal: lastAutoShowLocalCursor,
     });
+    if (!pointerLocked && lastRemoteCursorShape !== 'none') {
+      lastAutoShowLocalCursor = !wantComposite;
+    }
     if (wantComposite !== lastSentCursorComposite) {
       lastSentCursorComposite = wantComposite;
       sendReliable({ t: 'policy', cursorComposite: wantComposite, cursorOnly: true });
@@ -304,6 +310,7 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
   const wasActive = machNativeActive;
   machNativeActive = false;
   machFirstFrameRendered = false;
+  lastSentCursorComposite = null;
   machFrameReassembler.reset();
   if (machWebCodecsDecoder) {
     machWebCodecsDecoder.close();
@@ -2548,6 +2555,7 @@ async function cleanupRtc() {
   }
   machFirstFrameRendered = false;
   lastSentCursorComposite = null;
+  lastAutoShowLocalCursor = null;
   lastRemoteCursorShape = 'default';
   remoteSecureDesktopActive = false;
   cursorStallDetector.reset();
@@ -4543,10 +4551,10 @@ function wireStageInputHandlers() {
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
     const captureActive = isSystemHotkeyCaptureActive();
-    // In windowed / non-captured mode, never leak OS Meta/Win or Alt+Tab combos to the remote host
-    // (prevents Win+Tab Task View, stray Start Menu on blur, or stuck Win modifier on remote).
+    // In windowed / non-captured mode on non-macOS clients, never leak OS Meta/Win or Alt+Tab combos
+    // to the remote host (keep macOS Cmd->Ctrl mapping working in windowed mode).
     if (!captureActive) {
-      if (e.code === 'MetaLeft' || e.code === 'MetaRight' || e.metaKey) {
+      if (localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight' || e.metaKey)) {
         return;
       }
       if (e.altKey && (e.code === 'Tab' || e.code === 'F4' || e.code === 'Space')) {
@@ -4566,7 +4574,7 @@ function wireStageInputHandlers() {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
-    if (!isSystemHotkeyCaptureActive() && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
+    if (!isSystemHotkeyCaptureActive() && localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
       return;
     }
     e.preventDefault();
