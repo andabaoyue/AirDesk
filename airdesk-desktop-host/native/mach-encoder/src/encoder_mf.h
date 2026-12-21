@@ -28,6 +28,7 @@ struct MfEncoderConfig {
   uint32_t height = 1080;
   uint32_t fps = 60;
   uint32_t bitrateKbps = 40000;
+  bool wanMode = false;
 };
 
 class MfHardwareEncoder {
@@ -81,6 +82,7 @@ class MfHardwareEncoder {
   bool isAsync_ = false;
   bool useD3dManager_ = false;
   bool providesSamples_ = false;
+  bool wanMode_ = false;
   int pendingNeedInputCount_ = 0;
   uint32_t outBufSize_ = 0;
   HANDLE drainTimer_ = nullptr;

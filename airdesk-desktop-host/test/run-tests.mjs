@@ -10201,17 +10201,18 @@ async function runTrafficMeterAndStoreTests() {
   hpRtt.configure({ bitrateKbps: 20000, minKbps: 1500 });
   assert.equal(hpRtt.handleRttFeedback(48), null); // sets baseline ~48ms
   rttClock += 2500;
-  const stepDown = hpRtt.handleRttFeedback(180); // > 100ms & > 1.8x baseline
-  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 14000);
-  assert.equal(reconfigCalls[0], 14000);
-  // 3 healthy ticks after 4s cooldown -> gentle step-up
+  const stepDown = hpRtt.handleRttFeedback(180); // 2nd tick >20ms auto-switches to WAN (12000 cap) then steps down 0.65x -> 7800
+  assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 7800);
+  assert.equal(reconfigCalls[0], 12000);
+  assert.equal(reconfigCalls[1], 7800);
+  // 3 healthy ticks after 4s cooldown -> gentle step-up bounded by 20s congestion ceiling (8190)
   rttClock += 2000;
   hpRtt.handleRttFeedback(52);
   rttClock += 2000;
   hpRtt.handleRttFeedback(50);
   rttClock += 2000;
   const stepUp = hpRtt.handleRttFeedback(50);
-  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 16100);
+  assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 8190);
   // WAN soft-start: initialBitrateKbps starts at 3500 and can step down toward 1500
   hpRtt.configure({ bitrateKbps: 20000, initialBitrateKbps: 3500, minKbps: 1500 });
   assert.equal(hpRtt.getStats().currentBitrateKbps, 3500);
@@ -10219,7 +10220,7 @@ async function runTrafficMeterAndStoreTests() {
   hpRtt.handleRttFeedback(48);
   rttClock += 2000;
   const wanDown = hpRtt.handleRttFeedback(180);
-  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2450);
+  assert.ok(wanDown && wanDown.action === 'step_down' && wanDown.bitrateKbps === 2275);
 
   // Fast LAN ramp-up: RTT <= 12ms doubles bitrate on 1 healthy tick after 1s cooldown
   hpRtt.configure({ bitrateKbps: 40000, initialBitrateKbps: 2500, minKbps: 1500 });
@@ -10227,14 +10228,15 @@ async function runTrafficMeterAndStoreTests() {
   const lanUp = hpRtt.handleRttFeedback(4);
   assert.ok(lanUp && lanUp.action === 'step_up' && lanUp.bitrateKbps === 5000);
 
-  // Static contract: sidecar encoder enforces 1500 kbps floor + MaxBitRate peak cap + VBV buffer
+  // Static contract: sidecar encoder enforces 800 kbps WAN floor + CBR/MaxBitRate peak cap + VBV buffer
   const encMfSrc = fs.readFileSync(
     path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'encoder_mf.cpp'),
     'utf8'
   );
-  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap LowDelayVBR peak bitrate');
+  assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap peak bitrate');
   assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonBufferSize'), 'encoder_mf.cpp must configure tight VBV buffer');
-  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 1500'), 'encoder_mf.cpp must allow 1500 kbps WAN floor');
+  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 800'), 'encoder_mf.cpp must allow 800 kbps WAN floor');
+  assert.ok(encMfSrc.includes('eAVEncCommonRateControlMode_CBR'), 'encoder_mf.cpp must support strict CBR in WAN mode');
   const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
   assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
 
@@ -10633,6 +10635,41 @@ async function runInputGuardAndCursorUxTests() {
     true,
     '24ms inside hysteresis band with prevShowLocal=false must keep remote cursor'
   );
+
+  // 10. isNonLanAddress IPv4/IPv6 Tailscale & public IPv6 direct detection
+  const { isNonLanAddress } = await import('../renderer/modules/sdp-codec.mjs');
+  assert.equal(isNonLanAddress('100.127.63.64'), true, 'Tailscale IPv4 is non-LAN');
+  assert.equal(isNonLanAddress('fd7a:115c:a1e0::8e01:3fe9'), true, 'Tailscale IPv6 is non-LAN');
+  assert.equal(isNonLanAddress('240a:42ac:1:3025:bdf7:cc55:30d1:7b35'), true, 'Public IPv6 direct is non-LAN');
+  assert.equal(isNonLanAddress('192.168.1.50'), false, 'RFC1918 IPv4 is LAN');
+  assert.equal(isNonLanAddress('fe80::1'), false, 'IPv6 link-local is LAN');
+
+  // 11. mach-engine WAN/overlay bitrate envelope cap (prevents 60Mbps fallback flood)
+  const { createMachEngine } = await import('../renderer/engines/mach/mach-engine.mjs');
+  const machEng = createMachEngine();
+  const wanEnv = machEng.resolveBitrateEnvelope({ requestedMaxKbps: 60000, isOverlay: true });
+  assert.ok(wanEnv.maxKbps <= 8000, 'WAN Mach WebRTC envelope must cap maxKbps <= 8000');
+  assert.ok(wanEnv.startKbps <= 2500, 'WAN Mach WebRTC envelope must cap startKbps <= 2500');
+  assert.equal(wanEnv.minKbps, 800, 'WAN Mach WebRTC envelope must allow minKbps down to 800');
+
+  // 12. machHostPipeline must NOT blind-ramp during idle WAN desktop (low actualTxKbps)
+  let idleClock = 10000;
+  const idleReconfigs = [];
+  const idleDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+  const idlePipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => idleClock,
+    onReconfigureBitrate: (kbps) => idleReconfigs.push(kbps),
+  });
+  idlePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2500, minKbps: 800, isWanPath: true });
+  idlePipe.handleSidecarFrame(deltaBuf); // sends tiny ~64B frame -> actualTxKbps << 2500
+  idleClock += 1500;
+  idlePipe.handleSidecarFrame(deltaBuf);
+  for (let i = 0; i < 6; i += 1) {
+    idleClock += 2000;
+    idlePipe.handleRttFeedback(55);
+  }
+  assert.equal(idleReconfigs.length, 0, 'WAN idle desktop must NOT blind-ramp target bitrate');
 }
 
 await runInputGuardAndCursorUxTests();

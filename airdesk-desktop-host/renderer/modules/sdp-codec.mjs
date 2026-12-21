@@ -3,6 +3,27 @@ export const PLAYOUT_DELAY_EXT_URI = 'http://www.webrtc.org/experiments/rtp-hdre
 const CLASH_FAKE_IP_RE = /^198\.1[89]\./;
 const TAILSCALE_IPV4_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
 const TAILSCALE_IPV6_RE = /^fd7a:115c:a1e0:/i;
+const PRIVATE_LAN_IPV4_RE = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/;
+
+/**
+ * Returns true if an ICE candidate IP represents an overlay (Tailscale IPv4/IPv6)
+ * or public internet address (IPv4 or global IPv6 2000::/3), i.e. NOT a local private LAN.
+ */
+export function isNonLanAddress(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  if (TAILSCALE_IPV4_RE.test(ip) || TAILSCALE_IPV6_RE.test(ip)) return true;
+  if (ip.includes(':')) {
+    const low = ip.toLowerCase();
+    // Loopback, link-local (fe80::), or non-Tailscale ULA (fc00::/7) are local
+    if (low === '::1' || low.startsWith('fe80:') || /^f[cd][0-9a-f]{2}:/.test(low)) return false;
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    return !PRIVATE_LAN_IPV4_RE.test(ip);
+  }
+  return false;
+}
 
 export function hasTurnServerInIceList(iceServers) {
   if (!Array.isArray(iceServers) || iceServers.length === 0) return false;

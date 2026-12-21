@@ -163,16 +163,23 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   }
 
   const uint32_t fps = cfg.fps >= 30 && cfg.fps <= 240 ? cfg.fps : 60;
-  const uint32_t effectiveKbps = cfg.bitrateKbps >= 1500 ? (cfg.bitrateKbps > 100000 ? 100000 : cfg.bitrateKbps) : 40000;
+  wanMode_ = cfg.wanMode;
+  const uint32_t effectiveKbps = cfg.bitrateKbps >= 800 ? (cfg.bitrateKbps > 100000 ? 100000 : cfg.bitrateKbps) : 40000;
   const uint32_t bitrateBps = effectiveKbps * 1000u;
-  const uint32_t maxBitrateBps = static_cast<uint32_t>(static_cast<uint64_t>(bitrateBps) * 115u / 100u);
-  const uint32_t vbvBufferBytes = (bitrateBps / 8u) / 4u; // ~250ms tight VBV window to prevent WAN IDR bursts
+  const uint32_t maxBitrateBps = static_cast<uint32_t>(
+      static_cast<uint64_t>(bitrateBps) * (wanMode_ ? 105u : 115u) / 100u);
+  const uint32_t vbvBufferBytes = wanMode_
+      ? (bitrateBps / 8u) * 3u / 20u // ~150ms strict CBR VBV for WAN anti-bufferbloat
+      : (bitrateBps / 8u) / 4u;      // ~250ms VBV for LAN
 
   // Set ICodecAPI low-latency properties BEFORE SetOutputType (required by many HW MFTs)
   if (SUCCEEDED(mft_.As(&codecApi_)) && codecApi_) {
     setVariantBool(codecApi_.Get(), CODECAPI_AVLowLatencyMode, true);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-    setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_LowDelayVBR);
+    setVariantUInt32(
+        codecApi_.Get(),
+        CODECAPI_AVEncCommonRateControlMode,
+        wanMode_ ? eAVEncCommonRateControlMode_CBR : eAVEncCommonRateControlMode_LowDelayVBR);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, maxBitrateBps);
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, vbvBufferBytes);
@@ -238,10 +245,13 @@ void MfHardwareEncoder::requestIdr() {
 
 bool MfHardwareEncoder::updateBitrateKbps(uint32_t bitrateKbps) {
   if (!codecApi_) return false;
-  const uint32_t clamped = bitrateKbps < 1500 ? 1500 : (bitrateKbps > 100000 ? 100000 : bitrateKbps);
+  const uint32_t clamped = bitrateKbps < 800 ? 800 : (bitrateKbps > 100000 ? 100000 : bitrateKbps);
   const uint32_t bitrateBps = clamped * 1000u;
-  const uint32_t maxBitrateBps = static_cast<uint32_t>(static_cast<uint64_t>(bitrateBps) * 115u / 100u);
-  const uint32_t vbvBufferBytes = (bitrateBps / 8u) / 4u;
+  const uint32_t maxBitrateBps = static_cast<uint32_t>(
+      static_cast<uint64_t>(bitrateBps) * (wanMode_ ? 105u : 115u) / 100u);
+  const uint32_t vbvBufferBytes = wanMode_
+      ? (bitrateBps / 8u) * 3u / 20u
+      : (bitrateBps / 8u) / 4u;
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, maxBitrateBps);
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonBufferSize, vbvBufferBytes);

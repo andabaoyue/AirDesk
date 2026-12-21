@@ -16,6 +16,7 @@ import {
   parseIceServerInput,
   hasTurnServerInIceList,
   shouldDropIceCandidate,
+  isNonLanAddress,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
@@ -488,6 +489,7 @@ async function restartMachNativeForDisplay(displayId) {
       fps: effectiveMachFps,
       bitrateKbps: neg.initialBitrateKbps || 2500,
       cursorComposite: lastMachCursorComposite,
+      wanMode: Boolean(neg.isWanMachPath),
       ...(activeDisp && activeDisp.bounds
         ? {
             displayId: String(activeDisp.displayId || activeDisp.id || ''),
@@ -522,6 +524,26 @@ async function restartMachNativeForDisplay(displayId) {
   }
 }
 
+function setWebRtcVideoSenderActive(active) {
+  if (!videoSender || typeof videoSender.getParameters !== 'function' || typeof videoSender.setParameters !== 'function') {
+    return;
+  }
+  try {
+    const params = videoSender.getParameters();
+    if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) return;
+    let changed = false;
+    for (const enc of params.encodings) {
+      if (enc && enc.active !== active) {
+        enc.active = active;
+        changed = true;
+      }
+    }
+    if (changed) {
+      videoSender.setParameters(params).catch(() => {});
+    }
+  } catch {}
+}
+
 function pauseWebRtcVideoForMachNative(force = false) {
   if (machNativeWebRtcPaused && !force) return;
   machNativeWebRtcPaused = true;
@@ -533,6 +555,7 @@ function pauseWebRtcVideoForMachNative(force = false) {
       } catch {}
     }
   }
+  setWebRtcVideoSenderActive(false);
 }
 
 async function resumeWebRtcVideoAfterMachFallback() {
@@ -547,6 +570,7 @@ async function resumeWebRtcVideoAfterMachFallback() {
         : null;
     if (curTrack && curTrack.readyState === 'live') {
       curTrack.enabled = true;
+      setWebRtcVideoSenderActive(true);
       return;
     }
     await mediaCapture.ensureLocalCaptureReady();
@@ -558,6 +582,7 @@ async function resumeWebRtcVideoAfterMachFallback() {
     if (nextTrack && videoSender && typeof videoSender.replaceTrack === 'function') {
       await videoSender.replaceTrack(nextTrack);
     }
+    setWebRtcVideoSenderActive(true);
   } catch (err) {
     console.warn('[AirDesk Mach Fallback] failed to restore WebRTC video track:', err && err.message ? err.message : err);
   }
@@ -1540,10 +1565,14 @@ function startRtcStatsMonitor() {
         const rType = (rc && rc.candidateType) || '';
         const lIp = (lc && (lc.address || lc.ip)) || '';
         const rIp = (rc && (rc.address || rc.ip)) || '';
-        const tsRe = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
-        const viaOverlay = activePeerIsOverlay || tsRe.test(lIp) || tsRe.test(rIp);
+        const viaOverlay =
+          activePeerIsOverlay ||
+          isNonLanAddress(lIp) ||
+          isNonLanAddress(rIp) ||
+          (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 20);
         if (viaOverlay && !activePeerIsOverlay) {
           activePeerIsOverlay = true;
+          machHostPipeline.setWanPath(true);
         }
         if (lType === 'relay' || rType === 'relay') {
           iceLabel = 'TURN 中转 (relay · 注意流量)';
@@ -1673,6 +1702,9 @@ function startRtcStatsMonitor() {
 
       const isMachSession = Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
       const cruiseSfb = isMachSession ? null : getCruiseStaticBoost();
+      if (activeMachNativeNegotiation && typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0) {
+        machHostPipeline.handleRttFeedback(rttMs);
+      }
       if (isMachSession) {
         renderHostRemoteMachBanner(txMbps);
       } else {
@@ -1726,10 +1758,6 @@ function startRtcStatsMonitor() {
               restoreScale
             );
           }
-        }
-
-        if (activeMachNativeNegotiation && typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0) {
-          machHostPipeline.handleRttFeedback(rttMs);
         }
 
         const isStaticBoostActive = Boolean(cruiseSfb && cruiseSfb.isActive());
@@ -3479,14 +3507,19 @@ async function handleOffer(remoteSdp) {
               }
             }
           }
+          const isWanMachPolicy = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
           const env = activeSessionEngine.resolveBitrateEnvelope({
             requestedMaxKbps: Number(data.maxBitrateKbps) || 60000,
             relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+            isOverlay: activePeerIsOverlay,
+            isWanPath: isWanMachPolicy,
           });
           activeSessionCapReason = env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null);
           resetAdaptiveBitrate(env.maxKbps);
           lastAppliedVideoParams = null;
-          await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
+          if (!machNativeWebRtcPaused) {
+            await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
+          }
         } else {
           let needRecapture = false;
           const normalizedRes = data.resolution === '900p' ? '1080p' : data.resolution;
@@ -3740,13 +3773,13 @@ async function handleOffer(remoteSdp) {
             : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
           const rawMachBitrateKbps = activeTargetBitrateKbps || 40000;
           const fullMachBitrateKbps = isWanMachPath
-            ? Math.min(rawMachBitrateKbps, 20000)
+            ? Math.min(rawMachBitrateKbps, 12000)
             : rawMachBitrateKbps;
-          // Always soft-start at 2.5 Mbps (paired with sidecar 1500 kbps floor + MaxBitRate cap)
+          // Always soft-start at 2.5 Mbps (paired with sidecar 800 kbps floor + WAN CBR/MaxBitRate cap)
           // so 3-4 Mbps WAN/Tailscale uplinks never suffer initial bufferbloat or first_frame_timeout.
           // True LAN links (RTT <= 12ms) automatically double up to full bitrate within ~4s via RTT ABR.
           const initialMachBitrateKbps = Math.min(fullMachBitrateKbps, 2500);
-          const minMachBitrateKbps = 1500;
+          const minMachBitrateKbps = 800;
           const startRes = await window.airdeskAPI.machNativeStart({
             codec: decision.codec,
             chroma: decision.chroma,
@@ -3755,6 +3788,7 @@ async function handleOffer(remoteSdp) {
             fps: effectiveMachFps,
             bitrateKbps: initialMachBitrateKbps,
             cursorComposite: lastMachCursorComposite,
+            wanMode: isWanMachPath,
             ...(activeDisp && activeDisp.bounds
               ? {
                   displayId: String(activeDisp.displayId || activeDisp.id || ''),

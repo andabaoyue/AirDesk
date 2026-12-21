@@ -89,27 +89,48 @@ export function createMachEngine() {
       requestedStartKbps = 0,
       requestedMinKbps = 0,
       relayMaxBitrateKbps = null,
+      isOverlay = false,
+      isWanPath = false,
     } = {}) {
+      const wanScoped = Boolean(isOverlay || isWanPath);
       let maxKbps = Math.max(
-        4000,
+        wanScoped ? 2000 : 4000,
         Math.min(120000, Math.round(Number(requestedMaxKbps) || 60000))
       );
       let capReason = null;
+      if (wanScoped && maxKbps > 8000) {
+        maxKbps = 8000;
+        capReason = 'wan_overlay_cap';
+      }
       const relayCap = Number(relayMaxBitrateKbps);
       if (Number.isFinite(relayCap) && relayCap >= 1000 && maxKbps > relayCap) {
         maxKbps = Math.round(relayCap);
         capReason = 'relay_cap';
       }
-      const defaultStart = maxKbps >= 90000 ? 30000 : maxKbps >= 75000 ? 25000 : maxKbps >= 40000 ? 20000 : 10000;
+      const defaultStart = wanScoped
+        ? Math.min(maxKbps, 2500)
+        : maxKbps >= 90000
+          ? 30000
+          : maxKbps >= 75000
+            ? 25000
+            : maxKbps >= 40000
+              ? 20000
+              : 10000;
       const startRaw = Number(requestedStartKbps) > 0 ? Math.round(Number(requestedStartKbps)) : defaultStart;
-      const startKbps = Math.max(2000, Math.min(maxKbps, startRaw));
+      const startKbps = Math.max(wanScoped ? 800 : 2000, Math.min(maxKbps, startRaw));
 
       // Keep a flexible GCC pressure-relief floor (<= 60% of maxKbps) so transient Wi-Fi jitter
       // never triggers NACK storms or 400ms+ JitterBuffer bloat.
-      const defaultMin = maxKbps >= 75000 ? 10000 : maxKbps >= 30000 ? 8000 : 6000;
+      const defaultMin = wanScoped
+        ? 800
+        : maxKbps >= 75000
+          ? 10000
+          : maxKbps >= 30000
+            ? 8000
+            : 6000;
       const minRaw = Number(requestedMinKbps) > 0 ? Math.round(Number(requestedMinKbps)) : defaultMin;
-      const maxAllowedMin = Math.max(1000, Math.floor(maxKbps * 0.6));
-      const minKbps = Math.max(1000, Math.min(startKbps, Math.min(maxAllowedMin, minRaw)));
+      const maxAllowedMin = Math.max(wanScoped ? 800 : 1000, Math.floor(maxKbps * 0.6));
+      const minKbps = Math.max(wanScoped ? 800 : 1000, Math.min(startKbps, Math.min(maxAllowedMin, minRaw)));
 
       state.baseMaxKbps = maxKbps;
       state.minFloorKbps = minKbps;

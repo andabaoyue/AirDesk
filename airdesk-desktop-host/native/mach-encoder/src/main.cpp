@@ -175,6 +175,7 @@ struct SessionParams {
   uint32_t fps = 60;
   uint32_t bitrateKbps = 40000;
   bool cursorComposite = true;
+  bool wanMode = false;
   airdesk::DisplayBounds bounds{};
 };
 
@@ -218,6 +219,7 @@ void runEncodeLoop(
     encCfg.height = h;
     encCfg.fps = params.fps;
     encCfg.bitrateKbps = params.bitrateKbps;
+    encCfg.wanMode = params.wanMode;
     if (!encoder.init(capture.device(), encCfg, err)) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
       return false;
@@ -526,6 +528,9 @@ int main(int argc, char** argv) {
       sp.bitrateKbps = static_cast<uint32_t>(extractJsonInt(line, "bitrateKbps", 40000));
       if (line.find("\"cursorComposite\":false") != std::string::npos) {
         sp.cursorComposite = false;
+      }
+      if (line.find("\"wanMode\":true") != std::string::npos) {
+        sp.wanMode = true;
       }
       const size_t dbPos = line.find("\"displayBounds\"");
       if (dbPos != std::string::npos) {
