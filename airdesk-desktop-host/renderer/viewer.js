@@ -1277,11 +1277,11 @@ function updateHudUi() {
   if (vHudPointerLockBtn || vHudPointerModeBadge) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
     if (vHudPointerLockBtn) {
-      vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (ESC)' : '锁定鼠标';
+      vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (长按 Esc)' : '锁定鼠标';
       vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
     }
     if (vHudPointerModeBadge) {
-      vHudPointerModeBadge.textContent = locked ? '锁鼠相对 (ESC)' : '绝对坐标';
+      vHudPointerModeBadge.textContent = locked ? '游戏锁鼠 (长按 Esc)' : '绝对坐标';
       vHudPointerModeBadge.classList.toggle('is-locked', locked);
       vHudPointerModeBadge.disabled = !pc || !controlEnabled;
     }
@@ -2080,11 +2080,12 @@ function unlockBrowserKeyboard() {
 function isSystemHotkeyCaptureActive() {
   const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
   const inPointerLock = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+  if (pc && controlEnabled && inPointerLock) return true;
   return Boolean(
     pc &&
       controlEnabled &&
       viewerPrefs.captureSystemKeys !== false &&
-      (inFullscreen || inPointerLock)
+      inFullscreen
   );
 }
 
@@ -2193,28 +2194,34 @@ function syncHotkeyCaptureState() {
       .viewerSetHotkeyCapture({ active: wantCapture, pointerLockGameMode: wantGameMode })
       .catch(() => {});
   }
+  if (wantGameMode) {
+    setTransferBanner(
+      '游戏锁鼠模式：键盘已独占转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
+    );
+    if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+    sysKeyBannerTimer = setTimeout(() => {
+      sysKeyBannerTimer = null;
+      if (vHudTransferBar && vHudTransferBar.textContent.includes('游戏锁鼠模式')) {
+        setTransferBanner('');
+      }
+    }, 3500);
+  }
   if ((wantCapture && inFullscreen) || wantGameMode) {
     if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
       navigator.keyboard
         .lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape', 'F11'])
         .then(() => {
           keyboardLockActive = true;
-          setTransferBanner(
-            wantGameMode
-              ? '游戏锁鼠模式：键盘已独占转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
-              : '已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出'
-          );
-          if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
-          sysKeyBannerTimer = setTimeout(() => {
-            sysKeyBannerTimer = null;
-            if (
-              vHudTransferBar &&
-              (vHudTransferBar.textContent.includes('系统键透传') ||
-                vHudTransferBar.textContent.includes('游戏锁鼠模式'))
-            ) {
-              setTransferBanner('');
-            }
-          }, 3500);
+          if (!wantGameMode) {
+            setTransferBanner('已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出');
+            if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+            sysKeyBannerTimer = setTimeout(() => {
+              sysKeyBannerTimer = null;
+              if (vHudTransferBar && vHudTransferBar.textContent.includes('系统键透传')) {
+                setTransferBanner('');
+              }
+            }, 3000);
+          }
         })
         .catch(() => {});
     }
@@ -4775,11 +4782,14 @@ function wireStageInputHandlers() {
       toggleViewerPointerLock();
       return;
     }
-    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    const inGameLock = isPointerLockGameModeActive();
+    if (!inGameLock) {
+      if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+      if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    }
     if (!controlEnabled || !pc || !e.code) return;
     if (
-      isPointerLockGameModeActive() &&
+      inGameLock &&
       e.code === 'Escape' &&
       !e.ctrlKey &&
       !e.altKey &&
@@ -4811,20 +4821,18 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('keyup', (e) => {
-    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    const inGameLock = isPointerLockGameModeActive();
+    if (!inGameLock) {
+      if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+      if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    }
     if (!controlEnabled || !pc || !e.code) return;
-    if (
-      isPointerLockGameModeActive() &&
-      e.code === 'Escape' &&
-      !e.ctrlKey &&
-      !e.altKey &&
-      !e.shiftKey &&
-      !e.metaKey
-    ) {
-      e.preventDefault();
+    if (inGameLock && e.code === 'Escape') {
       escapeHoldController.handleKeyUp();
-      return;
+      if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        e.preventDefault();
+        return;
+      }
     }
     if (!isSystemHotkeyCaptureActive() && localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
       return;
@@ -4856,6 +4864,17 @@ function wireStageInputHandlers() {
       if (audioPopoverOpen) setAudioPopoverOpen(false);
       if (morePopoverOpen) setMorePopoverOpen(false);
       if (powerConfirmOpen) closePowerConfirmModal(true);
+      // Move focus off any HUD button back to viewerStage so Space/Enter never clicks the HUD lock button
+      if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
+        try {
+          document.activeElement.blur();
+        } catch {}
+      }
+      if (viewerStage && typeof viewerStage.focus === 'function') {
+        try {
+          viewerStage.focus({ preventScroll: true });
+        } catch {}
+      }
     } else {
       cancelEscapeHoldExit();
       pointerLockEnteredAt = 0;

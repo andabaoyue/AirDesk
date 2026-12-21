@@ -11070,7 +11070,9 @@ async function runInputGuardAndCursorUxTests() {
   // Static check: main.cjs supports viewerPointerLockGameMode + unmodified Escape interception
   const mainCjsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
   assert.ok(mainCjsSrc.includes('viewerPointerLockGameMode'), 'main.cjs must track viewerPointerLockGameMode');
-  assert.ok(mainCjsSrc.includes("type: input.type === 'keyDown' ? 'game_escape_down' : 'game_escape_up'"), 'main.cjs must forward unmodified Escape in game mode');
+  assert.ok(mainCjsSrc.includes("type: 'game_escape_down'"), 'main.cjs must forward unmodified Escape down in game mode');
+  assert.ok(mainCjsSrc.includes("type: 'game_escape_up'"), 'main.cjs must forward Escape up in game mode');
+  assert.ok(mainCjsSrc.includes("code === 'AltLeft' || code === 'AltRight'"), 'main.cjs must symmetrically intercept AltLeft/AltRight in game mode');
 }
 
 await runInputGuardAndCursorUxTests();

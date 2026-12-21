@@ -845,31 +845,41 @@ function attachViewerHotkeyCapture(win) {
     }
     // Pointer Lock Game Mode: intercept unmodified Escape BEFORE Chromium ExclusiveAccessManager
     // so short-tap Esc opens the remote game menu and 3.333s long-press exits Pointer Lock cleanly.
-    // Modified combos like Ctrl+Shift+Esc (Task Manager) or Alt+Esc bypass this and forward normally.
-    if (
-      viewerPointerLockGameMode &&
-      code === 'Escape' &&
-      !input.control &&
-      !input.alt &&
-      !input.shift &&
-      !input.meta
-    ) {
-      event.preventDefault();
-      if (!win.isDestroyed()) {
-        win.webContents.send('airdesk:viewer-captured-key', {
-          type: input.type === 'keyDown' ? 'game_escape_down' : 'game_escape_up',
-          code: 'Escape',
-          isAutoRepeat: Boolean(input.isAutoRepeat),
-        });
+    // On keyUp, always emit game_escape_up even if a modifier was pressed mid-hold (prevents ghost exit).
+    if (viewerPointerLockGameMode && code === 'Escape') {
+      const unmodified = !input.control && !input.alt && !input.shift && !input.meta;
+      if (input.type === 'keyDown' && unmodified) {
+        event.preventDefault();
+        if (!win.isDestroyed()) {
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'game_escape_down',
+            code: 'Escape',
+            isAutoRepeat: Boolean(input.isAutoRepeat),
+          });
+        }
+        return;
       }
-      return;
+      if (input.type === 'keyUp') {
+        if (!win.isDestroyed()) {
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'game_escape_up',
+            code: 'Escape',
+            isAutoRepeat: false,
+          });
+        }
+        if (unmodified) {
+          event.preventDefault();
+          return;
+        }
+      }
     }
     const shouldIntercept =
       input.meta ||
       code === 'MetaLeft' ||
       code === 'MetaRight' ||
       code === 'F11' ||
-      (viewerPointerLockGameMode && (code === 'F5' || code === 'F12')) ||
+      (viewerPointerLockGameMode &&
+        (code === 'F5' || code === 'F12' || code === 'AltLeft' || code === 'AltRight')) ||
       (input.alt &&
         (viewerPointerLockGameMode ||
           code === 'Tab' ||
