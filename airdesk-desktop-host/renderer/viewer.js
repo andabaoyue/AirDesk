@@ -73,6 +73,7 @@ import {
 } from './modules/viewer-protocol.mjs';
 import {
   createCursorStallDetector,
+  createEscapeHoldExitController,
   createHiddenCursorHintController,
   resolveViewerCursorStyle,
   shouldCompositeRemoteCursor,
@@ -2087,26 +2088,133 @@ function isSystemHotkeyCaptureActive() {
   );
 }
 
+function isPointerLockGameModeActive() {
+  return Boolean(pc && controlEnabled && viewerVideo && document.pointerLockElement === viewerVideo);
+}
+
+const vHudEscHoldBar = el('vHudEscHoldBar');
+const vHudEscHoldText = el('vHudEscHoldText');
+const vHudEscHoldFill = el('vHudEscHoldFill');
+let escHoldRafId = null;
+
+function renderEscHoldProgressUi() {
+  if (!vHudEscHoldBar) return;
+  const st = escapeHoldController.sampleProgress();
+  if (!st.visible) {
+    vHudEscHoldBar.style.display = 'none';
+    if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    return;
+  }
+  vHudEscHoldBar.style.display = 'flex';
+  const pct = Math.max(0, Math.min(100, Math.round(st.progress * 1000) / 10));
+  const remSec = Math.max(0, st.remainingMs / 1000).toFixed(1);
+  if (vHudEscHoldText) {
+    vHudEscHoldText.textContent = `长按 Esc 退出游戏锁鼠模式 · 剩余 ${remSec}s`;
+  }
+  if (vHudEscHoldFill) {
+    vHudEscHoldFill.style.width = `${pct}%`;
+  }
+  if (st.holding) {
+    escHoldRafId = requestAnimationFrame(renderEscHoldProgressUi);
+  } else if (escHoldRafId !== null) {
+    cancelAnimationFrame(escHoldRafId);
+    escHoldRafId = null;
+  }
+}
+
+const escapeHoldController = createEscapeHoldExitController({
+  holdDurationMs: 3333,
+  showProgressDelayMs: 300,
+  shortTapMaxMs: 500,
+  onProgressStateChange: (st) => {
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    if (st && st.visible) {
+      renderEscHoldProgressUi();
+    } else if (vHudEscHoldBar) {
+      vHudEscHoldBar.style.display = 'none';
+      if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    }
+  },
+  onShortTapEscape: () => {
+    if (!pc || !controlEnabled) return;
+    const wireCode = mapViewerKeyCode('Escape');
+    sendReliable({ t: 'k:down', code: wireCode });
+    sendReliable({ t: 'k:up', code: wireCode });
+  },
+  onHoldExit: () => {
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    if (vHudEscHoldBar) vHudEscHoldBar.style.display = 'none';
+    if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    releaseAllRemoteKeys('esc_hold_exit');
+    unlockBrowserKeyboard();
+    if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
+      const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+      const keepCapture = Boolean(pc && controlEnabled && viewerPrefs.captureSystemKeys !== false && inFullscreen);
+      window.airdeskAPI
+        .viewerSetHotkeyCapture({ active: keepCapture, pointerLockGameMode: false })
+        .catch(() => {});
+    }
+    if (viewerVideo && document.pointerLockElement === viewerVideo) {
+      try {
+        document.exitPointerLock();
+      } catch {}
+    }
+    setViewerStatus('已长按 Esc 3.33 秒退出游戏锁鼠模式');
+  },
+});
+
+function cancelEscapeHoldExit() {
+  escapeHoldController.cancel();
+  if (escHoldRafId !== null) {
+    cancelAnimationFrame(escHoldRafId);
+    escHoldRafId = null;
+  }
+  if (vHudEscHoldBar) vHudEscHoldBar.style.display = 'none';
+  if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+}
+
 function syncHotkeyCaptureState() {
   const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+  const inPointerLock = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
   const wantCapture = isSystemHotkeyCaptureActive();
+  const wantGameMode = Boolean(pc && controlEnabled && inPointerLock);
   if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
-    window.airdeskAPI.viewerSetHotkeyCapture(wantCapture).catch(() => {});
+    window.airdeskAPI
+      .viewerSetHotkeyCapture({ active: wantCapture, pointerLockGameMode: wantGameMode })
+      .catch(() => {});
   }
-  if (wantCapture && inFullscreen) {
+  if ((wantCapture && inFullscreen) || wantGameMode) {
     if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
       navigator.keyboard
         .lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape', 'F11'])
         .then(() => {
           keyboardLockActive = true;
-          setTransferBanner('已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出');
+          setTransferBanner(
+            wantGameMode
+              ? '游戏锁鼠模式：键盘已独占转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
+              : '已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出'
+          );
           if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
           sysKeyBannerTimer = setTimeout(() => {
             sysKeyBannerTimer = null;
-            if (vHudTransferBar && vHudTransferBar.textContent.includes('系统键透传')) {
+            if (
+              vHudTransferBar &&
+              (vHudTransferBar.textContent.includes('系统键透传') ||
+                vHudTransferBar.textContent.includes('游戏锁鼠模式'))
+            ) {
               setTransferBanner('');
             }
-          }, 3000);
+          }, 3500);
         })
         .catch(() => {});
     }
@@ -2578,6 +2686,7 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
 }
 
 async function cleanupRtc() {
+  cancelEscapeHoldExit();
   releaseAllRemoteKeys('cleanup');
   deactivateMachNativePipeline('rtc_cleanup', false);
   if (machVideoDc) {
@@ -4643,6 +4752,7 @@ function wireStageInputHandlers() {
     if (isViewerPointerLockHotkey(e)) {
       e.preventDefault();
       e.stopPropagation();
+      cancelEscapeHoldExit();
       releaseAllRemoteKeys('local_pointer_lock_hotkey');
       toggleViewerPointerLock();
     }
@@ -4660,6 +4770,7 @@ function wireStageInputHandlers() {
     if (isViewerPointerLockHotkey(e)) {
       e.preventDefault();
       e.stopPropagation();
+      cancelEscapeHoldExit();
       releaseAllRemoteKeys('local_pointer_lock_hotkey');
       toggleViewerPointerLock();
       return;
@@ -4667,6 +4778,18 @@ function wireStageInputHandlers() {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
+    if (
+      isPointerLockGameModeActive() &&
+      e.code === 'Escape' &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      e.preventDefault();
+      escapeHoldController.handleKeyDown({ repeat: Boolean(e.repeat) });
+      return;
+    }
     const captureActive = isSystemHotkeyCaptureActive();
     // In windowed / non-captured mode on non-macOS clients, never leak OS Meta/Win or Alt+Tab combos
     // to the remote host (keep macOS Cmd->Ctrl mapping working in windowed mode).
@@ -4691,6 +4814,18 @@ function wireStageInputHandlers() {
     if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
     if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
     if (!controlEnabled || !pc || !e.code) return;
+    if (
+      isPointerLockGameModeActive() &&
+      e.code === 'Escape' &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      e.preventDefault();
+      escapeHoldController.handleKeyUp();
+      return;
+    }
     if (!isSystemHotkeyCaptureActive() && localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
       return;
     }
@@ -4701,11 +4836,13 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('blur', () => {
+    cancelEscapeHoldExit();
     clearPendingPointerFlush();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('stage_blur');
   });
   window.addEventListener('blur', () => {
+    cancelEscapeHoldExit();
     clearPendingPointerFlush();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('window_blur');
@@ -4714,7 +4851,13 @@ function wireStageInputHandlers() {
     if (document.pointerLockElement === viewerVideo) {
       pointerLockEnteredAt = performance.now();
       cursorStallDetector.reset();
+      if (qualityPopoverOpen) setQualityPopoverOpen(false);
+      if (keysPopoverOpen) setKeysPopoverOpen(false);
+      if (audioPopoverOpen) setAudioPopoverOpen(false);
+      if (morePopoverOpen) setMorePopoverOpen(false);
+      if (powerConfirmOpen) closePowerConfirmModal(true);
     } else {
+      cancelEscapeHoldExit();
       pointerLockEnteredAt = 0;
       clearPendingPointerFlush();
     }
@@ -5050,6 +5193,7 @@ async function initViewer() {
         return;
       }
       if (evt.type === 'escape') {
+        cancelEscapeHoldExit();
         unlockBrowserKeyboard();
         releaseAllRemoteKeys('escape_hotkey');
         if (document.pointerLockElement === viewerVideo) {
@@ -5061,6 +5205,16 @@ async function initViewer() {
           document.exitFullscreen().catch(() => {});
         }
         setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏、锁鼠与快捷键透传');
+        return;
+      }
+      if (evt.type === 'game_escape_down') {
+        if (isPointerLockGameModeActive()) {
+          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat) });
+        }
+        return;
+      }
+      if (evt.type === 'game_escape_up') {
+        escapeHoldController.handleKeyUp();
         return;
       }
       if (!controlEnabled || !evt.code) return;
@@ -5444,6 +5598,7 @@ async function initViewer() {
     document.addEventListener(
       'keydown',
       (e) => {
+        if (isPointerLockGameModeActive()) return;
         if ((qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();

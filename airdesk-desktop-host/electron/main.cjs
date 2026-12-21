@@ -552,6 +552,7 @@ const proxyTunHelper = createProxyTunHelper({
   appDataDir: app.getPath('appData'),
 });
 let viewerHotkeyCaptureActive = false;
+let viewerPointerLockGameMode = false;
 
 const lanServerManager = createLanServerManager({
   appVersion: APP_VERSION,
@@ -646,16 +647,25 @@ function toggleAuthoritativeControlFromHotkey() {
 function syncHostGlobalShortcuts() {
   try {
     globalShortcut.unregisterAll();
-    if (!isQuitting && !viewerHotkeyCaptureActive) {
+    if (!isQuitting && !viewerHotkeyCaptureActive && !viewerPointerLockGameMode) {
       registerGlobalShortcuts();
     }
   } catch {}
 }
 
 function setViewerHotkeyCaptureActive(next) {
-  const want = Boolean(next);
-  if (viewerHotkeyCaptureActive === want) return;
-  viewerHotkeyCaptureActive = want;
+  let wantCapture = false;
+  let wantGameMode = false;
+  if (next && typeof next === 'object') {
+    wantCapture = Boolean(next.active);
+    wantGameMode = Boolean(next.pointerLockGameMode);
+  } else {
+    wantCapture = Boolean(next);
+    wantGameMode = false;
+  }
+  if (viewerHotkeyCaptureActive === wantCapture && viewerPointerLockGameMode === wantGameMode) return;
+  viewerHotkeyCaptureActive = wantCapture;
+  viewerPointerLockGameMode = wantGameMode;
   syncHostGlobalShortcuts();
 }
 
@@ -814,7 +824,7 @@ function attachViewerHotkeyCapture(win) {
         return;
       }
     }
-    if (!viewerHotkeyCaptureActive) return;
+    if (!viewerHotkeyCaptureActive && !viewerPointerLockGameMode) return;
     // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
     if (input.control && input.alt && input.shift && code === 'KeyF') {
       if (input.type === 'keyDown') {
@@ -833,13 +843,36 @@ function attachViewerHotkeyCapture(win) {
     if (input.control && input.alt && input.shift && !input.meta && code === 'KeyL') {
       return;
     }
+    // Pointer Lock Game Mode: intercept unmodified Escape BEFORE Chromium ExclusiveAccessManager
+    // so short-tap Esc opens the remote game menu and 3.333s long-press exits Pointer Lock cleanly.
+    // Modified combos like Ctrl+Shift+Esc (Task Manager) or Alt+Esc bypass this and forward normally.
+    if (
+      viewerPointerLockGameMode &&
+      code === 'Escape' &&
+      !input.control &&
+      !input.alt &&
+      !input.shift &&
+      !input.meta
+    ) {
+      event.preventDefault();
+      if (!win.isDestroyed()) {
+        win.webContents.send('airdesk:viewer-captured-key', {
+          type: input.type === 'keyDown' ? 'game_escape_down' : 'game_escape_up',
+          code: 'Escape',
+          isAutoRepeat: Boolean(input.isAutoRepeat),
+        });
+      }
+      return;
+    }
     const shouldIntercept =
       input.meta ||
       code === 'MetaLeft' ||
       code === 'MetaRight' ||
       code === 'F11' ||
+      (viewerPointerLockGameMode && (code === 'F5' || code === 'F12')) ||
       (input.alt &&
-        (code === 'Tab' ||
+        (viewerPointerLockGameMode ||
+          code === 'Tab' ||
           code === 'F4' ||
           code === 'Escape' ||
           code === 'Space' ||
@@ -852,13 +885,14 @@ function attachViewerHotkeyCapture(win) {
           code === 'Equal' ||
           code === 'Minus' ||
           code === 'Digit0' ||
-          (input.shift && code === 'KeyI')));
+          (input.shift && (code === 'KeyI' || code === 'Escape'))));
     if (!shouldIntercept) return;
     event.preventDefault();
     if (!win.isDestroyed()) {
       win.webContents.send('airdesk:viewer-captured-key', {
         type: input.type,
         code,
+        isAutoRepeat: Boolean(input.isAutoRepeat),
       });
     }
   });
@@ -867,7 +901,9 @@ function attachViewerHotkeyCapture(win) {
     setViewerHotkeyCaptureActive(false);
   });
   win.on('leave-full-screen', () => {
-    setViewerHotkeyCaptureActive(false);
+    if (!viewerPointerLockGameMode) {
+      setViewerHotkeyCaptureActive(false);
+    }
   });
 }
 
@@ -2293,7 +2329,7 @@ ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
 ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event, 'viewer');
   setViewerHotkeyCaptureActive(active);
-  return { ok: true, active: viewerHotkeyCaptureActive };
+  return { ok: true, active: viewerHotkeyCaptureActive, pointerLockGameMode: viewerPointerLockGameMode };
 });
 
 ipcMain.handle('airdesk:viewer-open-window', (event, connectSpec) => {

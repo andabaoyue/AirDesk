@@ -369,7 +369,12 @@ const airdeskAPI = Object.freeze({
   viewerComputePasswordProof: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
   viewerSetHotkeyCapture: (active) =>
-    ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
+    ipcRenderer.invoke(
+      'airdesk:viewer-set-hotkey-capture',
+      active && typeof active === 'object'
+        ? { active: Boolean(active.active), pointerLockGameMode: Boolean(active.pointerLockGameMode) }
+        : Boolean(active)
+    ),
   viewerDiscoverLan: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-discover-lan', opts && typeof opts === 'object' ? opts : {}),
   viewerSendWol: (opts) =>

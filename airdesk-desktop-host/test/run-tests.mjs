@@ -10975,6 +10975,102 @@ async function runInputGuardAndCursorUxTests() {
   rampClock += 2600;
   const rampUpRes = rampPipe.handleRttFeedback(48);
   assert.ok(rampUpRes && rampUpRes.action === 'step_up' && rampUpRes.bitrateKbps === 2912, '45%+ short motion must ramp 2600 -> 2912 kbps');
+
+  // 20. Pointer-Lock Game Mode 3.333s long-press Escape controller (4 behavioral scenarios + main.cjs guard)
+  const { createEscapeHoldExitController } = await import('../renderer/modules/input-guard.mjs');
+  let escNow = 10000;
+  let nextTimerId = 1;
+  const timers = new Map();
+  const fakeSetTimer = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, at: escNow + ms });
+    return id;
+  };
+  const fakeClearTimer = (id) => {
+    timers.delete(id);
+  };
+  const advanceEscClock = (deltaMs) => {
+    const target = escNow + deltaMs;
+    while (true) {
+      let earliestId = null;
+      let earliestAt = Infinity;
+      for (const [id, entry] of timers.entries()) {
+        if (entry.at <= target && entry.at < earliestAt) {
+          earliestAt = entry.at;
+          earliestId = id;
+        }
+      }
+      if (earliestId === null) break;
+      const entry = timers.get(earliestId);
+      timers.delete(earliestId);
+      escNow = entry.at;
+      entry.fn();
+    }
+    escNow = target;
+  };
+
+  let shortTaps = 0;
+  let holdExits = 0;
+  const progressEvents = [];
+  const escCtrl = createEscapeHoldExitController({
+    holdDurationMs: 3333,
+    showProgressDelayMs: 300,
+    shortTapMaxMs: 500,
+    nowFn: () => escNow,
+    setTimerFn: fakeSetTimer,
+    clearTimerFn: fakeClearTimer,
+    onProgressStateChange: (st) => progressEvents.push(st),
+    onShortTapEscape: () => { shortTaps += 1; },
+    onHoldExit: () => { holdExits += 1; },
+  });
+
+  // (a) Short tap 120ms: no exit, no progress shown, 1 remote Escape tap emitted
+  assert.equal(escCtrl.handleKeyDown({ repeat: false }), true);
+  advanceEscClock(120);
+  assert.equal(escCtrl.handleKeyUp(), 'short_tap');
+  assert.equal(shortTaps, 1);
+  assert.equal(holdExits, 0);
+  assert.equal(progressEvents.length, 0);
+  assert.equal(timers.size, 0);
+
+  // (b) Mid-hold cancel at 2000ms: progress shown at 300ms, hidden on release, no exit, no remote Escape
+  assert.equal(escCtrl.handleKeyDown({ repeat: false }), true);
+  advanceEscClock(300);
+  assert.equal(progressEvents.length, 1);
+  assert.equal(progressEvents[0].visible, true);
+  advanceEscClock(1700);
+  assert.equal(escCtrl.sampleProgress().holding, true);
+  assert.equal(escCtrl.handleKeyUp(), 'cancelled');
+  assert.equal(shortTaps, 1, 'mid-hold cancel must NOT fire remote Escape');
+  assert.equal(holdExits, 0);
+  assert.equal(progressEvents[progressEvents.length - 1].visible, false);
+  assert.equal(timers.size, 0);
+
+  // (c) Full 3333ms hold with auto-repeats: not exited at 3332ms, exits cleanly at 3333ms without firing Escape
+  assert.equal(escCtrl.handleKeyDown({ repeat: false }), true);
+  advanceEscClock(1000);
+  assert.equal(escCtrl.handleKeyDown({ repeat: true }), false, 'repeat events must be ignored');
+  advanceEscClock(2332); // elapsed = 3332ms
+  assert.equal(holdExits, 0, 'must not exit at 3332ms');
+  advanceEscClock(1); // elapsed = 3333ms
+  assert.equal(holdExits, 1, 'must exit at exact 3333ms');
+  assert.equal(shortTaps, 1, 'hold exit must NOT fire remote Escape');
+  assert.equal(escCtrl.isHolding(), false);
+  assert.equal(escCtrl.handleKeyUp(), false, 'subsequent keyup after exit is a no-op');
+
+  // (d) External cancel (blur / disconnect / Ctrl+Alt+Shift+L): clears timers, advancing 5000ms fires nothing
+  assert.equal(escCtrl.handleKeyDown({ repeat: false }), true);
+  advanceEscClock(1500);
+  assert.equal(escCtrl.cancel(), true);
+  advanceEscClock(5000);
+  assert.equal(holdExits, 1, 'cancelled hold must never ghost-fire');
+  assert.equal(shortTaps, 1);
+  assert.equal(timers.size, 0);
+
+  // Static check: main.cjs supports viewerPointerLockGameMode + unmodified Escape interception
+  const mainCjsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  assert.ok(mainCjsSrc.includes('viewerPointerLockGameMode'), 'main.cjs must track viewerPointerLockGameMode');
+  assert.ok(mainCjsSrc.includes("type: input.type === 'keyDown' ? 'game_escape_down' : 'game_escape_up'"), 'main.cjs must forward unmodified Escape in game mode');
 }
 
 await runInputGuardAndCursorUxTests();

@@ -387,3 +387,129 @@ export function resolveViewerCursorStyle({
   }
   return normalizeShape(lastRemoteCursorShape);
 }
+
+/**
+ * Pure state machine for Pointer-Lock Game Mode Escape handling:
+ * - Short tap (< shortTapMaxMs, default 500ms): forwards a clean Escape tap to remote PC without exiting Pointer Lock.
+ * - Mid-hold cancellation (shortTapMaxMs .. holdDurationMs - 1): hides progress overlay, cancels exit, does NOT fire remote Escape.
+ * - Sustained hold (>= holdDurationMs, default 3333ms): triggers clean Pointer Lock / Game Mode exit without sending stuck Escape.
+ * - Any cancel() (blur / disconnect / Ctrl+Alt+Shift+L/F / external unlock) clears all timers immediately.
+ */
+export function createEscapeHoldExitController({
+  holdDurationMs = 3333,
+  showProgressDelayMs = 300,
+  shortTapMaxMs = 500,
+  nowFn = () => Date.now(),
+  setTimerFn = (fn, ms) => setTimeout(fn, ms),
+  clearTimerFn = (id) => clearTimeout(id),
+  onProgressStateChange = () => {},
+  onShortTapEscape = () => {},
+  onHoldExit = () => {},
+} = {}) {
+  let holding = false;
+  let holdStartedAt = 0;
+  let progressVisible = false;
+  let showTimerId = null;
+  let exitTimerId = null;
+
+  function clearTimers() {
+    if (showTimerId !== null) {
+      clearTimerFn(showTimerId);
+      showTimerId = null;
+    }
+    if (exitTimerId !== null) {
+      clearTimerFn(exitTimerId);
+      exitTimerId = null;
+    }
+  }
+
+  function emitProgress(visible) {
+    if (progressVisible === visible) return;
+    progressVisible = visible;
+    try {
+      onProgressStateChange(sampleProgress());
+    } catch {}
+  }
+
+  function sampleProgress() {
+    if (!holding) {
+      return {
+        holding: false,
+        visible: false,
+        elapsedMs: 0,
+        remainingMs: holdDurationMs,
+        progress: 0,
+      };
+    }
+    const elapsedMs = Math.max(0, nowFn() - holdStartedAt);
+    const remainingMs = Math.max(0, holdDurationMs - elapsedMs);
+    const progress = holdDurationMs > 0 ? Math.min(1, elapsedMs / holdDurationMs) : 1;
+    return {
+      holding: true,
+      visible: progressVisible,
+      elapsedMs,
+      remainingMs,
+      progress,
+    };
+  }
+
+  function handleKeyDown({ repeat = false } = {}) {
+    if (repeat || holding) return false;
+    holding = true;
+    holdStartedAt = nowFn();
+    progressVisible = false;
+    clearTimers();
+    showTimerId = setTimerFn(() => {
+      showTimerId = null;
+      if (!holding) return;
+      emitProgress(true);
+    }, showProgressDelayMs);
+    exitTimerId = setTimerFn(() => {
+      exitTimerId = null;
+      if (!holding) return;
+      holding = false;
+      holdStartedAt = 0;
+      clearTimers();
+      emitProgress(false);
+      try {
+        onHoldExit();
+      } catch {}
+    }, holdDurationMs);
+    return true;
+  }
+
+  function handleKeyUp() {
+    if (!holding) return false;
+    const elapsedMs = Math.max(0, nowFn() - holdStartedAt);
+    holding = false;
+    holdStartedAt = 0;
+    clearTimers();
+    emitProgress(false);
+    if (elapsedMs < shortTapMaxMs) {
+      try {
+        onShortTapEscape();
+      } catch {}
+      return 'short_tap';
+    }
+    return 'cancelled';
+  }
+
+  function cancel() {
+    const wasActive = holding || progressVisible || showTimerId !== null || exitTimerId !== null;
+    holding = false;
+    holdStartedAt = 0;
+    clearTimers();
+    if (progressVisible) {
+      emitProgress(false);
+    }
+    return wasActive;
+  }
+
+  return {
+    handleKeyDown,
+    handleKeyUp,
+    cancel,
+    sampleProgress,
+    isHolding: () => holding,
+  };
+}
