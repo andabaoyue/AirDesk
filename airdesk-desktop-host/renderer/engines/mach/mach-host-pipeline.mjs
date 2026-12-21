@@ -196,6 +196,9 @@ export function createMachHostPipeline({
     txWindowBytes = 0;
     actualTxKbps = 0;
     hasTxSample = false;
+    sentFrames = 0;
+    droppedDeltaFrames = 0;
+    droppedIdrFrames = 0;
     active = true;
     needIdrAfterDrain = false;
   }
@@ -266,10 +269,10 @@ export function createMachHostPipeline({
     const inColdStart = sessionStartAt > 0 && now - sessionStartAt < 5000;
 
     const tierDef = MACH_SCALE_TIERS[currentScaleTier];
-    // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s) under real load or congestion
-    // (never downscale an idle static desktop merely because of external RTT jitter).
+    // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s) under real active load
+    // (never downscale an idle static desktop merely because an earlier congestion ceiling exists).
     const underRealLoadOrCongestion =
-      !hasTxSample || actualTxKbps >= currentBitrateKbps * 0.5 || congestionCeilingKbps !== null;
+      !hasTxSample || actualTxKbps >= currentBitrateKbps * 0.5;
     if (
       !inColdStart &&
       currentScaleTier < MACH_SCALE_TIERS.length - 1 &&
@@ -373,22 +376,30 @@ export function createMachHostPipeline({
       const hasQueuePressure = Boolean(dc && Number(dc.bufferedAmount) > 32 * 1024);
       const isSevereSpike = rtt > bloatThreshold + 50;
       // Require 2 consecutive elevated samples, SCTP queue pressure, or severe spike (> +50ms over threshold)
-      // so isolated single-sample WAN jitter (e.g. 79ms) never triggers a death-spiral ceiling lock.
+      // and a 2500ms drain cooldown so one congestion wave cannot double-tap bitrate while ICE RTT drains.
       if (
         (bloatStreak >= 2 || hasQueuePressure || isSevereSpike) &&
-        now - lastRttAdjustAt >= 800 &&
+        now - lastRttAdjustAt >= 2500 &&
         currentBitrateKbps > minBitrateKbps
       ) {
         lastRttAdjustAt = now;
+        bloatStreak = 0;
         const isIdleJitter = hasTxSample && actualTxKbps < currentBitrateKbps * 0.5;
         const isSaturated = !isIdleJitter;
         if (isSaturated) {
           const stepTarget = Math.round(currentBitrateKbps * 0.65);
-          const capByActual = actualTxKbps > 0 ? Math.round(actualTxKbps * 0.85) : stepTarget;
+          // Only clamp by actualTxKbps when actively saturated (>=70% of target) so stopping motion
+          // right after a spike cannot crush bitrate down to an idle-rate floor.
+          const capByActual =
+            actualTxKbps >= currentBitrateKbps * 0.7 ? Math.round(actualTxKbps * 0.85) : stepTarget;
           currentBitrateKbps = Math.max(minBitrateKbps, Math.min(stepTarget, capByActual));
           congestionCeilingKbps = Math.max(
             minBitrateKbps,
-            Math.round((actualTxKbps > 0 ? Math.min(currentBitrateKbps, actualTxKbps) : currentBitrateKbps) * 1.05)
+            Math.round(
+              (actualTxKbps >= currentBitrateKbps * 0.7
+                ? Math.min(currentBitrateKbps, actualTxKbps)
+                : currentBitrateKbps) * 1.05
+            )
           );
           congestionCeilingUntilAt = now + 8000;
           cleanSinceAt = now;
@@ -441,9 +452,12 @@ export function createMachHostPipeline({
         : maxBitrateKbps;
 
     if (rtt <= recoverThreshold && currentBitrateKbps < effectiveMaxKbps) {
-      // On WAN, never blind-ramp during static/idle desktop when actual throughput is far below target.
+      // On WAN, avoid blind-ramping above the 2200 kbps baseline during static/idle desktop,
+      // but allow low-bitrate self-healing up to 2200 kbps once congestion ceiling has cleared cleanly.
       const isFastLan = !isWanPath && rtt <= 12 && baselineRttMs <= 12;
-      if (!isFastLan && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6) {
+      const canStaticSelfHeal =
+        isWanPath && congestionCeilingKbps === null && currentBitrateKbps < 2200;
+      if (!isFastLan && !canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6) {
         healthyRttStreak = 0;
         evaluateAdaptiveScaleTier(now, rtt);
         return null;
@@ -455,7 +469,11 @@ export function createMachHostPipeline({
       if (healthyRttStreak >= neededStreak && now - lastRttAdjustAt >= cooldownMs) {
         healthyRttStreak = 0;
         lastRttAdjustAt = now;
-        currentBitrateKbps = Math.min(effectiveMaxKbps, Math.round(currentBitrateKbps * factor));
+        const stepCap =
+          canStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6
+            ? Math.min(effectiveMaxKbps, 2200)
+            : effectiveMaxKbps;
+        currentBitrateKbps = Math.min(stepCap, Math.round(currentBitrateKbps * factor));
         onReconfigureBitrate(currentBitrateKbps);
         evaluateAdaptiveScaleTier(now, rtt);
         return { action: 'step_up', bitrateKbps: currentBitrateKbps, rttMs: rtt, baselineRttMs };

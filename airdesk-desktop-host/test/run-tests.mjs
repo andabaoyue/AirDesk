@@ -10901,6 +10901,34 @@ async function runInputGuardAndCursorUxTests() {
   assert.equal(wanEvents.length, 1);
   assert.deepEqual(wanEvents[0].scaleTarget, { width: 1920, height: 1200, tier: 2 });
   assert.equal(dupScaleEvents.length, 0, 'setWanPath must merge scaleTarget instead of firing duplicate onReconfigureResolution');
+
+  // 18. Post-4d5d26e P0/P1 regressions: no 1s double-tap after brake, static self-heal up to 2200, configure() resets drop counters
+  let waveClock = 100000;
+  const wavePipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => waveClock,
+  });
+  wavePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 3800, minKbps: 800, isWanPath: true });
+  wavePipe.handleRttFeedback(48);
+  waveClock += 2600;
+  const firstBrake = wavePipe.handleRttFeedback(230); // severe spike -> 3800 * 0.65 = 2470
+  assert.equal(firstBrake.action, 'step_down');
+  assert.equal(firstBrake.bitrateKbps, 2470);
+  // 1.2s later, still draining -> must NOT double-tap within 2500ms cooldown
+  waveClock += 1200;
+  assert.equal(wavePipe.handleRttFeedback(200), null, 'must not double-tap within 2500ms drain cooldown');
+  // Static self-heal when ceiling cleared and bitrate < 2200
+  wavePipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 900, minKbps: 800, isWanPath: true });
+  assert.equal(wavePipe.getStats().sentFrames, 0, 'configure() must reset sentFrames');
+  assert.equal(wavePipe.getStats().droppedDeltaFrames, 0, 'configure() must reset droppedDeltaFrames');
+  wavePipe.handleSidecarFrame(deltaBuf);
+  waveClock += 1200;
+  wavePipe.handleSidecarFrame(deltaBuf);
+  waveClock += 3000;
+  wavePipe.handleRttFeedback(48);
+  waveClock += 3000;
+  const selfHeal = wavePipe.handleRttFeedback(48);
+  assert.ok(selfHeal && selfHeal.action === 'step_up' && selfHeal.bitrateKbps > 900, 'clean static desktop < 2200 kbps must self-heal upward');
 }
 
 await runInputGuardAndCursorUxTests();

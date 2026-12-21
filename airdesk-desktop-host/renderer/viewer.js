@@ -1729,6 +1729,8 @@ function applyViewerScaleMode() {
   if (viewerMachCanvas) {
     const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
     if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
+      viewerMachCanvas.style.left = '';
+      viewerMachCanvas.style.top = '';
       viewerMachCanvas.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
       viewerMachCanvas.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
       viewerMachCanvas.style.objectFit = 'none';
@@ -1746,6 +1748,8 @@ function applyViewerScaleMode() {
         dpr,
       });
       if (geo.backingWidth > 0 && geo.backingHeight > 0) {
+        viewerMachCanvas.style.left = `${Math.round(geo.cssLeft * 100) / 100}px`;
+        viewerMachCanvas.style.top = `${Math.round(geo.cssTop * 100) / 100}px`;
         viewerMachCanvas.style.width = `${Math.round(geo.cssWidth * 100) / 100}px`;
         viewerMachCanvas.style.height = `${Math.round(geo.cssHeight * 100) / 100}px`;
         viewerMachCanvas.style.objectFit = 'fill';
@@ -1753,11 +1757,15 @@ function applyViewerScaleMode() {
           machWebCodecsDecoder.setRenderBackingSize(geo.backingWidth, geo.backingHeight);
         }
       } else {
+        viewerMachCanvas.style.left = '';
+        viewerMachCanvas.style.top = '';
         viewerMachCanvas.style.width = '';
         viewerMachCanvas.style.height = '';
         viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
       }
     } else {
+      viewerMachCanvas.style.left = '';
+      viewerMachCanvas.style.top = '';
       viewerMachCanvas.style.width = '';
       viewerMachCanvas.style.height = '';
       viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
