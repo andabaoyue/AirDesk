@@ -28,6 +28,9 @@ const EMPTY = {
   bitDepth: null, // 8 | 10
   captureApi: null, // 'dxgi' | 'wgc' | 'chromium'
   fallbackReason: null,
+  isWanPath: null,
+  droppedDeltaFrames: null,
+  congestionCeilingKbps: null,
   rx: null, // 接收端回传的解码/缓冲遥测（rxFps/decodeMs/decoder/hw/jbMs/jbTargetMs/jbMinMs/dropped/freezes/rxKbps/rttMs）
 };
 
@@ -107,6 +110,9 @@ function appendTelemetryRecord(snap) {
       bitDepth: snap.bitDepth,
       captureApi: snap.captureApi,
       fallbackReason: snap.fallbackReason,
+      isWanPath: snap.isWanPath,
+      droppedDeltaFrames: snap.droppedDeltaFrames,
+      congestionCeilingKbps: snap.congestionCeilingKbps,
       rx: snap.rx,
     };
     fs.appendFileSync(telemetryLogPath, JSON.stringify(entry) + '\n', 'utf8');
@@ -152,6 +158,9 @@ function updateEncoderDiagnostics(payload) {
     bitDepth: isNum(payload.bitDepth) ? Math.round(payload.bitDepth) : null,
     captureApi: strOrNull(payload.captureApi, 32),
     fallbackReason: strOrNull(payload.fallbackReason, 64),
+    isWanPath: typeof payload.isWanPath === 'boolean' ? payload.isWanPath : null,
+    droppedDeltaFrames: isNum(payload.droppedDeltaFrames) ? Math.round(payload.droppedDeltaFrames) : null,
+    congestionCeilingKbps: isNum(payload.congestionCeilingKbps) ? Math.round(payload.congestionCeilingKbps) : null,
     rx: sanitizeRxDiag(payload.rx),
   };
   appendTelemetryRecord(snapshot);

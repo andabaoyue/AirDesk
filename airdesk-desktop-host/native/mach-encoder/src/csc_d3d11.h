@@ -8,8 +8,8 @@
 
 namespace airdesk {
 
-// Hardware-accelerated RGB/BGRA/HDR -> NV12 color converter using D3D11 VideoProcessorBlt
-// (100% compatible with NVIDIA/AMD/Intel drivers; avoids invalid DXGI_FORMAT_NV12 UAV binding).
+// Hardware-accelerated RGB/BGRA/HDR -> NV12 color converter + single-pass GPU scaler
+// using D3D11 VideoProcessorBlt (100% compatible with NVIDIA/AMD/Intel drivers).
 class D3D11ColorConverter {
  public:
   D3D11ColorConverter() = default;
@@ -17,17 +17,33 @@ class D3D11ColorConverter {
 
   static bool selfTestCompile(std::string& errOut);
 
-  bool init(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t width, uint32_t height, std::string& errOut);
+  bool init(
+      ID3D11Device* device,
+      ID3D11DeviceContext* context,
+      uint32_t inWidth,
+      uint32_t inHeight,
+      uint32_t outWidth,
+      uint32_t outHeight,
+      std::string& errOut);
+
+  bool init(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t width, uint32_t height, std::string& errOut) {
+    return init(device, context, width, height, width, height, errOut);
+  }
+
   void shutdown();
 
   bool convertBgraToNv12(ID3D11Texture2D* inputTex);
   ID3D11Texture2D* nv12Texture() const { return nv12Tex_.Get(); }
+  uint32_t inputWidth() const { return inWidth_; }
+  uint32_t inputHeight() const { return inHeight_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
 
  private:
   ID3D11Device* device_ = nullptr;
   ID3D11DeviceContext* context_ = nullptr;
+  uint32_t inWidth_ = 0;
+  uint32_t inHeight_ = 0;
   uint32_t width_ = 0;
   uint32_t height_ = 0;
 

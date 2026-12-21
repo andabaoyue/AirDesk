@@ -1,6 +1,7 @@
 // AirDesk v0.28.0 — Host-side Mach Phase 2 pipeline coordinator
 // Fragments raw Sidecar frames into AMF1 packets, enforces mach-video DC backpressure,
-// throttles PLI -> ForceIDR, and triggers seamless fallback to Phase 1 WebRTC on error.
+// throttles PLI -> ForceIDR, runs WAN anti-bufferbloat + full-bandwidth adaptive GPU scaling,
+// and triggers seamless fallback to Phase 1 WebRTC on error.
 
 import {
   AMF1_HEADER_BYTES,
@@ -9,11 +10,55 @@ import {
   fragmentMachFrame,
 } from './mach-packet.mjs';
 
+export const MACH_SCALE_TIERS = Object.freeze([
+  Object.freeze({ tier: 0, maxLongEdge: 0, downKbps: 8500, upKbps: Infinity }),
+  Object.freeze({ tier: 1, maxLongEdge: 2560, downKbps: 5000, upKbps: 12000 }),
+  Object.freeze({ tier: 2, maxLongEdge: 1920, downKbps: 2000, upKbps: 7500 }),
+  Object.freeze({ tier: 3, maxLongEdge: 1600, downKbps: 1300, upKbps: 3200 }),
+  Object.freeze({ tier: 4, maxLongEdge: 1280, downKbps: 0, upKbps: 2000 }),
+]);
+
+export function computeScaledDimensions(sourceWidth, sourceHeight, maxLongEdge = 0) {
+  const srcW = Math.max(0, Math.round(Number(sourceWidth) || 0)) & ~1;
+  const srcH = Math.max(0, Math.round(Number(sourceHeight) || 0)) & ~1;
+  if (srcW < 64 || srcH < 64) return { width: srcW, height: srcH };
+  const limit = Math.max(0, Math.round(Number(maxLongEdge) || 0)) & ~1;
+  if (limit <= 0 || Math.max(srcW, srcH) <= limit) {
+    return { width: srcW, height: srcH };
+  }
+  if (srcW >= srcH) {
+    const outW = Math.max(64, limit);
+    const outH = Math.max(64, Math.round((srcH * outW) / srcW) & ~1);
+    return { width: outW, height: outH };
+  }
+  const outH = Math.max(64, limit);
+  const outW = Math.max(64, Math.round((srcW * outH) / srcH) & ~1);
+  return { width: outW, height: outH };
+}
+
+export function resolveInitialScaleTier({
+  isWanPath = false,
+  scalePolicy = 'auto',
+  sourceWidth = 0,
+  sourceHeight = 0,
+} = {}) {
+  const policy = scalePolicy === 'native' ? 'native' : 'auto';
+  const srcW = Math.max(0, Math.round(Number(sourceWidth) || 0)) & ~1;
+  const srcH = Math.max(0, Math.round(Number(sourceHeight) || 0)) & ~1;
+  if (!isWanPath || policy === 'native' || Math.max(srcW, srcH) <= 1920) {
+    return { tier: 0, width: srcW, height: srcH };
+  }
+  const dims = computeScaledDimensions(srcW, srcH, MACH_SCALE_TIERS[2].maxLongEdge);
+  return { tier: 2, width: dims.width, height: dims.height };
+}
+
 export function createMachHostPipeline({
   getDataChannel = () => null,
   getSctpMaxMessageSize = () => 16384,
   onRequestIdr = () => {},
   onReconfigureBitrate = () => {},
+  onReconfigureResolution = () => {},
+  onWanPathChanged = () => {},
   onFallback = () => {},
   nowFn = () => Date.now(),
   deltaDropThresholdBytes = 256 * 1024,
@@ -21,6 +66,9 @@ export function createMachHostPipeline({
   idrDropThresholdBytes = 1024 * 1024,
   drainResumeThresholdBytes = 128 * 1024,
   pliThrottleMs = 200,
+  scaleDownHoldMs = 8000,
+  scaleUpHoldMs = 15000,
+  scaleCooldownMs = 20000,
 } = {}) {
   let active = false;
   let frameSeq = 0;
@@ -30,6 +78,16 @@ export function createMachHostPipeline({
   let currentBitrateKbps = 40000;
   let minBitrateKbps = 800;
   let isWanPath = false;
+  let scalePolicy = 'auto';
+  let sourceWidth = 0;
+  let sourceHeight = 0;
+  let currentScaleTier = 0;
+  let currentEncodedWidth = 0;
+  let currentEncodedHeight = 0;
+  let downscaleSinceAt = 0;
+  let upscaleSinceAt = 0;
+  let upscaleWindowDropsBase = 0;
+  let lastScaleChangeAt = 0;
   let baselineRttMs = null;
   let healthyRttStreak = 0;
   let wanRttStreak = 0;
@@ -45,10 +103,73 @@ export function createMachHostPipeline({
   let droppedDeltaFrames = 0;
   let droppedIdrFrames = 0;
 
-  function configure({ bitrateKbps = 40000, initialBitrateKbps = null, minKbps = 800, isWanPath: wan = false } = {}) {
+  function applyScaleTier(nextTier, now, { forceEmit = false } = {}) {
+    const clampedTier = Math.max(0, Math.min(MACH_SCALE_TIERS.length - 1, nextTier));
+    const maxEdge = MACH_SCALE_TIERS[clampedTier].maxLongEdge;
+    const dims = computeScaledDimensions(sourceWidth, sourceHeight, maxEdge);
+    const dimsChanged =
+      dims.width > 0 &&
+      dims.height > 0 &&
+      (dims.width !== currentEncodedWidth || dims.height !== currentEncodedHeight);
+    if (!forceEmit && clampedTier === currentScaleTier && !dimsChanged) {
+      return null;
+    }
+    currentScaleTier = clampedTier;
+    if (dims.width > 0 && dims.height > 0) {
+      currentEncodedWidth = dims.width;
+      currentEncodedHeight = dims.height;
+    }
+    lastScaleChangeAt = now;
+    downscaleSinceAt = 0;
+    upscaleSinceAt = 0;
+    upscaleWindowDropsBase = droppedDeltaFrames + droppedIdrFrames;
+    if (currentEncodedWidth >= 64 && currentEncodedHeight >= 64) {
+      onReconfigureResolution({
+        width: currentEncodedWidth,
+        height: currentEncodedHeight,
+        tier: currentScaleTier,
+      });
+      return {
+        action: 'scale_change',
+        tier: currentScaleTier,
+        width: currentEncodedWidth,
+        height: currentEncodedHeight,
+      };
+    }
+    return null;
+  }
+
+  function configure({
+    bitrateKbps = 40000,
+    initialBitrateKbps = null,
+    minKbps = 800,
+    isWanPath: wan = false,
+    scalePolicy: policy = 'auto',
+    sourceWidth: srcW = 0,
+    sourceHeight: srcH = 0,
+    initialScaleTier = null,
+  } = {}) {
     maxBitrateKbps = Math.max(800, Math.round(Number(bitrateKbps) || 40000));
     minBitrateKbps = Math.max(800, Math.min(maxBitrateKbps, Math.round(Number(minKbps) || 800)));
     isWanPath = Boolean(wan);
+    scalePolicy = policy === 'native' ? 'native' : 'auto';
+    sourceWidth = Math.max(0, Math.round(Number(srcW) || 0)) & ~1;
+    sourceHeight = Math.max(0, Math.round(Number(srcH) || 0)) & ~1;
+    const initScale =
+      Number.isInteger(initialScaleTier) && initialScaleTier >= 0 && initialScaleTier < MACH_SCALE_TIERS.length
+        ? {
+            tier: initialScaleTier,
+            ...computeScaledDimensions(sourceWidth, sourceHeight, MACH_SCALE_TIERS[initialScaleTier].maxLongEdge),
+          }
+        : resolveInitialScaleTier({ isWanPath, scalePolicy, sourceWidth, sourceHeight });
+    currentScaleTier = initScale.tier;
+    currentEncodedWidth = initScale.width;
+    currentEncodedHeight = initScale.height;
+    downscaleSinceAt = 0;
+    upscaleSinceAt = 0;
+    upscaleWindowDropsBase = 0;
+    lastScaleChangeAt = 0;
+
     const initVal = Number(initialBitrateKbps);
     currentBitrateKbps =
       Number.isFinite(initVal) && initVal > 0
@@ -69,6 +190,26 @@ export function createMachHostPipeline({
     needIdrAfterDrain = false;
   }
 
+  function setScalePolicy(nextPolicy) {
+    const normalized = nextPolicy === 'native' ? 'native' : 'auto';
+    if (normalized === scalePolicy) return null;
+    scalePolicy = normalized;
+    if (!active || sourceWidth < 64 || sourceHeight < 64) return null;
+    const now = nowFn();
+    if (scalePolicy === 'native') {
+      if (currentScaleTier !== 0) {
+        return applyScaleTier(0, now, { forceEmit: true });
+      }
+      return null;
+    }
+    // Switched back to 'auto' on WAN: jump directly to sweet-spot tier if currently native on >1920 display
+    if (isWanPath && currentScaleTier === 0 && Math.max(sourceWidth, sourceHeight) > 1920) {
+      const targetTier = currentBitrateKbps < 2000 ? 3 : 2;
+      return applyScaleTier(targetTier, now, { forceEmit: true });
+    }
+    return null;
+  }
+
   function setWanPath(wan) {
     const next = Boolean(wan);
     if (next && !isWanPath) {
@@ -78,7 +219,89 @@ export function createMachHostPipeline({
         currentBitrateKbps = maxBitrateKbps;
         onReconfigureBitrate(currentBitrateKbps);
       }
+      onWanPathChanged(true);
+      if (active && scalePolicy === 'auto' && currentScaleTier === 0 && Math.max(sourceWidth, sourceHeight) > 1920) {
+        applyScaleTier(2, nowFn(), { forceEmit: true });
+      }
     }
+  }
+
+  function evaluateAdaptiveScaleTier(now = nowFn(), rttMs = null) {
+    if (!active || sourceWidth < 64 || sourceHeight < 64) return null;
+    if (!isWanPath || scalePolicy === 'native') {
+      downscaleSinceAt = 0;
+      upscaleSinceAt = 0;
+      if (currentScaleTier !== 0) {
+        return applyScaleTier(0, now, { forceEmit: true });
+      }
+      return null;
+    }
+
+    if (lastScaleChangeAt > 0 && now - lastScaleChangeAt < scaleCooldownMs) {
+      return null;
+    }
+
+    const tierDef = MACH_SCALE_TIERS[currentScaleTier];
+    // Downscale check: sustained low bitrate for >= scaleDownHoldMs (8s)
+    if (currentScaleTier < MACH_SCALE_TIERS.length - 1 && currentBitrateKbps < tierDef.downKbps) {
+      upscaleSinceAt = 0;
+      if (downscaleSinceAt === 0) {
+        downscaleSinceAt = now;
+        return null;
+      }
+      if (now - downscaleSinceAt >= scaleDownHoldMs) {
+        // Skip directly to a lower tier that actually reduces dimensions
+        let candidate = currentScaleTier + 1;
+        while (candidate < MACH_SCALE_TIERS.length) {
+          const candDims = computeScaledDimensions(sourceWidth, sourceHeight, MACH_SCALE_TIERS[candidate].maxLongEdge);
+          if (candDims.width < currentEncodedWidth || candDims.height < currentEncodedHeight) {
+            return applyScaleTier(candidate, now);
+          }
+          candidate += 1;
+        }
+      }
+      return null;
+    }
+    downscaleSinceAt = 0;
+
+    // Upscale check: sustained high bitrate across +40% hysteresis band for >= scaleUpHoldMs (15s),
+    // zero packet drops in window, and stable RTT.
+    if (currentScaleTier > 0 && currentBitrateKbps >= tierDef.upKbps) {
+      const totalDrops = droppedDeltaFrames + droppedIdrFrames;
+      const rttStable =
+        rttMs === null ||
+        baselineRttMs === null ||
+        rttMs <= Math.max(baselineRttMs + 18, baselineRttMs * 1.35);
+      if (!rttStable) {
+        upscaleSinceAt = 0;
+        return null;
+      }
+      if (upscaleSinceAt === 0) {
+        upscaleSinceAt = now;
+        upscaleWindowDropsBase = totalDrops;
+        return null;
+      }
+      if (totalDrops > upscaleWindowDropsBase) {
+        // Reset upscale hold window whenever a drop occurs
+        upscaleSinceAt = now;
+        upscaleWindowDropsBase = totalDrops;
+        return null;
+      }
+      if (now - upscaleSinceAt >= scaleUpHoldMs) {
+        let candidate = currentScaleTier - 1;
+        while (candidate >= 0) {
+          const candDims = computeScaledDimensions(sourceWidth, sourceHeight, MACH_SCALE_TIERS[candidate].maxLongEdge);
+          if (candDims.width > currentEncodedWidth || candDims.height > currentEncodedHeight || candidate === 0) {
+            return applyScaleTier(candidate, now);
+          }
+          candidate -= 1;
+        }
+      }
+      return null;
+    }
+
+    upscaleSinceAt = 0;
+    return null;
   }
 
   function handleRttFeedback(rttMs) {
@@ -87,7 +310,7 @@ export function createMachHostPipeline({
     if (!Number.isFinite(rtt) || rtt <= 0) return null;
     const now = nowFn();
     if (!isWanPath) {
-      if (rtt > 20) {
+      if (rtt > 25) {
         wanRttStreak += 1;
         if (wanRttStreak >= 2) {
           setWanPath(true);
@@ -109,52 +332,84 @@ export function createMachHostPipeline({
       Math.max(100, baselineRttMs * 1.8),
       baselineRttMs + Math.max(35, baselineRttMs * 0.5)
     );
-    const recoverThreshold = Math.max(80, baselineRttMs * 1.35);
+    const recoverThreshold = isWanPath
+      ? Math.min(Math.max(80, baselineRttMs * 1.35), baselineRttMs + 18)
+      : Math.max(80, baselineRttMs * 1.35);
 
     if (rtt > bloatThreshold) {
       healthyRttStreak = 0;
       if (now - lastRttAdjustAt >= 800 && currentBitrateKbps > minBitrateKbps) {
         lastRttAdjustAt = now;
-        const stepTarget = Math.round(currentBitrateKbps * 0.65);
-        const capByActual = actualTxKbps > 0 ? Math.round(actualTxKbps * 0.85) : stepTarget;
-        currentBitrateKbps = Math.max(minBitrateKbps, Math.min(stepTarget, capByActual));
-        congestionCeilingKbps = Math.max(
-          minBitrateKbps,
-          Math.round((actualTxKbps > 0 ? Math.min(currentBitrateKbps, actualTxKbps) : currentBitrateKbps) * 1.05)
-        );
-        congestionCeilingUntilAt = now + 20000;
+        const isIdleJitter = sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.5;
+        const isSaturated = !isIdleJitter;
+        if (isSaturated) {
+          const stepTarget = Math.round(currentBitrateKbps * 0.65);
+          const capByActual = actualTxKbps > 0 ? Math.round(actualTxKbps * 0.85) : stepTarget;
+          currentBitrateKbps = Math.max(minBitrateKbps, Math.min(stepTarget, capByActual));
+          congestionCeilingKbps = Math.max(
+            minBitrateKbps,
+            Math.round((actualTxKbps > 0 ? Math.min(currentBitrateKbps, actualTxKbps) : currentBitrateKbps) * 1.05)
+          );
+          congestionCeilingUntilAt = now + 15000;
+        } else {
+          // Idle/low-load external jitter: gentle backoff without locking a low ceiling
+          currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 0.8));
+        }
         onReconfigureBitrate(currentBitrateKbps);
-        return { action: 'step_down', bitrateKbps: currentBitrateKbps, rttMs: rtt, baselineRttMs };
+        evaluateAdaptiveScaleTier(now, rtt);
+        return {
+          action: 'step_down',
+          bitrateKbps: currentBitrateKbps,
+          rttMs: rtt,
+          baselineRttMs,
+          saturated: isSaturated,
+        };
       }
+      evaluateAdaptiveScaleTier(now, rtt);
       return null;
     }
 
+    // Gradually relax congestion ceiling by +5% every 15s of clean operation
+    if (congestionCeilingKbps !== null && now >= congestionCeilingUntilAt) {
+      const relaxed = Math.round(congestionCeilingKbps * 1.05);
+      if (relaxed >= maxBitrateKbps) {
+        congestionCeilingKbps = null;
+        congestionCeilingUntilAt = 0;
+      } else {
+        congestionCeilingKbps = relaxed;
+        congestionCeilingUntilAt = now + 15000;
+      }
+    }
+
     const effectiveMaxKbps =
-      congestionCeilingKbps !== null && now < congestionCeilingUntilAt
+      congestionCeilingKbps !== null
         ? Math.min(maxBitrateKbps, congestionCeilingKbps)
         : maxBitrateKbps;
 
     if (rtt <= recoverThreshold && currentBitrateKbps < effectiveMaxKbps) {
       // On WAN, never blind-ramp during static/idle desktop when actual throughput is far below target.
       const isFastLan = !isWanPath && rtt <= 12 && baselineRttMs <= 12;
-      if (!isFastLan && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.72) {
+      if (!isFastLan && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.6) {
         healthyRttStreak = 0;
+        evaluateAdaptiveScaleTier(now, rtt);
         return null;
       }
       healthyRttStreak += 1;
-      const neededStreak = isFastLan ? 1 : 3;
-      const cooldownMs = isFastLan ? 1000 : 4000;
-      const factor = isFastLan ? 2.0 : 1.1;
+      const neededStreak = isFastLan ? 1 : 2;
+      const cooldownMs = isFastLan ? 1000 : 3000;
+      const factor = isFastLan ? 2.0 : 1.12;
       if (healthyRttStreak >= neededStreak && now - lastRttAdjustAt >= cooldownMs) {
         healthyRttStreak = 0;
         lastRttAdjustAt = now;
         currentBitrateKbps = Math.min(effectiveMaxKbps, Math.round(currentBitrateKbps * factor));
         onReconfigureBitrate(currentBitrateKbps);
+        evaluateAdaptiveScaleTier(now, rtt);
         return { action: 'step_up', bitrateKbps: currentBitrateKbps, rttMs: rtt, baselineRttMs };
       }
     } else {
       healthyRttStreak = 0;
     }
+    evaluateAdaptiveScaleTier(now, rtt);
     return null;
   }
 
@@ -289,6 +544,12 @@ export function createMachHostPipeline({
     return {
       active,
       isWanPath,
+      scalePolicy,
+      sourceWidth,
+      sourceHeight,
+      currentScaleTier,
+      currentEncodedWidth,
+      currentEncodedHeight,
       sentFrames,
       droppedDeltaFrames,
       droppedIdrFrames,
@@ -302,6 +563,8 @@ export function createMachHostPipeline({
   return {
     configure,
     setWanPath,
+    setScalePolicy,
+    evaluateAdaptiveScaleTier,
     stop,
     handlePli,
     handleRttFeedback,

@@ -29,6 +29,7 @@ const inputDiagnostics = {
   sendInputFailCount: 0, // Helper SendInput 实际失败次数
   lastSendInputError: null, // Helper 最近一次 Win32 错误码
   lastSendInputErrorAt: null, // Helper 最近一次 SendInput 失败时间
+  lastSendInputDetail: null, // Helper 最近一次 SendInput 失败现场（op/cbSize/is64/sent/expected/desktop/elevated）
 };
 
 function bumpDiag(key) {
@@ -48,6 +49,16 @@ function recordSendInputError(evt) {
     inputDiagnostics.lastSendInputError = Math.round(errCode);
   }
   inputDiagnostics.lastSendInputErrorAt = Date.now();
+  inputDiagnostics.lastSendInputDetail = {
+    op: typeof evt.op === 'string' && evt.op.trim() ? evt.op.trim().slice(0, 32) : null,
+    cbSize: Number.isFinite(Number(evt.cbSize)) ? Math.round(Number(evt.cbSize)) : null,
+    is64: typeof evt.is64 === 'boolean' ? evt.is64 : null,
+    sent: Number.isFinite(Number(evt.sent)) ? Math.round(Number(evt.sent)) : null,
+    expected: Number.isFinite(Number(evt.expected)) ? Math.round(Number(evt.expected)) : null,
+    lastError: Number.isFinite(errCode) ? Math.round(errCode) : null,
+    desktop: typeof evt.desktop === 'string' && evt.desktop.trim() ? evt.desktop.trim().slice(0, 64) : null,
+    elevated: typeof evt.elevated === 'boolean' ? evt.elevated : null,
+  };
 }
 
 function getInputDiagnostics() {

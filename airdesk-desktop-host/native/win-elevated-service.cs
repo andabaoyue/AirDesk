@@ -92,6 +92,13 @@ namespace AirDeskElevatedService
         {
             [FieldOffset(0)] public MOUSEINPUT mi;
             [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct HARDWAREINPUT
+        {
+            public uint uMsg; public ushort wParamL; public ushort wParamH;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -155,6 +162,9 @@ namespace AirDeskElevatedService
         }
 
         public delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        public static extern void SetLastError(uint dwErrCode);
 
         [DllImport("user32.dll", SetLastError = true)]
         public static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
@@ -868,8 +878,16 @@ namespace AirDeskElevatedService
             return Encoding.Unicode.GetString(buf).TrimEnd('\0');
         }
 
+        private static long _lastDesktopCheckMs = 0;
+
         private static void EnsureCurrentInputDesktop(bool forceNotify)
         {
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (!forceNotify && _currentDesktopHandle != IntPtr.Zero && now - _lastDesktopCheckMs < 250)
+            {
+                return;
+            }
+            _lastDesktopCheckMs = now;
             IntPtr hDesk = NativeApi.OpenInputDesktop(0, false, NativeApi.DESKTOP_ALL_ACCESS);
             if (hDesk == IntPtr.Zero) return;
             string name = GetDesktopName(hDesk);
@@ -885,6 +903,11 @@ namespace AirDeskElevatedService
                     _currentDesktopName = name;
                     EmitPipeEvent("{\"event\":\"desktop_changed\",\"desktop\":\"" + EscapeJson(name) + "\"}");
                     return;
+                }
+                else
+                {
+                    int err = Marshal.GetLastWin32Error();
+                    EmitPipeEvent("{\"event\":\"desktop_switch_failed\",\"desktop\":\"" + EscapeJson(name) + "\",\"lastError\":" + err + "}");
                 }
             }
             NativeApi.CloseDesktop(hDesk);
@@ -1419,10 +1442,12 @@ namespace AirDeskElevatedService
         private static long _sendInputFailCount = 0;
         private static long _lastSendErrorEmitMs = 0;
 
-        private static void InvokeSendInput(NativeApi.INPUT[] inputs)
+        private static void InvokeSendInput(NativeApi.INPUT[] inputs, string opTag = "unknown")
         {
             if (inputs == null || inputs.Length == 0) return;
-            uint sent = NativeApi.SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(NativeApi.INPUT)));
+            int cbSize = Marshal.SizeOf(typeof(NativeApi.INPUT));
+            NativeApi.SetLastError(0);
+            uint sent = NativeApi.SendInput((uint)inputs.Length, inputs, cbSize);
             if (sent < inputs.Length)
             {
                 int err = Marshal.GetLastWin32Error();
@@ -1435,7 +1460,12 @@ namespace AirDeskElevatedService
                         "{\"event\":\"send_input_error\",\"failedCount\":" + failCount +
                         ",\"lastError\":" + err +
                         ",\"sent\":" + sent +
-                        ",\"expected\":" + inputs.Length + "}"
+                        ",\"expected\":" + inputs.Length +
+                        ",\"op\":\"" + EscapeJson(opTag) + "\"" +
+                        ",\"cbSize\":" + cbSize +
+                        ",\"is64\":" + (IntPtr.Size == 8 ? "true" : "false") +
+                        ",\"elevated\":true" +
+                        ",\"desktop\":\"" + EscapeJson(_currentDesktopName) + "\"}"
                     );
                 }
             }
@@ -1450,7 +1480,10 @@ namespace AirDeskElevatedService
                 dx = dx, dy = dy, mouseData = mouseData,
                 dwFlags = flags, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
             };
-            InvokeSendInput(inputs);
+            string opTag = (flags & NativeApi.MOUSEEVENTF_ABSOLUTE) != 0 ? "m:abs"
+                : ((flags & (NativeApi.MOUSEEVENTF_WHEEL | NativeApi.MOUSEEVENTF_HWHEEL)) != 0 ? "m:whl"
+                : ((flags & NativeApi.MOUSEEVENTF_MOVE) != 0 ? "m:rel" : "m:btn"));
+            InvokeSendInput(inputs, opTag);
         }
 
         private static void SendRelativeMouseSmooth(int totalDx, int totalDy)
@@ -1482,7 +1515,7 @@ namespace AirDeskElevatedService
                     dwFlags = NativeApi.MOUSEEVENTF_MOVE, time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
                 };
             }
-            InvokeSendInput(inputs);
+            InvokeSendInput(inputs, "m:rel");
         }
 
         private static void SendVirtualKey(ushort vk, bool isExtended, bool keyUp)
@@ -1496,7 +1529,7 @@ namespace AirDeskElevatedService
                 wVk = vk, wScan = scan, dwFlags = flags,
                 time = 0, dwExtraInfo = NativeApi.AIRDESK_MAGIC
             };
-            InvokeSendInput(inputs);
+            InvokeSendInput(inputs, keyUp ? "k:up" : "k:down");
         }
 
         private static void SendUnicodeText(string text)
@@ -1508,7 +1541,7 @@ namespace AirDeskElevatedService
                 list.Add(new NativeApi.INPUT { type = NativeApi.INPUT_KEYBOARD, u = new NativeApi.InputUnion { ki = new NativeApi.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = NativeApi.KEYEVENTF_UNICODE, dwExtraInfo = NativeApi.AIRDESK_MAGIC } } });
                 list.Add(new NativeApi.INPUT { type = NativeApi.INPUT_KEYBOARD, u = new NativeApi.InputUnion { ki = new NativeApi.KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = NativeApi.KEYEVENTF_UNICODE | NativeApi.KEYEVENTF_KEYUP, dwExtraInfo = NativeApi.AIRDESK_MAGIC } } });
             }
-            InvokeSendInput(list.ToArray());
+            InvokeSendInput(list.ToArray(), "text:unicode");
         }
 
         private static bool TryMapCodeToVk(string code, out ushort vk, out bool isExtended)

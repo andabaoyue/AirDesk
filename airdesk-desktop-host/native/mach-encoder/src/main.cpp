@@ -174,6 +174,8 @@ struct SessionParams {
   std::string codec = "hevc";
   uint32_t fps = 60;
   uint32_t bitrateKbps = 40000;
+  uint32_t targetWidth = 0;
+  uint32_t targetHeight = 0;
   bool cursorComposite = true;
   bool wanMode = false;
   airdesk::DisplayBounds bounds{};
@@ -184,6 +186,9 @@ void runEncodeLoop(
     std::atomic<bool>& idrRequested,
     std::atomic<uint32_t>& pendingBitrateKbps,
     std::atomic<int>& pendingCursorComposite,
+    std::atomic<uint32_t>& pendingTargetWidth,
+    std::atomic<uint32_t>& pendingTargetHeight,
+    std::atomic<int>& pendingWanMode,
     const SessionParams& params,
     airdesk::PipeTransport& pipe) {
   HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -206,20 +211,27 @@ void runEncodeLoop(
     emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
   }
 
+  uint32_t activeTargetW = params.targetWidth;
+  uint32_t activeTargetH = params.targetHeight;
+  bool activeWanMode = params.wanMode;
+  uint32_t activeBitrateKbps = params.bitrateKbps;
+
   auto initPipeline = [&]() -> bool {
-    const uint32_t w = capture.width() & ~1u;
-    const uint32_t h = capture.height() & ~1u;
-    if (!csc.init(capture.device(), capture.context(), w, h, err)) {
+    const uint32_t srcW = capture.width() & ~1u;
+    const uint32_t srcH = capture.height() & ~1u;
+    const uint32_t outW = (activeTargetW >= 64 && activeTargetW <= srcW) ? (activeTargetW & ~1u) : srcW;
+    const uint32_t outH = (activeTargetH >= 64 && activeTargetH <= srcH) ? (activeTargetH & ~1u) : srcH;
+    if (!csc.init(capture.device(), capture.context(), srcW, srcH, outW, outH, err)) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
       return false;
     }
     airdesk::MfEncoderConfig encCfg;
     encCfg.codec = params.codec;
-    encCfg.width = w;
-    encCfg.height = h;
+    encCfg.width = csc.width();
+    encCfg.height = csc.height();
     encCfg.fps = params.fps;
-    encCfg.bitrateKbps = params.bitrateKbps;
-    encCfg.wanMode = params.wanMode;
+    encCfg.bitrateKbps = activeBitrateKbps;
+    encCfg.wanMode = activeWanMode;
     if (!encoder.init(capture.device(), encCfg, err)) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
       return false;
@@ -250,6 +262,7 @@ void runEncodeLoop(
   uint32_t initialFailStreak = 0;
   bool inSecureDesktop = false;
   bool pendingIdrFlush = true;
+  uint32_t staticBoostFramesLeft = 0;
   auto startClock = std::chrono::steady_clock::now();
   auto lastStatsAt = startClock;
   auto lastEncodedAt = startClock;
@@ -269,8 +282,39 @@ void runEncodeLoop(
 
     const uint32_t nextBr = pendingBitrateKbps.exchange(0);
     if (nextBr > 0) {
+      activeBitrateKbps = nextBr;
       encoder.updateBitrateKbps(nextBr);
     }
+
+    bool needPipelineReinit = false;
+    const uint32_t reqW = pendingTargetWidth.exchange(0);
+    const uint32_t reqH = pendingTargetHeight.exchange(0);
+    if (reqW >= 64 && reqH >= 64) {
+      const uint32_t srcW = capture.width() & ~1u;
+      const uint32_t srcH = capture.height() & ~1u;
+      const uint32_t clampedW = (reqW <= srcW ? reqW : srcW) & ~1u;
+      const uint32_t clampedH = (reqH <= srcH ? reqH : srcH) & ~1u;
+      activeTargetW = clampedW;
+      activeTargetH = clampedH;
+      if (clampedW != csc.width() || clampedH != csc.height()) {
+        needPipelineReinit = true;
+      }
+    }
+    const int reqWan = pendingWanMode.exchange(-1);
+    if (reqWan == 0 || reqWan == 1) {
+      const bool nextWan = (reqWan == 1);
+      if (nextWan != activeWanMode) {
+        activeWanMode = nextWan;
+        needPipelineReinit = true;
+      }
+    }
+    if (needPipelineReinit) {
+      if (!initPipeline()) break;
+      codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
+      encoder.requestIdr();
+      pendingIdrFlush = true;
+    }
+
     if (idrRequested.exchange(false)) {
       encoder.requestIdr();
       pendingIdrFlush = true;
@@ -280,7 +324,10 @@ void runEncodeLoop(
     // wakes DXGI immediately with zero wakeup latency, while skipping redundant re-encodes.
     const uint32_t acqTimeout = inSecureDesktop ? 250 : (capture.hasValidFrame() ? 16 : 50);
     const auto status = capture.acquireFrame(acqTimeout);
-    if (status == airdesk::CaptureStatus::Ok) ++capOkInSec;
+    if (status == airdesk::CaptureStatus::Ok) {
+      ++capOkInSec;
+      staticBoostFramesLeft = 3;
+    }
     if (status == airdesk::CaptureStatus::SecureDesktop) {
       if (!inSecureDesktop) {
         inSecureDesktop = true;
@@ -310,8 +357,10 @@ void runEncodeLoop(
     }
 
     const auto preEncodeNow = std::chrono::steady_clock::now();
-    const auto idleSinceEncodeMs =
-        std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastEncodedAt).count();
+    const int64_t rawIdleUs =
+        std::chrono::duration_cast<std::chrono::microseconds>(preEncodeNow - lastEncodedAt).count();
+    const uint64_t idleSinceEncodeUs = rawIdleUs > 0 ? static_cast<uint64_t>(rawIdleUs) : 0ULL;
+    const auto idleSinceEncodeMs = idleSinceEncodeUs / 1000ULL;
     const bool skipIdleReencode =
         (status == airdesk::CaptureStatus::Timeout) &&
         (frameId > 0) &&
@@ -326,10 +375,20 @@ void runEncodeLoop(
         lastEncodedAt = now;
         const uint64_t ptsUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(now - startClock).count());
+        uint64_t sampleDurationUs = frameIntervalUs;
+        if (status == airdesk::CaptureStatus::Timeout && staticBoostFramesLeft > 0) {
+          // Static-frame clarity boost: grant up to 4x single-frame CBR budget (~66.7ms) for
+          // the first 3 idle frames after motion stops so text snaps crisp without bufferbloat.
+          const uint64_t cappedIdleUs = idleSinceEncodeUs > 66667ULL ? 66667ULL : idleSinceEncodeUs;
+          if (cappedIdleUs > sampleDurationUs) {
+            sampleDurationUs = cappedIdleUs;
+          }
+          --staticBoostFramesLeft;
+        }
         std::vector<airdesk::EncodedPacket> pkts;
         bool pipeFailed = false;
         ++encCallsInSec;
-        if (encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, frameIntervalUs, pkts)) {
+        if (encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, sampleDurationUs, pkts)) {
           for (const auto& pkt : pkts) {
             if (pkt.data.empty()) continue;
             ++frameId;
@@ -384,6 +443,9 @@ void runEncodeLoop(
           << ",\"kbps\":" << static_cast<uint32_t>(kbps)
           << ",\"width\":" << csc.width()
           << ",\"height\":" << csc.height()
+          << ",\"srcW\":" << csc.inputWidth()
+          << ",\"srcH\":" << csc.inputHeight()
+          << ",\"wanMode\":" << (activeWanMode ? "true" : "false")
           << ",\"codec\":\"" << encoder.activeCodec() << "\""
           << ",\"capOk\":" << capOkInSec
           << ",\"cscOk\":" << cscOkInSec
@@ -506,6 +568,9 @@ int main(int argc, char** argv) {
   std::atomic<bool> idrRequested{ false };
   std::atomic<uint32_t> pendingBitrateKbps{ 0 };
   std::atomic<int> pendingCursorComposite{ -1 };
+  std::atomic<uint32_t> pendingTargetWidth{ 0 };
+  std::atomic<uint32_t> pendingTargetHeight{ 0 };
+  std::atomic<int> pendingWanMode{ -1 };
   std::thread workerThread;
 
   auto stopWorker = [&]() {
@@ -526,6 +591,12 @@ int main(int argc, char** argv) {
       sp.codec = extractJsonString(line, "codec", "hevc");
       sp.fps = static_cast<uint32_t>(extractJsonInt(line, "fps", 60));
       sp.bitrateKbps = static_cast<uint32_t>(extractJsonInt(line, "bitrateKbps", 40000));
+      const int tw = extractJsonInt(line, "targetWidth", 0);
+      const int th = extractJsonInt(line, "targetHeight", 0);
+      if (tw >= 64 && th >= 64) {
+        sp.targetWidth = static_cast<uint32_t>(tw);
+        sp.targetHeight = static_cast<uint32_t>(th);
+      }
       if (line.find("\"cursorComposite\":false") != std::string::npos) {
         sp.cursorComposite = false;
       }
@@ -548,12 +619,18 @@ int main(int argc, char** argv) {
       workerRunning.store(true);
       idrRequested.store(true);
       pendingCursorComposite.store(-1);
+      pendingTargetWidth.store(0);
+      pendingTargetHeight.store(0);
+      pendingWanMode.store(-1);
       workerThread = std::thread(
           runEncodeLoop,
           std::ref(workerRunning),
           std::ref(idrRequested),
           std::ref(pendingBitrateKbps),
           std::ref(pendingCursorComposite),
+          std::ref(pendingTargetWidth),
+          std::ref(pendingTargetHeight),
+          std::ref(pendingWanMode),
           sp,
           std::ref(pipe));
     } else if (cmd == "request_idr" || line.find("\"request_idr\"") != std::string::npos) {
@@ -562,6 +639,17 @@ int main(int argc, char** argv) {
     } else if (cmd == "reconfigure" || line.find("\"reconfigure\"") != std::string::npos) {
       const int br = extractJsonInt(line, "bitrateKbps", 0);
       if (br > 0) pendingBitrateKbps.store(static_cast<uint32_t>(br));
+      const int tw = extractJsonInt(line, "targetWidth", extractJsonInt(line, "width", 0));
+      const int th = extractJsonInt(line, "targetHeight", extractJsonInt(line, "height", 0));
+      if (tw >= 64 && th >= 64) {
+        pendingTargetWidth.store(static_cast<uint32_t>(tw));
+        pendingTargetHeight.store(static_cast<uint32_t>(th));
+      }
+      if (line.find("\"wanMode\":false") != std::string::npos) {
+        pendingWanMode.store(0);
+      } else if (line.find("\"wanMode\":true") != std::string::npos) {
+        pendingWanMode.store(1);
+      }
       if (line.find("\"cursorComposite\":false") != std::string::npos) {
         pendingCursorComposite.store(0);
       } else if (line.find("\"cursorComposite\":true") != std::string::npos) {

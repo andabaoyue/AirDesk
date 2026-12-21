@@ -711,6 +711,7 @@ const vMachBitrateSelect = el('vMachBitrateSelect');
 const vMachCodecSelect = el('vMachCodecSelect');
 const vMachPipelineSelect = el('vMachPipelineSelect');
 const vMachChromaSelect = el('vMachChromaSelect');
+const vMachScalePolicySelect = el('vMachScalePolicySelect');
 const vMachCapBadge = el('vMachCapBadge');
 
 const STORAGE_MACH_PREFS_KEY = 'airdesk.machPrefs';
@@ -731,6 +732,7 @@ function loadMachPrefs() {
     codecPreference: 'hevc',
     pipelinePreference: 'auto',
     chromaPreference: 'auto',
+    scalePolicy: 'auto',
   };
   try {
     const raw = localStorage.getItem(STORAGE_MACH_PREFS_KEY);
@@ -749,7 +751,10 @@ function loadMachPrefs() {
     const chromaPreference = ['auto', '444', '420'].includes(String(parsed.chromaPreference))
       ? String(parsed.chromaPreference)
       : 'auto';
-    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference };
+    const scalePolicy = ['auto', 'native'].includes(String(parsed.scalePolicy))
+      ? String(parsed.scalePolicy)
+      : 'auto';
+    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference, scalePolicy };
   } catch {
     return defaults;
   }
@@ -854,9 +859,39 @@ function syncMachControlsUi() {
   if (vMachChromaSelect) {
     vMachChromaSelect.value = machPrefs.chromaPreference || 'auto';
   }
+  if (vMachScalePolicySelect) {
+    vMachScalePolicySelect.value = machPrefs.scalePolicy || 'auto';
+  }
   const env = resolveMachBitrateEnvelopeForViewer();
   const fpsClamp = clampRefreshFps(machPrefs.fps, hz);
   updateMachCapBadge(env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null));
+}
+
+function syncMachCasSharpness(encodedW, encodedH) {
+  if (!machWebCodecsDecoder || typeof machWebCodecsDecoder.setCasSharpness !== 'function') return;
+  const w = Number(encodedW) || 0;
+  const h = Number(encodedH) || 0;
+  if (w <= 0 || h <= 0) {
+    machWebCodecsDecoder.setCasSharpness(0.0);
+    return;
+  }
+  const activeId = vHudDisplaySelect ? String(vHudDisplaySelect.value || '') : '';
+  const disp =
+    (Array.isArray(remoteDisplays) && remoteDisplays.find((d) => String(d.id) === activeId)) ||
+    (Array.isArray(remoteDisplays) && remoteDisplays.find((d) => d.isPrimary)) ||
+    (Array.isArray(remoteDisplays) && remoteDisplays[0]) ||
+    null;
+  const scaleFactor =
+    disp && Number.isFinite(Number(disp.scaleFactor)) && Number(disp.scaleFactor) > 0
+      ? Number(disp.scaleFactor)
+      : 1;
+  const hostPhysicalW =
+    disp && disp.bounds && Number.isFinite(Number(disp.bounds.width))
+      ? Math.round(Number(disp.bounds.width) * scaleFactor)
+      : 0;
+  // Bypass CAS completely at 1:1 native resolution; enable standard 0.45 CAS when WAN GPU-scaled.
+  const isScaled = hostPhysicalW > 0 && w < hostPhysicalW - 32;
+  machWebCodecsDecoder.setCasSharpness(isScaled ? 0.45 : 0.0);
 }
 
 function updateMachHudTelemetry(diag) {
@@ -1744,9 +1779,10 @@ function sendCurrentPolicy() {
       maxBitrateKbps: env.maxKbps,
       startBitrateKbps: env.startKbps,
       minBitrateKbps: env.minKbps,
-      lockNativeResolution: true,
+      lockNativeResolution: machPrefs.scalePolicy === 'native',
       codecPreference: machPrefs.codecPreference,
     });
+    payload.machScalePolicy = machPrefs.scalePolicy || 'auto';
     sendReliable(payload);
     return;
   }
@@ -3121,6 +3157,7 @@ async function startRtc(
           clientCaps: clientMachWebCodecsCaps,
           pipelinePref: pipeSel ? pipeSel.value : 'auto',
           chromaPref: chromaSel ? chromaSel.value : 'auto',
+          scalePolicy: machPrefs.scalePolicy || 'auto',
         });
       }
     }
@@ -3154,7 +3191,10 @@ async function startRtc(
           };
           machWebCodecsDecoder = createMachWebCodecsDecoder({
             canvas: viewerMachCanvas,
-            onDimensions: () => applyViewerScaleMode(),
+            onDimensions: ({ width, height }) => {
+              applyViewerScaleMode();
+              syncMachCasSharpness(width, height);
+            },
             onFirstFrame: () => {
               if (machFirstFrameTimer) {
                 clearTimeout(machFirstFrameTimer);
@@ -3253,6 +3293,12 @@ async function startRtc(
           syncMachControlsUi();
         }
         renderRemoteDisplays();
+        if (machWebCodecsDecoder && typeof machWebCodecsDecoder.getStats === 'function') {
+          const st = machWebCodecsDecoder.getStats();
+          if (st.videoWidth > 0 && st.videoHeight > 0) {
+            syncMachCasSharpness(st.videoWidth, st.videoHeight);
+          }
+        }
       } else if (msg.t === 'diag:tx') {
         updateMachHudTelemetry(msg);
         if (activeEngineMode !== ENGINE_MODES.MACH) {
@@ -5927,6 +5973,19 @@ async function initViewer() {
         syncMachControlsUi();
         if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
           requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachScalePolicySelect) {
+    vMachScalePolicySelect.onchange = () => {
+      const nextPolicy = String(vMachScalePolicySelect.value || 'auto');
+      if (['auto', 'native'].includes(nextPolicy)) {
+        machPrefs.scalePolicy = nextPolicy;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
+          sendCurrentPolicy();
         }
       }
     };

@@ -21,7 +21,7 @@ import {
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { negotiateMachPipeline } from './engines/mach/mach-negotiator.mjs';
-import { createMachHostPipeline } from './engines/mach/mach-host-pipeline.mjs';
+import { createMachHostPipeline, resolveInitialScaleTier } from './engines/mach/mach-host-pipeline.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
 import {
   createSignalingClient,
@@ -440,6 +440,8 @@ let cachedHostPlatform = null;
 let cachedHostMachNative = null;
 let machVideoDc = null;
 let activeMachNativeNegotiation = null;
+let lastMachScalePolicy = 'auto';
+let lastMachNativeStats = null;
 const machHostPipeline = createMachHostPipeline({
   getDataChannel: () => machVideoDc,
   getSctpMaxMessageSize: () => (pc && pc.sctp ? pc.sctp.maxMessageSize : 16384),
@@ -451,6 +453,24 @@ const machHostPipeline = createMachHostPipeline({
   onReconfigureBitrate: (bitrateKbps) => {
     if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
       window.airdeskAPI.machNativeReconfigure({ bitrateKbps }).catch(() => {});
+    }
+  },
+  onReconfigureResolution: ({ width, height }) => {
+    if (
+      width >= 64 &&
+      height >= 64 &&
+      window.airdeskAPI &&
+      typeof window.airdeskAPI.machNativeReconfigure === 'function'
+    ) {
+      window.airdeskAPI.machNativeReconfigure({ targetWidth: width, targetHeight: height }).catch(() => {});
+    }
+  },
+  onWanPathChanged: (isWan) => {
+    if (isWan && activeMachNativeNegotiation) {
+      activeMachNativeNegotiation.isWanMachPath = true;
+      if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
+        window.airdeskAPI.machNativeReconfigure({ wanMode: true }).catch(() => {});
+      }
     }
   },
   onFallback: (reason) => {
@@ -477,6 +497,14 @@ async function restartMachNativeForDisplay(displayId) {
     activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
       ? Number(activeDisp.scaleFactor)
       : 1;
+  const srcW = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.width) || 0) * dispScale) : 0;
+  const srcH = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.height) || 0) * dispScale) : 0;
+  const initScale = resolveInitialScaleTier({
+    isWanPath: Boolean(neg.isWanMachPath),
+    scalePolicy: lastMachScalePolicy,
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+  });
   const effectiveMachFps = neg.isWanMachPath
     ? Math.min(activeSessionTargetFps || 60, 60)
     : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
@@ -490,14 +518,17 @@ async function restartMachNativeForDisplay(displayId) {
       bitrateKbps: neg.initialBitrateKbps || 2500,
       cursorComposite: lastMachCursorComposite,
       wanMode: Boolean(neg.isWanMachPath),
+      ...(initScale.width >= 64 && initScale.height >= 64
+        ? { targetWidth: initScale.width, targetHeight: initScale.height }
+        : {}),
       ...(activeDisp && activeDisp.bounds
         ? {
             displayId: String(activeDisp.displayId || activeDisp.id || ''),
             displayBounds: {
               x: Math.round((Number(activeDisp.bounds.x) || 0) * dispScale),
               y: Math.round((Number(activeDisp.bounds.y) || 0) * dispScale),
-              width: Math.round((Number(activeDisp.bounds.width) || 0) * dispScale),
-              height: Math.round((Number(activeDisp.bounds.height) || 0) * dispScale),
+              width: srcW,
+              height: srcH,
             },
           }
         : targetId
@@ -510,8 +541,12 @@ async function restartMachNativeForDisplay(displayId) {
       machHostPipeline.configure({
         bitrateKbps: neg.fullBitrateKbps || activeTargetBitrateKbps || 40000,
         initialBitrateKbps: neg.initialBitrateKbps || 2500,
-        minKbps: 1500,
+        minKbps: 800,
         isWanPath: Boolean(neg.isWanMachPath),
+        scalePolicy: lastMachScalePolicy,
+        sourceWidth: srcW,
+        sourceHeight: srcH,
+        initialScaleTier: initScale.tier,
       });
       machHostPipeline.handlePli('display_switch');
     } else {
@@ -592,6 +627,7 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
   machHostPipeline.stop();
   const prevPipeline = activeMachNativeNegotiation ? activeMachNativeNegotiation.pipeline : 'mach_webrtc';
   activeMachNativeNegotiation = null;
+  lastMachNativeStats = null;
   if (machVideoDc && reason === 'pc_cleanup') {
     try {
       machVideoDc.close();
@@ -603,6 +639,7 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
   }
   if (reason === 'pc_cleanup') {
     lastMachCursorComposite = true;
+    lastMachScalePolicy = 'auto';
     machNativeWebRtcPaused = false;
     const stream = mediaCapture.getLocalStream();
     if (stream && typeof stream.getVideoTracks === 'function') {
@@ -1568,8 +1605,7 @@ function startRtcStatsMonitor() {
         const viaOverlay =
           activePeerIsOverlay ||
           isNonLanAddress(lIp) ||
-          isNonLanAddress(rIp) ||
-          (typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 20);
+          isNonLanAddress(rIp);
         if (viaOverlay && !activePeerIsOverlay) {
           activePeerIsOverlay = true;
           machHostPipeline.setWanPath(true);
@@ -1861,35 +1897,63 @@ function startRtcStatsMonitor() {
       // Mirror the same observation into the host process so /api/health can
       // answer "which encoder is actually running, and is it hardware?".
       // Throttled: this only needs to be fresh enough to read by hand.
+      const isMachNativeLive = Boolean(
+        activeMachNativeNegotiation && activeMachNativeNegotiation.pipeline === 'mach_native'
+      );
       if (
-        outboundStat &&
+        (outboundStat || isMachNativeLive) &&
         window.airdeskAPI &&
         typeof window.airdeskAPI.reportEncoderDiag === 'function' &&
         Date.now() - lastEncoderDiagAt >= 2000
       ) {
         lastEncoderDiagAt = Date.now();
         const activeVtDiag = localStream && localStream.getVideoTracks()[0];
+        const machStats = isMachNativeLive ? machHostPipeline.getStats() : null;
+        const sidecarStats = isMachNativeLive ? lastMachNativeStats : null;
+        const diagW = isMachNativeLive
+          ? (sidecarStats && Number(sidecarStats.width)) || (machStats && machStats.currentEncodedWidth) || frameW
+          : frameW;
+        const diagH = isMachNativeLive
+          ? (sidecarStats && Number(sidecarStats.height)) || (machStats && machStats.currentEncodedHeight) || frameH
+          : frameH;
         window.airdeskAPI
           .reportEncoderDiag({
-            encoder: encoderImpl || null,
-            hw: typeof outboundStat.powerEfficientEncoder === 'boolean'
-              ? outboundStat.powerEfficientEncoder
-              : null,
-            codec: codecMime || null,
-            profile: codecProfile || null,
-            txFps: fps,
-            encodeMs,
-            w: frameW,
-            h: frameH,
-            sourceW: sourceWidth,
-            sourceH: sourceHeight,
-            txKbps,
+            encoder: isMachNativeLive ? 'AirDeskMachSidecar' : (encoderImpl || null),
+            hw: isMachNativeLive
+              ? true
+              : (outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
+                ? outboundStat.powerEfficientEncoder
+                : null),
+            codec: isMachNativeLive
+              ? (activeMachNativeNegotiation.codec || codecMime || null)
+              : (codecMime || null),
+            profile: isMachNativeLive ? null : (codecProfile || null),
+            txFps: isMachNativeLive && sidecarStats && Number.isFinite(Number(sidecarStats.fps))
+              ? Number(sidecarStats.fps)
+              : fps,
+            encodeMs: isMachNativeLive ? null : encodeMs,
+            w: diagW,
+            h: diagH,
+            sourceW: (sidecarStats && Number(sidecarStats.srcW)) || sourceWidth,
+            sourceH: (sidecarStats && Number(sidecarStats.srcH)) || sourceHeight,
+            txKbps: isMachNativeLive && machStats ? machStats.actualTxKbps : txKbps,
             rttMs,
-            abrKbps: abr.state.currentTargetKbps,
-            abrState: abr.state.state,
+            abrKbps: isMachNativeLive && machStats ? machStats.currentBitrateKbps : abr.state.currentTargetKbps,
+            abrState: isMachNativeLive
+              ? (machStats && machStats.isWanPath ? 'mach_wan' : 'mach_lan')
+              : abr.state.state,
             scaleDownBy: effectiveScaleDiag,
-            limit: limitReason,
+            limit: isMachNativeLive ? 'none' : limitReason,
             contentHint: (activeVtDiag && activeVtDiag.contentHint) || '',
+            pipeline: isMachNativeLive
+              ? 'mach_native'
+              : (activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH ? 'mach_webrtc' : 'cruise_webrtc'),
+            chroma: isMachNativeLive ? activeMachNativeNegotiation.chroma || null : null,
+            bitDepth: isMachNativeLive ? activeMachNativeNegotiation.bitDepth || null : null,
+            captureApi: isMachNativeLive ? activeMachNativeNegotiation.captureApi || null : null,
+            isWanPath: isMachNativeLive && machStats ? Boolean(machStats.isWanPath) : Boolean(activePeerIsOverlay),
+            droppedDeltaFrames: isMachNativeLive && machStats ? machStats.droppedDeltaFrames : null,
+            congestionCeilingKbps: isMachNativeLive && machStats ? machStats.congestionCeilingKbps : null,
             rx: lastClientDiag && Date.now() - lastClientDiagAt < 5000 ? lastClientDiag : null,
           })
           .catch(() => {});
@@ -3459,6 +3523,10 @@ async function handleOffer(remoteSdp) {
         await mediaCapture.switchActiveDisplay(data.displayId);
         await restartMachNativeForDisplay(data.displayId);
       } else if (data.t === 'policy') {
+        if (data.machScalePolicy === 'auto' || data.machScalePolicy === 'native') {
+          lastMachScalePolicy = data.machScalePolicy;
+          machHostPipeline.setScalePolicy(lastMachScalePolicy);
+        }
         if (typeof data.cursorComposite === 'boolean') {
           lastMachCursorComposite = data.cursorComposite;
           if (
@@ -3767,7 +3835,18 @@ async function handleOffer(remoteSdp) {
             activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
               ? Number(activeDisp.scaleFactor)
               : 1;
+          const srcW = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.width) || 0) * dispScale) : 0;
+          const srcH = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.height) || 0) * dispScale) : 0;
+          if (data.scalePolicy === 'auto' || data.scalePolicy === 'native') {
+            lastMachScalePolicy = data.scalePolicy;
+          }
           const isWanMachPath = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
+          const initScale = resolveInitialScaleTier({
+            isWanPath: isWanMachPath,
+            scalePolicy: lastMachScalePolicy,
+            sourceWidth: srcW,
+            sourceHeight: srcH,
+          });
           const effectiveMachFps = isWanMachPath
             ? Math.min(activeSessionTargetFps || 60, 60)
             : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
@@ -3789,14 +3868,17 @@ async function handleOffer(remoteSdp) {
             bitrateKbps: initialMachBitrateKbps,
             cursorComposite: lastMachCursorComposite,
             wanMode: isWanMachPath,
+            ...(initScale.width >= 64 && initScale.height >= 64
+              ? { targetWidth: initScale.width, targetHeight: initScale.height }
+              : {}),
             ...(activeDisp && activeDisp.bounds
               ? {
                   displayId: String(activeDisp.displayId || activeDisp.id || ''),
                   displayBounds: {
                     x: Math.round((Number(activeDisp.bounds.x) || 0) * dispScale),
                     y: Math.round((Number(activeDisp.bounds.y) || 0) * dispScale),
-                    width: Math.round((Number(activeDisp.bounds.width) || 0) * dispScale),
-                    height: Math.round((Number(activeDisp.bounds.height) || 0) * dispScale),
+                    width: srcW,
+                    height: srcH,
                   },
                 }
               : {}),
@@ -3815,6 +3897,10 @@ async function handleOffer(remoteSdp) {
               initialBitrateKbps: initialMachBitrateKbps,
               minKbps: minMachBitrateKbps,
               isWanPath: isWanMachPath,
+              scalePolicy: lastMachScalePolicy,
+              sourceWidth: srcW,
+              sourceHeight: srcH,
+              initialScaleTier: initScale.tier,
             });
             reliableDc.send(
               JSON.stringify({
@@ -4107,7 +4193,9 @@ async function init() {
   if (window.airdeskAPI && typeof window.airdeskAPI.onMachNativeEvent === 'function') {
     window.airdeskAPI.onMachNativeEvent((evt) => {
       if (!evt || typeof evt !== 'object') return;
-      if (evt.event === 'error') {
+      if (evt.event === 'stats') {
+        lastMachNativeStats = evt;
+      } else if (evt.event === 'error') {
         stopMachNativeSession(evt.reason || 'sidecar_error', true);
       } else if (evt.event === 'paused_secure_desktop' && reliableDc && reliableDc.readyState === 'open') {
         try {

@@ -153,6 +153,13 @@ namespace AirDeskWinHelper
         {
             [FieldOffset(0)] public MOUSEINPUT mi;
             [FieldOffset(0)] public KEYBDINPUT ki;
+            [FieldOffset(0)] public HARDWAREINPUT hi;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct HARDWAREINPUT
+        {
+            public uint uMsg; public ushort wParamL; public ushort wParamH;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -184,6 +191,9 @@ namespace AirDeskWinHelper
         }
 
         delegate IntPtr LowLevelMouseProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        static extern void SetLastError(uint dwErrCode);
 
         [DllImport("user32.dll", SetLastError = true)]
         static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
@@ -1117,10 +1127,55 @@ namespace AirDeskWinHelper
             }
         }
 
-        static void InvokeSendInput(INPUT[] inputs)
+        static readonly bool _isProcessElevated = DetectIsProcessElevated();
+
+        static bool DetectIsProcessElevated()
+        {
+            try
+            {
+                using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+                {
+                    var principal = new System.Security.Principal.WindowsPrincipal(id);
+                    return principal.IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        static string EscapeJsonSimple(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
+        }
+
+        static string QueryCurrentInputDesktopName()
+        {
+            IntPtr hDesk = IntPtr.Zero;
+            try
+            {
+                hDesk = OpenInputDesktop(0, false, DESKTOP_READOBJECTS);
+                if (hDesk == IntPtr.Zero) return "";
+                return GetDesktopName(hDesk) ?? "";
+            }
+            catch
+            {
+                return "";
+            }
+            finally
+            {
+                if (hDesk != IntPtr.Zero) CloseDesktop(hDesk);
+            }
+        }
+
+        static void InvokeSendInput(INPUT[] inputs, string opTag = "unknown")
         {
             if (inputs == null || inputs.Length == 0) return;
-            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            int cbSize = Marshal.SizeOf(typeof(INPUT));
+            SetLastError(0);
+            uint sent = SendInput((uint)inputs.Length, inputs, cbSize);
             if (sent < inputs.Length)
             {
                 int err = Marshal.GetLastWin32Error();
@@ -1130,11 +1185,17 @@ namespace AirDeskWinHelper
                 long prevEmit = Interlocked.Read(ref _lastSendErrorEmitMs);
                 if (now - prevEmit >= 2000 && Interlocked.CompareExchange(ref _lastSendErrorEmitMs, now, prevEmit) == prevEmit)
                 {
+                    string deskName = QueryCurrentInputDesktopName();
                     EmitJsonLine(
                         "{\"event\":\"send_input_error\",\"failedCount\":" + failCount +
                         ",\"lastError\":" + err +
                         ",\"sent\":" + sent +
-                        ",\"expected\":" + inputs.Length + "}"
+                        ",\"expected\":" + inputs.Length +
+                        ",\"op\":\"" + EscapeJsonSimple(opTag) + "\"" +
+                        ",\"cbSize\":" + cbSize +
+                        ",\"is64\":" + (IntPtr.Size == 8 ? "true" : "false") +
+                        ",\"elevated\":" + (_isProcessElevated ? "true" : "false") +
+                        ",\"desktop\":\"" + EscapeJsonSimple(deskName) + "\"}"
                     );
                 }
                 long prev = Interlocked.Read(ref _lastSendErrorLogMs);
@@ -1142,7 +1203,7 @@ namespace AirDeskWinHelper
                 {
                     try
                     {
-                        Console.Error.WriteLine("[AirDeskWinHelper] SendInput incomplete: sent=" + sent + "/" + inputs.Length + " err=" + err);
+                        Console.Error.WriteLine("[AirDeskWinHelper] SendInput incomplete: op=" + opTag + " sent=" + sent + "/" + inputs.Length + " err=" + err + " cbSize=" + cbSize);
                     }
                     catch { }
                 }
@@ -1169,7 +1230,10 @@ namespace AirDeskWinHelper
                 dx = dx, dy = dy, mouseData = mouseData,
                 dwFlags = flags, time = 0, dwExtraInfo = AIRDESK_MAGIC
             };
-            InvokeSendInput(inputs);
+            string opTag = (flags & MOUSEEVENTF_ABSOLUTE) != 0 ? "m:abs"
+                : ((flags & (MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL)) != 0 ? "m:whl"
+                : ((flags & MOUSEEVENTF_MOVE) != 0 ? "m:rel" : "m:btn"));
+            InvokeSendInput(inputs, opTag);
         }
 
         // Split large batched relative mouse deltas into <= 4px sub-steps within a single
@@ -1204,7 +1268,7 @@ namespace AirDeskWinHelper
                     dwFlags = MOUSEEVENTF_MOVE, time = 0, dwExtraInfo = AIRDESK_MAGIC
                 };
             }
-            InvokeSendInput(inputs);
+            InvokeSendInput(inputs, "m:rel");
         }
 
         static void SendVirtualKey(ushort vk, bool isExtended, bool keyUp)
@@ -1218,7 +1282,7 @@ namespace AirDeskWinHelper
                 wVk = vk, wScan = scan, dwFlags = flags,
                 time = 0, dwExtraInfo = AIRDESK_MAGIC
             };
-            InvokeSendInput(inputs);
+            InvokeSendInput(inputs, keyUp ? "k:up" : "k:down");
         }
 
         static void SendUnicodeText(string text)
@@ -1230,7 +1294,7 @@ namespace AirDeskWinHelper
                 list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE, dwExtraInfo = AIRDESK_MAGIC } } });
                 list.Add(new INPUT { type = INPUT_KEYBOARD, u = new InputUnion { ki = new KEYBDINPUT { wVk = 0, wScan = ch, dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, dwExtraInfo = AIRDESK_MAGIC } } });
             }
-            InvokeSendInput(list.ToArray());
+            InvokeSendInput(list.ToArray(), "text:unicode");
         }
 
         static bool TryMapCodeToVk(string code, out ushort vk, out bool isExtended)

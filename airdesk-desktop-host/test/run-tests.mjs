@@ -10205,11 +10205,9 @@ async function runTrafficMeterAndStoreTests() {
   assert.ok(stepDown && stepDown.action === 'step_down' && stepDown.bitrateKbps === 7800);
   assert.equal(reconfigCalls[0], 12000);
   assert.equal(reconfigCalls[1], 7800);
-  // 3 healthy ticks after 4s cooldown -> gentle step-up bounded by 20s congestion ceiling (8190)
+  // 2 healthy ticks after 3s cooldown -> gentle step-up bounded by 15s congestion ceiling (8190)
   rttClock += 2000;
   hpRtt.handleRttFeedback(52);
-  rttClock += 2000;
-  hpRtt.handleRttFeedback(50);
   rttClock += 2000;
   const stepUp = hpRtt.handleRttFeedback(50);
   assert.ok(stepUp && stepUp.action === 'step_up' && stepUp.bitrateKbps === 8190);
@@ -10670,6 +10668,141 @@ async function runInputGuardAndCursorUxTests() {
     idlePipe.handleRttFeedback(55);
   }
   assert.equal(idleReconfigs.length, 0, 'WAN idle desktop must NOT blind-ramp target bitrate');
+
+  // 13. Full-bandwidth adaptive GPU scale tiers & hysteresis (Batch A)
+  const {
+    computeScaledDimensions,
+    resolveInitialScaleTier,
+  } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  assert.deepEqual(computeScaledDimensions(2560, 1600, 1920), { width: 1920, height: 1200 }, '16:10 Tier 2');
+  assert.deepEqual(computeScaledDimensions(2560, 1440, 1920), { width: 1920, height: 1080 }, '16:9 Tier 2');
+  assert.deepEqual(computeScaledDimensions(2560, 1600, 1600), { width: 1600, height: 1000 }, '16:10 Tier 3');
+  assert.deepEqual(computeScaledDimensions(1920, 1080, 2560), { width: 1920, height: 1080 }, 'never upscale');
+  assert.equal(
+    resolveInitialScaleTier({ isWanPath: false, scalePolicy: 'auto', sourceWidth: 2560, sourceHeight: 1600 }).tier,
+    0,
+    'LAN must stay Tier 0 native'
+  );
+  assert.equal(
+    resolveInitialScaleTier({ isWanPath: true, scalePolicy: 'native', sourceWidth: 2560, sourceHeight: 1600 }).tier,
+    0,
+    'native policy must force Tier 0'
+  );
+  const wanInitTier = resolveInitialScaleTier({
+    isWanPath: true,
+    scalePolicy: 'auto',
+    sourceWidth: 2560,
+    sourceHeight: 1600,
+  });
+  assert.deepEqual(wanInitTier, { tier: 2, width: 1920, height: 1200 }, 'WAN auto >1920 must start at Tier 2');
+
+  let scaleClock = 50000;
+  const scaleChanges = [];
+  const scalePipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => scaleClock,
+    onReconfigureResolution: (chg) => scaleChanges.push(chg),
+  });
+  scalePipe.configure({
+    bitrateKbps: 12000,
+    initialBitrateKbps: 1800,
+    minKbps: 800,
+    isWanPath: true,
+    scalePolicy: 'auto',
+    sourceWidth: 2560,
+    sourceHeight: 1600,
+  });
+  // Sustained < 2000 kbps: < 8s must NOT downscale
+  scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
+  scaleClock += 7000;
+  scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
+  assert.equal(scaleChanges.length, 0, 'downscale must hold >= 8s');
+  scaleClock += 1500; // total 8.5s
+  scalePipe.evaluateAdaptiveScaleTier(scaleClock, 50);
+  assert.equal(scaleChanges.length, 1, 'downscale must fire after >= 8s');
+  assert.deepEqual(scaleChanges[0], { width: 1600, height: 1000, tier: 3 });
+  // Switching policy to native restores 2560x1600 immediately
+  scaleClock += 1000;
+  scalePipe.setScalePolicy('native');
+  assert.equal(scaleChanges.length, 2, 'native policy must restore Tier 0 immediately');
+  assert.deepEqual(scaleChanges[1], { width: 2560, height: 1600, tier: 0 });
+
+  // 14. P1 #1: Idle external RTT jitter must NOT crush bitrate to 800kbps or lock ceiling
+  let jitterClock = 10000;
+  const jitterPipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => jitterClock,
+  });
+  jitterPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2500, minKbps: 800, isWanPath: true });
+  jitterPipe.handleRttFeedback(48); // establish baseline 48ms
+  jitterPipe.handleSidecarFrame(deltaBuf); // tiny frame -> low actualTxKbps
+  jitterClock += 1200;
+  jitterPipe.handleSidecarFrame(deltaBuf);
+  const idleSpikeRes = jitterPipe.handleRttFeedback(120);
+  assert.equal(idleSpikeRes.action, 'step_down');
+  assert.equal(idleSpikeRes.saturated, false, 'low actualTxKbps must be classified as non-saturated jitter');
+  assert.equal(idleSpikeRes.bitrateKbps, 2000, 'non-saturated jitter must do gentle 0.8x backoff (2500 -> 2000)');
+  assert.equal(jitterPipe.getStats().congestionCeilingKbps, null, 'non-saturated jitter must NOT lock congestion ceiling');
+
+  // Saturated link RTT spike must still apply 0.65x brake + congestion ceiling
+  let satClock = 20000;
+  const satPipe = createMachHostPipeline({
+    getDataChannel: () => idleDc,
+    nowFn: () => satClock,
+  });
+  satPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2500, minKbps: 800, isWanPath: true });
+  satPipe.handleRttFeedback(48);
+  const bigFrame = new Uint8Array(24 + 300000); // ~2400 kbps over 1000ms
+  bigFrame[0] = 0x41; bigFrame[1] = 0x4d; bigFrame[2] = 0x01;
+  bigFrame[3] = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+  satPipe.handleSidecarFrame(bigFrame);
+  satClock += 1000;
+  satPipe.handleSidecarFrame(bigFrame);
+  const satSpikeRes = satPipe.handleRttFeedback(120);
+  assert.equal(satSpikeRes.action, 'step_down');
+  assert.equal(satSpikeRes.saturated, true, 'high actualTxKbps must be classified as saturated');
+  assert.ok(satSpikeRes.bitrateKbps <= 1650, 'saturated spike must apply hard 0.65x brake');
+  assert.ok(satPipe.getStats().congestionCeilingKbps > 0, 'saturated spike must set congestion ceiling');
+
+  // 15. input-router extended lastSendInputDetail diagnostics
+  recordSendInputError({
+    failedCount: getInputDiagnostics().sendInputFailCount + 1,
+    lastError: 5,
+    sent: 0,
+    expected: 1,
+    op: 'm:abs',
+    cbSize: 40,
+    is64: true,
+    elevated: false,
+    desktop: 'Default',
+  });
+  const detailDiag = getInputDiagnostics();
+  assert.deepEqual(detailDiag.lastSendInputDetail, {
+    op: 'm:abs',
+    cbSize: 40,
+    is64: true,
+    sent: 0,
+    expected: 1,
+    lastError: 5,
+    desktop: 'Default',
+    elevated: false,
+  });
+
+  // 16. mach-webcodecs-decoder CAS sharpness API & Canvas 2D fallback
+  const { createMachWebCodecsDecoder } = await import('../renderer/engines/mach/mach-webcodecs-decoder.mjs');
+  const mockCanvas2d = {
+    width: 0,
+    height: 0,
+    getContext(kind) {
+      if (kind === '2d') return { drawImage() {} };
+      return null;
+    },
+  };
+  const casDec = createMachWebCodecsDecoder({ canvas: mockCanvas2d });
+  assert.equal(casDec.setCasSharpness(0.45), 0.45);
+  assert.equal(casDec.setCasSharpness(2.5), 1.0);
+  assert.equal(casDec.setCasSharpness(-1), 0.0);
+  casDec.close();
 }
 
 await runInputGuardAndCursorUxTests();

@@ -7,15 +7,15 @@ using Microsoft::WRL::ComPtr;
 namespace airdesk {
 
 bool D3D11ColorConverter::selfTestCompile(std::string& errOut) {
-  // Verify D3D11 VideoProcessor content descriptor layout at compile/runtime without requiring GPU
+  // Verify D3D11 VideoProcessor content descriptor layout (including scaling) without requiring GPU
   D3D11_VIDEO_PROCESSOR_CONTENT_DESC desc{};
   desc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-  desc.InputWidth = 1920;
-  desc.InputHeight = 1080;
+  desc.InputWidth = 2560;
+  desc.InputHeight = 1600;
   desc.OutputWidth = 1920;
-  desc.OutputHeight = 1080;
+  desc.OutputHeight = 1200;
   desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_SPEED;
-  if (desc.OutputWidth != 1920 || desc.OutputHeight != 1080) {
+  if (desc.OutputWidth != 1920 || desc.OutputHeight != 1200) {
     errOut = "vp_desc_invalid";
     return false;
   }
@@ -31,6 +31,8 @@ void D3D11ColorConverter::shutdown() {
   videoDevice_.Reset();
   device_ = nullptr;
   context_ = nullptr;
+  inWidth_ = 0;
+  inHeight_ = 0;
   width_ = 0;
   height_ = 0;
 }
@@ -38,16 +40,22 @@ void D3D11ColorConverter::shutdown() {
 bool D3D11ColorConverter::init(
     ID3D11Device* device,
     ID3D11DeviceContext* context,
-    uint32_t width,
-    uint32_t height,
+    uint32_t inWidth,
+    uint32_t inHeight,
+    uint32_t outWidth,
+    uint32_t outHeight,
     std::string& errOut) {
   shutdown();
-  if (!device || !context || width < 2 || height < 2) {
+  if (!device || !context || inWidth < 2 || inHeight < 2) {
     errOut = "csc_invalid_args";
     return false;
   }
-  width_ = width & ~1u;
-  height_ = height & ~1u;
+  inWidth_ = inWidth & ~1u;
+  inHeight_ = inHeight & ~1u;
+  const uint32_t targetW = (outWidth >= 64 && outWidth <= inWidth_) ? (outWidth & ~1u) : inWidth_;
+  const uint32_t targetH = (outHeight >= 64 && outHeight <= inHeight_) ? (outHeight & ~1u) : inHeight_;
+  width_ = targetW;
+  height_ = targetH;
   device_ = device;
   context_ = context;
 
@@ -64,8 +72,8 @@ bool D3D11ColorConverter::init(
   contentDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
   contentDesc.InputFrameRate.Numerator = 60;
   contentDesc.InputFrameRate.Denominator = 1;
-  contentDesc.InputWidth = width_;
-  contentDesc.InputHeight = height_;
+  contentDesc.InputWidth = inWidth_;
+  contentDesc.InputHeight = inHeight_;
   contentDesc.OutputFrameRate.Numerator = 60;
   contentDesc.OutputFrameRate.Denominator = 1;
   contentDesc.OutputWidth = width_;
@@ -140,10 +148,11 @@ bool D3D11ColorConverter::convertBgraToNv12(ID3D11Texture2D* inputTex) {
     return false;
   }
 
-  RECT srcRect{ 0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_) };
+  RECT srcRect{ 0, 0, static_cast<LONG>(inWidth_), static_cast<LONG>(inHeight_) };
+  RECT dstRect{ 0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_) };
   videoContext_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &srcRect);
-  videoContext_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &srcRect);
-  videoContext_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &srcRect);
+  videoContext_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dstRect);
+  videoContext_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dstRect);
 
   D3D11_VIDEO_PROCESSOR_STREAM stream{};
   stream.Enable = TRUE;
