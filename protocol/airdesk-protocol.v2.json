@@ -70,7 +70,7 @@
       },
       "client:password_challenge": {
         "direction": "server->client",
-        "requiredFields": ["challengeId", "saltHex", "nonce", "hostId"],
+        "requiredFields": ["challengeId", "salt", "nonce", "hostId"],
         "optionalFields": ["n", "r", "p", "dkLen"]
       },
       "client:password_response": {

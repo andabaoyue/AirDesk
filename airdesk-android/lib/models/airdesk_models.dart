@@ -409,12 +409,12 @@ class MachConfig {
     String? pipelinePreference,
     String? chromaPreference,
   }) {
-    final nextMax = (maxBitrateKbps ?? this.maxBitrateKbps).clamp(20000, 80000);
+    final nextMax = (maxBitrateKbps ?? this.maxBitrateKbps).clamp(2000, 80000);
     final nextFpsRaw = targetFps ?? this.targetFps;
     final nextFps = (nextFpsRaw == 120 || nextFpsRaw == 90 || nextFpsRaw == 60) ? nextFpsRaw : 60;
-    final nextStart = (startBitrateKbps ?? this.startBitrateKbps).clamp(8000, nextMax);
-    final maxMinAllowed = (nextMax * 0.6).round();
-    final nextMin = (minBitrateKbps ?? this.minBitrateKbps).clamp(4000, maxMinAllowed);
+    final nextStart = (startBitrateKbps ?? this.startBitrateKbps).clamp(500, nextMax);
+    final maxMinAllowed = (nextMax * 0.6).round().clamp(500, nextMax);
+    final nextMin = (minBitrateKbps ?? this.minBitrateKbps).clamp(500, maxMinAllowed);
     final rawCodec = (codecPreference ?? this.codecPreference).trim().toLowerCase();
     final nextCodec = (rawCodec == 'hevc' || rawCodec == 'h264' || rawCodec == 'av1' || rawCodec == 'auto')
         ? rawCodec
@@ -466,7 +466,9 @@ class MachConfig {
           maxBitrateKbps == other.maxBitrateKbps &&
           startBitrateKbps == other.startBitrateKbps &&
           minBitrateKbps == other.minBitrateKbps &&
-          codecPreference == other.codecPreference;
+          codecPreference == other.codecPreference &&
+          pipelinePreference == other.pipelinePreference &&
+          chromaPreference == other.chromaPreference;
 
   @override
   int get hashCode => Object.hash(
@@ -475,6 +477,8 @@ class MachConfig {
         startBitrateKbps,
         minBitrateKbps,
         codecPreference,
+        pipelinePreference,
+        chromaPreference,
       );
 }
 

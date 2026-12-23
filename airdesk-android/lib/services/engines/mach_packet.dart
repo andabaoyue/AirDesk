@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 
 const int amf1Magic0 = 0x41; // 'A'
@@ -223,34 +224,43 @@ class MachFrameReassembler {
   final int maxSlots;
   final int frameTimeoutMs;
   final int keyframeTimeoutMs;
+  final int reorderGraceMs;
   final int pliThrottleMs;
   final int pliStormWindowMs;
   final int pliStormThreshold;
   final int Function() nowMs;
   final void Function(String reason, int lastFrameId)? onRequestPli;
   final void Function(int count, String reason)? onPliStorm;
+  final void Function(AssembledMachFrame frame)? onFrame;
 
   static const int _maxExpiredIds = 32;
   final Map<int, _FrameSlot> _slots = <int, _FrameSlot>{};
+  final Map<int, AssembledMachFrame> _readyFrames = <int, AssembledMachFrame>{};
   final Set<int> _expiredFrameIds = <int>{};
   int _lastCompletedFrameId = -1;
   bool _awaitingKeyframe = true;
   int _lastPliAtMs = 0;
+  int? _gapWaitSinceMs;
+  Timer? _reorderTimer;
   final List<int> _pliTimestamps = <int>[];
   int completedFrames = 0;
   int droppedFrames = 0;
   int invalidPackets = 0;
+  int reorderGraceTriggers = 0;
+  int reorderGraceMaxWaitMs = 0;
 
   MachFrameReassembler({
     this.maxSlots = 4,
     this.frameTimeoutMs = 160,
     this.keyframeTimeoutMs = 450,
+    this.reorderGraceMs = 20,
     this.pliThrottleMs = 250,
     this.pliStormWindowMs = 10000,
     this.pliStormThreshold = 6,
     int Function()? nowMs,
     this.onRequestPli,
     this.onPliStorm,
+    this.onFrame,
   }) : nowMs = nowMs ?? (() => DateTime.now().millisecondsSinceEpoch);
 
   bool get awaitingKeyframe => _awaitingKeyframe;
@@ -367,21 +377,6 @@ class MachFrameReassembler {
     }
 
     _slots.remove(pkt.frameId);
-    var hadGap = _lastCompletedFrameId >= 0 &&
-        pkt.frameId > _lastCompletedFrameId + 1 &&
-        !pkt.keyframe;
-    final older = _slots.keys.where((k) => k < pkt.frameId).toList();
-    for (final k in older) {
-      _slots.remove(k);
-      droppedFrames += 1;
-      if (!pkt.keyframe) hadGap = true;
-    }
-    if (hadGap) {
-      droppedFrames += 1;
-      _triggerPli('frame_gap', now);
-      return null;
-    }
-
     final assembled = Uint8List(slot.totalBytes);
     var offset = 0;
     for (var i = 0; i < slot.fragCount; i++) {
@@ -389,12 +384,7 @@ class MachFrameReassembler {
       assembled.setRange(offset, offset + p.length, p);
       offset += p.length;
     }
-
-    _lastCompletedFrameId = pkt.frameId;
-    if (pkt.keyframe) _awaitingKeyframe = false;
-    completedFrames += 1;
-
-    return AssembledMachFrame(
+    final frame = AssembledMachFrame(
       frameId: slot.frameId,
       flags: slot.flags,
       keyframe: slot.keyframe,
@@ -408,14 +398,113 @@ class MachFrameReassembler {
       height: slot.height,
       data: assembled,
     );
+
+    // B5-3: IDR keyframes bypass the 20ms reorder grace window immediately (0ms delay).
+    if (pkt.keyframe) {
+      _cancelReorderTimer();
+      _gapWaitSinceMs = null;
+      _readyFrames.removeWhere((k, _) => k < pkt.frameId);
+      final older = _slots.keys.where((k) => k < pkt.frameId).toList();
+      for (final k in older) {
+        _slots.remove(k);
+        droppedFrames += 1;
+      }
+      _lastCompletedFrameId = pkt.frameId;
+      _awaitingKeyframe = false;
+      completedFrames += 1;
+      onFrame?.call(frame);
+      _flushInOrderReady(now);
+      return frame;
+    }
+
+    final isInOrder = _lastCompletedFrameId < 0 || pkt.frameId == _lastCompletedFrameId + 1;
+    if (isInOrder) {
+      _cancelReorderTimer();
+      _gapWaitSinceMs = null;
+      _lastCompletedFrameId = pkt.frameId;
+      completedFrames += 1;
+      onFrame?.call(frame);
+      _flushInOrderReady(now);
+      return frame;
+    }
+
+    // Hold out-of-order P-frames briefly (20ms) so minor wireless retransmission jitter never triggers a PLI storm.
+    if (reorderGraceMs > 0) {
+      _readyFrames[pkt.frameId] = frame;
+      if (_gapWaitSinceMs == null) {
+        _gapWaitSinceMs = now;
+        reorderGraceTriggers += 1;
+        _reorderTimer?.cancel();
+        _reorderTimer = Timer(Duration(milliseconds: reorderGraceMs), () {
+          _expireReorderGap(nowMs());
+        });
+      } else {
+        final waited = now - _gapWaitSinceMs!;
+        if (waited > reorderGraceMaxWaitMs) reorderGraceMaxWaitMs = waited;
+        if (waited >= reorderGraceMs) {
+          _expireReorderGap(now);
+        }
+      }
+      return null;
+    }
+
+    final older = _slots.keys.where((k) => k < pkt.frameId).toList();
+    for (final k in older) {
+      _slots.remove(k);
+    }
+    droppedFrames += 1 + older.length;
+    _triggerPli('frame_gap', now);
+    return null;
+  }
+
+  void _cancelReorderTimer() {
+    _reorderTimer?.cancel();
+    _reorderTimer = null;
+  }
+
+  void _flushInOrderReady(int now) {
+    while (_lastCompletedFrameId >= 0) {
+      final nextId = _lastCompletedFrameId + 1;
+      final ready = _readyFrames.remove(nextId);
+      if (ready == null) break;
+      _lastCompletedFrameId = nextId;
+      completedFrames += 1;
+      onFrame?.call(ready);
+    }
+    if (_readyFrames.isEmpty) {
+      _cancelReorderTimer();
+      _gapWaitSinceMs = null;
+    }
+  }
+
+  void _expireReorderGap(int now) {
+    _cancelReorderTimer();
+    if (_readyFrames.isEmpty) {
+      _gapWaitSinceMs = null;
+      return;
+    }
+    final waited = _gapWaitSinceMs != null ? now - _gapWaitSinceMs! : 0;
+    if (waited > reorderGraceMaxWaitMs) reorderGraceMaxWaitMs = waited;
+    _gapWaitSinceMs = null;
+    _readyFrames.clear();
+    _slots.clear();
+    droppedFrames += 1;
+    _triggerPli('frame_gap', now);
   }
 
   void reset() {
+    _cancelReorderTimer();
     _slots.clear();
+    _readyFrames.clear();
     _expiredFrameIds.clear();
     _lastCompletedFrameId = -1;
     _awaitingKeyframe = true;
     _lastPliAtMs = 0;
+    _gapWaitSinceMs = null;
     _pliTimestamps.clear();
+  }
+
+  void dispose() {
+    reset();
   }
 }

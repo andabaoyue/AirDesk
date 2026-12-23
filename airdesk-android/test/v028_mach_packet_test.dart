@@ -43,9 +43,11 @@ void main() {
       var now = 1000;
       final pliReasons = <String>[];
       final reassembler = MachFrameReassembler(
+        reorderGraceMs: 0,
         nowMs: () => now,
         onRequestPli: (reason, _) => pliReasons.add(reason),
       );
+      addTearDown(reassembler.dispose);
 
       expect(reassembler.pushPacket(Uint8List.fromList([0, 1, 2])), isNull);
       expect(reassembler.invalidPackets, 1);
@@ -117,6 +119,77 @@ void main() {
       now = 2600; // > 450ms keyframeTimeoutMs
       expect(reassembler.pushPacket(stalePkts[1]), isNull);
       expect(reassembler.droppedFrames, 1);
+    });
+
+    test('reorder grace holds out-of-order P-frame and emits [2, 3] in order with zero PLI', () {
+      var now = 1000;
+      final emitted = <int>[];
+      final pliReasons = <String>[];
+      final reassembler = MachFrameReassembler(
+        reorderGraceMs: 20,
+        nowMs: () => now,
+        onFrame: (f) => emitted.add(f.frameId),
+        onRequestPli: (reason, _) => pliReasons.add(reason),
+      );
+      addTearDown(reassembler.dispose);
+
+      Uint8List makePkt(int id, {bool key = false}) => fragmentMachFrame(
+            Uint8List.fromList([0, 0, 0, 1, key ? 0x26 : 0x02, id]),
+            frameId: id,
+            ptsUs: id * 1000,
+            width: 1920,
+            height: 1080,
+            flags: (key ? amf1FlagKeyframe : 0) | (1 << 5),
+          ).first;
+
+      expect(reassembler.pushPacket(makePkt(1, key: true)), isNotNull);
+      now += 5;
+      expect(reassembler.pushPacket(makePkt(3)), isNull);
+      expect(pliReasons, isEmpty);
+      now += 5; // 5ms < 20ms grace
+      reassembler.pushPacket(makePkt(2));
+      expect(emitted, [1, 2, 3]);
+      expect(pliReasons, isEmpty);
+      expect(reassembler.reorderGraceTriggers, 1);
+    });
+
+    test('reorder grace expires after 20ms and IDR keyframe bypasses grace with 0ms delay', () {
+      var now = 2000;
+      final emitted = <int>[];
+      final pliReasons = <String>[];
+      final reassembler = MachFrameReassembler(
+        reorderGraceMs: 20,
+        nowMs: () => now,
+        onFrame: (f) => emitted.add(f.frameId),
+        onRequestPli: (reason, _) => pliReasons.add(reason),
+      );
+      addTearDown(reassembler.dispose);
+
+      Uint8List makePkt(int id, {bool key = false}) => fragmentMachFrame(
+            Uint8List.fromList([0, 0, 0, 1, key ? 0x26 : 0x02, id]),
+            frameId: id,
+            ptsUs: id * 1000,
+            width: 1920,
+            height: 1080,
+            flags: (key ? amf1FlagKeyframe : 0) | (1 << 5),
+          ).first;
+
+      reassembler.pushPacket(makePkt(1, key: true));
+      now += 5;
+      reassembler.pushPacket(makePkt(3)); // starts grace wait
+      // IDR frame 5 bypasses 20ms grace immediately
+      now += 2;
+      reassembler.pushPacket(makePkt(5, key: true));
+      expect(emitted, [1, 5]);
+      expect(pliReasons, isEmpty);
+
+      // Next gap exceeding 20ms triggers frame_gap PLI
+      now += 5;
+      reassembler.pushPacket(makePkt(7));
+      now += 25;
+      reassembler.pushPacket(makePkt(8));
+      expect(pliReasons, contains('frame_gap'));
+      expect(reassembler.awaitingKeyframe, true);
     });
   });
 }

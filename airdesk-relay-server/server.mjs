@@ -108,6 +108,9 @@ export function normalizeHostMachNative(raw) {
   const maxFpsNum = Number(raw.maxFps);
   const maxFps =
     Number.isFinite(maxFpsNum) && maxFpsNum >= 30 && maxFpsNum <= 240 ? Math.round(maxFpsNum) : 60;
+  const minBrNum = Number(raw.minBitrateKbps);
+  const minBitrateKbps =
+    Number.isFinite(minBrNum) && minBrNum >= 300 && minBrNum <= 10000 ? Math.round(minBrNum) : undefined;
   return {
     supported: raw.supported === true,
     vendor,
@@ -120,6 +123,7 @@ export function normalizeHostMachNative(raw) {
     h264444: raw.h264444 === true,
     h264420: raw.h264420 === true,
     maxFps,
+    ...(minBitrateKbps !== undefined ? { minBitrateKbps } : {}),
   };
 }
 

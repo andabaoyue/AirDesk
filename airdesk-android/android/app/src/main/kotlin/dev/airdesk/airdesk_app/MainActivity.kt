@@ -1356,8 +1356,11 @@ class MainActivity : FlutterActivity() {
         if ((prev and MotionEvent.BUTTON_PRIMARY) != 0) {
             eventSink?.success(mapOf("t" to "m:btn", "button" to "left", "state" to "up"))
         }
-        if ((prev and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_BACK)) != 0) {
+        if ((prev and MotionEvent.BUTTON_SECONDARY) != 0) {
             eventSink?.success(mapOf("t" to "m:btn", "button" to "right", "state" to "up"))
+        }
+        if ((prev and MotionEvent.BUTTON_BACK) != 0) {
+            eventSink?.success(mapOf("t" to "m:btn", "button" to "x1", "state" to "up"))
         }
         if ((prev and MotionEvent.BUTTON_TERTIARY) != 0) {
             eventSink?.success(mapOf("t" to "m:btn", "button" to "middle", "state" to "up"))
@@ -1415,11 +1418,19 @@ class MainActivity : FlutterActivity() {
                 )
             }
 
-            val secondaryNow = (buttons and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_BACK)) != 0
-            val secondaryPrev = (prev and (MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_BACK)) != 0
+            val secondaryNow = (buttons and MotionEvent.BUTTON_SECONDARY) != 0
+            val secondaryPrev = (prev and MotionEvent.BUTTON_SECONDARY) != 0
             if (secondaryNow != secondaryPrev) {
                 eventSink?.success(
                     mapOf("t" to "m:btn", "button" to "right", "state" to if (secondaryNow) "down" else "up")
+                )
+            }
+
+            val backNow = (buttons and MotionEvent.BUTTON_BACK) != 0
+            val backPrev = (prev and MotionEvent.BUTTON_BACK) != 0
+            if (backNow != backPrev) {
+                eventSink?.success(
+                    mapOf("t" to "m:btn", "button" to "x1", "state" to if (backNow) "down" else "up")
                 )
             }
 

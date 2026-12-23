@@ -35,6 +35,14 @@ class MachVideoDecoder(
     private val awaitingKeyframe = AtomicBoolean(true)
     private val decodedFrames = AtomicInteger(0)
     private val droppedFrames = AtomicInteger(0)
+    @Volatile private var lastPliRequestAtMs: Long = 0L
+    private val pliCooldownMs: Long = 1000L
+    private val keyframeWatchdogMs: Long = 1200L
+    private val keyframeWatchdog = Runnable {
+        if (running.get() && awaitingKeyframe.get()) {
+            requestKeyframeWithCooldown("keyframe_watchdog", force = true)
+        }
+    }
 
     private val queueLock = Any()
     private val availableInputIndices = ArrayDeque<Int>()
@@ -115,6 +123,38 @@ class MachVideoDecoder(
         return producer.id()
     }
 
+    private fun requestKeyframeWithCooldown(reason: String, force: Boolean = false) {
+        if (!running.get()) return
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!force && now - lastPliRequestAtMs < pliCooldownMs) {
+            return
+        }
+        lastPliRequestAtMs = now
+        onEvent(mapOf("kind" to "mach_request_pli", "reason" to reason))
+        codecHandler?.let { h ->
+            h.removeCallbacks(keyframeWatchdog)
+            h.postDelayed(keyframeWatchdog, keyframeWatchdogMs)
+        }
+    }
+
+    private fun extractDisplaySize(format: MediaFormat): Pair<Int, Int> {
+        var w = 0
+        var h = 0
+        if (format.containsKey("crop-left") && format.containsKey("crop-right")) {
+            w = format.getInteger("crop-right") - format.getInteger("crop-left") + 1
+        }
+        if (w <= 0 && format.containsKey(MediaFormat.KEY_WIDTH)) {
+            w = format.getInteger(MediaFormat.KEY_WIDTH)
+        }
+        if (format.containsKey("crop-top") && format.containsKey("crop-bottom")) {
+            h = format.getInteger("crop-bottom") - format.getInteger("crop-top") + 1
+        }
+        if (h <= 0 && format.containsKey(MediaFormat.KEY_HEIGHT)) {
+            h = format.getInteger(MediaFormat.KEY_HEIGHT)
+        }
+        return Pair(w, h)
+    }
+
     private fun configureCodecOnSurface(producer: TextureRegistry.SurfaceProducer) {
         releaseCodecOnly()
         try {
@@ -156,7 +196,16 @@ class MachVideoDecoder(
                     onEvent(mapOf("kind" to "mach_decoder_error", "message" to (e.message ?: "codec_error")))
                 }
 
-                override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {}
+                override fun onOutputFormatChanged(c: MediaCodec, format: MediaFormat) {
+                    if (!running.get() || c !== codec) return
+                    val (w, h) = extractDisplaySize(format)
+                    if (w > 0 && h > 0 && (w != currentWidth || h != currentHeight)) {
+                        currentWidth = w
+                        currentHeight = h
+                        try { surfaceProducer?.setSize(w, h) } catch (_: Throwable) {}
+                        onEvent(mapOf("kind" to "mach_format_changed", "width" to w, "height" to h))
+                    }
+                }
             }, codecHandler)
 
             mc.configure(fmt, surface, null, 0)
@@ -188,7 +237,12 @@ class MachVideoDecoder(
                 buf.clear()
                 if (frame.data.size > buf.remaining()) {
                     droppedFrames.incrementAndGet()
+                    // Clear queued P-frames so subsequent frames referencing dropped data are never fed to MediaCodec.
+                    synchronized(queueLock) {
+                        pendingFrames.clear()
+                    }
                     awaitingKeyframe.set(true)
+                    requestKeyframeWithCooldown("input_too_large")
                     mc.queueInputBuffer(index, 0, 0, frame.ptsUs, 0)
                     continue
                 }
@@ -214,33 +268,34 @@ class MachVideoDecoder(
         }
         val payload = ByteArray(dup.remaining())
         dup.get(payload)
-        if (isKeyframe) awaitingKeyframe.set(false)
-
-        if (width > 0 && height > 0 && (width != currentWidth || height != currentHeight)) {
-            currentWidth = width
-            currentHeight = height
-            surfaceProducer?.setSize(width, height)
+        if (isKeyframe) {
+            awaitingKeyframe.set(false)
+            codecHandler?.removeCallbacks(keyframeWatchdog)
         }
 
         val frame = EncodedFrame(ptsUs, width, height, isKeyframe, payload)
+        var shouldDrain = true
         synchronized(queueLock) {
             if (pendingFrames.size >= maxPendingFrames) {
-                // Drop oldest non-keyframe if possible, otherwise oldest frame
-                val it = pendingFrames.iterator()
-                var removed = false
-                while (it.hasNext()) {
-                    if (!it.next().isKeyframe) {
-                        it.remove()
-                        removed = true
-                        break
-                    }
+                if (isKeyframe) {
+                    // Fresh IDR resets the GOP cleanly without requesting another PLI.
+                    droppedFrames.addAndGet(pendingFrames.size)
+                    pendingFrames.clear()
+                    pendingFrames.addLast(frame)
+                } else {
+                    // Drop the overflowing P-frame and purge queued P-frames to prevent corrupt reference feeding.
+                    droppedFrames.addAndGet(pendingFrames.size + 1)
+                    pendingFrames.clear()
+                    awaitingKeyframe.set(true)
+                    shouldDrain = false
                 }
-                if (!removed && pendingFrames.isNotEmpty()) {
-                    pendingFrames.removeFirst()
-                }
-                droppedFrames.incrementAndGet()
+            } else {
+                pendingFrames.addLast(frame)
             }
-            pendingFrames.addLast(frame)
+        }
+        if (!shouldDrain) {
+            requestKeyframeWithCooldown("queue_overflow")
+            return
         }
         codecHandler?.post { drainInputBuffers() }
     }
@@ -275,6 +330,7 @@ class MachVideoDecoder(
     )
 
     private fun releaseCodecOnly() {
+        codecHandler?.removeCallbacks(keyframeWatchdog)
         synchronized(queueLock) {
             availableInputIndices.clear()
             pendingFrames.clear()
@@ -289,6 +345,7 @@ class MachVideoDecoder(
 
     fun stop() {
         running.set(false)
+        codecHandler?.removeCallbacks(keyframeWatchdog)
         synchronized(queueLock) {
             availableInputIndices.clear()
             pendingFrames.clear()

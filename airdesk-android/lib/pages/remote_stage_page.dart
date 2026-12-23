@@ -714,11 +714,16 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   /// double-click, in which case the first tap's exact position is returned so
   /// both clicks land on the same host pixel.
   Offset _snapDirectTap(Offset norm) {
+    final useMachNativeDim = widget.session.machActivePipeline == 'mach_native' &&
+        widget.session.machNativeWidth > 0 &&
+        widget.session.machNativeHeight > 0;
     final eff = effectiveStageVideoSize(
       renderer: widget.session.remoteRenderer,
-      fallbackTxW: widget.session.telemetry.txW,
-      fallbackTxH: widget.session.telemetry.txH,
-      rotation: widget.session.remoteRenderer.value.rotation,
+      fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+      fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+      videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+      videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+      rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
     );
     return _doubleTapSnap.snap(
       norm,
@@ -815,11 +820,16 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         widget.session.sendPointerFast({'t': 'm:rel', 'dx': relDx, 'dy': relDy});
 
         _isTouchpadSliding = true;
+        final useMachNativeDim = widget.session.machActivePipeline == 'mach_native' &&
+            widget.session.machNativeWidth > 0 &&
+            widget.session.machNativeHeight > 0;
         final eff = effectiveStageVideoSize(
           renderer: widget.session.remoteRenderer,
-          fallbackTxW: widget.session.telemetry.txW,
-          fallbackTxH: widget.session.telemetry.txH,
-          rotation: widget.session.remoteRenderer.value.rotation,
+          fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+          fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+          videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+          videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+          rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
         );
         final nextX = (_virtualCursorPos.dx + relDx / eff.width).clamp(0.0, 1.0);
         final nextY = (_virtualCursorPos.dy + relDy / eff.height).clamp(0.0, 1.0);
