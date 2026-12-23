@@ -16,6 +16,7 @@ namespace AirDeskViewerKbdHook
         private const int WM_KEYUP = 0x0101;
         private const int WM_SYSKEYDOWN = 0x0104;
         private const int WM_SYSKEYUP = 0x0105;
+        private const uint PM_NOREMOVE = 0x0000;
 
         private const uint LLKHF_EXTENDED = 0x01;
         private const uint LLKHF_LOWER_IL_INJECTED = 0x02;
@@ -27,6 +28,7 @@ namespace AirDeskViewerKbdHook
         private const uint VK_SPACE = 0x20;
         private const uint VK_DELETE = 0x2E;
         private const uint VK_0 = 0x30;
+        private const uint VK_9 = 0x39;
         private const uint VK_F = 0x46;
         private const uint VK_I = 0x49;
         private const uint VK_L = 0x4C;
@@ -92,6 +94,13 @@ namespace AirDeskViewerKbdHook
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
 
         [DllImport("user32.dll")]
         private static extern int GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
@@ -171,6 +180,41 @@ namespace AirDeskViewerKbdHook
             if (_swallowedHotkeyKeys.Count > 0) _swallowedHotkeyKeys.Clear();
             if (_physDown.Count > 0) _physDown.Clear();
             _interceptedGameEscape = false;
+            _physCtrlL = false;
+            _physCtrlR = false;
+            _physAltL = false;
+            _physAltR = false;
+            _physShiftL = false;
+            _physShiftR = false;
+            _physWinL = false;
+            _physWinR = false;
+        }
+
+        private static bool IsModifierIntercepted(uint vk)
+        {
+            return _interceptedKeys.Contains((ulong)vk << 1) ||
+                   _interceptedKeys.Contains(((ulong)vk << 1) | 1UL);
+        }
+
+        private static void SyncPhysicalModifier(uint vk, uint currentVk, ref bool field)
+        {
+            // Never clear a modifier that this hook intentionally swallowed: GetAsyncKeyState returns 0 for swallowed keys.
+            if (field && vk != currentVk && !IsModifierIntercepted(vk) && (GetAsyncKeyState((int)vk) & 0x8000) == 0)
+            {
+                field = false;
+            }
+        }
+
+        private static void ReconcilePhysicalModifiers(uint currentVk)
+        {
+            SyncPhysicalModifier(VK_LCONTROL, currentVk, ref _physCtrlL);
+            SyncPhysicalModifier(VK_RCONTROL, currentVk, ref _physCtrlR);
+            SyncPhysicalModifier(VK_LMENU, currentVk, ref _physAltL);
+            SyncPhysicalModifier(VK_RMENU, currentVk, ref _physAltR);
+            SyncPhysicalModifier(VK_LSHIFT, currentVk, ref _physShiftL);
+            SyncPhysicalModifier(VK_RSHIFT, currentVk, ref _physShiftR);
+            SyncPhysicalModifier(VK_LWIN, currentVk, ref _physWinL);
+            SyncPhysicalModifier(VK_RWIN, currentVk, ref _physWinR);
         }
 
         private static void UpdatePhysicalModifier(uint vk, bool isDown)
@@ -211,9 +255,6 @@ namespace AirDeskViewerKbdHook
                 return CallNextHookEx(_hookId, nCode, wParam, lParam);
             }
 
-            // Always track physical modifier keys so escape hotkeys stay 100% reliable even while Alt/Win are swallowed.
-            UpdatePhysicalModifier(kb.vkCode, isDown);
-
             if (_clearRequested)
             {
                 _clearRequested = false;
@@ -234,6 +275,9 @@ namespace AirDeskViewerKbdHook
                 ClearHookTrackingState();
                 return CallNextHookEx(_hookId, nCode, wParam, lParam);
             }
+
+            // Track physical modifiers only while hook is enabled and target window is foreground so Win+L/UAC never leaves stale flags.
+            UpdatePhysicalModifier(kb.vkCode, isDown);
 
             bool isExtended = (kb.flags & LLKHF_EXTENDED) != 0;
             ulong keyId = ((ulong)kb.vkCode << 1) | (isExtended ? 1UL : 0UL);
@@ -266,6 +310,8 @@ namespace AirDeskViewerKbdHook
 
             // keyDown path
             bool isRepeat = !_physDown.Add(keyId);
+            // Reconcile cached physical modifiers against OS hardware state so Win+L / UAC / Ctrl+Alt+Del never sticks _physWinL etc.
+            ReconcilePhysicalModifiers(kb.vkCode);
             bool ctrl = _physCtrlL || _physCtrlR;
             bool alt = _physAltL || _physAltR;
             bool shift = _physShiftL || _physShiftR;
@@ -300,6 +346,12 @@ namespace AirDeskViewerKbdHook
                 _interceptedGameEscape = true;
                 Enqueue("{\"event\":\"game_escape_down\",\"repeat\":" + (isRepeat ? "true" : "false") + "}");
                 return (IntPtr)1;
+            }
+
+            // Rule 3b: Always pass through local multi-display switch hotkeys (Ctrl+Alt+Shift+0..9).
+            if (ctrl && alt && shift && !win && kb.vkCode >= VK_0 && kb.vkCode <= VK_9)
+            {
+                return CallNextHookEx(_hookId, nCode, wParam, lParam);
             }
 
             // Rule 4: Exclusive interception set.
@@ -534,6 +586,9 @@ namespace AirDeskViewerKbdHook
             }
 
             _hookThreadId = GetCurrentThreadId();
+            // Force Win32 message queue creation BEFORE starting background threads that may PostThreadMessage(WM_QUIT).
+            MSG initMsg;
+            PeekMessage(out initMsg, IntPtr.Zero, 0, 0, PM_NOREMOVE);
 
             Thread writerThread = new Thread(StdoutWriterLoop);
             writerThread.IsBackground = true;
@@ -570,7 +625,7 @@ namespace AirDeskViewerKbdHook
             {
                 Enqueue("{\"event\":\"hook_ready\"}");
                 MSG msg;
-                while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+                while (!_stopping && GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
                 {
                     TranslateMessage(ref msg);
                     DispatchMessage(ref msg);

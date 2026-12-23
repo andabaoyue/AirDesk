@@ -12258,6 +12258,101 @@ async function runBatch1SecurityTests() {
 
 await runBatch1SecurityTests();
 
+// v0.28.1 Batch 2 Regressions (B3-1 WoL, B4-1/B4-9 Exclusive Kbd Hook & Hotkey Repeat, B4-2/B4-4/B4-10 File Credit Flow Control)
+async function runBatch2Tests() {
+  const lanDiscovery = require('../electron/modules/lan-discovery.cjs');
+  const wolMod = require('../electron/modules/wol.cjs');
+  const viewerProto = await import('../renderer/modules/viewer-protocol.mjs');
+  const fileTransferMod = await import('../renderer/modules/file-transfer.mjs');
+
+  // 1. B3-1: collectDefaultBroadcastTargets exported & default WoL does not throw TypeError
+  assert.equal(typeof lanDiscovery.collectDefaultBroadcastTargets, 'function', 'B3-1: collectDefaultBroadcastTargets must be exported');
+  const bcasts = lanDiscovery.collectDefaultBroadcastTargets();
+  assert.ok(Array.isArray(bcasts) && bcasts.includes('255.255.255.255'));
+  const wolRes = await wolMod.sendWakeOnLan({ macAddress: 'AA:BB:CC:DD:EE:FF', repeatCount: 1, delayMs: 0 });
+  assert.equal(wolRes.ok, true, 'B3-1: default WoL without explicit broadcastAddresses must succeed');
+
+  // 2. B4-9: isViewerPointerLockHotkey rejects repeat: true / isAutoRepeat: true
+  assert.equal(
+    viewerProto.isViewerPointerLockHotkey({ ctrlKey: true, altKey: true, shiftKey: true, code: 'KeyL', repeat: false }),
+    true
+  );
+  assert.equal(
+    viewerProto.isViewerPointerLockHotkey({ ctrlKey: true, altKey: true, shiftKey: true, code: 'KeyL', repeat: true }),
+    false,
+    'B4-9: auto-repeat Ctrl+Alt+Shift+L must be ignored'
+  );
+  assert.equal(
+    viewerProto.isViewerPointerLockHotkey({ control: true, alt: true, shift: true, code: 'KeyL', isAutoRepeat: true }),
+    false
+  );
+
+  // 3. B4-1 / B4-9: win-viewer-kbd-hook.cs static guard (GetAsyncKeyState reconciliation, PeekMessage, multi-display passthrough)
+  const hookCs = fs.readFileSync(path.join(__dirname, '..', 'native', 'win-viewer-kbd-hook.cs'), 'utf8');
+  assert.ok(hookCs.includes('GetAsyncKeyState'), 'B4-1: hook must import GetAsyncKeyState');
+  assert.ok(hookCs.includes('IsModifierIntercepted'), 'B4-1: SyncPhysicalModifier must skip swallowed modifiers');
+  assert.ok(hookCs.includes('ReconcilePhysicalModifiers'), 'B4-1: hook must reconcile physical modifiers');
+  assert.ok(hookCs.includes('PeekMessage'), 'B4-9: hook Main() must call PeekMessage before starting background threads');
+  assert.ok(hookCs.includes('kb.vkCode >= VK_0 && kb.vkCode <= VK_9'), 'B4-9: hook must pass through Ctrl+Alt+Shift+0..9');
+
+  // 4. B4-2 / B4-4 / B4-10: file-transfer 512KB batching, 4MB credit window, file:credit emission & computeSafeFileChunkSize
+  assert.equal(fileTransferMod.computeSafeFileChunkSize(undefined), 16384);
+  assert.equal(fileTransferMod.computeSafeFileChunkSize(8192), 8192);
+  assert.equal(fileTransferMod.computeSafeFileChunkSize(262144), 65536);
+  assert.equal(fileTransferMod.computeSafeFileChunkSize(32768), 32768);
+
+  const sentMsgs = [];
+  const fakeDc = {
+    readyState: 'open',
+    binaryType: '',
+    bufferedAmount: 0,
+    bufferedAmountLowThreshold: 0,
+    send(payload) {
+      if (typeof payload === 'string') sentMsgs.push(JSON.parse(payload));
+    },
+  };
+  let ipcChunkCalls = 0;
+  let totalWritten = 0;
+  let endedOk = null;
+  const ft = fileTransferMod.createFileTransferManager({
+    showNotice: () => {},
+    airdeskAPI: {
+      fileRecvBegin: async ({ name }) => ({ ok: true, finalName: name }),
+      fileRecvChunk: async (_id, buf) => {
+        ipcChunkCalls += 1;
+        totalWritten += buf.byteLength;
+        return { ok: true, receivedBytes: totalWritten };
+      },
+      fileRecvEnd: async (_id, commit) => {
+        endedOk = commit;
+        return { ok: true, finalName: 'big.bin', savedPath: '/tmp/big.bin' };
+      },
+    },
+  });
+  ft.attachFileTransferChannel(fakeDc);
+
+  const totalSize = 1536 * 1024; // 1.5 MB = 96 x 16KB chunks
+  fakeDc.onmessage({ data: JSON.stringify({ t: 'file:offer', id: 'ft_b2_1', name: 'big.bin', size: totalSize }) });
+  const chunk16k = new Uint8Array(16384);
+  for (let i = 0; i < 96; i += 1) {
+    fakeDc.onmessage({ data: chunk16k.buffer });
+  }
+  fakeDc.onmessage({ data: JSON.stringify({ t: 'file:done', id: 'ft_b2_1', bytes: totalSize }) });
+  // Wait for incomingFileWriteChain to drain
+  await new Promise((r) => setTimeout(r, 120));
+
+  const acceptMsg = sentMsgs.find((m) => m.t === 'file:accept');
+  assert.ok(acceptMsg && acceptMsg.creditWindowBytes === 4 * 1024 * 1024, 'B4-2: file:accept must advertise 4MB creditWindowBytes');
+  const creditMsgs = sentMsgs.filter((m) => m.t === 'file:credit');
+  assert.ok(creditMsgs.length >= 1, 'B4-2: receiver must emit file:credit as data is flushed to disk');
+  assert.equal(totalWritten, totalSize, 'B4-2: all 1.5MB bytes must be written');
+  assert.ok(ipcChunkCalls <= 4, `B4-2: 96 x 16KB chunks must batch into <=4 IPC writes (got ${ipcChunkCalls})`);
+  assert.equal(endedOk, true);
+  assert.ok(sentMsgs.some((m) => m.t === 'file:ack' && m.ok === true));
+}
+
+await runBatch2Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security + Batch 2.`
 );

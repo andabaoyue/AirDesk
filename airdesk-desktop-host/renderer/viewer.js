@@ -324,6 +324,7 @@ function enterExclusiveMode({ requestLock = true } = {}) {
     } catch {}
   }
   exclusiveModeActive = true;
+  pendingClickToCompleteExclusive = false;
   syncHotkeyCaptureState();
   if (requestLock && document.pointerLockElement !== viewerVideo) {
     requestViewerPointerLock();
@@ -346,6 +347,9 @@ function exitExclusiveMode(reason = 'manual', { statusText = '' } = {}) {
   const wasLocked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
   cancelEscapeHoldExit();
   exclusiveModeActive = false;
+  if (reason !== 'pointerlock_error') {
+    pendingClickToCompleteExclusive = false;
+  }
   if (pc) releaseAllRemoteKeys(reason);
   unlockBrowserKeyboard();
   syncHotkeyCaptureState();
@@ -1135,11 +1139,44 @@ let remotePrivacyState = {
 };
 let pendingFileOffer = null;
 let pendingFileAck = null;
+let activeOutgoingViewerFileTx = null;
+const viewerOutgoingFileQueue = [];
 let fileSending = false;
+let pendingClickToCompleteExclusive = false;
 let activeIncomingClipboardImage = null; // { id, expectedSize, receivedBytes, chunks, timer }
 let viewerIncomingClipChain = Promise.resolve();
+const MAX_VIEWER_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
 const MAX_VIEWER_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 const VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES = 16384;
+
+function computeSafeViewerFileChunkSize(sctpMaxMessageSize) {
+  const maxMsg = Number(sctpMaxMessageSize);
+  if (!Number.isFinite(maxMsg) || maxMsg <= 0) return 16384;
+  if (maxMsg < 16384) return Math.max(4096, Math.floor(maxMsg));
+  return Math.min(65536, Math.floor(maxMsg / 16384) * 16384);
+}
+
+function rejectViewerFileTransferWaiters(reason) {
+  if (activeOutgoingViewerFileTx) {
+    activeOutgoingViewerFileTx.cancelled = true;
+    activeOutgoingViewerFileTx.cancelReason = reason;
+    if (typeof activeOutgoingViewerFileTx.notifyCredit === 'function') {
+      const fn = activeOutgoingViewerFileTx.notifyCredit;
+      activeOutgoingViewerFileTx.notifyCredit = null;
+      fn();
+    }
+  }
+  if (pendingFileOffer) {
+    const p = pendingFileOffer;
+    pendingFileOffer = null;
+    p.reject(new Error(reason));
+  }
+  if (pendingFileAck) {
+    const p = pendingFileAck;
+    pendingFileAck = null;
+    p.reject(new Error(reason));
+  }
+}
 let latestDecodeMs = null;
 let latestJbMs = null;
 let latestJbTargetMs = null;
@@ -2790,6 +2827,7 @@ async function cleanupRtc() {
   cancelEscapeHoldExit();
   clearShortTapEscTimer();
   exclusiveModeActive = false;
+  pendingClickToCompleteExclusive = false;
   releaseAllRemoteKeys('cleanup');
   deactivateMachNativePipeline('rtc_cleanup', false);
   if (machVideoDc) {
@@ -3294,6 +3332,18 @@ async function startRtc(
   };
   fileDc = peer.createDataChannel(VIEWER_DC_LABELS.file, { ordered: true });
   fileDc.binaryType = 'arraybuffer';
+  try {
+    fileDc.bufferedAmountLowThreshold = 256 * 1024;
+  } catch {}
+  fileDc.onclose = () => {
+    if (isStale()) return;
+    viewerOutgoingFileQueue.length = 0;
+    rejectViewerFileTransferWaiters('文件通道已关闭');
+  };
+  fileDc.onerror = () => {
+    if (isStale()) return;
+    rejectViewerFileTransferWaiters('文件通道传输异常');
+  };
   fileDc.onmessage = (evt) => {
     if (isStale()) return;
     if (typeof evt.data === 'string') {
@@ -3315,12 +3365,32 @@ async function startRtc(
         p.reject(new Error(msg.reason || '远端拒绝接收文件'));
         return;
       }
+      if (msg.t === 'file:credit') {
+        const ackBytes = Number(msg.ackBytes);
+        if (activeOutgoingViewerFileTx && activeOutgoingViewerFileTx.id === msg.id && Number.isFinite(ackBytes) && ackBytes > 0) {
+          if (ackBytes > activeOutgoingViewerFileTx.ackedBytes) {
+            activeOutgoingViewerFileTx.ackedBytes = ackBytes;
+          }
+          if (typeof activeOutgoingViewerFileTx.notifyCredit === 'function') {
+            const fn = activeOutgoingViewerFileTx.notifyCredit;
+            activeOutgoingViewerFileTx.notifyCredit = null;
+            fn();
+          }
+        }
+        if (pendingFileAck && pendingFileAck.id === msg.id && typeof pendingFileAck.refresh === 'function') {
+          pendingFileAck.refresh();
+        }
+        return;
+      }
       if (msg.t === 'file:ack' && pendingFileAck && pendingFileAck.id === msg.id) {
         const p = pendingFileAck;
         pendingFileAck = null;
         if (msg.ok === false) p.reject(new Error(msg.message || '远端处理失败'));
         else p.resolve(msg);
         return;
+      }
+      if (msg.t === 'file:cancel' && activeOutgoingViewerFileTx && (!msg.id || activeOutgoingViewerFileTx.id === msg.id)) {
+        rejectViewerFileTransferWaiters(msg.reason || '远端取消了文件传输');
       }
       viewerIncomingClipChain = viewerIncomingClipChain
         .then(async () => {
@@ -5020,7 +5090,20 @@ function wireStageInputHandlers() {
     updateHudUi();
   });
   document.addEventListener('pointerlockerror', () => {
+    if (exclusiveModeActive && document.pointerLockElement !== viewerVideo) {
+      exitExclusiveMode('pointerlock_error', { statusText: '' });
+      pendingClickToCompleteExclusive = true;
+      setTransferBanner('点击远程画面以完成进入独占模式');
+      return;
+    }
     setViewerStatus('锁定鼠标失败：请先点击远程画面获取焦点后重试', true);
+  });
+  viewerStage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (pendingClickToCompleteExclusive && pc && controlEnabled) {
+      pendingClickToCompleteExclusive = false;
+      enterExclusiveMode({ requestLock: true });
+    }
   });
   window.addEventListener('resize', clampPeekHandlePosition);
   document.addEventListener('fullscreenchange', () => {
@@ -5052,7 +5135,7 @@ function wireStageInputHandlers() {
 }
 
 async function waitFileChannelDrain(dc) {
-  if (!dc || dc.bufferedAmount <= 524288) return;
+  if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 1048576) return;
   await new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -5063,12 +5146,35 @@ async function waitFileChannelDrain(dc) {
       resolve();
     };
     dc.onbufferedamountlow = () => {
-      if (dc.bufferedAmount <= 524288) finish();
+      if (dc.bufferedAmount <= 262144) finish();
     };
     const poll = setInterval(() => {
-      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 524288) finish();
+      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 262144) finish();
     }, 30);
   });
+}
+
+async function waitForViewerFileCredit(tx, sentBytes, dc, timeoutMs = 15000) {
+  if (!tx || tx.creditWindowBytes <= 0) return;
+  while (sentBytes - tx.ackedBytes >= tx.creditWindowBytes) {
+    if (tx.cancelled) {
+      throw new Error(tx.cancelReason || '远端取消了文件传输');
+    }
+    if (!dc || dc.readyState !== 'open') {
+      throw new Error('文件通道已断开');
+    }
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (tx.notifyCredit === wake) tx.notifyCredit = null;
+        reject(new Error('等待远端写入信用超时'));
+      }, timeoutMs);
+      const wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      tx.notifyCredit = wake;
+    });
+  }
 }
 
 async function sendClipboardImageToHost(rawBytes) {
@@ -5171,65 +5277,142 @@ async function sendClipboardImageToHost(rawBytes) {
 }
 
 async function sendFilesToHost(files) {
-  if (fileSending || !fileDc || fileDc.readyState !== 'open') return;
+  if (!fileDc || fileDc.readyState !== 'open') return;
+  for (const f of Array.from(files || [])) {
+    if (!f) continue;
+    if (f.size > MAX_VIEWER_FILE_TRANSFER_BYTES) {
+      setTransferBanner(`文件过大（超过 500MB 上限）：${f.name}`);
+      continue;
+    }
+    viewerOutgoingFileQueue.push(f);
+  }
+  if (fileSending || viewerOutgoingFileQueue.length === 0) return;
   fileSending = true;
-  const CHUNK_SIZE = 64 * 1024;
+  const CHUNK_SIZE = computeSafeViewerFileChunkSize(pc && pc.sctp && pc.sctp.maxMessageSize);
   try {
-    for (const file of files) {
-      if (!fileDc || fileDc.readyState !== 'open') break;
-      const transferId = 'vtx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-      setTransferBanner(`正在发送文件到远端：${file.name} (0%)`);
-      const offerPromise = new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-          pendingFileOffer = null;
-          reject(new Error('远端响应文件传输超时'));
-        }, 15000);
-        pendingFileOffer = {
-          id: transferId,
-          resolve: (v) => { clearTimeout(t); resolve(v); },
-          reject: (e) => { clearTimeout(t); reject(e); },
-        };
-      });
-      fileDc.send(
-        JSON.stringify({
-          t: 'file:offer',
-          id: transferId,
-          name: file.name,
-          size: file.size,
-          mime: file.type || 'application/octet-stream',
-        })
-      );
-      await offerPromise;
-
-      let offset = 0;
-      while (offset < file.size) {
-        if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
-        await waitFileChannelDrain(fileDc);
-        const end = Math.min(file.size, offset + CHUNK_SIZE);
-        const buf = await file.slice(offset, end).arrayBuffer();
-        fileDc.send(buf);
-        offset = end;
-        const pct = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
-        setTransferBanner(`正在发送文件到远端：${file.name} (${pct}%)`);
+    while (viewerOutgoingFileQueue.length > 0) {
+      const file = viewerOutgoingFileQueue.shift();
+      if (!file) continue;
+      if (!fileDc || fileDc.readyState !== 'open') {
+        viewerOutgoingFileQueue.length = 0;
+        break;
       }
+      const transferId = 'vtx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      const tx = {
+        id: transferId,
+        cancelled: false,
+        cancelReason: '',
+        creditWindowBytes: 0,
+        ackedBytes: 0,
+        notifyCredit: null,
+      };
+      activeOutgoingViewerFileTx = tx;
+      let accepted = false;
+      try {
+        setTransferBanner(`正在发送文件到远端：${file.name} (0%)`);
+        const offerPromise = new Promise((resolve, reject) => {
+          const t = setTimeout(() => {
+            if (pendingFileOffer && pendingFileOffer.id === transferId) {
+              pendingFileOffer = null;
+            }
+            reject(new Error('远端响应文件传输超时'));
+          }, 15000);
+          pendingFileOffer = {
+            id: transferId,
+            resolve: (v) => { clearTimeout(t); resolve(v); },
+            reject: (e) => { clearTimeout(t); reject(e); },
+          };
+        });
+        fileDc.send(
+          JSON.stringify({
+            t: 'file:offer',
+            id: transferId,
+            name: file.name,
+            size: file.size,
+            mime: file.type || 'application/octet-stream',
+          })
+        );
+        const acceptMsg = await offerPromise;
+        accepted = true;
+        if (acceptMsg && Number.isFinite(Number(acceptMsg.creditWindowBytes)) && Number(acceptMsg.creditWindowBytes) > 0) {
+          tx.creditWindowBytes = Math.round(Number(acceptMsg.creditWindowBytes));
+        }
 
-      const ackPromise = new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-          pendingFileAck = null;
-          reject(new Error('等待远端保存确认超时'));
-        }, 15000);
-        pendingFileAck = {
-          id: transferId,
-          resolve: (v) => { clearTimeout(t); resolve(v); },
-          reject: (e) => { clearTimeout(t); reject(e); },
-        };
-      });
-      fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
-      await ackPromise;
-      setTransferBanner(`文件已发送到远端下载目录：${file.name}`);
-      setTimeout(() => {
-        if (!fileSending) setTransferBanner('');
-      }, 4000);
+        let offset = 0;
+        let lastUiAt = 0;
+        while (offset < file.size) {
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          await waitFileChannelDrain(fileDc);
+          await waitForViewerFileCredit(tx, offset, fileDc);
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          const end = Math.min(file.size, offset + CHUNK_SIZE);
+          const buf = await file.slice(offset, end).arrayBuffer();
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          fileDc.send(buf);
+          offset = end;
+          const nowTs = Date.now();
+          if (nowTs - lastUiAt >= 80 || offset >= file.size) {
+            lastUiAt = nowTs;
+            const pct = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
+            setTransferBanner(`正在发送文件到远端：${file.name} (${pct}%)`);
+          }
+        }
+
+        if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+        if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+
+        const ackPromise = new Promise((resolve, reject) => {
+          let t = null;
+          const arm = () => {
+            if (t) clearTimeout(t);
+            t = setTimeout(() => {
+              if (pendingFileAck && pendingFileAck.id === transferId) {
+                pendingFileAck = null;
+              }
+              reject(new Error('等待远端保存确认超时'));
+            }, 15000);
+          };
+          arm();
+          pendingFileAck = {
+            id: transferId,
+            refresh: () => {
+              if (pendingFileAck && pendingFileAck.id === transferId) arm();
+            },
+            resolve: (v) => { if (t) clearTimeout(t); resolve(v); },
+            reject: (e) => { if (t) clearTimeout(t); reject(e); },
+          };
+        });
+        fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
+        await ackPromise;
+        setTransferBanner(`文件已发送到远端下载目录：${file.name}`);
+        setTimeout(() => {
+          if (!fileSending) setTransferBanner('');
+        }, 4000);
+      } catch (err) {
+        if (accepted && !tx.cancelled && fileDc && fileDc.readyState === 'open') {
+          try {
+            fileDc.send(
+              JSON.stringify({
+                t: 'file:cancel',
+                id: transferId,
+                reason: (err && err.message) || 'sender_error',
+              })
+            );
+          } catch {}
+        }
+        setTransferBanner(`发送失败：${file.name} (${(err && err.message) || '传输错误'})`);
+        if (!fileDc || fileDc.readyState !== 'open') {
+          viewerOutgoingFileQueue.length = 0;
+          break;
+        }
+      } finally {
+        if (activeOutgoingViewerFileTx === tx) {
+          activeOutgoingViewerFileTx = null;
+        }
+      }
     }
   } finally {
     fileSending = false;

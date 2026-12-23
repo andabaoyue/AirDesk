@@ -231,6 +231,7 @@
       "file:offer",
       "file:accept",
       "file:reject",
+      "file:credit",
       "file:done",
       "file:ack",
       "file:cancel"

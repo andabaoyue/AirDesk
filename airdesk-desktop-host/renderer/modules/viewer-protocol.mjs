@@ -209,6 +209,7 @@ export function parseViewerDisplaySwitchHotkey(input) {
  */
 export function isViewerPointerLockHotkey(input) {
   if (!input || typeof input !== 'object') return false;
+  if (input.repeat === true || input.isAutoRepeat === true) return false;
   const isKeyDown =
     input.type === undefined || input.type === 'keyDown' || input.type === 'keydown';
   if (!isKeyDown) return false;
