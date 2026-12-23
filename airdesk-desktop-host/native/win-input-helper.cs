@@ -1364,10 +1364,15 @@ namespace AirDeskWinHelper
                 vk = (ushort)(0x60 + (code[6] - '0'));
                 return true;
             }
+            if (code == "Pause") { vk = 0x13; return true; }
+            if (code == "ContextMenu") { vk = 0x5D; isExtended = true; return true; }
+            if (code == "NumLock") { vk = 0x90; isExtended = true; return true; }
+            if (code == "ScrollLock") { vk = 0x91; return true; }
+            if (code == "IntlBackslash") { vk = 0xE2; return true; }
             if (code.StartsWith("F") && code.Length <= 3)
             {
                 int fn;
-                if (int.TryParse(code.Substring(1), out fn) && fn >= 1 && fn <= 12)
+                if (int.TryParse(code.Substring(1), out fn) && fn >= 1 && fn <= 24)
                 {
                     vk = (ushort)(0x6F + fn);
                     return true;

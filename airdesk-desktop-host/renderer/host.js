@@ -4372,6 +4372,18 @@ async function init() {
   if (cachedHostPlatform && document.body) {
     document.body.dataset.platform = cachedHostPlatform;
   }
+  // B5-9: Disable and annotate Windows-only host controls on macOS (darwin).
+  if (cachedHostPlatform === 'darwin') {
+    for (const id of ['allowRemotePrivacyCurtain', 'allowRemoteLock', 'allowRemotePower']) {
+      const cb = document.getElementById(id);
+      if (cb) {
+        cb.disabled = true;
+        cb.title = '仅 Windows 支持';
+        const row = cb.closest('label') || cb.parentElement;
+        if (row && !row.title) row.title = '仅 Windows 支持';
+      }
+    }
+  }
   if (window.airdeskAPI && typeof window.airdeskAPI.machNativeProbe === 'function') {
     machNativeProbePromise = window.airdeskAPI
       .machNativeProbe()

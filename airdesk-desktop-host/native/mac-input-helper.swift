@@ -62,10 +62,32 @@ func postTagged(_ event: CGEvent?) {
   e.post(tap: .cghidEventTap)
 }
 
+var lastLeftClickTime: Double = 0
+var lastLeftClickPos = CGPoint.zero
+var leftClickCount: Int64 = 0
+var lastRightClickTime: Double = 0
+var lastRightClickPos = CGPoint.zero
+var rightClickCount: Int64 = 0
+
+func nextClickState(now: Double, pos: CGPoint, lastTime: inout Double, lastPos: inout CGPoint, count: inout Int64) -> Int64 {
+  let dx = Double(pos.x - lastPos.x)
+  let dy = Double(pos.y - lastPos.y)
+  if now - lastTime <= 0.5 && (dx * dx + dy * dy) <= 16.0 {
+    count = min(count + 1, 3)
+  } else {
+    count = 1
+  }
+  lastTime = now
+  lastPos = pos
+  return count
+}
+
 func moveEventType() -> (CGEventType, CGMouseButton) {
   if leftDown { return (.leftMouseDragged, .left) }
   if rightDown { return (.rightMouseDragged, .right) }
   if middleDown { return (.otherMouseDragged, .center) }
+  if x1Down, let cgBtn = CGMouseButton(rawValue: 3) { return (.otherMouseDragged, cgBtn) }
+  if x2Down, let cgBtn = CGMouseButton(rawValue: 4) { return (.otherMouseDragged, cgBtn) }
   return (.mouseMoved, .left)
 }
 
@@ -254,10 +276,24 @@ while let line = readLine(strippingNewline: true) {
     let down = (obj["state"] as? String ?? "up") == "down"
     if btn == "left" {
       leftDown = down
-      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left))
+      let now = Date().timeIntervalSinceReferenceDate
+      let clickState = down
+        ? nextClickState(now: now, pos: currentPos, lastTime: &lastLeftClickTime, lastPos: &lastLeftClickPos, count: &leftClickCount)
+        : max(leftClickCount, 1)
+      if let evt = CGEvent(mouseEventSource: nil, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: currentPos, mouseButton: .left) {
+        evt.setIntegerValueField(.mouseEventClickState, value: clickState)
+        postTagged(evt)
+      }
     } else if btn == "right" {
       rightDown = down
-      postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .rightMouseDown : .rightMouseUp, mouseCursorPosition: currentPos, mouseButton: .right))
+      let now = Date().timeIntervalSinceReferenceDate
+      let clickState = down
+        ? nextClickState(now: now, pos: currentPos, lastTime: &lastRightClickTime, lastPos: &lastRightClickPos, count: &rightClickCount)
+        : max(rightClickCount, 1)
+      if let evt = CGEvent(mouseEventSource: nil, mouseType: down ? .rightMouseDown : .rightMouseUp, mouseCursorPosition: currentPos, mouseButton: .right) {
+        evt.setIntegerValueField(.mouseEventClickState, value: clickState)
+        postTagged(evt)
+      }
     } else if btn == "middle" {
       middleDown = down
       postTagged(CGEvent(mouseEventSource: nil, mouseType: down ? .otherMouseDown : .otherMouseUp, mouseCursorPosition: currentPos, mouseButton: .center))
@@ -270,9 +306,20 @@ while let line = readLine(strippingNewline: true) {
     }
 
   case "m:whl":
-    let dy = Int32(-(obj["dy"] as? Double ?? 0) * 4)
-    let dx = Int32((obj["dx"] as? Double ?? 0) * 4)
-    postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+    let rawDy = obj["dy"] as? Double ?? 0
+    let rawDx = obj["dx"] as? Double ?? 0
+    let fineY = rawDy != 0 && abs(rawDy) < 0.25
+    let fineX = rawDx != 0 && abs(rawDx) < 0.25
+    if fineY || fineX {
+      // B5-10: Use pixel-level scroll for fine trackpad deltas so |dy| < 0.25 never truncates to 0.
+      let py: Int32 = rawDy == 0 ? 0 : (rawDy > 0 ? min(-1, Int32((-rawDy * 24.0).rounded())) : max(1, Int32((-rawDy * 24.0).rounded())))
+      let px: Int32 = rawDx == 0 ? 0 : (rawDx > 0 ? max(1, Int32((rawDx * 24.0).rounded())) : min(-1, Int32((rawDx * 24.0).rounded())))
+      postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: py, wheel2: px, wheel3: 0))
+    } else {
+      let dy = Int32(-rawDy * 4)
+      let dx = Int32(rawDx * 4)
+      postTagged(CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0))
+    }
 
   case "k:down", "k:up":
     let down = t == "k:down"
@@ -319,13 +366,26 @@ while let line = readLine(strippingNewline: true) {
 
   case "text:unicode":
     if let text = obj["text"] as? String {
+      // B5-10: Chunk UTF-16 into <=16 code units per CGEvent (CoreGraphics caps at 20) without splitting surrogate pairs.
       let utf16 = Array(text.utf16)
-      if let downEvt = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
-         let upEvt = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
-        downEvt.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-        upEvt.keyboardSetUnicodeString(stringLength: utf16.count, unicodeString: utf16)
-        postTagged(downEvt)
-        postTagged(upEvt)
+      var idx = 0
+      while idx < utf16.count {
+        var end = min(idx + 16, utf16.count)
+        if end < utf16.count {
+          let lastUnit = utf16[end - 1]
+          if lastUnit >= 0xD800 && lastUnit <= 0xDBFF && (end - idx) > 1 {
+            end -= 1
+          }
+        }
+        let slice = Array(utf16[idx..<end])
+        if let downEvt = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true),
+           let upEvt = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) {
+          downEvt.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+          upEvt.keyboardSetUnicodeString(stringLength: slice.count, unicodeString: slice)
+          postTagged(downEvt)
+          postTagged(upEvt)
+        }
+        idx = end
       }
     }
 

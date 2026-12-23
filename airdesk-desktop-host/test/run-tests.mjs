@@ -13089,6 +13089,60 @@ async function runBatch10Tests() {
 
 await runBatch10Tests();
 
+// v0.28.1 Batch 11 Regressions (B5-9 macOS UI guard, B5-10 Swift input polish, B4-7 multi-window hotkey isolation, B4-11 extended VK & 8K clipboard cap)
+async function runBatch11Tests() {
+  const { readClipboardImagePng } = require('../electron/modules/clipboard-image.cjs');
+  const swiftSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'mac-input-helper.swift'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const winHelperSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'win-input-helper.cs'), 'utf8');
+  const winElevSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'win-elevated-service.cs'), 'utf8');
+
+  // 1. B5-10: Swift surrogate-safe 16-unit UTF-16 chunking, double-click clickState, x1/x2 drag, fine pixel scroll
+  assert.ok(swiftSrc.includes('lastUnit >= 0xD800 && lastUnit <= 0xDBFF'), 'B5-10: Swift text:unicode must avoid splitting UTF-16 surrogate pairs');
+  assert.ok(swiftSrc.includes('.mouseEventClickState') && swiftSrc.includes('nextClickState('), 'B5-10: Swift helper must track clickState for double/triple clicks');
+  assert.ok(swiftSrc.includes('units: .pixel') && swiftSrc.includes('abs(rawDy) < 0.25'), 'B5-10: Swift helper must use .pixel scroll for fine trackpad deltas');
+  assert.ok(swiftSrc.includes('if x1Down, let cgBtn = CGMouseButton(rawValue: 3)'), 'B5-10: Swift moveEventType must support x1/x2 dragging');
+
+  // 2. B4-7: Multi-window hotkey capture isolation
+  assert.ok(
+    mainSrc.includes('senderMeta.webContentsId !== activeCaptureWebContentsId'),
+    'B4-7: setViewerHotkeyCaptureActive(false) must reject release from non-owning webContentsId'
+  );
+
+  // 3. B5-9: macOS hides/disables Windows-only controls
+  assert.ok(hostSrc.includes("cachedHostPlatform === 'darwin'") && hostSrc.includes("'仅 Windows 支持'"), 'B5-9: host.js must disable Windows-only toggles on darwin');
+
+  // 4. B4-11: Extended VK mapping in both Windows C# helpers & 8K pixel cap in clipboard-image.cjs
+  for (const [label, src] of [['win-input-helper.cs', winHelperSrc], ['win-elevated-service.cs', winElevSrc]]) {
+    assert.ok(
+      src.includes('code == "Pause"') &&
+        src.includes('code == "ContextMenu"') &&
+        src.includes('code == "NumLock"') &&
+        src.includes('code == "ScrollLock"') &&
+        src.includes('code == "IntlBackslash"') &&
+        src.includes('fn <= 24'),
+      `B4-11: ${label} TryMapCodeToVk must map Pause/ContextMenu/NumLock/ScrollLock/IntlBackslash/F13-F24`
+    );
+  }
+  let toPngCalled = false;
+  const giantRes = readClipboardImagePng({
+    readImage: () => ({
+      isEmpty: () => false,
+      getSize: () => ({ width: 8192, height: 4320 }), // 35.3M pixels > 33M
+      toPNG: () => {
+        toPngCalled = true;
+        return Buffer.alloc(0);
+      },
+    }),
+  });
+  assert.equal(giantRes.ok, false, 'B4-11: >33M pixel clipboard image must be rejected');
+  assert.equal(giantRes.reason, 'image_resolution_too_large');
+  assert.equal(toPngCalled, false, 'B4-11: oversized clipboard image must reject BEFORE synchronous toPNG()');
+}
+
+await runBatch11Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11.`
 );

@@ -811,6 +811,17 @@ function setViewerHotkeyCaptureActive(next, senderMeta = null) {
     wantCapture = Boolean(next);
     wantGameMode = false;
   }
+  // B4-7: Multi-window hotkey capture isolation — a non-owning window must never turn off another window's capture.
+  if (
+    !wantCapture &&
+    !wantGameMode &&
+    senderMeta &&
+    typeof senderMeta.webContentsId === 'number' &&
+    activeCaptureWebContentsId !== null &&
+    senderMeta.webContentsId !== activeCaptureWebContentsId
+  ) {
+    return;
+  }
   const nextWcId =
     wantCapture || wantGameMode
       ? senderMeta && typeof senderMeta.webContentsId === 'number'
