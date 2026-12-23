@@ -23,6 +23,9 @@ bool D3D11ColorConverter::selfTestCompile(std::string& errOut) {
 }
 
 void D3D11ColorConverter::shutdown() {
+  cachedInputView_.Reset();
+  cachedInputTexPtr_ = nullptr;
+  cachedInputGen_ = 0;
   vpOutView_.Reset();
   nv12Tex_.Reset();
   vp_.Reset();
@@ -152,20 +155,31 @@ bool D3D11ColorConverter::init(
   return true;
 }
 
-bool D3D11ColorConverter::convertBgraToNv12(ID3D11Texture2D* inputTex) {
+bool D3D11ColorConverter::convertBgraToNv12(ID3D11Texture2D* inputTex, uint64_t textureGen) {
   if (!inputTex || !videoDevice_ || !videoContext_ || !vp_ || !vpEnum_ || !vpOutView_) {
     return false;
   }
 
-  D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
-  inViewDesc.FourCC = 0;
-  inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-  inViewDesc.Texture2D.MipSlice = 0;
-  inViewDesc.Texture2D.ArraySlice = 0;
+  // B1-8: Cache ID3D11VideoProcessorInputView keyed by (inputTex pointer + monotonic textureGen)
+  // to avoid 60-120 COM allocations/sec while remaining 100% immune to pointer reuse ABA.
+  if (!cachedInputView_ || cachedInputTexPtr_ != inputTex || textureGen == 0 || cachedInputGen_ != textureGen) {
+    cachedInputView_.Reset();
+    cachedInputTexPtr_ = nullptr;
+    cachedInputGen_ = 0;
 
-  ComPtr<ID3D11VideoProcessorInputView> inView;
-  if (FAILED(videoDevice_->CreateVideoProcessorInputView(inputTex, vpEnum_.Get(), &inViewDesc, &inView)) || !inView) {
-    return false;
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc{};
+    inViewDesc.FourCC = 0;
+    inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+    inViewDesc.Texture2D.MipSlice = 0;
+    inViewDesc.Texture2D.ArraySlice = 0;
+
+    ComPtr<ID3D11VideoProcessorInputView> inView;
+    if (FAILED(videoDevice_->CreateVideoProcessorInputView(inputTex, vpEnum_.Get(), &inViewDesc, &inView)) || !inView) {
+      return false;
+    }
+    cachedInputView_ = inView;
+    cachedInputTexPtr_ = inputTex;
+    cachedInputGen_ = textureGen;
   }
 
   RECT srcRect{ 0, 0, static_cast<LONG>(inWidth_), static_cast<LONG>(inHeight_) };
@@ -176,7 +190,7 @@ bool D3D11ColorConverter::convertBgraToNv12(ID3D11Texture2D* inputTex) {
 
   D3D11_VIDEO_PROCESSOR_STREAM stream{};
   stream.Enable = TRUE;
-  stream.pInputSurface = inView.Get();
+  stream.pInputSurface = cachedInputView_.Get();
 
   return SUCCEEDED(videoContext_->VideoProcessorBlt(vp_.Get(), vpOutView_.Get(), 0, 1, &stream));
 }

@@ -40,6 +40,7 @@ class DxgiCapture {
   ID3D11Device* device() const { return device_.Get(); }
   ID3D11DeviceContext* context() const { return context_.Get(); }
   ID3D11Texture2D* currentBgraTexture() const { return stagingCopy_.Get(); }
+  uint64_t currentTextureGen() const { return textureGen_; }
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
   bool hasValidFrame() const { return hasFrame_; }
@@ -66,6 +67,7 @@ class DxgiCapture {
   Microsoft::WRL::ComPtr<IDXGIOutputDuplication> duplication_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> desktopCopy_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingCopy_;
+  uint64_t textureGen_ = 0;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> cursorReadback_;
   uint32_t cursorReadbackW_ = 0;
   uint32_t cursorReadbackH_ = 0;

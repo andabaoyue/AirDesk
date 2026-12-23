@@ -3575,10 +3575,12 @@ async function runV0121FixesTests() {
     assert.equal(snap.rx.jbMs, 6);
     assert.equal(snap.rx.decoder, 'D3D11VideoDecoder');
     assert.equal(snap.logPath, telFile);
+    await encDiag.flushTelemetryWrites();
     assert.ok(fs.existsSync(telFile), 'telemetry log file must be created on update');
     for (let i = 0; i < 40; i++) {
       encDiag.updateEncoderDiagnostics({ txFps: 60, encodeMs: 3.0, txKbps: 5000 + i, rttMs: 40 + (i % 10), rx: { jbMs: 5 + i } });
     }
+    await encDiag.flushTelemetryWrites();
     const statAfter = fs.statSync(telFile);
     assert.ok(statAfter.size <= 4096, `telemetry log must stay bounded <= 4096 bytes, got ${statAfter.size}`);
     const lines = fs.readFileSync(telFile, 'utf8').trim().split('\n');
@@ -13032,6 +13034,61 @@ async function runBatch9Tests() {
 
 await runBatch9Tests();
 
+// v0.28.1 Batch 10 Regressions (B1-7 independent frame Uint8Array, B1-8 D3D11 InputView ABA cache, B1-9 WebGL2 lost timeout & static PLI timer, B7-9 async telemetry)
+async function runBatch10Tests() {
+  const encDiag = require('../electron/modules/encoder-diagnostics.cjs');
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const mgrSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'mach-native-manager.cjs'), 'utf8');
+  const cscHdr = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'csc_d3d11.h'), 'utf8');
+  const cscCpp = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'csc_d3d11.cpp'), 'utf8');
+  const capHdr = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'capture_dxgi.h'), 'utf8');
+  const decSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'engines', 'mach', 'mach-webcodecs-decoder.mjs'), 'utf8');
+
+  // 1. B1-7: Single-frame independent Uint8Array drain without MessagePortMain transfer-list misuse
+  assert.ok(mgrSrc.includes('function takeRxUint8Array(') && !mgrSrc.includes('activePortMain.postMessage(frameBuf, ['), 'B1-7: mach-native-manager must drain into independent Uint8Array and never pass ArrayBuffer in Electron MessagePortMain transfer list');
+
+  // 2. B1-8: ABA-safe cached ID3D11VideoProcessorInputView keyed by pointer + monotonic textureGen
+  assert.ok(capHdr.includes('currentTextureGen()') && cscHdr.includes('cachedInputView_') && cscCpp.includes('cachedInputGen_ != textureGen'), 'B1-8: D3D11ColorConverter must cache InputView with pointer + textureGen ABA guard');
+
+  // 3. B1-9: WebGL2 2s recovery timeout & static-screen pendingPliAfterDrain 600ms timer
+  assert.ok(decSrc.includes('webgl_context_lost_unrecovered') && decSrc.includes('glClearLostTimer'), 'B1-9: WebCodecs decoder must bound webglcontextlost recovery to 2s and clear timer on close/restore');
+  const idrReasons = [];
+  const pipe = createMachHostPipeline({
+    getDataChannel: () => ({ readyState: 'open', bufferedAmount: 512 * 1024, send: () => {} }),
+    onRequestIdr: (r) => idrReasons.push(r),
+  });
+  pipe.configure({ bitrateKbps: 20000, initialBitrateKbps: 10000, minKbps: 1000, isWanPath: false });
+  assert.equal(pipe.handlePli('static_test'), false, 'B1-9: congested PLI should defer to pendingPliAfterDrain');
+  await new Promise((r) => setTimeout(r, 700));
+  pipe.stop();
+  assert.ok(idrReasons.includes('static_test'), 'B1-9: deferred PLI must fire within 600ms timer even on static screen');
+
+  // 4. B7-9: Async serialized telemetry writes preserving scaleDownBy/sourceW/sourceH
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-b10-tel-'));
+  try {
+    const logPath = path.join(tmpDir, 'stream-telemetry.jsonl');
+    encDiag.configureTelemetryLog(logPath, { maxBytes: 16384 });
+    const snap = encDiag.updateEncoderDiagnostics({
+      w: 1920,
+      h: 1080,
+      sourceW: 2560,
+      sourceH: 1440,
+      scaleDownBy: 1.33,
+      txFps: 60,
+    });
+    assert.equal(snap.sourceW, 2560, 'B7-9: snapshot must preserve sourceW');
+    assert.equal(snap.scaleDownBy, 1.33, 'B7-9: snapshot must preserve scaleDownBy');
+    await encDiag.flushTelemetryWrites();
+    const written = fs.readFileSync(logPath, 'utf8');
+    assert.ok(written.includes('"sourceW":2560') && written.includes('"scaleDownBy":1.33'), 'B7-9: async JSONL record must persist sourceW & scaleDownBy');
+  } finally {
+    encDiag.configureTelemetryLog(null);
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+await runBatch10Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10.`
 );

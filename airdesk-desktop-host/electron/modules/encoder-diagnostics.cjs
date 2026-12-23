@@ -85,16 +85,18 @@ function configureTelemetryLog(filePath, { maxBytes = 512 * 1024 } = {}) {
   return telemetryLogPath;
 }
 
-function trimTelemetryLogIfNeeded() {
-  if (!telemetryLogPath) return;
+let telemetryWriteChain = Promise.resolve();
+
+async function trimTelemetryLogIfNeededAsync(targetPath, maxBytes) {
+  if (!targetPath) return;
   try {
-    const stat = fs.statSync(telemetryLogPath);
-    if (stat.size <= telemetryMaxBytes) return;
-    const raw = fs.readFileSync(telemetryLogPath, 'utf8');
-    const keepFrom = Math.max(0, raw.length - Math.floor(telemetryMaxBytes * 0.6));
-    const nlIdx = raw.indexOf('\n', keepFrom);
-    const trimmed = nlIdx >= 0 ? raw.slice(nlIdx + 1) : raw.slice(keepFrom);
-    fs.writeFileSync(telemetryLogPath, trimmed, 'utf8');
+    const stat = await fs.promises.stat(targetPath);
+    if (stat.size <= maxBytes) return;
+    const rawBuf = await fs.promises.readFile(targetPath);
+    const keepFrom = Math.max(0, rawBuf.length - Math.floor(maxBytes * 0.6));
+    const nlIdx = rawBuf.indexOf(0x0a, keepFrom);
+    const trimmed = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : rawBuf.subarray(keepFrom);
+    await fs.promises.writeFile(targetPath, trimmed);
   } catch {
     // Non-fatal: logging must never disturb streaming
   }
@@ -102,38 +104,50 @@ function trimTelemetryLogIfNeeded() {
 
 function appendTelemetryRecord(snap) {
   if (!telemetryLogPath) return;
-  try {
-    const dir = path.dirname(telemetryLogPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const entry = {
-      ts: new Date(snap.at).toISOString(),
-      w: snap.frameWidth,
-      h: snap.frameHeight,
-      txFps: snap.fps,
-      encMs: snap.encodeMs,
-      txKbps: snap.txKbps,
-      rttMs: snap.rttMs,
-      abrKbps: snap.abrKbps,
-      abr: snap.abrState,
-      limit: snap.qualityLimitationReason,
-      pipeline: snap.pipeline,
-      chroma: snap.chroma,
-      bitDepth: snap.bitDepth,
-      captureApi: snap.captureApi,
-      fallbackReason: snap.fallbackReason,
-      isWanPath: snap.isWanPath,
-      droppedDeltaFrames: snap.droppedDeltaFrames,
-      congestionCeilingKbps: snap.congestionCeilingKbps,
-      rx: snap.rx,
-    };
-    fs.appendFileSync(telemetryLogPath, JSON.stringify(entry) + '\n', 'utf8');
-    writeCount += 1;
-    if (writeCount % 20 === 0 || telemetryMaxBytes <= 16384) {
-      trimTelemetryLogIfNeeded();
-    }
-  } catch {
-    // Non-fatal: logging must never disturb streaming
-  }
+  const targetPath = telemetryLogPath;
+  const maxBytes = telemetryMaxBytes;
+  const entry = {
+    ts: new Date(snap.at).toISOString(),
+    w: snap.frameWidth,
+    h: snap.frameHeight,
+    sourceW: snap.sourceW,
+    sourceH: snap.sourceH,
+    scaleDownBy: snap.scaleDownBy,
+    txFps: snap.fps,
+    encMs: snap.encodeMs,
+    txKbps: snap.txKbps,
+    rttMs: snap.rttMs,
+    abrKbps: snap.abrKbps,
+    abr: snap.abrState,
+    limit: snap.qualityLimitationReason,
+    pipeline: snap.pipeline,
+    chroma: snap.chroma,
+    bitDepth: snap.bitDepth,
+    captureApi: snap.captureApi,
+    fallbackReason: snap.fallbackReason,
+    isWanPath: snap.isWanPath,
+    droppedDeltaFrames: snap.droppedDeltaFrames,
+    congestionCeilingKbps: snap.congestionCeilingKbps,
+    rx: snap.rx,
+  };
+  const line = JSON.stringify(entry) + '\n';
+  writeCount += 1;
+  const shouldTrim = writeCount % 20 === 0 || maxBytes <= 16384;
+  // B7-9: Serialize async telemetry writes so disk I/O never blocks the Electron main event loop.
+  telemetryWriteChain = telemetryWriteChain
+    .then(async () => {
+      const dir = path.dirname(targetPath);
+      await fs.promises.mkdir(dir, { recursive: true });
+      await fs.promises.appendFile(targetPath, line, 'utf8');
+      if (shouldTrim) {
+        await trimTelemetryLogIfNeededAsync(targetPath, maxBytes);
+      }
+    })
+    .catch(() => {});
+}
+
+function flushTelemetryWrites() {
+  return telemetryWriteChain;
 }
 
 /**
@@ -156,6 +170,9 @@ function updateEncoderDiagnostics(payload) {
     profile: strOrNull(payload.profile),
     frameWidth: isNum(payload.w) ? Math.round(payload.w) : null,
     frameHeight: isNum(payload.h) ? Math.round(payload.h) : null,
+    sourceW: isNum(payload.sourceW) ? Math.round(payload.sourceW) : null,
+    sourceH: isNum(payload.sourceH) ? Math.round(payload.sourceH) : null,
+    scaleDownBy: isNum(payload.scaleDownBy) ? Math.round(payload.scaleDownBy * 100) / 100 : null,
     fps: isNum(payload.txFps) ? Math.round(payload.txFps) : null,
     encodeMs: isNum(payload.encodeMs) ? payload.encodeMs : null,
     txKbps: isNum(payload.txKbps) ? Math.round(payload.txKbps) : null,
@@ -203,4 +220,5 @@ module.exports = {
   getEncoderDiagnostics,
   getMachTimeline,
   clearEncoderDiagnostics,
+  flushTelemetryWrites,
 };

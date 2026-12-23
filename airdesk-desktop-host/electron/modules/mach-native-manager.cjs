@@ -141,14 +141,41 @@ function createMachNativeManager({
     });
   }
 
-  function takeRxBytes(n) {
-    if (rxTotalBytes < n) return null;
-    const flat = rxChunks.length === 1 ? rxChunks[0] : Buffer.concat(rxChunks, rxTotalBytes);
-    const out = Buffer.from(flat.subarray(0, n));
-    const rem = flat.subarray(n);
-    rxChunks = rem.length > 0 ? [rem] : [];
-    rxTotalBytes = rem.length;
+  // B1-7: Drain exactly `n` bytes from rxChunks directly into an independent Uint8Array (zero full-queue Buffer.concat, no Node 8KB slab sharing).
+  function takeRxUint8Array(n, skipBytes = 0) {
+    if (rxTotalBytes < n || skipBytes < 0 || skipBytes > n) return null;
+    const out = new Uint8Array(n - skipBytes);
+    let remaining = n;
+    let skipped = 0;
+    let writeOffset = 0;
+    while (remaining > 0 && rxChunks.length > 0) {
+      const head = rxChunks[0];
+      const take = Math.min(head.length, remaining);
+      if (skipped < skipBytes) {
+        const toSkip = Math.min(take, skipBytes - skipped);
+        skipped += toSkip;
+        if (take > toSkip) {
+          out.set(head.subarray(toSkip, take), writeOffset);
+          writeOffset += take - toSkip;
+        }
+      } else {
+        out.set(head.subarray(0, take), writeOffset);
+        writeOffset += take;
+      }
+      if (take === head.length) {
+        rxChunks.shift();
+      } else {
+        rxChunks[0] = head.subarray(take);
+      }
+      remaining -= take;
+      rxTotalBytes -= take;
+    }
     return out;
+  }
+
+  function takeRxBytes(n) {
+    const u8 = takeRxUint8Array(n, 0);
+    return u8 ? Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength) : null;
   }
 
   function peekRxUint32LE() {
@@ -194,8 +221,7 @@ function createMachNativeManager({
         return;
       }
       if (rxTotalBytes < 4 + frameLen) break;
-      const packet = takeRxBytes(4 + frameLen);
-      const frameBuf = packet.subarray(4);
+      const frameBuf = takeRxUint8Array(4 + frameLen, 4);
       pipeFramesIn += 1;
       framesThisTick += 1;
 

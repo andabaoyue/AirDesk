@@ -166,7 +166,15 @@ export function createMachHostPipeline({
   let pendingPliAfterDrain = false;
   let pendingPliReason = '';
   let pendingPliSinceAt = 0;
+  let pendingPliTimer = null;
   const PENDING_PLI_MAX_WAIT_MS = 600;
+
+  function clearPendingPliTimer() {
+    if (pendingPliTimer) {
+      clearTimeout(pendingPliTimer);
+      pendingPliTimer = null;
+    }
+  }
   let lastPliAt = 0;
   let configuredMaxBitrateKbps = 40000;
   let maxBitrateKbps = 40000;
@@ -395,6 +403,7 @@ export function createMachHostPipeline({
     pendingPliAfterDrain = false;
     pendingPliReason = '';
     pendingPliSinceAt = 0;
+    clearPendingPliTimer();
   }
 
   function setScalePolicy(nextPolicy) {
@@ -638,6 +647,7 @@ export function createMachHostPipeline({
   function emitIdrNow(reason, now) {
     if (now - lastPliAt < pliThrottleMs) return false;
     lastPliAt = now;
+    clearPendingPliTimer();
     onRequestIdr(reason);
     return true;
   }
@@ -877,6 +887,7 @@ export function createMachHostPipeline({
     pendingPliAfterDrain = false;
     pendingPliReason = '';
     pendingPliSinceAt = 0;
+    clearPendingPliTimer();
     lastBpSafeCapKbps = null;
   }
 
@@ -892,9 +903,23 @@ export function createMachHostPipeline({
       pendingPliAfterDrain = true;
       pendingPliReason = String(reason || 'pli');
       if (pendingPliSinceAt === 0) pendingPliSinceAt = now;
+      if (!pendingPliTimer) {
+        // B1-9: Ensure pendingPliAfterDrain fires within 600ms even on completely static screens.
+        pendingPliTimer = setTimeout(() => {
+          pendingPliTimer = null;
+          if (!active || !pendingPliAfterDrain) return;
+          const r = pendingPliReason || 'pli_timer_flush';
+          pendingPliAfterDrain = false;
+          pendingPliReason = '';
+          pendingPliSinceAt = 0;
+          emitIdrNow(r, nowFn());
+        }, PENDING_PLI_MAX_WAIT_MS);
+        if (pendingPliTimer && typeof pendingPliTimer.unref === 'function') pendingPliTimer.unref();
+      }
       return false;
     }
     if (emitIdrNow(reason, now)) {
+      clearPendingPliTimer();
       pendingPliAfterDrain = false;
       pendingPliReason = '';
       pendingPliSinceAt = 0;

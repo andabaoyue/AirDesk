@@ -239,6 +239,7 @@ bool DxgiCapture::ensureCopyTexture(uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
     desktopCopy_.Reset();
     return false;
   }
+  ++textureGen_;
   return true;
 }
 

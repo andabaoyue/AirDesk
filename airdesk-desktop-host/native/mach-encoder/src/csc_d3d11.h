@@ -33,7 +33,7 @@ class D3D11ColorConverter {
 
   void shutdown();
 
-  bool convertBgraToNv12(ID3D11Texture2D* inputTex);
+  bool convertBgraToNv12(ID3D11Texture2D* inputTex, uint64_t textureGen = 0);
   ID3D11Texture2D* nv12Texture() const { return nv12Tex_.Get(); }
   uint32_t inputWidth() const { return inWidth_; }
   uint32_t inputHeight() const { return inHeight_; }
@@ -54,6 +54,9 @@ class D3D11ColorConverter {
   Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12Tex_;
   Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vpOutView_;
+  Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> cachedInputView_;
+  const void* cachedInputTexPtr_ = nullptr;
+  uint64_t cachedInputGen_ = 0;
 };
 
 } // namespace airdesk

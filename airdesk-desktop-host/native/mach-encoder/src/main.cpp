@@ -482,7 +482,7 @@ void runEncodeLoop(
         (idleSinceEncodeMs < 200);
 
     if (!skipIdleReencode && capture.hasValidFrame() && capture.currentBgraTexture()) {
-      if (csc.convertBgraToNv12(capture.currentBgraTexture())) {
+      if (csc.convertBgraToNv12(capture.currentBgraTexture(), capture.currentTextureGen())) {
         ++cscOkInSec;
         const auto now = std::chrono::steady_clock::now();
         lastEncodedAt = now;

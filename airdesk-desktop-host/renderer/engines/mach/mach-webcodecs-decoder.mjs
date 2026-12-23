@@ -90,6 +90,7 @@ export function createMachWebCodecsDecoder({
   let glLost = false;
   let glContextLostHandler = null;
   let glContextRestoredHandler = null;
+  let glClearLostTimer = null;
   let casSharpness = Math.max(0, Math.min(1, Number(initialCasSharpness) || 0));
   let targetBackingWidth = 0;
   let targetBackingHeight = 0;
@@ -323,16 +324,37 @@ export function createMachWebCodecsDecoder({
           if (compileGlPipeline(candidate)) {
             gl = candidate;
             if (typeof canvas.addEventListener === 'function') {
+              let glLostTimer = null;
+              const clearGlLostTimer = () => {
+                if (glLostTimer) {
+                  clearTimeout(glLostTimer);
+                  glLostTimer = null;
+                }
+              };
               glContextLostHandler = (e) => {
                 if (e && typeof e.preventDefault === 'function') e.preventDefault();
                 glLost = true;
                 clearPendingFrame();
                 teardownGl();
+                clearGlLostTimer();
+                // B1-9: Fall back cleanly if WebGL2 context does not recover within 2s.
+                glLostTimer = setTimeout(() => {
+                  glLostTimer = null;
+                  if (glLost && typeof onError === 'function') {
+                    onError(new Error('webgl_context_lost_unrecovered'));
+                  }
+                }, 2000);
               };
               glContextRestoredHandler = () => {
+                clearGlLostTimer();
                 glLost = false;
-                if (gl) compileGlPipeline(gl);
+                if (!gl || !compileGlPipeline(gl)) {
+                  if (typeof onError === 'function') {
+                    onError(new Error('webgl_context_lost_unrecovered'));
+                  }
+                }
               };
+              glClearLostTimer = clearGlLostTimer;
               canvas.addEventListener('webglcontextlost', glContextLostHandler);
               canvas.addEventListener('webglcontextrestored', glContextRestoredHandler);
             }
@@ -650,6 +672,10 @@ export function createMachWebCodecsDecoder({
     if (canvas && typeof canvas.removeEventListener === 'function') {
       if (glContextLostHandler) canvas.removeEventListener('webglcontextlost', glContextLostHandler);
       if (glContextRestoredHandler) canvas.removeEventListener('webglcontextrestored', glContextRestoredHandler);
+    }
+    if (glClearLostTimer) {
+      glClearLostTimer();
+      glClearLostTimer = null;
     }
     glContextLostHandler = null;
     glContextRestoredHandler = null;
