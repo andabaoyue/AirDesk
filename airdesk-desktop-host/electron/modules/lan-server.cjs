@@ -835,26 +835,38 @@ function createLanServerManager({
           return;
         }
         if (urlPath === '/api/health') {
+          const remoteAddr = String((req.socket && req.socket.remoteAddress) || '');
+          const isLoopbackHealth =
+            remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+          const stripLocalPaths = (obj) => {
+            if (Array.isArray(obj)) return obj.map(stripLocalPaths);
+            if (!obj || typeof obj !== 'object') return obj;
+            const out = {};
+            for (const [k, v] of Object.entries(obj)) {
+              if (/(?:logPath|savedPath|telemetryLogPath|userDataDir|exePath|binaryPath|helperPath|pipeName)$/i.test(k)) continue;
+              out[k] = v && typeof v === 'object' ? stripLocalPaths(v) : v;
+            }
+            return out;
+          };
+          const payload = {
+            ok: true,
+            mode: 'local_embedded_signaling',
+            version: appVersion,
+            port: localSignalingPort,
+            lanFileTransfer: true,
+            controlEnabled: getAuthoritativeControl(),
+            hasActiveSession: getHasActiveSession(),
+            input: getInputDiagnostics(),
+            encoder: getEncoderDiagnostics(),
+            machNative: typeof getMachNativeDiagnostics === 'function' ? getMachNativeDiagnostics() : null,
+            mainLoop: getMainLoopDiagnostics(),
+          };
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': 'no-store',
             Connection: 'close',
           });
-          res.end(
-            JSON.stringify({
-              ok: true,
-              mode: 'local_embedded_signaling',
-              version: appVersion,
-              port: localSignalingPort,
-              lanFileTransfer: true,
-              controlEnabled: getAuthoritativeControl(),
-              hasActiveSession: getHasActiveSession(),
-              input: getInputDiagnostics(),
-              encoder: getEncoderDiagnostics(),
-              machNative: typeof getMachNativeDiagnostics === 'function' ? getMachNativeDiagnostics() : null,
-              mainLoop: getMainLoopDiagnostics(),
-            })
-          );
+          res.end(JSON.stringify(isLoopbackHealth ? payload : stripLocalPaths(payload)));
           return;
         }
         if (urlPath === '/api/discover') {

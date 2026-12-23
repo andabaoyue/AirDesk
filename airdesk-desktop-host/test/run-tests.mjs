@@ -12901,6 +12901,43 @@ async function runBatch6CTests() {
 
 await runBatch6CTests();
 
+// v0.28.1 Batch 8A Regressions (B6-6, B6-9, B6-10, B6-11)
+async function runBatch8ATests() {
+  const { redactSensitiveText } = require('../electron/modules/agent-audit.cjs');
+  const { buildSensitiveDenyPaths } = require('../electron/modules/agent-executor.cjs');
+  const diagSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'diag-bundle.cjs'), 'utf8');
+  const lanSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  const vsSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'viewer-store.cjs'), 'utf8');
+  const rpSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'remote-power.cjs'), 'utf8');
+  const execSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'agent-executor.cjs'), 'utf8');
+
+  // 1. B6-10: Strengthened redaction regexes in agent-audit.cjs & diag-bundle.cjs
+  assert.ok(!redactSensitiveText('airdesk-relay://host.example?key=supersecret123').includes('supersecret123'), 'B6-10: must redact airdesk-relay URL');
+  assert.ok(!redactSensitiveText('localHostToken=deadbeef1234').includes('deadbeef1234'), 'B6-10: must redact localHostToken');
+  assert.ok(!redactSensitiveText('AIRDESK_MCP_TOKEN=mcp_secret_99').includes('mcp_secret_99'), 'B6-10: must redact AIRDESK_MCP_TOKEN');
+  assert.ok(!redactSensitiveText('x-airdesk-token: tok_xyz_123').includes('tok_xyz_123'), 'B6-10: must redact x-airdesk-token');
+  assert.ok(!redactSensitiveText('http://alice:hunter2@proxy.local:8080').includes('hunter2'), 'B6-10: must redact URL credentials');
+  assert.ok(!redactSensitiveText('C:\\Users\\Alice\\Desktop\\secret.txt').includes('\\Alice\\'), 'B6-10: must mask Windows username in paths');
+  assert.ok(diagSrc.includes('localHostToken') && diagSrc.includes('airdeskMcpToken'), 'B6-10: diag-bundle SENSITIVE_KEY_RE must include localHostToken & airdeskMcpToken');
+
+  // 2. B6-6: Expanded sensitive deny-list & child process env sanitization
+  const fakeHome = process.platform === 'win32' ? 'C:\\Users\\TestUser' : '/home/testuser';
+  const denies = buildSensitiveDenyPaths({ homeDir: fakeHome });
+  assert.ok(denies.some((p) => p.toLowerCase().includes('.npmrc')), 'B6-6: deny-list must include .npmrc');
+  assert.ok(denies.some((p) => p.toLowerCase().includes('.env')), 'B6-6: deny-list must include .env');
+  assert.ok(denies.some((p) => p.toLowerCase().includes('mcp.json')), 'B6-6: deny-list must include .cursor/mcp.json');
+  assert.ok(denies.some((p) => p.toLowerCase().includes('user data')), 'B6-6: deny-list must include Chrome/Edge User Data');
+  assert.ok(denies.some((p) => p.toLowerCase().includes('protect')), 'B6-6: deny-list must include DPAPI Protect');
+  assert.ok(execSrc.includes('buildSanitizedChildEnv'), 'B6-6: spawnShellCommand must strip sensitive env vars');
+
+  // 3. B6-9 / B6-11: /api/health path stripping for non-loopback, 0o600 store write, absolute System32 paths
+  assert.ok(lanSrc.includes('stripLocalPaths(payload)') && lanSrc.includes('isLoopbackHealth'), 'B6-9: /api/health must strip local paths for non-loopback clients');
+  assert.ok(vsSrc.includes('mode: 0o600'), 'B6-11: viewer-store must write with mode 0o600');
+  assert.ok(rpSrc.includes("resolveWinSystem32Exe('rundll32.exe')") && rpSrc.includes("resolveWinSystem32Exe('shutdown.exe')"), 'B6-11: remote-power must use absolute System32 paths');
+}
+
+await runBatch8ATests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A + 6B + 6C.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A.`
 );

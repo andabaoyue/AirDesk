@@ -290,7 +290,7 @@ function createViewerStore({ userDataDir, secretCodec } = {}) {
         prefs: state.prefs,
       };
       const tmp = `${storePath}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify(diskState, null, 2), 'utf8');
+      fs.writeFileSync(tmp, JSON.stringify(diskState, null, 2), { encoding: 'utf8', mode: 0o600 });
       fs.renameSync(tmp, storePath);
     } catch (err) {
       console.warn('[AirDesk ViewerStore] Failed to persist:', err.message);

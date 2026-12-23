@@ -27,7 +27,7 @@ const EXTRA_REDACTION_PATTERNS = [
 ];
 
 const SENSITIVE_KEY_RE =
-  /^(?:accessKey|apiToken|cloudflareTurnApiToken|sessionToken|hostSecret|passwordHash|passwordSalt|secret|token|cookie|setCookie|authorization|turnSecret|privateKey|credential)$/i;
+  /^(?:accessKey|apiToken|cloudflareTurnApiToken|sessionToken|hostSecret|passwordHash|passwordSalt|secret|token|cookie|setCookie|authorization|turnSecret|privateKey|credential|localHostToken|airdeskMcpToken)$/i;
 
 const SAFE_HOST_SETTINGS_WHITELIST = Object.freeze([
   'trustTtl',

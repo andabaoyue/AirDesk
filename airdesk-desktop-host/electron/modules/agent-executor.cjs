@@ -117,6 +117,17 @@ function buildSensitiveDenyPaths({ homeDir = os.homedir(), userDataDir = '' } = 
     path.join(homeDir, '.kube'),
     path.join(homeDir, '.docker', 'config.json'),
     path.join(homeDir, '.git-credentials'),
+    path.join(homeDir, '.npmrc'),
+    path.join(homeDir, '.netrc'),
+    path.join(homeDir, '.env'),
+    path.join(homeDir, '.config', 'gh', 'hosts.yml'),
+    path.join(homeDir, '.cursor', 'mcp.json'),
+    path.join(homeDir, 'AppData', 'Local', 'Google', 'Chrome', 'User Data'),
+    path.join(homeDir, 'AppData', 'Local', 'Microsoft', 'Edge', 'User Data'),
+    path.join(homeDir, 'AppData', 'Roaming', 'Mozilla', 'Firefox', 'Profiles'),
+    path.join(homeDir, 'AppData', 'Roaming', 'Microsoft', 'Protect'),
+    path.join(homeDir, 'AppData', 'Local', 'Microsoft', 'Credentials'),
+    path.join(homeDir, 'AppData', 'Roaming', 'Claude', 'claude_desktop_config.json'),
   ];
   if (userDataDir) {
     candidates.push(userDataDir);
@@ -248,10 +259,45 @@ function killProcessTree(pid, platform = process.platform) {
   } catch {}
 }
 
+const ESSENTIAL_ENV_KEYS = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'TEMP',
+  'TMP',
+  'USERPROFILE',
+  'HOME',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'PROGRAMDATA',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'SYSTEMDRIVE',
+  'NODE_ENV',
+]);
+const SENSITIVE_ENV_KEY_RE = /(?:TOKEN|SECRET|KEY|PASSWORD|PASSWD|CREDENTIAL)/i;
+
+function buildSanitizedChildEnv(baseEnv = process.env) {
+  const out = {};
+  for (const [k, v] of Object.entries(baseEnv || {})) {
+    if (v === undefined) continue;
+    if (ESSENTIAL_ENV_KEYS.has(k.toUpperCase()) || !SENSITIVE_ENV_KEY_RE.test(k)) {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
 function spawnShellCommand(command, { cwd, platform = process.platform } = {}) {
+  const env = buildSanitizedChildEnv(process.env);
   if (platform === 'win32') {
     return spawn(command, {
       cwd,
+      env,
       shell: true,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -259,6 +305,7 @@ function spawnShellCommand(command, { cwd, platform = process.platform } = {}) {
   }
   return spawn('/bin/sh', ['-c', command], {
     cwd,
+    env,
     detached: true,
     stdio: ['ignore', 'pipe', 'pipe'],
   });

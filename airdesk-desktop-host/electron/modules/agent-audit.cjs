@@ -16,7 +16,10 @@ const REDACTION_PATTERNS = [
   [/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1[REDACTED]'],
   [/\b(Authorization\s*:\s*)(?:Basic|Bearer|Token)\s+[^\s,'";]+/gi, '$1[REDACTED]'],
   [/(--?(?:password|passwd|pwd|token|secret|api[-_]?key|access[-_]?key)\s*[=\s]\s*)(?:"[^"]*"|'[^']*'|[^\s&;]+)/gi, '$1[REDACTED]'],
-  [/(\b(?:password|passwd|secret|token|api_key|apikey|access_key)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;]+)/gi, '$1[REDACTED]'],
+  [/(\b(?:password|passwd|secret|token|api_key|apikey|access_key|localHostToken|AIRDESK_MCP_TOKEN|x-airdesk-token|x-airdesk-pin)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s,&;]+)/gi, '$1[REDACTED]'],
+  [/airdesk-relay:\/\/[^\s"'`<>)}\]]+/gi, 'airdesk-relay://[REDACTED]'],
+  [/([a-z][a-z0-9+.-]*:\/\/)[^/\s:@]+:[^/\s@]+@/gi, '$1[REDACTED]@'],
+  [/([A-Za-z]:\\{1,2}Users\\{1,2})[^\\/\s"'`]+/gi, '$1[USER]'],
   [/\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b/g, '[REDACTED_KEY]'],
 ];
 
