@@ -58,9 +58,10 @@ export function createStaticFrameBoostController({
   }
 
   function computeBoostTargetKbps(currentTargetKbps, baseMaxKbps) {
-    const cur = Math.max(500, Number(currentTargetKbps) || 3500);
+    const cur = Math.max(500, Number(currentTargetKbps) || 2200);
     const base = Math.max(cur, Number(baseMaxKbps) || cur);
-    return Math.min(base, Math.max(cur, 3500));
+    // B2-8: Dynamic weak-net boost step instead of hardcoded 3500 kbps floor.
+    return Math.min(base, Math.max(Math.round(cur * 1.25), 2200));
   }
 
   function evaluate({

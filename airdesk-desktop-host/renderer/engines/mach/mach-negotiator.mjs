@@ -83,6 +83,11 @@ export function negotiateMachPipeline({
 
   const allow444 = chromaPref !== '420';
   const require444 = chromaPref === '444';
+  const cp = clientCaps.profiles && typeof clientCaps.profiles === 'object' ? clientCaps.profiles : null;
+  const hp = hostCaps && hostCaps.profiles && typeof hostCaps.profiles === 'object' ? hostCaps.profiles : null;
+  // B2-6: Prefer exact profile matrix when present so 4:2:0 10-bit + 4:4:4 8-bit never falsely selects 4:4:4 10-bit.
+  const hasProfile = (profiles, top, profileKey, fallbackOk) =>
+    profiles && typeof profiles[profileKey] === 'boolean' ? profiles[profileKey] : fallbackOk(top);
 
   const candidates = [
     ...(allow444
@@ -91,25 +96,33 @@ export function negotiateMachPipeline({
             codec: 'hevc',
             chroma: '444',
             bitDepth: 10,
-            ok: h.hevc444 && h.hevc10 && clientCaps.hevc444 === true && clientCaps.hevc10 === true,
+            ok:
+              hasProfile(hp, h, 'hevc444_10', (x) => x.hevc444 && x.hevc10) &&
+              hasProfile(cp, clientCaps, 'hevc444_10', (x) => x.hevc444 === true && x.hevc10 === true),
           },
           {
             codec: 'hevc',
             chroma: '444',
             bitDepth: 8,
-            ok: h.hevc444 && clientCaps.hevc444 === true,
+            ok:
+              hasProfile(hp, h, 'hevc444_8', (x) => x.hevc444) &&
+              hasProfile(cp, clientCaps, 'hevc444_8', (x) => x.hevc444 === true),
           },
           {
             codec: 'av1',
             chroma: '444',
             bitDepth: 8,
-            ok: h.av1444 && clientCaps.av1444 === true,
+            ok:
+              hasProfile(hp, h, 'av1444', (x) => x.av1444) &&
+              hasProfile(cp, clientCaps, 'av1444', (x) => x.av1444 === true),
           },
           {
             codec: 'h264',
             chroma: '444',
             bitDepth: 8,
-            ok: h.h264444 && clientCaps.h264444 === true,
+            ok:
+              hasProfile(hp, h, 'h264444', (x) => x.h264444) &&
+              hasProfile(cp, clientCaps, 'h264444', (x) => x.h264444 === true),
           },
         ]
       : []),
@@ -119,25 +132,33 @@ export function negotiateMachPipeline({
             codec: 'hevc',
             chroma: '420',
             bitDepth: 10,
-            ok: h.hevc420 && h.hevc10 && clientCaps.hevc420 === true && clientCaps.hevc10 === true,
+            ok:
+              hasProfile(hp, h, 'hevc420_10', (x) => x.hevc420 && x.hevc10) &&
+              hasProfile(cp, clientCaps, 'hevc420_10', (x) => x.hevc420 === true && x.hevc10 === true),
           },
           {
             codec: 'hevc',
             chroma: '420',
             bitDepth: 8,
-            ok: h.hevc420 && clientCaps.hevc420 === true,
+            ok:
+              hasProfile(hp, h, 'hevc420_8', (x) => x.hevc420) &&
+              hasProfile(cp, clientCaps, 'hevc420_8', (x) => x.hevc420 === true),
           },
           {
             codec: 'av1',
             chroma: '420',
             bitDepth: 8,
-            ok: h.av1420 && clientCaps.av1420 === true,
+            ok:
+              hasProfile(hp, h, 'av1420', (x) => x.av1420) &&
+              hasProfile(cp, clientCaps, 'av1420', (x) => x.av1420 === true),
           },
           {
             codec: 'h264',
             chroma: '420',
             bitDepth: 8,
-            ok: h.h264420 && clientCaps.h264420 === true,
+            ok:
+              hasProfile(hp, h, 'h264420', (x) => x.h264420) &&
+              hasProfile(cp, clientCaps, 'h264420', (x) => x.h264420 === true),
           },
         ]
       : []),

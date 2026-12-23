@@ -2342,15 +2342,16 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
   try {
     pruneStagedFileParts();
     const fingerprint = typeof meta.fingerprint === 'string' ? meta.fingerprint.slice(0, 128) : '';
-    const requestedOffset = Number(meta.resumeOffset);
+    const resumeCapable = meta.resumeCapable === true;
     const dir = getAirDeskDownloadsDir();
-    // B4-6: Reuse staged .part only when fingerprint matches and sender requests a valid resumeOffset > 0.
-    // Legacy senders omitting resumeOffset (or passing 0) always truncate and rewrite from byte 0.
-    if (fingerprint && Number.isFinite(requestedOffset) && requestedOffset > 0) {
+    // B4-6: Receiver disk size is the single source of truth. Reuse staged .part only when
+    // fingerprint matches AND sender declares resumeCapable === true; legacy senders always
+    // truncate and rewrite from byte 0.
+    if (fingerprint && resumeCapable) {
       const staged = stagedFileParts.get(fingerprint);
       if (staged && staged.expectedSize === expectedSize && staged.tempPath && fs.existsSync(staged.tempPath)) {
         const st = fs.statSync(staged.tempPath);
-        if (st.size === requestedOffset && st.size < expectedSize) {
+        if (st.size > 0 && st.size < expectedSize) {
           stagedFileParts.delete(fingerprint);
           const fh = await fs.promises.open(staged.tempPath, 'r+');
           activeFileReceives.set(transferId, {

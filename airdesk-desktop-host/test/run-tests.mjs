@@ -12732,6 +12732,175 @@ async function runBatch6BTests() {
 
 await runBatch6BTests();
 
+// v0.28.1 Batch 6C Regressions (B4-6 E2E resume, B2-6 profile matrix, B2-7/B2-8/B2-9/B2-11)
+async function runBatch6CTests() {
+  const { createFileTransferManager, buildFileFingerprint } = await import('../renderer/modules/file-transfer.mjs');
+  const { negotiateMachPipeline } = await import('../renderer/engines/mach/mach-negotiator.mjs');
+  const { createStaticFrameBoostController } = await import('../renderer/engines/cruise/static-frame-boost.mjs');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'preload.cjs'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+
+  // 1. B4-6: Real end-to-end 50% disconnect -> reconnect resumeCapable: true -> byte-exact completion
+  const totalBytes = 1024 * 1024; // 1MB so 512KB batch flush triggers cleanly at 50%
+  const payload = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i++) payload[i] = (i * 31 + 7) & 0xff;
+  const fakeFile = {
+    name: 'resume-test.bin',
+    size: totalBytes,
+    lastModified: 1700000000000,
+    type: 'application/octet-stream',
+    slice(start, end) {
+      return {
+        arrayBuffer: async () => payload.slice(start, end).buffer,
+      };
+    },
+  };
+  const staged = new Map();
+  const active = new Map();
+  let committedBytes = null;
+  let lastKeepForResume = null;
+  let phase1Closed = false;
+  let recvChunkHook = null;
+  const recvApi = {
+    fileRecvBegin: async (meta) => {
+      if (meta.resumeCapable && meta.fingerprint && staged.has(meta.fingerprint)) {
+        const s = staged.get(meta.fingerprint);
+        staged.delete(meta.fingerprint);
+        active.set(meta.id, { buf: s.buf, size: s.size, fp: meta.fingerprint });
+        return { ok: true, finalName: meta.name, resumeOffset: s.buf.length };
+      }
+      active.set(meta.id, { buf: new Uint8Array(0), size: meta.size, fp: meta.fingerprint || '' });
+      return { ok: true, finalName: meta.name, resumeOffset: 0 };
+    },
+    fileRecvChunk: async (id, chunk) => {
+      const rec = active.get(id);
+      const u8 = new Uint8Array(chunk);
+      const next = new Uint8Array(rec.buf.length + u8.length);
+      next.set(rec.buf, 0);
+      next.set(u8, rec.buf.length);
+      rec.buf = next;
+      if (recvChunkHook) recvChunkHook(rec.buf.length);
+      return { ok: true, receivedBytes: rec.buf.length };
+    },
+    fileRecvEnd: async (id, commit, opts) => {
+      const rec = active.get(id);
+      active.delete(id);
+      if (commit) {
+        committedBytes = rec.buf;
+        return { ok: true, finalName: 'resume-test.bin', savedPath: '/tmp/resume-test.bin' };
+      }
+      lastKeepForResume = Boolean(opts && opts.keepForResume);
+      if (opts && opts.keepForResume && rec && rec.fp && rec.buf.length > 0 && rec.buf.length < rec.size) {
+        staged.set(rec.fp, rec);
+      }
+      return { ok: true, aborted: true };
+    },
+  };
+  const makePair = (onBin) => {
+    const a = { readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer', send(d) { queueMicrotask(() => { if (b.onmessage) b.onmessage({ data: d }); }); }, close() { this.readyState = 'closed'; if (this.onclose) this.onclose(); } };
+    const b = { readyState: 'open', bufferedAmount: 0, binaryType: 'arraybuffer', send(d) { if (onBin) onBin(d, a, b); queueMicrotask(() => { if (a.onmessage) a.onmessage({ data: d }); }); }, close() { this.readyState = 'closed'; if (this.onclose) this.onclose(); } };
+    return [a, b];
+  };
+
+  // Phase 1: Drop right after receiver flushes the first 512KB (50%)
+  const fp = buildFileFingerprint(fakeFile);
+  const [dcSend1, dcRecv1] = makePair();
+  recvChunkHook = (bytes) => {
+    if (!phase1Closed && bytes === 512 * 1024) {
+      phase1Closed = true;
+      dcRecv1.close();
+      dcSend1.close();
+    }
+  };
+  const mgrRecv1 = createFileTransferManager({ airdeskAPI: recvApi, showNotice: () => {} });
+  const mgrSend1 = createFileTransferManager({ airdeskAPI: {}, showNotice: () => {} });
+  mgrRecv1.attachFileTransferChannel(dcRecv1);
+  mgrSend1.attachFileTransferChannel(dcSend1);
+  mgrSend1.enqueueFilesForMobile([fakeFile]);
+  await new Promise((r) => setTimeout(r, 120));
+  recvChunkHook = null;
+  assert.equal(lastKeepForResume, true, 'B4-6: disconnect mid-transfer must pass keepForResume: true');
+  assert.ok(staged.has(fp) && staged.get(fp).buf.length === 512 * 1024, 'B4-6: staged .part must hold 512KB after 50% disconnect');
+
+  // Phase 2: Reconnect and resume from 512KB -> byte-exact completion
+  const resumedOffsets = [];
+  const [dcSend2, dcRecv2] = makePair((d) => {
+    if (typeof d === 'string' && d.includes('"file:accept"')) {
+      try { resumedOffsets.push(JSON.parse(d).resumeOffset); } catch {}
+    }
+  });
+  const mgrRecv2 = createFileTransferManager({ airdeskAPI: recvApi, showNotice: () => {} });
+  const mgrSend2 = createFileTransferManager({ airdeskAPI: {}, showNotice: () => {} });
+  mgrRecv2.attachFileTransferChannel(dcRecv2);
+  mgrSend2.attachFileTransferChannel(dcSend2);
+  mgrSend2.enqueueFilesForMobile([fakeFile]);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.deepEqual(resumedOffsets, [512 * 1024], 'B4-6: receiver must reply with exact disk resumeOffset');
+  assert.ok(committedBytes && committedBytes.length === payload.length, 'B4-6: resumed file must commit full length');
+  assert.equal(Buffer.compare(Buffer.from(committedBytes), Buffer.from(payload)), 0, 'B4-6: resumed file must be byte-exact');
+
+  // 2. B2-6: Exact profile matrix prevents 4:2:0 10-bit + 4:4:4 8-bit from selecting 4:4:4 10-bit
+  const neg = negotiateMachPipeline({
+    hostCaps: { supported: true, vendor: 'nvidia', captureApis: ['dxgi_dd'], hevc444: true, hevc420: true, hevc10: true, maxFps: 120 },
+    clientCaps: {
+      supported: true,
+      hevc444: true,
+      hevc420: true,
+      hevc10: true,
+      profiles: { hevc444_10: false, hevc444_8: true, hevc420_10: true, hevc420_8: true },
+    },
+    hostPlatform: 'win32',
+  });
+  assert.equal(neg.accepted, true);
+  assert.equal(neg.codec, 'hevc');
+  assert.equal(neg.chroma, '444');
+  assert.equal(neg.bitDepth, 8, 'B2-6: negotiator must respect profiles.hevc444_10=false and select 4:4:4 8-bit');
+
+  // 3. B2-8: Dynamic weak-net SFB boost step via public evaluate()
+  const sfb1 = createStaticFrameBoostController();
+  const enter1 = sfb1.evaluate({
+    nowMs: 10000,
+    lastRemoteInputAt: 5000,
+    txKbps: 100,
+    currentTargetKbps: 1000,
+    baseMaxKbps: 10000,
+    hasActivePeer: true,
+  });
+  assert.equal(enter1.actionKind, 'enter_boost');
+  assert.equal(enter1.targetKbps, 2200, 'B2-8: weak-net SFB floor should be 2200 kbps');
+  const sfb2 = createStaticFrameBoostController();
+  const enter2 = sfb2.evaluate({
+    nowMs: 10000,
+    lastRemoteInputAt: 5000,
+    txKbps: 100,
+    currentTargetKbps: 2000,
+    baseMaxKbps: 10000,
+    hasActivePeer: true,
+  });
+  assert.equal(enter2.actionKind, 'enter_boost');
+  assert.equal(enter2.targetKbps, 2500, 'B2-8: SFB boost should step by 1.25x');
+
+  // 4. B2-7 / B2-8 / B2-9 / B2-11 / preload / main resumeCapable wiring
+  assert.ok(mainSrc.includes('const resumeCapable = meta.resumeCapable === true;'), 'B4-6: main.cjs must use resumeCapable as gate');
+  assert.ok(preloadSrc.includes('keepForResume: true'), 'B4-6: preload fileRecvEnd must forward keepForResume');
+  assert.ok(hostSrc.includes('abr.state.adaptiveScaleDownBy = restoreScale;'), 'B2-8: exit_boost must sync adaptiveScaleDownBy');
+  assert.ok(hostSrc.includes('activeTargetBitrateKbps > 0 && activeTargetBitrateKbps < rawTier.maxKbps'), 'B2-9: handleMediaUpgradeOffer must preserve policy bitrate cap');
+  assert.ok(viewerSrc.includes('if (!force && normalized === activeEngineMode)'), 'B2-11: requestSessionEngineSwitch must block duplicate same-mode switch');
+  // 5. Long-filename fingerprint never truncates size/lastModified & pendingEngineSwitchTarget cleanup
+  const longName = 'a'.repeat(160) + '.bin';
+  const fpA = buildFileFingerprint({ name: longName, size: 1024, lastModified: 1700000001000 });
+  const fpB = buildFileFingerprint({ name: longName, size: 1024, lastModified: 1700000002000 });
+  assert.notEqual(fpA, fpB, 'B4-6: long-filename fingerprint must keep size/lastModified at the front');
+  assert.ok(viewerSrc.includes('clearPendingEngineSwitch()'), 'B2-11: viewer must clear pendingEngineSwitchTarget on cleanup/failure/timeout');
+  assert.ok(viewerSrc.includes('ENGINE_SWITCH_TIMEOUT_MS = 10000'), 'B2-11: viewer must enforce engine switch timeout');
+  assert.ok(viewerSrc.includes('clearPendingEngineSwitch();') && viewerSrc.includes('引擎模式切换失败：'), 'B2-11: viewer must clear pendingEngineSwitchTarget on non-busyMcp ok:false');
+  assert.ok(hostSrc.includes('abr.state.adaptiveScaleDownBy = wakeScale;'), 'B2-8: both SFB wake paths must sync adaptiveScaleDownBy');
+}
+
+await runBatch6CTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A + 6B.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A + 6B + 6C.`
 );

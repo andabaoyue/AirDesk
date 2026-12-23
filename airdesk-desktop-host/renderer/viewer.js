@@ -1074,6 +1074,17 @@ function maybeShowMachTrafficGuard(pathLabel) {
   vMachTrafficGuardBanner.style.display = 'flex';
 }
 
+let pendingEngineSwitchTimer = null;
+const ENGINE_SWITCH_TIMEOUT_MS = 10000;
+
+function clearPendingEngineSwitch() {
+  if (pendingEngineSwitchTimer) {
+    clearTimeout(pendingEngineSwitchTimer);
+    pendingEngineSwitchTimer = null;
+  }
+  pendingEngineSwitchTarget = null;
+}
+
 function requestSessionEngineSwitch(nextMode, force = false) {
   const normalized = normalizeEngineMode(nextMode);
   if (!ws || ws.readyState !== WebSocket.OPEN || !pc) {
@@ -1084,6 +1095,13 @@ function requestSessionEngineSwitch(nextMode, force = false) {
     hideMachTrafficGuard();
     return true;
   }
+  // B2-11: Guard against duplicate same-mode switch requests and concurrent in-flight switches.
+  if (!force && normalized === activeEngineMode) {
+    return false;
+  }
+  if (pendingEngineSwitchTarget) {
+    return false;
+  }
   if (!force) {
     const label = normalized === ENGINE_MODES.MACH ? '音爆 · Mach' : '巡航 · Cruise';
     const ok = window.confirm(
@@ -1092,6 +1110,15 @@ function requestSessionEngineSwitch(nextMode, force = false) {
     if (!ok) return false;
   }
   pendingEngineSwitchTarget = normalized;
+  if (pendingEngineSwitchTimer) clearTimeout(pendingEngineSwitchTimer);
+  pendingEngineSwitchTimer = setTimeout(() => {
+    pendingEngineSwitchTimer = null;
+    if (pendingEngineSwitchTarget) {
+      pendingEngineSwitchTarget = null;
+      if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+      setViewerStatus('引擎模式切换超时，请重试', true);
+    }
+  }, ENGINE_SWITCH_TIMEOUT_MS);
   sendWs({
     type: 'session:engine_switch',
     engineMode: normalized,
@@ -2826,6 +2853,7 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
 async function cleanupRtc() {
   cancelEscapeHoldExit();
   clearShortTapEscTimer();
+  clearPendingEngineSwitch();
   exclusiveModeActive = false;
   pendingClickToCompleteExclusive = false;
   releaseAllRemoteKeys('cleanup');
@@ -4239,7 +4267,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
             force: true,
           });
         } else {
-          pendingEngineSwitchTarget = null;
+          clearPendingEngineSwitch();
           if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
           setViewerStatus('已取消引擎模式切换');
         }
@@ -4247,7 +4275,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
       if (msg.ok) {
         const nextMode = normalizeEngineMode(msg.engineMode || pendingEngineSwitchTarget);
-        pendingEngineSwitchTarget = null;
+        clearPendingEngineSwitch();
         activeEngineMode = nextMode;
         writeStoredEngineMode(nextMode);
         applyEngineModeToDocument(nextMode);
@@ -4288,6 +4316,13 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           nextMode === ENGINE_MODES.MACH
             ? '已切换至 音爆 · Mach 模式，媒体通道已重建'
             : '已切换至 巡航 · Cruise 模式，媒体通道已重建'
+        );
+      } else {
+        clearPendingEngineSwitch();
+        if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+        setViewerStatus(
+          '引擎模式切换失败：' + (msg.reason || '被控端未就绪'),
+          true
         );
       }
     } else if (msg.type === 'rtc:answer' && pc) {
@@ -4422,7 +4457,10 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   };
 
   sock.onclose = () => {
-    if (ws === sock) clearViewerWsHeartbeat();
+    if (ws === sock) {
+      clearViewerWsHeartbeat();
+      clearPendingEngineSwitch();
+    }
     if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
     ws = null;
     if (pc && ep.sessionToken) {
@@ -5417,6 +5455,8 @@ async function sendFilesToHost(files) {
             name: file.name,
             size: file.size,
             mime: file.type || 'application/octet-stream',
+            fingerprint: `${Number(file.size) || 0}|${Number(file.lastModified) || 0}|${String(file.name || '').trim()}`.slice(0, 128),
+            resumeCapable: true,
           })
         );
         const acceptMsg = await offerPromise;
@@ -5425,7 +5465,9 @@ async function sendFilesToHost(files) {
           tx.creditWindowBytes = Math.round(Number(acceptMsg.creditWindowBytes));
         }
 
-        let offset = 0;
+        const rawResume = Number(acceptMsg && acceptMsg.resumeOffset);
+        let offset = Number.isFinite(rawResume) && rawResume > 0 ? Math.min(file.size, Math.floor(rawResume)) : 0;
+        tx.ackedBytes = offset;
         let lastUiAt = 0;
         while (offset < file.size) {
           if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');

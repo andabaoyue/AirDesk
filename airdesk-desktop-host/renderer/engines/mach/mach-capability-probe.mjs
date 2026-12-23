@@ -33,6 +33,16 @@ export async function probeClientMachWebCodecsCaps({ VideoDecoderCtor = globalTh
     av1420: false,
     h264444: false,
     h264420: false,
+    profiles: {
+      hevc444_10: false,
+      hevc444_8: false,
+      hevc420_10: false,
+      hevc420_8: false,
+      av1444: false,
+      av1420: false,
+      h264444: false,
+      h264420: false,
+    },
     lowLatency: false,
   };
   if (!VideoDecoderCtor || typeof VideoDecoderCtor.isConfigSupported !== 'function') {
@@ -73,6 +83,16 @@ export async function probeClientMachWebCodecsCaps({ VideoDecoderCtor = globalTh
     av1420,
     h264444,
     h264420,
+    profiles: {
+      hevc444_10: Boolean(results.hevc444_10),
+      hevc444_8: Boolean(results.hevc444_8),
+      hevc420_10: Boolean(results.hevc420_10),
+      hevc420_8: Boolean(results.hevc420_8),
+      av1444,
+      av1420,
+      h264444,
+      h264420,
+    },
     lowLatency: true,
   };
 }

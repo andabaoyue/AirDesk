@@ -67,10 +67,11 @@ const airdeskAPI = Object.freeze({
   fileRecvBegin: (meta) => ipcRenderer.invoke('airdesk:file-recv-begin', meta),
   fileRecvChunk: (transferId, chunk) =>
     ipcRenderer.invoke('airdesk:file-recv-chunk', { transferId: String(transferId || ''), chunk }),
-  fileRecvEnd: (transferId, commit) =>
+  fileRecvEnd: (transferId, commit, opts) =>
     ipcRenderer.invoke('airdesk:file-recv-end', {
       transferId: String(transferId || ''),
       commit: Boolean(commit),
+      ...(opts && opts.keepForResume === true ? { keepForResume: true } : {}),
     }),
   openDownloadsFolder: () => ipcRenderer.invoke('airdesk:open-downloads-folder'),
   onLanFileReceived: (cb) => {

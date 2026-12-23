@@ -243,6 +243,8 @@ function computeTieredVideoBitrates() {
     return activeSessionEngine.resolveBitrateEnvelope({
       requestedMaxKbps: activeTargetBitrateKbps >= 20000 ? activeTargetBitrateKbps : 60000,
       relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+      isOverlay: activePeerIsOverlay,
+      isWanPath: Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay'),
     });
   }
   const isRelay = getEffectiveChannel() === 'relay';
@@ -785,11 +787,17 @@ function startStaticBoostMotionPoll() {
           });
           stopStaticBoostMotionPoll();
           if (wake && wake.shouldWake) {
-            if (wake.keepFullScale) abr.state.adaptiveScaleDownBy = 1.0;
+            isIdleThrottled = false;
+            const wakeScale = wake.keepFullScale
+              ? 1.0
+              : wake.restoreScaleDownBy !== null
+              ? wake.restoreScaleDownBy
+              : abr.state.adaptiveScaleDownBy;
+            abr.state.adaptiveScaleDownBy = wakeScale;
             applyVideoParameters(
               abr.state.currentTargetKbps,
               abr.state.adaptiveFpsCap || captureMaxFps(),
-              wake.restoreScaleDownBy !== null ? wake.restoreScaleDownBy : abr.state.adaptiveScaleDownBy
+              wakeScale
             ).catch(() => {});
           }
         }
@@ -1876,8 +1884,11 @@ function startRtcStatsMonitor() {
             startStaticBoostMotionPoll();
           } else if (sfbDecision.actionKind === 'exit_boost') {
             stopStaticBoostMotionPoll();
+            // B2-8: Always clear idle throttle and keep abr.state.adaptiveScaleDownBy in sync on SFB exit.
+            isIdleThrottled = false;
             const restoreScale =
               sfbDecision.scaleDownBy !== undefined ? sfbDecision.scaleDownBy : abr.state.adaptiveScaleDownBy;
+            abr.state.adaptiveScaleDownBy = restoreScale;
             await applyVideoParameters(
               abr.state.currentTargetKbps,
               abr.state.adaptiveFpsCap || captureMaxFps(),
@@ -3261,7 +3272,16 @@ async function handleMediaUpgradeOffer(remoteSdp) {
   }
 
   try {
-    const tier = computeTieredVideoBitrates();
+    const rawTier = computeTieredVideoBitrates();
+    // B2-9: Preserve active Viewer policy bitrate ceiling across in-place media upgrades.
+    const tier =
+      activeTargetBitrateKbps > 0 && activeTargetBitrateKbps < rawTier.maxKbps
+        ? {
+            ...rawTier,
+            maxKbps: activeTargetBitrateKbps,
+            startKbps: Math.min(rawTier.startKbps, activeTargetBitrateKbps),
+          }
+        : rawTier;
     if (wantsVideo) activeSessionCapReason = tier.capReason || null;
     const boostedOfferSdp = wantsVideo
       ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
@@ -3644,12 +3664,13 @@ async function handleOffer(remoteSdp) {
           : null;
         if (sfbWake && sfbWake.shouldWake) {
           stopStaticBoostMotionPoll();
-          if (sfbWake.keepFullScale) {
-            abr.state.adaptiveScaleDownBy = 1.0;
-          }
           isIdleThrottled = false;
-          const wakeScale =
-            sfbWake.restoreScaleDownBy !== null ? sfbWake.restoreScaleDownBy : abr.state.adaptiveScaleDownBy;
+          const wakeScale = sfbWake.keepFullScale
+            ? 1.0
+            : sfbWake.restoreScaleDownBy !== null
+            ? sfbWake.restoreScaleDownBy
+            : abr.state.adaptiveScaleDownBy;
+          abr.state.adaptiveScaleDownBy = wakeScale;
           applyVideoParameters(
             abr.state.currentTargetKbps,
             abr.state.adaptiveFpsCap || captureMaxFps(),
