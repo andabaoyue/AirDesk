@@ -1895,7 +1895,15 @@ ipcMain.handle('airdesk:managed-relay-status', (event) => {
 ipcMain.handle('airdesk:managed-relay-start', async (event, opts) => {
   validateIpcSender(event, 'host');
   try {
-    const status = await managedRelay.start(opts && typeof opts === 'object' ? opts : {});
+    const raw = opts && typeof opts === 'object' ? opts : {};
+    const safeOpts = {};
+    if (raw.port !== undefined) safeOpts.port = raw.port;
+    if (typeof raw.accessKey === 'string') safeOpts.accessKey = raw.accessKey;
+    if (typeof raw.cloudflareTurnKeyId === 'string') safeOpts.cloudflareTurnKeyId = raw.cloudflareTurnKeyId;
+    if (typeof raw.cloudflareTurnApiToken === 'string') safeOpts.cloudflareTurnApiToken = raw.cloudflareTurnApiToken;
+    if (raw.cloudflareTurnTtlSec !== undefined) safeOpts.cloudflareTurnTtlSec = raw.cloudflareTurnTtlSec;
+    if (raw.relayMaxBitrateKbps !== undefined) safeOpts.relayMaxBitrateKbps = raw.relayMaxBitrateKbps;
+    const status = await managedRelay.start(safeOpts);
     return { ok: true, ...status };
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err), ...managedRelay.getStatus() };

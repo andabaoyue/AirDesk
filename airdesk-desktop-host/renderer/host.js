@@ -2670,9 +2670,15 @@ async function handleSignalingMessage(channel, msg, sock) {
         hostAgentWssE2ee.close('reinit');
         hostAgentWssE2ee = null;
       }
+      const sessionToken =
+        channel === 'lan'
+          ? (typeof msg.localSessionToken === 'string' && msg.localSessionToken) || ''
+          : activeRelaySessionToken || '';
       const e2ee = createAgentWssE2eeChannel({
         role: 'host',
         hostId: (hostIdentity && hostIdentity.hostId) || '',
+        sessionToken,
+        requireAuth: true,
         sendSignaling: (payload) => sendOnChannel(channel, payload),
         onError: (err) => console.warn('[AirDesk Agent E2EE Host]:', err && err.message ? err.message : err),
       });

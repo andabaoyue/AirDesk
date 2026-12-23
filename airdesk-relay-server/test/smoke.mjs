@@ -2160,7 +2160,119 @@ async function run() {
       }
     }
 
-    console.log('RELAY_SMOKE_TEST_ALL_21_CHECKS_PASSED');
+    // 22. v0.28.1 Batch 1 Security Hardening (B3-2, B3-7, B3-11)
+    {
+      const secRelay = createRelayServer({
+        accessKey: 'b1-sec-key',
+        trustProxy: true,
+        trustProxyHops: 1,
+        maxHostRegistry: 2,
+        iceRateLimitMax: 3,
+        gracePeriodMs: 250,
+        enableDohTurnResolution: false,
+      });
+      await new Promise((resolve) => secRelay.server.listen(0, '127.0.0.1', resolve));
+      const sPort = secRelay.server.address().port;
+      const sHttp = `http://127.0.0.1:${sPort}`;
+      const sWs = `ws://127.0.0.1:${sPort}/ws/signaling`;
+      try {
+        // 22a. B3-2: Client socket sending host:create MUST be rejected without deleting victim room code
+        const victimHost = await openWs(sWs);
+        const vCreatedP = nextMsg(victimHost, (m) => m.type === 'host:created');
+        victimHost.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostLabel: 'VictimPC' }));
+        const vCreated = await vCreatedP;
+
+        const attackerWs = await openWs(sWs);
+        const vReqP = nextMsg(victimHost, (m) => m.type === 'host:approval_request');
+        attackerWs.send(JSON.stringify({ type: 'client:join', code: vCreated.code, deviceLabel: 'Attacker' }));
+        await vReqP;
+
+        const atkErrP = nextMsg(attackerWs, (m) => m.type === 'error');
+        attackerWs.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostLabel: 'Spoof' }));
+        const atkErr = await atkErrP;
+        assert.match(atkErr.message, /Forbidden/i, 'B3-2: client socket must not be allowed to send host:create');
+        assert.ok(secRelay.roomsByCode.has(vCreated.code), 'B3-2: victim pairing code must remain intact');
+        attackerWs.close();
+        victimHost.close();
+
+        // 22b. B3-7: Spoofed leftmost X-Forwarded-For MUST NOT bypass rate limit (rightmost hop is used)
+        const openWsXff = (xffVal) =>
+          new Promise((resolve, reject) => {
+            const ws = new WebSocket(sWs, { headers: { 'X-Forwarded-For': xffVal } });
+            ws.once('open', () => resolve(ws));
+            ws.once('error', reject);
+          });
+        const realClientIp = '203.0.113.55';
+        for (let i = 0; i < 8; i += 1) {
+          const w = await openWsXff(`198.51.100.${i + 1}, ${realClientIp}`);
+          const eP = nextMsg(w, (m) => m.type === 'error');
+          w.send(JSON.stringify({ type: 'client:join', code: '000000' }));
+          await eP;
+          w.close();
+        }
+        const blockedWs = await openWsXff(`198.51.100.99, ${realClientIp}`);
+        const blockedErrP = nextMsg(blockedWs, (m) => m.type === 'error');
+        blockedWs.send(JSON.stringify({ type: 'client:join', code: '000000' }));
+        const blockedErr = await blockedErrP;
+        assert.match(blockedErr.message, /尝试次数过多/, 'B3-7: spoofing leftmost XFF must still be rate-limited');
+        blockedWs.close();
+
+        // 22c. B3-7: /api/ice rate limit enforces 429
+        for (let i = 0; i < 3; i += 1) {
+          const r = await fetch(`${sHttp}/api/ice`, {
+            headers: { 'X-AirDesk-Access-Key': 'b1-sec-key', 'X-Forwarded-For': `1.2.3.${i}, 198.51.100.200` },
+          });
+          assert.equal(r.status, 200);
+        }
+        const ice429 = await fetch(`${sHttp}/api/ice`, {
+          headers: { 'X-AirDesk-Access-Key': 'b1-sec-key', 'X-Forwarded-For': '9.9.9.9, 198.51.100.200' },
+        });
+        assert.equal(ice429.status, 429, 'B3-7: /api/ice must enforce per-IP rate limit');
+
+        // 22d. B3-7: maxHostRegistry must never evict online hosts; only evict offline hosts
+        const h1 = await openWs(sWs);
+        const h1P = nextMsg(h1, (m) => m.type === 'host:created');
+        h1.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostId: 'reg_host_1', hostSecret: '1'.repeat(24) }));
+        await h1P;
+
+        const h2 = await openWs(sWs);
+        const h2P = nextMsg(h2, (m) => m.type === 'host:created');
+        h2.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostId: 'reg_host_2', hostSecret: '2'.repeat(24) }));
+        await h2P;
+
+        const h3Blocked = await openWs(sWs);
+        const h3ErrP = nextMsg(h3Blocked, (m) => m.type === 'error');
+        h3Blocked.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostId: 'reg_host_3', hostSecret: '3'.repeat(24) }));
+        const h3Err = await h3ErrP;
+        assert.equal(h3Err.code, 'REGISTRY_FULL', 'B3-7: must reject 3rd host when all 2 slots are online');
+        assert.equal(secRelay.roomsByHostId.has('reg_host_1'), true, 'B3-7: online host 1 must not be evicted');
+        h3Blocked.close();
+
+        // Take h1 offline -> h3 should now succeed by evicting offline h1
+        h1.close();
+        await new Promise((r) => setTimeout(r, 60));
+        const h3Ok = await openWs(sWs);
+        const h3OkP = nextMsg(h3Ok, (m) => m.type === 'host:created');
+        h3Ok.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostId: 'reg_host_3', hostSecret: '3'.repeat(24) }));
+        await h3OkP;
+        assert.equal(secRelay.roomsByHostId.has('reg_host_3'), true);
+        assert.equal(secRelay.roomsByHostId.has('reg_host_2'), true);
+
+        // 22e. Same WS switching hostId must mark previous room offline so it can be evicted (no permanent ghost online slot)
+        const h2SwitchP = nextMsg(h2, (m) => m.type === 'host:created');
+        h2.send(JSON.stringify({ type: 'host:create', accessKey: 'b1-sec-key', hostId: 'reg_host_2b', hostSecret: '4'.repeat(24) }));
+        await h2SwitchP;
+        const oldH2Room = secRelay.roomsByHostId.get('reg_host_2');
+        assert.equal(oldH2Room ? oldH2Room.hostWs : null, null, 'B3-7: abandoned room after hostId switch must clear hostWs');
+        assert.equal(secRelay.roomsByHostId.has('reg_host_2b'), true);
+        h2.close();
+        h3Ok.close();
+      } finally {
+        await secRelay.close();
+      }
+    }
+
+    console.log('RELAY_SMOKE_TEST_ALL_22_CHECKS_PASSED');
   } finally {
     await relay.close();
   }

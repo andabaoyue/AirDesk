@@ -82,15 +82,45 @@ function buildAad(hostId, direction, seq) {
   return textEncoder.encode(`${String(hostId || '')}|${direction}|${seq}`);
 }
 
+function constantTimeEqualBytes(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.byteLength !== b.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i += 1) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+async function computeHandshakeAuthTag(sessionToken, hostId, senderRole, pubKeyJwk, saltB64) {
+  const c = getCrypto();
+  const key = await c.subtle.importKey(
+    'raw',
+    textEncoder.encode(sessionToken),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const transcript = `airdesk-e2ee-auth-v1|${String(hostId || '')}|${senderRole}|${pubKeyJwk.x}|${pubKeyJwk.y}|${saltB64}`;
+  const sig = await c.subtle.sign('HMAC', key, textEncoder.encode(transcript));
+  return new Uint8Array(sig);
+}
+
 export function createAgentWssE2eeChannel({
   role = 'viewer',
   hostId = '',
+  sessionToken = '',
+  requireAuth = null,
   sendSignaling = null,
   onError = null,
 } = {}) {
   const normalizedRole = role === 'host' ? 'host' : 'viewer';
+  const peerRole = normalizedRole === 'host' ? 'viewer' : 'host';
   const sendDirection = normalizedRole === 'host' ? 'host->viewer' : 'viewer->host';
   const recvDirection = normalizedRole === 'host' ? 'viewer->host' : 'host->viewer';
+  const normalizedSessionToken = typeof sessionToken === 'string' ? sessionToken.trim() : '';
+  const strictAuth = typeof requireAuth === 'boolean' ? requireAuth : Boolean(normalizedSessionToken);
 
   let keyPair = null;
   let localPubJwk = null;
@@ -105,6 +135,7 @@ export function createAgentWssE2eeChannel({
   let bufferedAmount = 0;
   let bufferedAmountLowThreshold = 262144;
   let sendChain = Promise.resolve();
+  let recvChain = Promise.resolve();
   let initPromise = null;
   let destroyed = false;
 
@@ -178,11 +209,28 @@ export function createAgentWssE2eeChannel({
 
   async function createInitMessage() {
     const { pubKeyJwk, saltB64 } = await ensureLocalKeys();
-    return {
+    const msg = {
       type: 'agent:e2ee_init',
       pubKeyJwk,
       saltB64,
     };
+    if (strictAuth) {
+      if (!normalizedSessionToken) {
+        const err = new Error('E2EE sessionToken is required for authenticated handshake');
+        err.code = 'E2EE_AUTH_KEY_MISSING';
+        throw err;
+      }
+      const tagBytes = await computeHandshakeAuthTag(
+        normalizedSessionToken,
+        hostId,
+        normalizedRole,
+        pubKeyJwk,
+        saltB64
+      );
+      msg.authVersion = 2;
+      msg.authTag = bytesToBase64(tagBytes);
+    }
+    return msg;
   }
 
   async function sendInit() {
@@ -211,6 +259,39 @@ export function createAgentWssE2eeChannel({
       throw new Error('Invalid peer E2EE salt length');
     }
 
+    if (strictAuth) {
+      if (!normalizedSessionToken) {
+        const err = new Error('E2EE sessionToken is required for authenticated handshake');
+        err.code = 'E2EE_AUTH_KEY_MISSING';
+        throw err;
+      }
+      if (msg.authVersion !== 2 || typeof msg.authTag !== 'string' || msg.authTag.trim().length < 32) {
+        const err = new Error('Peer E2EE handshake missing authenticated HMAC tag');
+        err.code = 'E2EE_AUTH_TAG_REQUIRED';
+        throw err;
+      }
+      let receivedTag;
+      try {
+        receivedTag = base64ToBytes(msg.authTag.trim());
+      } catch {
+        const err = new Error('Invalid peer E2EE authTag encoding');
+        err.code = 'E2EE_HANDSHAKE_AUTH_FAILED';
+        throw err;
+      }
+      const expectedTag = await computeHandshakeAuthTag(
+        normalizedSessionToken,
+        hostId,
+        peerRole,
+        msg.pubKeyJwk,
+        remoteSaltB64
+      );
+      if (!constantTimeEqualBytes(receivedTag, expectedTag)) {
+        const err = new Error('Peer E2EE handshake HMAC authentication failed (possible MITM)');
+        err.code = 'E2EE_HANDSHAKE_AUTH_FAILED';
+        throw err;
+      }
+    }
+
     await ensureLocalKeys();
     if (destroyed) throw new Error('E2EE channel is closed');
 
@@ -229,12 +310,23 @@ export function createAgentWssE2eeChannel({
     );
     const hkdfKey = await c.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
 
-    // Deterministic salt order across both peers
+    // Deterministic salt order across both peers; mix SHA-256(sessionToken) when authenticated (B6-3)
     const first = localSaltB64 <= remoteSaltB64 ? localSaltBytes : remoteSaltBytes;
     const second = localSaltB64 <= remoteSaltB64 ? remoteSaltBytes : localSaltBytes;
-    const combinedSalt = new Uint8Array(first.byteLength + second.byteLength);
-    combinedSalt.set(first, 0);
-    combinedSalt.set(second, first.byteLength);
+    let combinedSalt;
+    if (strictAuth && normalizedSessionToken) {
+      const pskDigest = new Uint8Array(
+        await c.subtle.digest('SHA-256', textEncoder.encode(normalizedSessionToken))
+      );
+      combinedSalt = new Uint8Array(first.byteLength + second.byteLength + pskDigest.byteLength);
+      combinedSalt.set(first, 0);
+      combinedSalt.set(second, first.byteLength);
+      combinedSalt.set(pskDigest, first.byteLength + second.byteLength);
+    } else {
+      combinedSalt = new Uint8Array(first.byteLength + second.byteLength);
+      combinedSalt.set(first, 0);
+      combinedSalt.set(second, first.byteLength);
+    }
 
     const deriveDirectionalAesKey = (dirLabel) =>
       c.subtle.deriveKey(
@@ -303,7 +395,7 @@ export function createAgentWssE2eeChannel({
     };
   }
 
-  async function decryptFrame(msg) {
+  async function decryptFrameInner(msg) {
     if (destroyed || readyState !== 'open' || !recvKey) {
       throw new Error('E2EE channel is not open');
     }
@@ -361,12 +453,30 @@ export function createAgentWssE2eeChannel({
     return textDecoder.decode(plainBuf);
   }
 
-  async function handleFrame(msg) {
-    const plaintext = await decryptFrame(msg);
-    if (!destroyed && readyState === 'open') {
-      emit('message', { data: plaintext });
-    }
-    return plaintext;
+  // Security (B3-6): strictly serialize inbound decryption so high-concurrency
+  // frames never emit out of order or regress `lastRecvSeq`.
+  function decryptFrame(msg) {
+    const task = recvChain.then(() => decryptFrameInner(msg));
+    recvChain = task.then(
+      () => {},
+      () => {}
+    );
+    return task;
+  }
+
+  function handleFrame(msg) {
+    const task = recvChain.then(async () => {
+      const plaintext = await decryptFrameInner(msg);
+      if (!destroyed && readyState === 'open') {
+        emit('message', { data: plaintext });
+      }
+      return plaintext;
+    });
+    recvChain = task.then(
+      () => {},
+      () => {}
+    );
+    return task;
   }
 
   function close(reason = 'closed') {

@@ -737,8 +737,24 @@ function createLanServerManager({
       const isLanSignalingRateLimited = (ip) => isIpBucketLimited(lanSignalingIpBuckets, ip, 15);
       const recordLanSignalingFailure = (ip) => recordIpBucketFailure(lanSignalingIpBuckets, ip);
 
+      const safeEqualToken = (a, b) => {
+        if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
+        try {
+          return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+        } catch {
+          return false;
+        }
+      };
+
+      const recordPinAttemptFailure = (room) => {
+        if (!room) return;
+        room.failedAttempts = (room.failedAttempts || 0) + 1;
+        if (room.failedAttempts >= 5) {
+          rotateCode(room, 'pin_bruteforce_rotated');
+        }
+      };
+
       const verifyLanFileAuth = (req, requireWrite = false) => {
-        const nowTs = Date.now();
         const clientIp = String((req.socket && req.socket.remoteAddress) || 'LAN').replace(/^::ffff:/, '');
         if (isLanFileRateLimited(clientIp)) {
           return { ok: false, status: 429, error: '尝试次数过多，请 1 分钟后再试' };
@@ -757,33 +773,52 @@ function createLanServerManager({
         ) {
           return { ok: false, status: 403, error: '当前会话已禁用文件传输（隐私保护）' };
         }
-        const tok = String(req.headers['x-airdesk-token'] || '').trim();
-        if (tok && tok.length >= 16) {
-          const matchedRec = trustStore.getValidTokenRecord(tok);
+
+        // Security (B6-2): require an active approved session and reject bare 6-digit PIN or idle token access.
+        const sessionHdr = String(req.headers['x-airdesk-session'] || '').trim();
+        const tokHdr = String(req.headers['x-airdesk-token'] || '').trim();
+        const pinHdr = String(req.headers['x-airdesk-pin'] || '').trim();
+        const candidateToken = sessionHdr || tokHdr;
+
+        const hasLiveApprovedSession = Boolean(
+          hasActiveSession &&
+            liveRoomForFile &&
+            liveRoomForFile.activeClientWs &&
+            liveRoomForFile.activeClientWs.readyState === 1 &&
+            typeof liveRoomForFile.activeSessionToken === 'string' &&
+            liveRoomForFile.activeSessionToken.length >= 16
+        );
+
+        if (candidateToken && candidateToken.length >= 16) {
+          if (!hasLiveApprovedSession) {
+            recordLanFileFailure(clientIp);
+            return { ok: false, status: 401, error: '未授权：请先在电脑端审批并建立活跃会话后再传输文件' };
+          }
+          if (!safeEqualToken(candidateToken, liveRoomForFile.activeSessionToken)) {
+            recordLanFileFailure(clientIp);
+            return { ok: false, status: 401, error: '未授权：会话凭证与当前活跃会话不匹配' };
+          }
+          const matchedRec = trustStore.getValidTokenRecord(candidateToken);
           if (matchedRec) {
-            if (requireWrite && ((hasActiveSession && !authoritativeControlEnabled) || matchedRec.mode !== 'full_control')) {
+            if (requireWrite && (!authoritativeControlEnabled || matchedRec.mode !== 'full_control')) {
               return { ok: false, status: 403, error: '当前为只读模式，禁止向电脑上传文件' };
             }
             return { ok: true };
           }
+          recordLanFileFailure(clientIp);
+          return { ok: false, status: 401, error: '未授权：会话凭证已失效' };
         }
 
-        const pin = String(req.headers['x-airdesk-pin'] || '').replace(/\D/g, '');
-        if (pin.length === 6) {
-          const room = roomsByCode.get(pin);
-          if (room && nowTs <= room.expiresAt) {
-            if (requireWrite && hasActiveSession && !authoritativeControlEnabled) {
-              return { ok: false, status: 403, error: '当前电脑处于只读模式，禁止上传文件' };
-            }
-            room.failedAttempts = 0;
-            return { ok: true };
-          }
+        if (pinHdr) {
           recordLanFileFailure(clientIp);
-        } else if (tok || req.headers['x-airdesk-pin']) {
+          return { ok: false, status: 403, error: '未授权：禁止凭 6 位配对码直接读写文件，请先建立已审批会话' };
+        }
+
+        if (sessionHdr || tokHdr) {
           recordLanFileFailure(clientIp);
         }
 
-        return { ok: false, status: 401, error: '未授权：请先免密配对或输入有效 6 位配对码' };
+        return { ok: false, status: 401, error: '未授权：请先建立已审批活跃会话后再传输文件' };
       };
 
       const server = http.createServer((req, res) => {
@@ -1030,7 +1065,43 @@ function createLanServerManager({
       server.headersTimeout = 10000;
       // requestTimeout 保持 Node 默认（不设）：局域网大文件上传/下载是单请求
       // 长时间传输，设成 15s 会把超过 15 秒的传输直接掐断。
-      const wss = new WebSocketServer({ server, path: '/ws/signaling', maxPayload: 256 * 1024 });
+      // Security (B6-1): block cross-origin browser WebSocket upgrades (CSWSH protection).
+      const isAllowedWsOrigin = (info) => {
+        const origin = String(
+          (info && info.origin) ||
+            (info && info.req && info.req.headers && info.req.headers.origin) ||
+            ''
+        ).trim();
+        if (!origin) return true;
+        // Reject `Origin: null` (sandboxed cross-origin iframe CSWSH bypass); allow Electron `file://` renderer.
+        if (origin === 'file://' || origin.startsWith('file://')) return true;
+        const reqHost = String(
+          (info && info.req && info.req.headers && info.req.headers.host) || ''
+        )
+          .trim()
+          .toLowerCase();
+        if (!reqHost) return false;
+        try {
+          const parsed = new URL(origin);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+          return parsed.host.toLowerCase() === reqHost;
+        } catch {
+          return false;
+        }
+      };
+
+      const wss = new WebSocketServer({
+        server,
+        path: '/ws/signaling',
+        maxPayload: 256 * 1024,
+        verifyClient: (info, cb) => {
+          if (isAllowedWsOrigin(info)) {
+            cb(true);
+            return;
+          }
+          cb(false, 403, 'Forbidden: cross-origin WebSocket rejected');
+        },
+      });
 
       const ttlTimer = setInterval(() => {
         const now = Date.now();
@@ -1098,14 +1169,35 @@ function createLanServerManager({
                 );
               } catch {}
             }
-            if (!isLoopback && !hasValidSecret) {
+            if (!isLoopback || !hasValidSecret) {
               sendWs(ws, { type: 'error', message: 'Forbidden: host registration is restricted to local desktop host' });
               try { ws.close(1008, 'Forbidden'); } catch {}
               return;
             }
             const prevMeta = socketRoom.get(ws);
-            if (prevMeta && prevMeta.room) {
-              roomsByCode.delete(prevMeta.room.code);
+            if (prevMeta) {
+              if (prevMeta.role !== 'host') {
+                sendWs(ws, { type: 'error', message: 'Forbidden: client socket cannot register as host' });
+                try { ws.close(1008, 'Forbidden'); } catch {}
+                return;
+              }
+              if (prevMeta.room) {
+                clearClientGraceTimer(prevMeta.room);
+                if (prevMeta.room.activeClientWs) {
+                  const oldClient = prevMeta.room.activeClientWs;
+                  prevMeta.room.activeClientWs = null;
+                  socketRoom.delete(oldClient);
+                  sendWs(oldClient, { type: 'session:closed', reason: '电脑端正在重新上线' });
+                }
+                if (prevMeta.room.pendingClientWs) {
+                  const oldPending = prevMeta.room.pendingClientWs;
+                  prevMeta.room.pendingClientWs = null;
+                  prevMeta.room.pendingClientMeta = null;
+                  socketRoom.delete(oldPending);
+                  sendWs(oldPending, { type: 'session:closed', reason: '电脑端正在重新上线' });
+                }
+                roomsByCode.delete(prevMeta.room.code);
+              }
               socketRoom.delete(ws);
             }
             const code = genCode();
@@ -1292,6 +1384,7 @@ function createLanServerManager({
             const room = roomsByCode.get(clean);
             if (!room) {
               recordLanSignalingFailure(maskedIp);
+              recordPinAttemptFailure(findLiveRoom());
               sendWs(ws, { type: 'error', message: '配对码无效或已过期，请核对电脑端最新 6 位码' });
               return;
             }
@@ -1607,12 +1700,22 @@ function createLanServerManager({
                 sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_init payload' });
                 return;
               }
+              const hasValidAuthTag =
+                msg.authVersion === 2 &&
+                typeof msg.authTag === 'string' &&
+                msg.authTag.length >= 32 &&
+                msg.authTag.length <= 128;
               if (peer) {
-                sendWs(peer, {
+                const fwdInit = {
                   type: 'agent:e2ee_init',
                   pubKeyJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
                   saltB64: msg.saltB64,
-                });
+                  ...(hasValidAuthTag ? { authVersion: 2, authTag: msg.authTag } : {}),
+                  ...(role === 'client' && room.activeSessionToken
+                    ? { localSessionToken: room.activeSessionToken }
+                    : {}),
+                };
+                sendWs(peer, fwdInit);
               }
               return;
             }

@@ -378,6 +378,41 @@ export function createRelayServer(options = {}) {
       ? options.trustProxy
       : (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true')
   );
+  const trustProxyHops = Math.max(
+    1,
+    parseIntSafe(
+      options.trustProxyHops !== undefined ? options.trustProxyHops : process.env.TRUST_PROXY_HOPS,
+      1
+    )
+  );
+  const offlineHostTtlMs = Math.max(
+    1000,
+    parseIntSafe(
+      options.offlineHostTtlMs !== undefined ? options.offlineHostTtlMs : process.env.OFFLINE_HOST_TTL_MS,
+      30 * 60 * 1000
+    )
+  );
+  const maxHostRegistry = Math.max(
+    1,
+    parseIntSafe(
+      options.maxHostRegistry !== undefined ? options.maxHostRegistry : process.env.MAX_HOST_REGISTRY,
+      MAX_HOST_REGISTRY
+    )
+  );
+  const iceRateLimitMax = Math.max(
+    1,
+    parseIntSafe(
+      options.iceRateLimitMax !== undefined ? options.iceRateLimitMax : process.env.ICE_RATE_LIMIT_MAX,
+      30
+    )
+  );
+  const maxWsPerIp = Math.max(
+    1,
+    parseIntSafe(
+      options.maxWsPerIp !== undefined ? options.maxWsPerIp : process.env.MAX_WS_PER_IP,
+      64
+    )
+  );
   const relayMaxBitrateKbps = parseOptionalRelayMaxBitrateKbps(
     options.relayMaxBitrateKbps !== undefined
       ? options.relayMaxBitrateKbps
@@ -428,6 +463,9 @@ export function createRelayServer(options = {}) {
   const wsPendingChallenge = new WeakMap();
   const ipAttemptBuckets = new Map();
   const probeIpBuckets = new Map();
+  const iceIpBuckets = new Map();
+  const iceFailBuckets = new Map();
+  const wsCountByIp = new Map();
   let cfTurnCache = null; // { iceServers: Array, expiresAtMs: number }
   let cfTurnInFlight = null;
   const dohHostCache = new Map(); // hostname -> { ips: string[], expiresAtMs: number }
@@ -603,9 +641,77 @@ export function createRelayServer(options = {}) {
     }
   }
 
-  function finalizeHostDisconnect(room, reason) {
+  function detachPendingClose(pending) {
+    if (pending && pending.ws && typeof pending.onClose === 'function') {
+      try {
+        pending.ws.off('close', pending.onClose);
+      } catch {}
+      pending.onClose = null;
+    }
+  }
+
+  function extractClientIp(req) {
+    const socketIp = String((req && req.socket && req.socket.remoteAddress) || 'WAN').trim();
+    if (trustProxy && req && req.headers) {
+      const xff = req.headers['x-forwarded-for'];
+      if (typeof xff === 'string' && xff.trim()) {
+        const parts = xff
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          // Security (B3-7): count hops from the right so client-spoofed leftmost IPs cannot bypass rate limits.
+          const idx = Math.max(0, parts.length - trustProxyHops);
+          return parts[idx].replace(/^::ffff:/, '');
+        }
+      }
+    }
+    return socketIp.replace(/^::ffff:/, '');
+  }
+
+  function checkAndRecordIceIp(ip) {
+    const now = Date.now();
+    let bucket = iceIpBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) {
+      if (!bucket && iceIpBuckets.size >= MAX_IP_BUCKETS) {
+        const oldestKey = iceIpBuckets.keys().next().value;
+        if (oldestKey !== undefined) iceIpBuckets.delete(oldestKey);
+      }
+      bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+      iceIpBuckets.set(ip, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count > iceRateLimitMax;
+  }
+
+  function isIceAuthRateLimited(ip) {
+    const now = Date.now();
+    const bucket = iceFailBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) return false;
+    return bucket.count >= RATE_LIMIT_MAX_ATTEMPTS;
+  }
+
+  function recordIceAuthFailure(ip) {
+    const now = Date.now();
+    let bucket = iceFailBuckets.get(ip);
+    if (!bucket || now > bucket.resetAt) {
+      if (!bucket && iceFailBuckets.size >= MAX_IP_BUCKETS) {
+        const oldestKey = iceFailBuckets.keys().next().value;
+        if (oldestKey !== undefined) iceFailBuckets.delete(oldestKey);
+      }
+      bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+      iceFailBuckets.set(ip, bucket);
+    }
+    bucket.count += 1;
+    return bucket.count > RATE_LIMIT_MAX_ATTEMPTS;
+  }
+
+  function cleanupHostRoom(room, reason) {
+    if (!room) return;
     clearHostGraceTimer(room);
-    if (room.hostWs && room.hostWs.readyState === 1) return;
+    clearClientGraceTimer(room);
+    room.hostWs = null;
+    if (!room.offlineSince) room.offlineSince = Date.now();
     if (room.code) roomsByCode.delete(room.code);
     if (room.activeClientWs) {
       const activeWs = room.activeClientWs;
@@ -622,6 +728,42 @@ export function createRelayServer(options = {}) {
       socketRoom.delete(pendingWs);
       sendWs(pendingWs, { type: 'session:closed', reason });
     }
+    if (room.pendingVerifies && room.pendingVerifies.size > 0) {
+      for (const pending of room.pendingVerifies.values()) {
+        detachPendingClose(pending);
+        if (pending.ws && pending.ws.readyState === 1) {
+          sendWs(pending.ws, {
+            type: 'error',
+            code: 'HOST_OFFLINE',
+            retryable: true,
+            message: '目标电脑正在重新上线，请稍后重试',
+          });
+        }
+      }
+      room.pendingVerifies.clear();
+    }
+    if (room.pendingChallenges && room.pendingChallenges.size > 0) {
+      for (const pending of room.pendingChallenges.values()) {
+        detachPendingClose(pending);
+        if (pending.ws) wsPendingChallenge.delete(pending.ws);
+        if (pending.ws && pending.ws.readyState === 1) {
+          sendWs(pending.ws, {
+            type: 'error',
+            code: 'HOST_OFFLINE',
+            retryable: true,
+            message: '目标电脑正在重新上线，请稍后重试',
+          });
+        }
+      }
+      room.pendingChallenges.clear();
+    }
+  }
+
+  function finalizeHostDisconnect(room, reason) {
+    clearHostGraceTimer(room);
+    if (room.hostWs && room.hostWs.readyState === 1) return;
+    room.offlineSince = Date.now();
+    cleanupHostRoom(room, reason);
   }
 
   function finalizeClientDisconnect(room, reason) {
@@ -741,9 +883,16 @@ export function createRelayServer(options = {}) {
         'Cache-Control': 'no-store',
         'Access-Control-Allow-Origin': '*',
       };
+      const reqIp = extractClientIp(req);
+      if (isIceAuthRateLimited(reqIp) || checkAndRecordIceIp(reqIp)) {
+        res.writeHead(429, corsHeaders);
+        res.end(JSON.stringify({ ok: false, error: 'Too Many Requests: /api/ice rate limit exceeded' }));
+        return;
+      }
       if (accessKey) {
         const reqKey = String(req.headers['x-airdesk-access-key'] || '').trim();
         if (!safeEqualStrings(reqKey, accessKey)) {
+          recordIceAuthFailure(reqIp);
           res.writeHead(401, corsHeaders);
           res.end(JSON.stringify({ ok: false, error: 'Unauthorized: valid X-AirDesk-Access-Key header required' }));
           return;
@@ -788,6 +937,7 @@ export function createRelayServer(options = {}) {
         for (const [verifyId, pending] of room.pendingVerifies.entries()) {
           if (now - pending.createdAt > VERIFY_TIMEOUT_MS) {
             room.pendingVerifies.delete(verifyId);
+            detachPendingClose(pending);
             if (pending.ws && pending.ws.readyState === 1) {
               sendWs(pending.ws, {
                 type: 'error',
@@ -803,6 +953,7 @@ export function createRelayServer(options = {}) {
         for (const [cid, pending] of room.pendingChallenges.entries()) {
           if (now - pending.createdAt > CHALLENGE_TIMEOUT_MS) {
             room.pendingChallenges.delete(cid);
+            detachPendingClose(pending);
             if (pending.ws) wsPendingChallenge.delete(pending.ws);
             if (pending.ws && pending.ws.readyState === 1) {
               sendWs(pending.ws, {
@@ -814,6 +965,27 @@ export function createRelayServer(options = {}) {
           }
         }
       }
+      if (room.trustedTokens && room.trustedTokens.size > 0) {
+        for (const [tok, rec] of room.trustedTokens.entries()) {
+          if (!rec || rec.expiresAt <= now) {
+            room.trustedTokens.delete(tok);
+          }
+        }
+      }
+    }
+    for (const [hid, room] of roomsByHostId.entries()) {
+      const isOnline = Boolean(room.hostWs && room.hostWs.readyState === 1);
+      if (!isOnline && room.offlineSince && now - room.offlineSince > offlineHostTtlMs) {
+        roomsByHostId.delete(hid);
+        continue;
+      }
+      if (room.trustedTokens && room.trustedTokens.size > 0) {
+        for (const [tok, rec] of room.trustedTokens.entries()) {
+          if (!rec || rec.expiresAt <= now) {
+            room.trustedTokens.delete(tok);
+          }
+        }
+      }
     }
     for (const [ip, bucket] of ipAttemptBuckets.entries()) {
       if (now > bucket.resetAt) ipAttemptBuckets.delete(ip);
@@ -821,15 +993,26 @@ export function createRelayServer(options = {}) {
     for (const [ip, bucket] of probeIpBuckets.entries()) {
       if (now > bucket.resetAt) probeIpBuckets.delete(ip);
     }
+    for (const [ip, bucket] of iceIpBuckets.entries()) {
+      if (now > bucket.resetAt) iceIpBuckets.delete(ip);
+    }
+    for (const [ip, bucket] of iceFailBuckets.entries()) {
+      if (now > bucket.resetAt) iceFailBuckets.delete(ip);
+    }
   }, 5000);
 
   wss.on('connection', (ws, req) => {
-    const xff = trustProxy ? req.headers['x-forwarded-for'] : null;
-    const rawIp =
-      (typeof xff === 'string' && xff.split(',')[0].trim()) ||
-      (req.socket && req.socket.remoteAddress) ||
-      'WAN';
-    const maskedIp = rawIp.replace(/^::ffff:/, '');
+    const maskedIp = extractClientIp(req);
+    const curWsCount = (wsCountByIp.get(maskedIp) || 0) + 1;
+    if (curWsCount > maxWsPerIp) {
+      sendWs(ws, { type: 'error', code: 'TOO_MANY_CONNECTIONS', message: '并发连接数超出限制，请稍后再试' });
+      try {
+        ws.close(4029, 'too many connections');
+      } catch {}
+      return;
+    }
+    wsCountByIp.set(maskedIp, curWsCount);
+    ws._trackedIp = maskedIp;
 
     ws.isAlive = true;
     ws.lastActivityAt = Date.now();
@@ -902,6 +1085,15 @@ export function createRelayServer(options = {}) {
           } catch {}
           return;
         }
+        // Security (B3-2): a socket bound as client MUST NOT invoke host:create or mutate victim rooms.
+        const initialPrevMeta = socketRoom.get(ws);
+        if (initialPrevMeta && initialPrevMeta.role !== 'host') {
+          sendWs(ws, { type: 'error', message: 'Forbidden: client socket cannot register as host' });
+          try {
+            ws.close(4003, 'forbidden role transition');
+          } catch {}
+          return;
+        }
         const hostId = typeof msg.hostId === 'string' ? msg.hostId.trim() : '';
         const hostSecret = typeof msg.hostSecret === 'string' ? msg.hostSecret.trim() : '';
         const protoVersion = Number(msg.protoVersion) >= 2 ? 2 : 1;
@@ -926,9 +1118,10 @@ export function createRelayServer(options = {}) {
               return;
             }
             clearHostGraceTimer(existing);
+            existing.offlineSince = 0;
             const prevMeta = socketRoom.get(ws);
-            if (prevMeta && prevMeta.room && prevMeta.room !== existing) {
-              if (prevMeta.room.code) roomsByCode.delete(prevMeta.room.code);
+            if (prevMeta && prevMeta.role === 'host' && prevMeta.room && prevMeta.room !== existing) {
+              cleanupHostRoom(prevMeta.room, '电脑端正在重新上线');
               socketRoom.delete(ws);
             }
             if (existing.code) roomsByCode.delete(existing.code);
@@ -949,6 +1142,7 @@ export function createRelayServer(options = {}) {
             }
             if (existing.pendingVerifies) {
               for (const pending of existing.pendingVerifies.values()) {
+                detachPendingClose(pending);
                 if (pending.ws && pending.ws.readyState === 1) {
                   sendWs(pending.ws, {
                     type: 'error',
@@ -962,6 +1156,7 @@ export function createRelayServer(options = {}) {
             }
             if (existing.pendingChallenges) {
               for (const pending of existing.pendingChallenges.values()) {
+                detachPendingClose(pending);
                 if (pending.ws) wsPendingChallenge.delete(pending.ws);
                 if (pending.ws && pending.ws.readyState === 1) {
                   sendWs(pending.ws, {
@@ -1026,22 +1221,36 @@ export function createRelayServer(options = {}) {
               socketRoom.delete(oldClient);
               sendWs(oldClient, { type: 'session:closed', reason: '电脑端正在重新上线' });
             }
-          } else if (roomsByHostId.size >= MAX_HOST_REGISTRY) {
+          } else if (roomsByHostId.size >= maxHostRegistry) {
+            // Security (B3-7): only evict offline rooms (or the room this host socket is abandoning); never evict another online host.
+            const abandoningRoom = initialPrevMeta && initialPrevMeta.role === 'host' ? initialPrevMeta.room : null;
             let evictKey = null;
             for (const [k, r] of roomsByHostId.entries()) {
-              if (!r.hostWs) {
+              if (!r.hostWs || r.hostWs.readyState !== 1 || (abandoningRoom && r === abandoningRoom)) {
                 evictKey = k;
                 break;
               }
             }
-            if (evictKey === null) evictKey = roomsByHostId.keys().next().value;
-            if (evictKey !== undefined) roomsByHostId.delete(evictKey);
+            if (evictKey !== null) {
+              roomsByHostId.delete(evictKey);
+            } else {
+              sendWs(ws, {
+                type: 'error',
+                code: 'REGISTRY_FULL',
+                retryable: true,
+                message: '中继服务器在线主机数已达上限，请稍后再试',
+              });
+              try {
+                ws.close(4029, 'registry full');
+              } catch {}
+              return;
+            }
           }
         }
 
         const prevMeta = socketRoom.get(ws);
-        if (prevMeta && prevMeta.room) {
-          roomsByCode.delete(prevMeta.room.code);
+        if (prevMeta && prevMeta.role === 'host' && prevMeta.room) {
+          cleanupHostRoom(prevMeta.room, '电脑端正在重新上线');
           socketRoom.delete(ws);
         }
         const code = genCode();
@@ -1111,6 +1320,7 @@ export function createRelayServer(options = {}) {
           }
           const room = roomsByHostId.get(targetHostId);
           if (!room || !room.hostWs || room.hostWs.readyState !== 1) {
+            checkAndRecordIpFailure(maskedIp);
             sendWs(ws, {
               type: 'error',
               code: 'HOST_OFFLINE',
@@ -1122,10 +1332,14 @@ export function createRelayServer(options = {}) {
           for (const [cid, pending] of room.pendingChallenges.entries()) {
             if (!pending.ws || pending.ws.readyState !== 1) {
               room.pendingChallenges.delete(cid);
+              detachPendingClose(pending);
               if (pending.ws) wsPendingChallenge.delete(pending.ws);
             }
           }
-          if (room.pendingChallenges.size >= MAX_PENDING_VERIFIES_PER_ROOM) {
+          const sameIpOtherPending = Array.from(room.pendingChallenges.values()).filter(
+            (p) => p.ipMasked === maskedIp && p.ws !== ws
+          ).length;
+          if (sameIpOtherPending >= 1 || room.pendingChallenges.size >= MAX_PENDING_VERIFIES_PER_ROOM) {
             sendWs(ws, {
               type: 'error',
               retryable: true,
@@ -1135,7 +1349,9 @@ export function createRelayServer(options = {}) {
           }
           const prevChal = wsPendingChallenge.get(ws);
           if (prevChal && prevChal.room && prevChal.room.pendingChallenges) {
+            const oldEntry = prevChal.room.pendingChallenges.get(prevChal.challengeId);
             prevChal.room.pendingChallenges.delete(prevChal.challengeId);
+            detachPendingClose(oldEntry);
           }
           const challengeId = crypto.randomUUID();
           const clientMeta = {
@@ -1144,8 +1360,13 @@ export function createRelayServer(options = {}) {
             ipMasked: maskedIp,
             engineMode: requestedEngineMode,
           };
+          const onChallengeClose = () => {
+            room.pendingChallenges.delete(challengeId);
+            wsPendingChallenge.delete(ws);
+          };
           room.pendingChallenges.set(challengeId, {
             ws,
+            onClose: onChallengeClose,
             deviceLabel: clientMeta.deviceLabel,
             platformHint: clientMeta.platformHint,
             ipMasked: maskedIp,
@@ -1156,10 +1377,7 @@ export function createRelayServer(options = {}) {
             responseSent: false,
           });
           wsPendingChallenge.set(ws, { room, challengeId });
-          ws.once('close', () => {
-            room.pendingChallenges.delete(challengeId);
-            wsPendingChallenge.delete(ws);
-          });
+          ws.once('close', onChallengeClose);
           sendWs(room.hostWs, {
             type: 'host:password_challenge_request',
             challengeId,
@@ -1181,6 +1399,7 @@ export function createRelayServer(options = {}) {
           for (const [vid, pending] of room.pendingVerifies.entries()) {
             if (!pending.ws || pending.ws.readyState !== 1) {
               room.pendingVerifies.delete(vid);
+              detachPendingClose(pending);
             }
           }
           if (room.pendingVerifies.size >= MAX_PENDING_VERIFIES_PER_ROOM) {
@@ -1199,8 +1418,12 @@ export function createRelayServer(options = {}) {
             ipMasked: maskedIp,
             engineMode: requestedEngineMode,
           };
+          const onVerifyClose = () => {
+            room.pendingVerifies.delete(verifyId);
+          };
           room.pendingVerifies.set(verifyId, {
             ws,
+            onClose: onVerifyClose,
             sessionToken: msg.sessionToken,
             attachExisting,
             mediaMode: msg.mediaMode === 'data_only' ? 'data_only' : 'av',
@@ -1210,9 +1433,7 @@ export function createRelayServer(options = {}) {
             ipMasked: maskedIp,
             createdAt: Date.now(),
           });
-          ws.once('close', () => {
-            room.pendingVerifies.delete(verifyId);
-          });
+          ws.once('close', onVerifyClose);
           sendWs(room.hostWs, {
             type: 'host:verify_token',
             verifyId,
@@ -1422,11 +1643,13 @@ export function createRelayServer(options = {}) {
         if (!pending) return;
         if (!pending.ws || pending.ws.readyState !== 1) {
           room.pendingChallenges.delete(challengeId);
+          detachPendingClose(pending);
           wsPendingChallenge.delete(pending.ws);
           return;
         }
         if (msg.ok !== true) {
           room.pendingChallenges.delete(challengeId);
+          detachPendingClose(pending);
           wsPendingChallenge.delete(pending.ws);
           if (msg.code === 'PASSWORD_LOCKED' || msg.code === 'PASSWORD_DISABLED') {
             checkAndRecordIpFailure(pending.ipMasked);
@@ -1461,6 +1684,7 @@ export function createRelayServer(options = {}) {
         const pending = room.pendingChallenges && room.pendingChallenges.get(challengeId);
         if (!pending) return;
         room.pendingChallenges.delete(challengeId);
+        detachPendingClose(pending);
         wsPendingChallenge.delete(pending.ws);
         if (!pending.ws || pending.ws.readyState !== 1) return;
 
@@ -1478,6 +1702,11 @@ export function createRelayServer(options = {}) {
           return;
         }
 
+        // B3-11: fetch ICE servers BEFORE binding room.activeClientWs
+        const iceServers = await getIceServersAsync();
+        if (!pending.ws || pending.ws.readyState !== 1 || !room.hostWs || room.hostWs.readyState !== 1) return;
+
+        clearClientGraceTimer(room);
         // Only kick previous active client after password approval and confirmed OPEN socket
         if (room.activeClientWs && room.activeClientWs !== pending.ws) {
           const staleWs = room.activeClientWs;
@@ -1517,9 +1746,8 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: msg.sessionToken,
-          iceServers: await getIceServersAsync(),
+          iceServers,
         };
-        if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         const safeMac = sanitizeOptionalMac(msg.macAddress);
         if (safeMac) approvedPayload.macAddress = safeMac;
@@ -1539,6 +1767,7 @@ export function createRelayServer(options = {}) {
         const pending = room.pendingVerifies && room.pendingVerifies.get(verifyId);
         if (!pending) return;
         room.pendingVerifies.delete(verifyId);
+        detachPendingClose(pending);
         if (!pending.ws || pending.ws.readyState !== 1) return;
 
         if (msg.approved !== true) {
@@ -1554,6 +1783,10 @@ export function createRelayServer(options = {}) {
           });
           return;
         }
+
+        // B3-11: fetch ICE servers BEFORE binding room.activeClientWs
+        const iceServers = await getIceServersAsync();
+        if (!pending.ws || pending.ws.readyState !== 1 || !room.hostWs || room.hostWs.readyState !== 1) return;
 
         clearClientGraceTimer(room);
         const isReattach = Boolean(pending.attachExisting && msg.reattached === true);
@@ -1598,11 +1831,10 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken: pending.sessionToken,
-          iceServers: await getIceServersAsync(),
+          iceServers,
           reconnected: true,
           reattached: isReattach,
         };
-        if (!pending.ws || pending.ws.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         const safeMac = sanitizeOptionalMac(msg.macAddress);
         if (safeMac) approvedPayload.macAddress = safeMac;
@@ -1630,7 +1862,25 @@ export function createRelayServer(options = {}) {
           return;
         }
 
+        // B3-11: fetch ICE servers BEFORE binding room.activeClientWs
+        const iceServers = await getIceServersAsync();
+        if (!pending || pending.readyState !== 1 || !room.hostWs || room.hostWs.readyState !== 1) {
+          socketRoom.delete(pending);
+          return;
+        }
+
+        clearClientGraceTimer(room);
+        if (room.activeClientWs && room.activeClientWs !== pending) {
+          const staleWs = room.activeClientWs;
+          room.activeClientWs = null;
+          socketRoom.delete(staleWs);
+          sendWs(staleWs, { type: 'session:closed', reason: '另一台设备已获得授权并接管连接' });
+          try {
+            staleWs.close();
+          } catch {}
+        }
         room.activeClientWs = pending;
+        socketRoom.set(pending, { room, role: 'client' });
         const approvedMode = msg.mode || 'view_only';
         const isEphemeral = msg.ephemeral === true || pendingMeta.sessionKind === 'ephemeral';
         const approvedMediaMode = pendingMeta.mediaMode === 'data_only' ? 'data_only' : 'av';
@@ -1666,9 +1916,8 @@ export function createRelayServer(options = {}) {
           ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
             hostLabel: room.hostLabel,
             audioEnabled: Boolean(room.audioEnabled),
-            iceServers: await getIceServersAsync(),
+            iceServers,
           };
-          if (!pending || pending.readyState !== 1) return;
           if (room.hostId) approvedPayload.hostId = room.hostId;
           sendWs(pending, approvedPayload);
           return;
@@ -1708,9 +1957,8 @@ export function createRelayServer(options = {}) {
           hostLabel: room.hostLabel,
           audioEnabled: Boolean(room.audioEnabled),
           sessionToken,
-          iceServers: await getIceServersAsync(),
+          iceServers,
         };
-        if (!pending || pending.readyState !== 1) return;
         if (room.hostId) approvedPayload.hostId = room.hostId;
         const safeMac = sanitizeOptionalMac(msg.macAddress);
         if (safeMac) approvedPayload.macAddress = safeMac;
@@ -1831,11 +2079,17 @@ export function createRelayServer(options = {}) {
             sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_init payload' });
             return;
           }
+          const hasValidAuthTag =
+            msg.authVersion === 2 &&
+            typeof msg.authTag === 'string' &&
+            msg.authTag.length >= 32 &&
+            msg.authTag.length <= 128;
           if (peer) {
             sendWs(peer, {
               type: 'agent:e2ee_init',
               pubKeyJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
               saltB64: msg.saltB64,
+              ...(hasValidAuthTag ? { authVersion: 2, authTag: msg.authTag } : {}),
             });
           }
           return;
@@ -1916,6 +2170,12 @@ export function createRelayServer(options = {}) {
     });
 
     ws.on('close', () => {
+      if (ws._trackedIp) {
+        const remaining = (wsCountByIp.get(ws._trackedIp) || 1) - 1;
+        if (remaining <= 0) wsCountByIp.delete(ws._trackedIp);
+        else wsCountByIp.set(ws._trackedIp, remaining);
+        ws._trackedIp = '';
+      }
       const meta = socketRoom.get(ws);
       if (!meta) return;
       socketRoom.delete(ws);
@@ -1933,6 +2193,7 @@ export function createRelayServer(options = {}) {
         }
         if (room.pendingVerifies && room.pendingVerifies.size > 0) {
           for (const pending of room.pendingVerifies.values()) {
+            detachPendingClose(pending);
             if (pending.ws && pending.ws.readyState === 1) {
               sendWs(pending.ws, {
                 type: 'error',
@@ -1946,6 +2207,7 @@ export function createRelayServer(options = {}) {
         }
         if (room.pendingChallenges && room.pendingChallenges.size > 0) {
           for (const pending of room.pendingChallenges.values()) {
+            detachPendingClose(pending);
             if (pending.ws) wsPendingChallenge.delete(pending.ws);
             if (pending.ws && pending.ws.readyState === 1) {
               sendWs(pending.ws, {

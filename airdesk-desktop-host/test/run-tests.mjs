@@ -1075,7 +1075,7 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       });
     });
 
-    await lanMgr.startLocalSignalingServer(freePort);
+    const lanSrvInfo = await lanMgr.startLocalSignalingServer(freePort);
     try {
       const discoverRes = await fetch(`http://127.0.0.1:${freePort}/api/discover`);
       assert.equal(discoverRes.status, 200);
@@ -1093,7 +1093,7 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
           if (msg.type === 'host:created') resolve(msg);
         });
       });
-      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'DualHost' }));
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'DualHost', localHostToken: lanSrvInfo.localHostToken }));
       const created = await createdP;
       assert.equal(created.hostId, identity.hostId);
 
@@ -1356,7 +1356,7 @@ async function runTrustedReconnectTests() {
     });
   }
 
-  await lanMgr.startLocalSignalingServer(freePort);
+  const lanSrvInfo = await lanMgr.startLocalSignalingServer(freePort);
   const opened = [];
   try {
     const issued = store.issueToken({
@@ -1388,7 +1388,7 @@ async function runTrustedReconnectTests() {
       const hostWs = await openWs();
       opened.push(hostWs);
       const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
-      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'RestartedHost' }));
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'RestartedHost', localHostToken: lanSrvInfo.localHostToken }));
       await hostCreatedP;
 
       const approved = await nextMessage(clientWs, (m) => m.type === 'client:approved', 4000, 'client:approved');
@@ -1458,7 +1458,7 @@ async function runTrustedReconnectTests() {
       const hostWs = await openWs();
       opened.push(hostWs);
       const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
-      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'LateHost' }));
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'LateHost', localHostToken: lanSrvInfo.localHostToken }));
       await hostCreatedP;
 
       // The host must NOT receive a reconnect for the vanished client.
@@ -1523,7 +1523,7 @@ async function runTrustedReconnectTests() {
       const hostWs = await openWs();
       opened.push(hostWs);
       const hostCreatedP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
-      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TwoWaiterHost' }));
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TwoWaiterHost', localHostToken: lanSrvInfo.localHostToken }));
       await hostCreatedP;
 
       const approvedA = await approvedAP;
@@ -1634,7 +1634,7 @@ async function runDirectUnattendedPasswordTests() {
       .digest('hex');
   }
 
-  await lanMgr.startLocalSignalingServer(freePort);
+  const lanSrvInfo = await lanMgr.startLocalSignalingServer(freePort);
   const opened = [];
   try {
     // 11a. Password not enabled -> PASSWORD_DISABLED
@@ -1691,7 +1691,7 @@ async function runDirectUnattendedPasswordTests() {
       const createdP = nextMessage(hostWs, (m) => m.type === 'host:created', 4000, 'host:created');
       const reconnectedP = nextMessage(hostWs, (m) => m.type === 'host:client_reconnected', 4000, 'reconnected');
       const approvedP = nextMessage(c, (m) => m.type === 'client:approved', 4000, 'approved');
-      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'HomeDesktop' }));
+      hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'HomeDesktop', localHostToken: lanSrvInfo.localHostToken }));
       await createdP;
 
       const approved = await approvedP;
@@ -1935,7 +1935,7 @@ async function runLanSilentReattachTests() {
 
   const info = await mgr.startLocalSignalingServer(0);
   const port = info.port;
-  const hostSecret = info.localHostSecret;
+  const localHostToken = info.localHostToken;
   const wsUrl = `ws://127.0.0.1:${port}/ws/signaling`;
 
   const connectWs = () =>
@@ -1967,7 +1967,7 @@ async function runLanSilentReattachTests() {
   let hostWs, client1, client2, client3;
   try {
     hostWs = await connectWs();
-    hostWs.send(JSON.stringify({ type: 'host:create', hostSecret, hostLabel: 'DeskTest' }));
+    hostWs.send(JSON.stringify({ type: 'host:create', localHostToken, hostLabel: 'DeskTest' }));
     const created = await hostWs.nextMsg();
     assert.equal(created.type, 'host:created');
 
@@ -3017,7 +3017,7 @@ async function runDualModeEphemeralTests() {
     ]);
 
     const createdP = waitMsg(hostWs, (m) => m.type === 'host:created');
-    hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TargetPC', audioEnabled: false }));
+    hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'TargetPC', audioEnabled: false, localHostToken: info.localHostToken }));
     const created = await createdP;
     assert.ok(created.code && created.code.length === 6);
 
@@ -3356,17 +3356,47 @@ async function runPhase1ArchitectureHardeningTests() {
       buildEmbeddedMobileClientHtml: () => '<html></html>',
     });
     const capSrv = await lanCapMgr.startLocalSignalingServer(0);
+    let capHostWs = null;
+    let capClientWs = null;
     try {
+      const capWsUrl = `ws://127.0.0.1:${capSrv.port}/ws/signaling`;
+      const waitCapMsg = (sock, pred) =>
+        new Promise((resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('capSrv ws timeout')), 4000);
+          const onMsg = (raw) => {
+            const m = JSON.parse(raw.toString('utf8'));
+            if (pred(m)) {
+              clearTimeout(t);
+              sock.off('message', onMsg);
+              resolve(m);
+            }
+          };
+          sock.on('message', onMsg);
+        });
+      capHostWs = new WebSocket(capWsUrl);
+      await new Promise((r) => capHostWs.once('open', r));
+      const createdP = waitCapMsg(capHostWs, (m) => m.type === 'host:created');
+      capHostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'CapHost', localHostToken: capSrv.localHostToken }));
+      await createdP;
+
+      capClientWs = new WebSocket(capWsUrl);
+      await new Promise((r) => capClientWs.once('open', r));
+      const approvedP = waitCapMsg(capClientWs, (m) => m.type === 'client:approved');
+      capClientWs.send(JSON.stringify({ type: 'client:join', sessionToken: lanIssued.sessionToken, deviceLabel: 'Phone' }));
+      await approvedP;
+
       const blockedRes = await fetch(`http://127.0.0.1:${capSrv.port}/api/lan-files/list`, {
-        headers: { 'x-airdesk-token': lanIssued.sessionToken },
+        headers: { 'x-airdesk-session': lanIssued.sessionToken },
       });
       assert.equal(blockedRes.status, 403, 'LAN file API must return 403 when main-process isFileTransferAllowed is false');
       allowFileFromMain = true;
       const okRes = await fetch(`http://127.0.0.1:${capSrv.port}/api/lan-files/list`, {
-        headers: { 'x-airdesk-token': lanIssued.sessionToken },
+        headers: { 'x-airdesk-session': lanIssued.sessionToken },
       });
       assert.equal(okRes.status, 200, 'LAN file API must return 200 when main-process allows fileTransfer');
     } finally {
+      try { if (capClientWs) capClientWs.close(); } catch {}
+      try { if (capHostWs) capHostWs.close(); } catch {}
       await lanCapMgr.stopLocalSignalingServer();
     }
 
@@ -6685,6 +6715,7 @@ async function runV017PhaseACloudflareTurnManagedRelayTests() {
     // 2. Fresh createManagedRelay instance loads encrypted TURN config & starts with Cloudflare TURN active
     const relay2 = managedRelayMod.createManagedRelay({
       allowEphemeralPort: true,
+      cloudflareTurnEndpoint: cfEndpoint,
       userDataDir: tmpDir,
       secretCodec: mockCodec,
     });
@@ -6693,7 +6724,7 @@ async function runV017PhaseACloudflareTurnManagedRelayTests() {
     assert.equal(preStatus.cloudflareTurnKeyPreview, 'newkey***');
     assert.equal(JSON.stringify(preStatus).includes(rawToken), false);
 
-    const started = await relay2.start({ port: 0, cloudflareTurnEndpoint: cfEndpoint });
+    const started = await relay2.start({ port: 0 });
     try {
       assert.equal(started.accessKey, legacyKey, 'Legacy v1 accessKey must be preserved after TURN save');
       assert.equal(started.hasCloudflareTurn, true);
@@ -11982,6 +12013,251 @@ async function runInputGuardAndCursorUxTests() {
 
 await runInputGuardAndCursorUxTests();
 
+// v0.28.1 Batch 1 Security Hardening Regressions (B6-1, B6-2, B6-3, B6-7, B3-6)
+async function runBatch1SecurityTests() {
+  const { createAgentWssE2eeChannel } = await import('../renderer/modules/agent-wss-e2ee.mjs');
+  const managedRelayMod = require('../electron/modules/managed-relay.cjs');
+
+  // 1. B6-1 & B6-2: LAN server WS Origin check, loopback secret enforcement, client role guard,
+  //    active-session-only /api/lan-files/*, and 5-strike PIN rotation.
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-b1-sec-'));
+  const trustStore = createTrustStore({ userDataDir: tmpDir });
+  const idleTok = trustStore.issueToken({ mode: 'full_control', deviceLabel: 'IdlePhone', source: 'lan' });
+  let hasActiveSessionFlag = false;
+  const lanMgr = createLanServerManager({
+    appVersion: '0.28.1-test',
+    trustStore,
+    getMainWindow: () => null,
+    getHasActiveSession: () => hasActiveSessionFlag,
+    getAuthoritativeControl: () => true,
+    isFileTransferAllowed: () => true,
+    getAirDeskDownloadsDir: () => tmpDir,
+    sanitizeFileName: (n) => path.basename(String(n || 'f')),
+    allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+  });
+  const srv = await lanMgr.startLocalSignalingServer(0);
+  const wsUrl = `ws://127.0.0.1:${srv.port}/ws/signaling`;
+  const httpBase = `http://127.0.0.1:${srv.port}`;
+
+  const waitMsg = (sock, pred, timeoutMs = 4000) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Batch1 ws wait timeout')), timeoutMs);
+      const onMsg = (raw) => {
+        const m = JSON.parse(raw.toString('utf8'));
+        if (pred(m)) {
+          clearTimeout(t);
+          sock.off('message', onMsg);
+          resolve(m);
+        }
+      };
+      sock.on('message', onMsg);
+    });
+
+  const opened = [];
+  try {
+    // 1a. Cross-origin WS upgrade (CSWSH) MUST be rejected with HTTP 403
+    const crossOriginStatus = await new Promise((resolve, reject) => {
+      const foreignPort = srv.port === 59999 ? 59998 : 59999;
+      const ws = new WebSocket(wsUrl, { headers: { Origin: `http://127.0.0.1:${foreignPort}` } });
+      ws.once('unexpected-response', (_req, res) => {
+        resolve(res.statusCode);
+        try { ws.terminate(); } catch {}
+      });
+      ws.once('open', () => {
+        try { ws.close(); } catch {}
+        resolve(101);
+      });
+      ws.once('error', (err) => {
+        if (err && /403/.test(String(err.message))) resolve(403);
+        else reject(err);
+      });
+    });
+    assert.equal(crossOriginStatus, 403, 'B6-1: cross-origin WebSocket upgrade must return 403');
+
+    // 1a2. Sandboxed iframe `Origin: null` MUST also be rejected with HTTP 403
+    const nullOriginStatus = await new Promise((resolve, reject) => {
+      const ws = new WebSocket(wsUrl, { headers: { Origin: 'null' } });
+      ws.once('unexpected-response', (_req, res) => {
+        resolve(res.statusCode);
+        try { ws.terminate(); } catch {}
+      });
+      ws.once('open', () => {
+        try { ws.close(); } catch {}
+        resolve(101);
+      });
+      ws.once('error', (err) => {
+        if (err && /403/.test(String(err.message))) resolve(403);
+        else reject(err);
+      });
+    });
+    assert.equal(nullOriginStatus, 403, 'B6-1: Origin: null (sandboxed iframe) must return 403');
+
+    // 1b. Same-origin WS upgrade MUST be accepted
+    const sameOriginWs = new WebSocket(wsUrl, { headers: { Origin: httpBase } });
+    opened.push(sameOriginWs);
+    await new Promise((resolve, reject) => {
+      sameOriginWs.once('open', resolve);
+      sameOriginWs.once('error', reject);
+    });
+    sameOriginWs.close();
+
+    // 1c. Loopback host:create WITHOUT localHostToken MUST be rejected
+    const rogueHostWs = new WebSocket(wsUrl);
+    opened.push(rogueHostWs);
+    await new Promise((r) => rogueHostWs.once('open', r));
+    const rogueErrP = waitMsg(rogueHostWs, (m) => m.type === 'error');
+    const rogueCloseP = new Promise((r) => rogueHostWs.once('close', (code) => r(code)));
+    rogueHostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'EvilHost' }));
+    const rogueErr = await rogueErrP;
+    assert.match(rogueErr.message, /Forbidden/i, 'B6-1: loopback host:create without secret must be forbidden');
+    assert.equal(await rogueCloseP, 1008);
+
+    // 1d. Valid host:create WITH localHostToken succeeds
+    const hostWs = new WebSocket(wsUrl);
+    opened.push(hostWs);
+    await new Promise((r) => hostWs.once('open', r));
+    const createdP = waitMsg(hostWs, (m) => m.type === 'host:created');
+    hostWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'LegitHost', localHostToken: srv.localHostToken }));
+    const created = await createdP;
+    assert.match(created.code, /^\d{6}$/);
+
+    // 1e. B6-2: Bare 6-digit PIN on /api/lan-files/list MUST be rejected (403)
+    const pinRes = await fetch(`${httpBase}/api/lan-files/list`, {
+      headers: { 'x-airdesk-pin': created.code },
+    });
+    assert.equal(pinRes.status, 403, 'B6-2: bare 6-digit PIN must not access /api/lan-files/list');
+
+    // 1f. B6-2: Idle trusted token (hasActiveSession === false) MUST be rejected (401)
+    const idleRes = await fetch(`${httpBase}/api/lan-files/list`, {
+      headers: { 'x-airdesk-token': idleTok.sessionToken },
+    });
+    assert.equal(idleRes.status, 401, 'B6-2: idle trusted token without active session must be rejected');
+
+    // 1g. B6-2: 5 wrong PIN attempts via WS client:join must rotate the 6-digit code
+    const rotatedP = waitMsg(hostWs, (m) => m.type === 'host:code_rotated');
+    const bruteWs = new WebSocket(wsUrl);
+    opened.push(bruteWs);
+    await new Promise((r) => bruteWs.once('open', r));
+    const wrongCode = created.code === '111111' ? '222222' : '111111';
+    for (let i = 0; i < 5; i += 1) {
+      const errP = waitMsg(bruteWs, (m) => m.type === 'error');
+      bruteWs.send(JSON.stringify({ type: 'client:join', code: wrongCode }));
+      await errP;
+    }
+    const rotated = await rotatedP;
+    assert.equal(rotated.reason, 'pin_bruteforce_rotated');
+    assert.notEqual(rotated.code, created.code, 'B6-2: 5 PIN failures must rotate pairing code');
+    bruteWs.close();
+
+    // 1h. Client socket attempting host:create (even with valid localHostToken) MUST be rejected without wiping host room
+    const clientWs = new WebSocket(wsUrl);
+    opened.push(clientWs);
+    await new Promise((r) => clientWs.once('open', r));
+    const reqP = waitMsg(hostWs, (m) => m.type === 'host:approval_request');
+    clientWs.send(JSON.stringify({ type: 'client:join', code: rotated.code, deviceLabel: 'AttackerClient' }));
+    await reqP;
+
+    const hijackErrP = waitMsg(clientWs, (m) => m.type === 'error');
+    clientWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'Hijack', localHostToken: srv.localHostToken }));
+    const hijackErr = await hijackErrP;
+    assert.match(hijackErr.message, /Forbidden/i, 'B3-2 mirror: client socket must not invoke host:create');
+
+    // 1i. Approved active session CAN access /api/lan-files/list via x-airdesk-session
+    const goodClientWs = new WebSocket(wsUrl);
+    opened.push(goodClientWs);
+    await new Promise((r) => goodClientWs.once('open', r));
+    const approvedP = waitMsg(goodClientWs, (m) => m.type === 'client:approved');
+    goodClientWs.send(JSON.stringify({ type: 'client:join', sessionToken: idleTok.sessionToken, deviceLabel: 'IdlePhone' }));
+    await approvedP;
+    hasActiveSessionFlag = true;
+    const okRes = await fetch(`${httpBase}/api/lan-files/list`, {
+      headers: { 'x-airdesk-session': idleTok.sessionToken },
+    });
+    assert.equal(okRes.status, 200, 'B6-2: active approved session must access /api/lan-files/list');
+  } finally {
+    for (const s of opened) {
+      try { s.close(); } catch {}
+    }
+    await lanMgr.stopLocalSignalingServer();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 2. B6-3 & B3-6: PSK-authenticated ECDH handshake (MITM tamper detection) + inbound recvChain serialization
+  {
+    const tok = 'a'.repeat(32);
+    const hostE2ee = createAgentWssE2eeChannel({ role: 'host', hostId: 'h_auth_1', sessionToken: tok, requireAuth: true });
+    const viewerE2ee = createAgentWssE2eeChannel({ role: 'viewer', hostId: 'h_auth_1', sessionToken: tok, requireAuth: true });
+
+    const viewerInit = await viewerE2ee.createInitMessage();
+    assert.equal(viewerInit.authVersion, 2);
+    assert.ok(typeof viewerInit.authTag === 'string' && viewerInit.authTag.length >= 32);
+
+    // 2a. MITM tampers pubKeyJwk -> host MUST reject with E2EE_HANDSHAKE_AUTH_FAILED
+    const tamperedInit = {
+      ...viewerInit,
+      pubKeyJwk: { ...viewerInit.pubKeyJwk, x: 'A' + viewerInit.pubKeyJwk.x.slice(1) },
+    };
+    await assert.rejects(
+      () => hostE2ee.handleInit(tamperedInit),
+      (err) => err && err.code === 'E2EE_HANDSHAKE_AUTH_FAILED',
+      'B6-3: tampered ECDH pubKeyJwk must fail HMAC verification'
+    );
+
+    // 2b. Missing authTag -> MUST reject with E2EE_AUTH_TAG_REQUIRED
+    await assert.rejects(
+      () => hostE2ee.handleInit({ type: 'agent:e2ee_init', pubKeyJwk: viewerInit.pubKeyJwk, saltB64: viewerInit.saltB64 }),
+      (err) => err && err.code === 'E2EE_AUTH_TAG_REQUIRED',
+      'B6-3: unsigned handshake must be rejected when requireAuth=true'
+    );
+
+    // 2c. Legitimate authenticated handshake succeeds
+    const hostInit = await hostE2ee.createInitMessage();
+    await hostE2ee.handleInit(viewerInit);
+    await viewerE2ee.handleInit(hostInit);
+
+    // 2d. B3-6: Concurrent inbound frames (large seq=1 + tiny seq=2) must emit in strict order & never regress lastRecvSeq
+    const largePayload = 'X'.repeat(48 * 1024);
+    const smallPayload = 'ok-seq-2';
+    const frame1 = await viewerE2ee.encryptFrame(largePayload);
+    const frame2 = await viewerE2ee.encryptFrame(smallPayload);
+    const received = [];
+    hostE2ee.channel.addEventListener('message', (ev) => received.push(ev.data));
+    await Promise.all([hostE2ee.handleFrame(frame1), hostE2ee.handleFrame(frame2)]);
+    assert.deepEqual(received, [largePayload, smallPayload], 'B3-6: recvChain must preserve strict arrival order');
+
+    // Replaying frame2 MUST still fail with E2EE_REPLAY (watermark did not regress to 1)
+    await assert.rejects(
+      () => hostE2ee.handleFrame(frame2),
+      (err) => err && err.code === 'E2EE_REPLAY',
+      'B3-6: lastRecvSeq must stay monotonic at 2 and reject replay'
+    );
+    hostE2ee.close();
+    viewerE2ee.close();
+  }
+
+  // 3. B6-7: managed-relay-start ignores renderer-injected relayServerPath & cloudflareTurnEndpoint
+  {
+    const mrTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-b1-mr-'));
+    const mr = managedRelayMod.createManagedRelay({ allowEphemeralPort: true, userDataDir: mrTmp });
+    try {
+      const started = await mr.start({
+        port: 0,
+        relayServerPath: path.join(mrTmp, 'nonexistent-evil-rce.mjs'),
+        cloudflareTurnEndpoint: `${httpBase}/injected-turn`,
+      });
+      assert.equal(started.running, true, 'B6-7: injected relayServerPath must be ignored and bundled relay must start');
+      assert.ok(started.port > 0);
+    } finally {
+      await mr.stop();
+      fs.rmSync(mrTmp, { recursive: true, force: true });
+    }
+  }
+}
+
+await runBatch1SecurityTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security.`
 );

@@ -2768,6 +2768,8 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
   const e2ee = createAgentWssE2eeChannel({
     role: 'viewer',
     hostId: activeEndpoint.hostId || '',
+    sessionToken: activeEndpoint.sessionToken || '',
+    requireAuth: true,
     sendSignaling: (payload) => sendWs(payload),
     onError: (err) => console.warn('[AirDesk Agent E2EE Viewer]:', err && err.message ? err.message : err),
   });
