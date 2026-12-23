@@ -71,6 +71,75 @@ export function resolveInitialScaleTier({
   return { tier: 2, width: dims.width, height: dims.height };
 }
 
+export function createMachRttSourceTracker({ iceFreshTimeoutMs = 1500 } = {}) {
+  let prevPairId = '';
+  let prevResponsesReceived = -1;
+  let lastFreshIceRttAt = 0;
+  let lastFreshIceRttMs = null;
+
+  function onIcePairStats({
+    pairId = '',
+    currentRoundTripTime = null,
+    responsesReceived = null,
+    nowMs = Date.now(),
+  } = {}) {
+    const rttMs =
+      typeof currentRoundTripTime === 'number' && Number.isFinite(currentRoundTripTime)
+        ? Math.round(currentRoundTripTime * 1000)
+        : null;
+    const normalizedPairId = String(pairId || '');
+    if (normalizedPairId !== prevPairId) {
+      prevPairId = normalizedPairId;
+      prevResponsesReceived = -1;
+    }
+
+    let isNew = false;
+    if (typeof responsesReceived === 'number' && Number.isFinite(responsesReceived) && responsesReceived >= 0) {
+      isNew = prevResponsesReceived >= 0 ? responsesReceived > prevResponsesReceived : responsesReceived > 0;
+      prevResponsesReceived = responsesReceived;
+    } else if (rttMs !== null && rttMs > 0) {
+      isNew = lastFreshIceRttAt === 0 || nowMs - lastFreshIceRttAt >= 20000;
+    }
+
+    if (isNew && rttMs !== null && rttMs > 0) {
+      lastFreshIceRttAt = nowMs;
+      lastFreshIceRttMs = rttMs;
+      return { fresh: true, rttMs, source: 'ice' };
+    }
+    return { fresh: false, rttMs, source: 'ice_stale' };
+  }
+
+  function onAppRttSample({ rttMs = null, nowMs = Date.now() } = {}) {
+    const rtt = Number(rttMs);
+    if (!Number.isFinite(rtt) || rtt <= 0) {
+      return { accept: false, rttMs: null, source: 'invalid' };
+    }
+    if (lastFreshIceRttAt > 0 && nowMs - lastFreshIceRttAt <= iceFreshTimeoutMs) {
+      return { accept: false, rttMs: Math.round(rtt), source: 'ice_recent' };
+    }
+    return { accept: true, rttMs: Math.round(rtt), source: 'app_ping' };
+  }
+
+  function reset() {
+    prevPairId = '';
+    prevResponsesReceived = -1;
+    lastFreshIceRttAt = 0;
+    lastFreshIceRttMs = null;
+  }
+
+  return {
+    onIcePairStats,
+    onAppRttSample,
+    reset,
+    getState: () => ({
+      prevPairId,
+      prevResponsesReceived,
+      lastFreshIceRttAt,
+      lastFreshIceRttMs,
+    }),
+  };
+}
+
 export function createMachHostPipeline({
   getDataChannel = () => null,
   getSctpMaxMessageSize = () => 16384,
@@ -94,6 +163,10 @@ export function createMachHostPipeline({
   let active = false;
   let frameSeq = 0;
   let needIdrAfterDrain = false;
+  let pendingPliAfterDrain = false;
+  let pendingPliReason = '';
+  let pendingPliSinceAt = 0;
+  const PENDING_PLI_MAX_WAIT_MS = 600;
   let lastPliAt = 0;
   let configuredMaxBitrateKbps = 40000;
   let maxBitrateKbps = 40000;
@@ -125,6 +198,7 @@ export function createMachHostPipeline({
   let lastRttDropsBase = 0;
   let congestionCeilingKbps = null;
   let congestionCeilingUntilAt = 0;
+  let lastBpSafeCapKbps = null;
   let lastBackpressurePliAt = 0;
   let lastOvershootAdjustAt = 0;
   let overshootStreak = 0;
@@ -256,9 +330,9 @@ export function createMachHostPipeline({
     sourceHeight: srcH = 0,
     initialScaleTier = null,
   } = {}) {
-    configuredMaxBitrateKbps = Math.max(800, Math.round(Number(bitrateKbps) || 40000));
+    configuredMaxBitrateKbps = Math.max(500, Math.round(Number(bitrateKbps) || 40000));
     maxBitrateKbps = configuredMaxBitrateKbps;
-    minBitrateKbps = Math.max(800, Math.min(maxBitrateKbps, Math.round(Number(minKbps) || 800)));
+    minBitrateKbps = Math.max(500, Math.min(maxBitrateKbps, Math.round(Number(minKbps) || 800)));
     isWanPath = Boolean(wan);
     wanLockedByTransport = Boolean(wan);
     wanTrigger = initWanTrigger || (isWanPath ? 'init_wan' : 'lan');
@@ -298,6 +372,8 @@ export function createMachHostPipeline({
     lastRttDropsBase = 0;
     congestionCeilingKbps = null;
     congestionCeilingUntilAt = 0;
+    lastBpSafeCapKbps = null;
+    lastPliAt = 0;
     lastBackpressurePliAt = 0;
     lastOvershootAdjustAt = 0;
     overshootStreak = 0;
@@ -316,6 +392,9 @@ export function createMachHostPipeline({
     resetTimelineWindow(sessionStartAt);
     active = true;
     needIdrAfterDrain = false;
+    pendingPliAfterDrain = false;
+    pendingPliReason = '';
+    pendingPliSinceAt = 0;
   }
 
   function setScalePolicy(nextPolicy) {
@@ -388,6 +467,7 @@ export function createMachHostPipeline({
       wanTrigger = 'lan';
       wanRttStreak = 0;
       lanRecoverRttStreak = 0;
+      lastBpSafeCapKbps = null;
       maxBitrateKbps = configuredMaxBitrateKbps;
       let scaleTarget = null;
       if (active && currentScaleTier !== 0 && sourceWidth >= 64 && sourceHeight >= 64) {
@@ -506,6 +586,62 @@ export function createMachHostPipeline({
     return null;
   }
 
+  function computeBackpressureThresholds(now) {
+    const bytesPerSec = (currentBitrateKbps * 1000) / 8;
+    const inKeyframeGrace = isWanPath && lastKeyframeSentAt > 0 && now - lastKeyframeSentAt < 400;
+    const effStepDown = isWanPath
+      ? Math.min(bitrateStepDownThresholdBytes, Math.max(24 * 1024, Math.round(bytesPerSec * 0.12)))
+      : bitrateStepDownThresholdBytes;
+    const baseDeltaDrop = isWanPath
+      ? Math.min(deltaDropThresholdBytes, Math.max(32 * 1024, Math.round(bytesPerSec * 0.16)))
+      : deltaDropThresholdBytes;
+    const effDeltaDrop = isWanPath && inKeyframeGrace
+      ? Math.min(
+          deltaDropThresholdBytes,
+          Math.max(baseDeltaDrop + 16 * 1024, Math.round(bytesPerSec * 0.25))
+        )
+      : baseDeltaDrop;
+    const effDrainResume = isWanPath
+      ? Math.min(drainResumeThresholdBytes, Math.max(8 * 1024, Math.min(24 * 1024, Math.round(bytesPerSec * 0.05))))
+      : drainResumeThresholdBytes;
+    const effIdrDrop = isWanPath
+      ? Math.min(idrDropThresholdBytes, Math.min(256 * 1024, Math.max(64 * 1024, baseDeltaDrop * 2)))
+      : idrDropThresholdBytes;
+    return {
+      inKeyframeGrace,
+      effStepDown,
+      baseDeltaDrop,
+      effDeltaDrop,
+      effDrainResume,
+      effIdrDrop,
+    };
+  }
+
+  function emitIdrNow(reason, now) {
+    if (now - lastPliAt < pliThrottleMs) return false;
+    lastPliAt = now;
+    onRequestIdr(reason);
+    return true;
+  }
+
+  function flushPendingPliIfReady(now, buffered, thresholds) {
+    if (!pendingPliAfterDrain || needIdrAfterDrain) return false;
+    const drained = buffered < thresholds.effDrainResume;
+    const timedOutUnderStepDown =
+      buffered <= thresholds.effStepDown &&
+      pendingPliSinceAt > 0 &&
+      now - pendingPliSinceAt >= PENDING_PLI_MAX_WAIT_MS;
+    if (!drained && !timedOutUnderStepDown) return false;
+    const mergedReason = pendingPliReason || 'pending_pli';
+    if (emitIdrNow(mergedReason, now)) {
+      pendingPliAfterDrain = false;
+      pendingPliReason = '';
+      pendingPliSinceAt = 0;
+      return true;
+    }
+    return false;
+  }
+
   function handleRttFeedback(rttMs) {
     if (!active) return null;
     const rtt = Number(rttMs);
@@ -513,6 +649,10 @@ export function createMachHostPipeline({
     const now = nowFn();
     lastObservedRttMs = rtt;
     const totalDropsNow = droppedDeltaFrames + droppedIdrFrames;
+
+    const dcForFlush = getDataChannel();
+    const bufForFlush = Number(dcForFlush && dcForFlush.bufferedAmount) || 0;
+    flushPendingPliIfReady(now, bufForFlush, computeBackpressureThresholds(now));
 
     // A4: require 4 consecutive samples > 30ms (8s) before promoting LAN -> WAN,
     // and allow reversible WAN -> LAN recovery after 6 consecutive clean <= 15ms samples (12s)
@@ -552,11 +692,7 @@ export function createMachHostPipeline({
       ? Math.max(80, baselineRttMs + 22)
       : Math.max(80, baselineRttMs * 1.35);
 
-    const bytesPerSec = (currentBitrateKbps * 1000) / 8;
-    const inKeyframeGrace = isWanPath && lastKeyframeSentAt > 0 && now - lastKeyframeSentAt < 400;
-    const effStepDown = isWanPath
-      ? Math.min(bitrateStepDownThresholdBytes, Math.max(80 * 1024, Math.round(bytesPerSec * 0.12)))
-      : bitrateStepDownThresholdBytes;
+    const { inKeyframeGrace, effStepDown } = computeBackpressureThresholds(now);
 
     if (rtt > bloatThreshold) {
       healthyRttStreak = 0;
@@ -576,7 +712,11 @@ export function createMachHostPipeline({
         lastRttAdjustAt = now;
         lastRttDropsBase = totalDropsNow;
         bloatStreak = 0;
-        const isIdleJitter = hasTxSample && actualTxKbps < currentBitrateKbps * 0.5;
+        const isIdleJitter =
+          !hadDropsSinceLastRtt &&
+          !hasQueuePressure &&
+          hasTxSample &&
+          actualTxKbps < currentBitrateKbps * 0.5;
         const isSaturated = !isIdleJitter;
         if (isSaturated) {
           // A2: gentle 0.82x backoff on moderate RTT bloat with 0 drops; 0.68x on severe spike or packet drops
@@ -647,7 +787,11 @@ export function createMachHostPipeline({
         : maxBitrateKbps;
 
     if (rtt <= recoverThreshold && currentBitrateKbps < effectiveMaxKbps) {
-      const WAN_STATIC_HEAL_CAP_KBPS = 2600;
+      const highLatencyWan = isWanPath && baselineRttMs !== null && baselineRttMs >= 100;
+      const baseStaticHealCap = highLatencyWan ? 1400 : 2600;
+      const wanStaticHealCapKbps =
+        lastBpSafeCapKbps !== null ? Math.min(baseStaticHealCap, lastBpSafeCapKbps) : baseStaticHealCap;
+      const WAN_ACTIVE_TX_RATIO = 0.25;
       // A4: relax fast-LAN threshold to <= 20ms and allow clean LAN <= 25ms to heal to full bitrate
       const isFastLan = !isWanPath && rtt <= 20 && baselineRttMs <= 20;
       const canLanStaticHeal = !isWanPath && rtt <= 25 && totalDropsNow === cleanDropsBase;
@@ -655,13 +799,13 @@ export function createMachHostPipeline({
         isWanPath &&
         congestionCeilingKbps === null &&
         totalDropsNow === cleanDropsBase &&
-        currentBitrateKbps < WAN_STATIC_HEAL_CAP_KBPS;
+        currentBitrateKbps < wanStaticHealCapKbps;
       if (
         !isFastLan &&
         !canLanStaticHeal &&
         !canWanStaticSelfHeal &&
         sentFrames > 0 &&
-        actualTxKbps < currentBitrateKbps * 0.45
+        actualTxKbps < currentBitrateKbps * WAN_ACTIVE_TX_RATIO
       ) {
         healthyRttStreak = 0;
         evaluateAdaptiveScaleTier(now, rtt);
@@ -671,24 +815,30 @@ export function createMachHostPipeline({
       healthyRttStreak += 1;
       const neededStreak = isFastLan ? 1 : 2;
       const cooldownMs = isFastLan ? 1000 : 2500;
-      // A2: faster recovery (+18%) below 90% of ceiling, gentle probe (+8%) near ceiling
+      // A2: faster recovery (+18%) below 90% of ceiling or during clean static self-heal, gentle probe (+8%) near ceiling
       const nearCeiling =
         congestionCeilingKbps !== null && currentBitrateKbps >= Math.round(congestionCeilingKbps * 0.9);
       const factor = isFastLan
         ? 2.0
-        : congestionCeilingKbps !== null
-          ? nearCeiling
-            ? 1.08
-            : 1.18
-          : 1.12;
+        : canWanStaticSelfHeal
+          ? 1.18
+          : congestionCeilingKbps !== null
+            ? nearCeiling
+              ? 1.08
+              : 1.18
+            : 1.12;
       if (healthyRttStreak >= neededStreak && now - lastRttAdjustAt >= cooldownMs) {
         healthyRttStreak = 0;
         lastRttAdjustAt = now;
+        const drivenByActiveTraffic = sentFrames > 0 && actualTxKbps >= currentBitrateKbps * 0.5;
         const stepCap =
-          canWanStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * 0.45
-            ? Math.min(effectiveMaxKbps, WAN_STATIC_HEAL_CAP_KBPS)
+          canWanStaticSelfHeal && sentFrames > 0 && actualTxKbps < currentBitrateKbps * WAN_ACTIVE_TX_RATIO
+            ? Math.min(effectiveMaxKbps, wanStaticHealCapKbps)
             : effectiveMaxKbps;
         currentBitrateKbps = Math.min(stepCap, Math.round(currentBitrateKbps * factor));
+        if (drivenByActiveTraffic && lastBpSafeCapKbps !== null && currentBitrateKbps >= lastBpSafeCapKbps) {
+          lastBpSafeCapKbps = null;
+        }
         lastAbrEvent = 'step_up';
         onReconfigureBitrate(currentBitrateKbps);
         evaluateAdaptiveScaleTier(now, rtt);
@@ -706,6 +856,10 @@ export function createMachHostPipeline({
   function stop() {
     active = false;
     needIdrAfterDrain = false;
+    pendingPliAfterDrain = false;
+    pendingPliReason = '';
+    pendingPliSinceAt = 0;
+    lastBpSafeCapKbps = null;
   }
 
   function handlePli(reason = 'pli') {
@@ -713,10 +867,22 @@ export function createMachHostPipeline({
     const now = nowFn();
     tlPliRxCount += 1;
     lastPliReason = String(reason || 'pli');
-    if (now - lastPliAt < pliThrottleMs) return false;
-    lastPliAt = now;
-    onRequestIdr(reason);
-    return true;
+    const dc = getDataChannel();
+    const buffered = Number(dc && dc.bufferedAmount) || 0;
+    const thresholds = computeBackpressureThresholds(now);
+    if (needIdrAfterDrain || buffered > thresholds.effStepDown) {
+      pendingPliAfterDrain = true;
+      pendingPliReason = String(reason || 'pli');
+      if (pendingPliSinceAt === 0) pendingPliSinceAt = now;
+      return false;
+    }
+    if (emitIdrNow(reason, now)) {
+      pendingPliAfterDrain = false;
+      pendingPliReason = '';
+      pendingPliSinceAt = 0;
+      return true;
+    }
+    return false;
   }
 
   // Accepts a Sidecar frame buffer: [24B AMF1-meta][Annex-B NAL payload]
@@ -740,22 +906,12 @@ export function createMachHostPipeline({
     const payload = bytes.subarray(AMF1_HEADER_BYTES);
 
     const now = nowFn();
-    const bytesPerSec = (currentBitrateKbps * 1000) / 8;
-    const inKeyframeGrace = isWanPath && lastKeyframeSentAt > 0 && now - lastKeyframeSentAt < 400;
-    const baseDeltaDrop = isWanPath
-      ? Math.min(deltaDropThresholdBytes, Math.max(96 * 1024, Math.round(bytesPerSec * 0.14)))
-      : deltaDropThresholdBytes;
-    const effDeltaDrop = inKeyframeGrace ? Math.max(baseDeltaDrop, 128 * 1024) : baseDeltaDrop;
-    const effStepDown = isWanPath
-      ? Math.min(bitrateStepDownThresholdBytes, Math.max(80 * 1024, Math.round(bytesPerSec * 0.12)))
-      : bitrateStepDownThresholdBytes;
-    const effIdrDrop = isWanPath ? Math.min(idrDropThresholdBytes, 256 * 1024) : idrDropThresholdBytes;
-    const effDrainResume = isWanPath
-      ? Math.min(drainResumeThresholdBytes, 24 * 1024)
-      : drainResumeThresholdBytes;
+    const thresholds = computeBackpressureThresholds(now);
+    const { inKeyframeGrace, effStepDown, effDeltaDrop, effIdrDrop, effDrainResume } = thresholds;
 
     const buffered = Number(dc.bufferedAmount) || 0;
     if (buffered > tlSctpBufMax) tlSctpBufMax = buffered;
+    flushPendingPliIfReady(now, buffered, thresholds);
     if (
       !inKeyframeGrace &&
       buffered > effStepDown &&
@@ -764,6 +920,16 @@ export function createMachHostPipeline({
     ) {
       lastRttAdjustAt = now;
       currentBitrateKbps = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * (isWanPath ? 0.85 : 0.8)));
+      if (isWanPath) {
+        const bpCeiling = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 1.05));
+        congestionCeilingKbps =
+          congestionCeilingKbps !== null ? Math.min(congestionCeilingKbps, bpCeiling) : bpCeiling;
+        congestionCeilingUntilAt = now + 15000;
+        cleanSinceAt = now;
+        cleanDropsBase = droppedDeltaFrames + droppedIdrFrames;
+        const safeCap = Math.max(minBitrateKbps, Math.round(currentBitrateKbps * 1.15));
+        lastBpSafeCapKbps = lastBpSafeCapKbps !== null ? Math.min(lastBpSafeCapKbps, safeCap) : safeCap;
+      }
       lastAbrEvent = 'bp_cut';
       onReconfigureBitrate(currentBitrateKbps);
     }
@@ -786,8 +952,14 @@ export function createMachHostPipeline({
     if (needIdrAfterDrain) {
       const drainPliCooldown = isWanPath ? 1500 : pliThrottleMs;
       if (buffered < effDrainResume && now - lastBackpressurePliAt >= drainPliCooldown) {
-        lastBackpressurePliAt = now;
-        handlePli('backpressure_drain');
+        if (emitIdrNow('backpressure_drain', now)) {
+          lastBackpressurePliAt = now;
+          tlPliRxCount += 1;
+          lastPliReason = 'backpressure_drain';
+          pendingPliAfterDrain = false;
+          pendingPliReason = '';
+          pendingPliSinceAt = 0;
+        }
       }
       if (!meta.keyframe) {
         droppedDeltaFrames += 1;
@@ -817,6 +989,9 @@ export function createMachHostPipeline({
       }
       if (meta.keyframe) {
         needIdrAfterDrain = false;
+        pendingPliAfterDrain = false;
+        pendingPliReason = '';
+        pendingPliSinceAt = 0;
         lastKeyframeSentAt = now;
         txWindowHadKeyframe = true;
         tlIdrSent += 1;

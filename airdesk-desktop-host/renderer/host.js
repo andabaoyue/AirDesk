@@ -22,7 +22,11 @@ import {
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { negotiateMachPipeline } from './engines/mach/mach-negotiator.mjs';
-import { createMachHostPipeline, resolveInitialScaleTier } from './engines/mach/mach-host-pipeline.mjs';
+import {
+  createMachHostPipeline,
+  createMachRttSourceTracker,
+  resolveInitialScaleTier,
+} from './engines/mach/mach-host-pipeline.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
 import {
   createSignalingClient,
@@ -443,7 +447,7 @@ let machVideoDc = null;
 let activeMachNativeNegotiation = null;
 let lastMachScalePolicy = 'auto';
 let lastMachNativeStats = null;
-let lastMachIceRttAt = 0;
+const machRttTracker = createMachRttSourceTracker({ iceFreshTimeoutMs: 1500 });
 const machHostPipeline = createMachHostPipeline({
   getDataChannel: () => machVideoDc,
   getSctpMaxMessageSize: () => (pc && pc.sctp ? pc.sctp.maxMessageSize : 16384),
@@ -519,14 +523,18 @@ async function restartMachNativeForDisplay(displayId) {
   const effectiveFullBitrate = neg.isWanMachPath
     ? Math.min(neg.fullBitrateKbps || activeTargetBitrateKbps || 12000, 12000)
     : neg.fullBitrateKbps || activeTargetBitrateKbps || 40000;
+  const minMachBitrateKbps = Math.max(
+    500,
+    Math.min(800, Number(cachedHostMachNative && cachedHostMachNative.minBitrateKbps) || 800)
+  );
   const effectiveStartBitrate = Math.max(
-    800,
+    minMachBitrateKbps,
     Math.min(
       effectiveFullBitrate,
       curMachStats && curMachStats.currentBitrateKbps > 0
         ? curMachStats.currentBitrateKbps
         : neg.isWanMachPath
-          ? 2500
+          ? 1800
           : neg.initialBitrateKbps || 12000
     )
   );
@@ -563,7 +571,7 @@ async function restartMachNativeForDisplay(displayId) {
       machHostPipeline.configure({
         bitrateKbps: effectiveFullBitrate,
         initialBitrateKbps: effectiveStartBitrate,
-        minKbps: 800,
+        minKbps: minMachBitrateKbps,
         isWanPath: Boolean(neg.isWanMachPath),
         scalePolicy: lastMachScalePolicy,
         sourceWidth: srcW,
@@ -662,7 +670,7 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
   if (reason === 'pc_cleanup') {
     lastMachCursorComposite = true;
     lastMachScalePolicy = 'auto';
-    lastMachIceRttAt = 0;
+    machRttTracker.reset();
     machNativeWebRtcPaused = false;
     const stream = mediaCapture.getLocalStream();
     if (stream && typeof stream.getVideoTracks === 'function') {
@@ -1615,9 +1623,26 @@ function startRtcStatsMonitor() {
       let iceLabel = '探测中';
       let color = 'var(--text-secondary)';
       let kpiTone = '';
+      let iceRttSample = { fresh: false, rttMs: null, source: 'none' };
       if (activePair) {
+        iceRttSample = machRttTracker.onIcePairStats({
+          pairId: activePair.id || '',
+          currentRoundTripTime: activePair.currentRoundTripTime,
+          responsesReceived: activePair.responsesReceived,
+          nowMs: Date.now(),
+        });
         if (typeof activePair.currentRoundTripTime === 'number') {
           rttMs = Math.round(activePair.currentRoundTripTime * 1000);
+        }
+        const freshClientRttMs =
+          lastClientDiag &&
+          Date.now() - lastClientDiagAt < 5000 &&
+          Number.isFinite(Number(lastClientDiag.rttMs)) &&
+          Number(lastClientDiag.rttMs) > 0
+            ? Math.round(Number(lastClientDiag.rttMs))
+            : null;
+        if (activeMachNativeNegotiation && !iceRttSample.fresh && freshClientRttMs !== null) {
+          rttMs = freshClientRttMs;
         }
         const lc = localCands.get(activePair.localCandidateId);
         const rc = remoteCands.get(activePair.remoteCandidateId);
@@ -1639,7 +1664,7 @@ function startRtcStatsMonitor() {
             activePeerIsOverlay = true;
             const reason = lType === 'relay' || rType === 'relay' ? 'relay' : 'ice_overlay';
             machHostPipeline.setWanPath(true, { reason, locked: true });
-          } else {
+          } else if (iceRttSample.fresh || freshClientRttMs !== null) {
             machHostPipeline.setWanPath(true, { reason: 'ice_public_rtt', locked: false });
           }
         }
@@ -1771,9 +1796,8 @@ function startRtcStatsMonitor() {
 
       const isMachSession = Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
       const cruiseSfb = isMachSession ? null : getCruiseStaticBoost();
-      if (activeMachNativeNegotiation && typeof rttMs === 'number' && Number.isFinite(rttMs) && rttMs > 0) {
-        lastMachIceRttAt = Date.now();
-        machHostPipeline.handleRttFeedback(rttMs);
+      if (activeMachNativeNegotiation && iceRttSample.fresh && iceRttSample.rttMs > 0) {
+        machHostPipeline.handleRttFeedback(iceRttSample.rttMs);
       }
       if (isMachSession) {
         renderHostRemoteMachBanner(txMbps);
@@ -1917,6 +1941,10 @@ function startRtcStatsMonitor() {
         typeof diagTxKbps === 'number' && Number.isFinite(diagTxKbps)
           ? Math.round((diagTxKbps / 1000) * 100) / 100
           : txMbps;
+      const diagMachEncodeMs =
+        isMachNativeLive && sidecarStatsDiag && Number.isFinite(Number(sidecarStatsDiag.avgEncMs))
+          ? Number(sidecarStatsDiag.avgEncMs)
+          : null;
 
       if (reliableDc && reliableDc.readyState === 'open') {
         const activeVt = localStream && localStream.getVideoTracks()[0];
@@ -1925,7 +1953,7 @@ function startRtcStatsMonitor() {
             t: 'diag:tx',
             txFps: diagTxFps,
             targetFps: activeSessionTargetFps,
-            encodeMs: isMachNativeLive ? null : encodeMs,
+            encodeMs: isMachNativeLive ? diagMachEncodeMs : encodeMs,
             encoder: isMachNativeLive ? 'AirDeskMachSidecar' : encoderImpl,
             hw: isMachNativeLive
               ? true
@@ -1993,7 +2021,7 @@ function startRtcStatsMonitor() {
             txFps: isMachNativeLive && sidecarStats && Number.isFinite(Number(sidecarStats.fps))
               ? Number(sidecarStats.fps)
               : fps,
-            encodeMs: isMachNativeLive ? null : encodeMs,
+            encodeMs: isMachNativeLive ? diagMachEncodeMs : encodeMs,
             w: diagW,
             h: diagH,
             sourceW: (sidecarStats && Number(sidecarStats.srcW)) || sourceWidth,
@@ -3647,6 +3675,7 @@ async function handleOffer(remoteSdp) {
           });
           activeSessionCapReason = env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null);
           resetAdaptiveBitrate(env.maxKbps);
+          activeTargetBitrateKbps = env.maxKbps;
           lastAppliedVideoParams = null;
           if (!machNativeWebRtcPaused) {
             await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
@@ -3725,13 +3754,16 @@ async function handleOffer(remoteSdp) {
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
-        // Only fall back to app-layer diag:rx.rttMs when clean WebRTC ICE RTT is unavailable (>6s stale)
-        if (
-          activeMachNativeNegotiation &&
-          Date.now() - lastMachIceRttAt > 6000 &&
-          Number.isFinite(Number(data.rttMs))
-        ) {
-          machHostPipeline.handleRttFeedback(Number(data.rttMs));
+        // Use fresh 1Hz app-layer ping/pong RTT whenever ICE STUN consent has not refreshed in >1.5s
+        // (Chromium/libwebrtc backs off STUN pings to ~22s during active traffic, leaving currentRoundTripTime stale).
+        if (activeMachNativeNegotiation) {
+          const appRtt = machRttTracker.onAppRttSample({
+            rttMs: data.rttMs,
+            nowMs: lastClientDiagAt,
+          });
+          if (appRtt.accept && appRtt.rttMs > 0) {
+            machHostPipeline.handleRttFeedback(appRtt.rttMs);
+          }
         }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
@@ -3922,12 +3954,15 @@ async function handleOffer(remoteSdp) {
           const fullMachBitrateKbps = isWanMachPath
             ? Math.min(rawMachBitrateKbps, 12000)
             : rawMachBitrateKbps;
-          // Soft-start WAN/Overlay/Relay at 2.5 Mbps so 3-4 Mbps uplinks never suffer initial bufferbloat,
-          // while true LAN links start crisp at up to 12 Mbps and ramp quickly to full bitrate.
+          // Soft-start WAN/Overlay/Relay at 1.8 Mbps so constrained uplinks/DERP avoid first-second bufferbloat,
+          // while clean links ramp quickly via +18% steps and true LAN links start crisp at up to 12 Mbps.
           const initialMachBitrateKbps = isWanMachPath
-            ? Math.min(fullMachBitrateKbps, 2500)
+            ? Math.min(fullMachBitrateKbps, 1800)
             : Math.min(fullMachBitrateKbps, 12000);
-          const minMachBitrateKbps = 800;
+          const minMachBitrateKbps = Math.max(
+            500,
+            Math.min(800, Number(cachedHostMachNative && cachedHostMachNative.minBitrateKbps) || 800)
+          );
           const startRes = await window.airdeskAPI.machNativeStart({
             codec: decision.codec,
             chroma: decision.chroma,

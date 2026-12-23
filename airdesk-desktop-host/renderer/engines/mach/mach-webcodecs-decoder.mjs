@@ -48,17 +48,33 @@ export function createMachWebCodecsDecoder({
   VideoDecoderCtor = globalThis.VideoDecoder,
   EncodedVideoChunkCtor = globalThis.EncodedVideoChunk,
   nowMs = () => (typeof performance !== 'undefined' ? performance.now() : Date.now()),
+  setTimerFn = (fn, ms) => setTimeout(fn, ms),
+  clearTimerFn = (id) => clearTimeout(id),
   onDimensions = null,
   onFirstFrame = null,
   onRequestPli = null,
   onSlowDecode = null,
   onError = null,
   maxQueueSize = 2,
+  burstMaxQueueSize = 8,
+  sustainedQueueSize = 3,
+  sustainedQueueMs = 150,
+  hardAbortQueueSize = 16,
+  overflowPliCooldownMs = 1000,
+  awaitingKeyWatchdogMs = 1200,
   slowDecodeThresholdMs = 12,
   slowDecodeWindowMs = 3000,
   preferWebGl2 = true,
   initialCasSharpness = 0.0,
 } = {}) {
+  const MAX_SUBMIT_MAP = 64;
+  const effBurstMaxQueueSize = Math.max(maxQueueSize, Math.round(Number(burstMaxQueueSize) || 8));
+  const effSustainedQueueSize = Math.max(1, Math.round(Number(sustainedQueueSize) || 3));
+  const effSustainedQueueMs = Math.max(16, Math.round(Number(sustainedQueueMs) || 150));
+  const effHardAbortQueueSize = Math.max(effBurstMaxQueueSize + 1, Math.round(Number(hardAbortQueueSize) || 16));
+  const effOverflowPliCooldownMs = Math.max(200, Math.round(Number(overflowPliCooldownMs) || 1000));
+  const effAwaitingKeyWatchdogMs = Math.max(200, Math.round(Number(awaitingKeyWatchdogMs) || 1200));
+
   let decoder = null;
   let ctx = null;
   let gl = null;
@@ -80,12 +96,145 @@ export function createMachWebCodecsDecoder({
   let activeConfigKey = '';
   let decodedFrames = 0;
   let droppedQueueFrames = 0;
+  let coalescedFrames = 0;
   let videoWidth = 0;
   let videoHeight = 0;
   let slowStreakStartMs = 0;
   let lastDecodeMs = 0;
   let lastSubmitAt = 0;
+  const submitTimes = new Map();
   let awaitingKey = true;
+  let awaitingKeySinceMs = 0;
+  let highQueueSinceMs = 0;
+  let lastOverflowPliAt = 0;
+  let lastPliSentAt = 0;
+  let deferredPliTimer = null;
+  let pendingFrame = null;
+  let pendingFrameDecodeMs = 0;
+  let pendingSinceMs = 0;
+  let flushScheduled = false;
+  let flushFallbackTimer = null;
+  let flushChannel = null;
+
+  function clearDeferredPliTimer() {
+    if (deferredPliTimer !== null) {
+      try {
+        clearTimerFn(deferredPliTimer);
+      } catch {}
+      deferredPliTimer = null;
+    }
+  }
+
+  function scheduleDeferredOverflowPli(delayMs) {
+    if (deferredPliTimer !== null) return;
+    const waitMs = Math.max(0, Math.round(Number(delayMs) || 0));
+    deferredPliTimer = setTimerFn(() => {
+      deferredPliTimer = null;
+      if (!awaitingKey || !decoder || decoder.state !== 'configured') return;
+      const t = nowMs();
+      lastOverflowPliAt = t;
+      lastPliSentAt = t;
+      if (typeof onRequestPli === 'function') onRequestPli('decoder_queue_overflow');
+    }, waitMs);
+    if (deferredPliTimer && typeof deferredPliTimer.unref === 'function') {
+      deferredPliTimer.unref();
+    }
+  }
+
+  function clearPendingFrame() {
+    flushScheduled = false;
+    pendingSinceMs = 0;
+    if (flushFallbackTimer !== null) {
+      try {
+        clearTimerFn(flushFallbackTimer);
+      } catch {}
+      flushFallbackTimer = null;
+    }
+    if (pendingFrame) {
+      const stale = pendingFrame;
+      pendingFrame = null;
+      if (typeof stale.close === 'function') {
+        try {
+          stale.close();
+        } catch {}
+      }
+    }
+  }
+
+  function closeFlushChannel() {
+    if (flushChannel) {
+      try {
+        if (flushChannel.port1) {
+          flushChannel.port1.onmessage = null;
+          flushChannel.port1.close();
+        }
+        if (flushChannel.port2) flushChannel.port2.close();
+      } catch {}
+      flushChannel = null;
+    }
+  }
+
+  function ensureFlushChannel() {
+    if (flushChannel) return flushChannel;
+    if (typeof MessageChannel === 'function') {
+      try {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          flushPendingFrame();
+        };
+        if (typeof ch.port1.unref === 'function') ch.port1.unref();
+        if (typeof ch.port2.unref === 'function') ch.port2.unref();
+        flushChannel = ch;
+        return flushChannel;
+      } catch {
+        flushChannel = null;
+      }
+    }
+    return null;
+  }
+
+  function schedulePendingFlush() {
+    if (flushScheduled) return;
+    flushScheduled = true;
+    const ch = ensureFlushChannel();
+    if (ch && ch.port2) {
+      try {
+        ch.port2.postMessage(null);
+        return;
+      } catch {}
+    }
+    flushFallbackTimer = setTimerFn(() => {
+      flushFallbackTimer = null;
+      flushPendingFrame();
+    }, 0);
+    if (flushFallbackTimer && typeof flushFallbackTimer.unref === 'function') {
+      flushFallbackTimer.unref();
+    }
+  }
+
+  function updateHighQueueTracker(now) {
+    const q = Number((decoder && decoder.decodeQueueSize) || 0);
+    if (q > effSustainedQueueSize) {
+      if (highQueueSinceMs === 0) highQueueSinceMs = now;
+    } else {
+      highQueueSinceMs = 0;
+    }
+    return q;
+  }
+
+  function computeFrameDecodeMs(frame, now) {
+    const ts = frame && typeof frame.timestamp === 'number' ? frame.timestamp : null;
+    if (ts !== null && submitTimes.has(ts)) {
+      const submitAt = submitTimes.get(ts);
+      submitTimes.delete(ts);
+      for (const key of submitTimes.keys()) {
+        if (key < ts) submitTimes.delete(key);
+        else break;
+      }
+      return Math.max(0, now - submitAt);
+    }
+    return Math.max(0, now - lastSubmitAt);
+  }
 
   function teardownGl() {
     glReady = false;
@@ -177,6 +326,7 @@ export function createMachWebCodecsDecoder({
               glContextLostHandler = (e) => {
                 if (e && typeof e.preventDefault === 'function') e.preventDefault();
                 glLost = true;
+                clearPendingFrame();
                 teardownGl();
               };
               glContextRestoredHandler = () => {
@@ -242,9 +392,8 @@ export function createMachWebCodecsDecoder({
     }
   }
 
-  function handleOutputFrame(frame) {
+  function renderFrame(frame, elapsed) {
     try {
-      const elapsed = Math.max(0, nowMs() - lastSubmitAt);
       lastDecodeMs = elapsed;
       const w = frame.displayWidth || frame.codedWidth || 0;
       const h = frame.displayHeight || frame.codedHeight || 0;
@@ -287,6 +436,75 @@ export function createMachWebCodecsDecoder({
     }
   }
 
+  function flushPendingFrame() {
+    flushScheduled = false;
+    if (flushFallbackTimer !== null) {
+      try {
+        clearTimerFn(flushFallbackTimer);
+      } catch {}
+      flushFallbackTimer = null;
+    }
+    const frame = pendingFrame;
+    if (!frame) {
+      pendingSinceMs = 0;
+      return;
+    }
+    pendingFrame = null;
+    pendingSinceMs = 0;
+    renderFrame(frame, pendingFrameDecodeMs);
+  }
+
+  function handleOutputFrame(frame) {
+    const now = nowMs();
+    const q = updateHighQueueTracker(now);
+    const elapsed = computeFrameDecodeMs(frame, now);
+
+    // Burst mode: newer frames are already waiting in the decoder queue -> coalesce stale frame
+    // via zero-rAF MessageChannel macrotask (with 8ms slow-decode starvation protection).
+    if (q > 0) {
+      if (pendingFrame) {
+        const stale = pendingFrame;
+        pendingFrame = null;
+        if (typeof stale.close === 'function') {
+          try {
+            stale.close();
+          } catch {}
+        }
+        coalescedFrames += 1;
+      }
+      pendingFrame = frame;
+      pendingFrameDecodeMs = elapsed;
+      if (pendingSinceMs === 0) pendingSinceMs = now;
+      if (now - pendingSinceMs >= 8) {
+        flushPendingFrame();
+      } else {
+        schedulePendingFlush();
+      }
+      return;
+    }
+
+    // Normal mode (q === 0) or final frame of a burst: close any superseded pendingFrame and draw immediately (0.0ms added delay).
+    if (pendingFrame) {
+      const stale = pendingFrame;
+      pendingFrame = null;
+      pendingSinceMs = 0;
+      flushScheduled = false;
+      if (flushFallbackTimer !== null) {
+        try {
+          clearTimerFn(flushFallbackTimer);
+        } catch {}
+        flushFallbackTimer = null;
+      }
+      if (typeof stale.close === 'function') {
+        try {
+          stale.close();
+        } catch {}
+      }
+      coalescedFrames += 1;
+    }
+    renderFrame(frame, elapsed);
+  }
+
   function setCasSharpness(val) {
     const n = Number(val);
     casSharpness = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : 0;
@@ -323,10 +541,15 @@ export function createMachWebCodecsDecoder({
         },
       });
     } else if (decoder.state === 'configured') {
+      clearPendingFrame();
       try {
         decoder.reset();
       } catch {}
     }
+    clearPendingFrame();
+    clearDeferredPliTimer();
+    submitTimes.clear();
+    highQueueSinceMs = 0;
     // Omitting `description` instructs WebCodecs to parse Annex-B bitstreams with inline VPS/SPS/PPS on keyframes.
     const cfg = {
       codec: codecStr,
@@ -337,6 +560,7 @@ export function createMachWebCodecsDecoder({
     decoder.configure(cfg);
     activeConfigKey = nextKey;
     awaitingKey = true;
+    awaitingKeySinceMs = nowMs();
     return true;
   }
 
@@ -344,24 +568,64 @@ export function createMachWebCodecsDecoder({
     if (!decoder || decoder.state !== 'configured' || !assembled || !assembled.data) {
       return false;
     }
-    if (awaitingKey && !assembled.keyframe) {
-      return false;
+    const now = nowMs();
+    const q = updateHighQueueTracker(now);
+
+    if (awaitingKey) {
+      if (!assembled.keyframe) {
+        const lastRefAt = Math.max(awaitingKeySinceMs, lastPliSentAt);
+        if (now - lastRefAt >= effAwaitingKeyWatchdogMs) {
+          lastPliSentAt = now;
+          if (typeof onRequestPli === 'function') onRequestPli('awaiting_key_watchdog');
+        }
+        return false;
+      }
     }
-    if (!assembled.keyframe && Number(decoder.decodeQueueSize || 0) > maxQueueSize) {
-      droppedQueueFrames += 1;
-      awaitingKey = true;
-      if (typeof onRequestPli === 'function') onRequestPli('decoder_queue_overflow');
-      return false;
+
+    const isBurstOverload = q > effBurstMaxQueueSize;
+    const isSustainedOverload = highQueueSinceMs > 0 && now - highQueueSinceMs >= effSustainedQueueMs;
+    if (!assembled.keyframe && (isBurstOverload || isSustainedOverload)) {
+      const canSendOverflowPli = lastOverflowPliAt === 0 || now - lastOverflowPliAt >= effOverflowPliCooldownMs;
+      if (canSendOverflowPli) {
+        droppedQueueFrames += 1;
+        awaitingKey = true;
+        awaitingKeySinceMs = now;
+        highQueueSinceMs = 0;
+        lastOverflowPliAt = now;
+        lastPliSentAt = now;
+        if (typeof onRequestPli === 'function') onRequestPli('decoder_queue_overflow');
+        return false;
+      }
+      if (q > effHardAbortQueueSize) {
+        droppedQueueFrames += 1;
+        awaitingKey = true;
+        awaitingKeySinceMs = now;
+        highQueueSinceMs = 0;
+        scheduleDeferredOverflowPli(effOverflowPliCooldownMs - (now - lastOverflowPliAt));
+        return false;
+      }
+      // Cooldown window with burstMaxQueueSize < q <= hardAbortQueueSize:
+      // keep reference chain intact and let hardware decoder drain without freezing.
     }
+
     try {
-      lastSubmitAt = nowMs();
+      const ts = assembled.ptsUs || 0;
+      lastSubmitAt = now;
+      submitTimes.set(ts, now);
+      if (submitTimes.size > MAX_SUBMIT_MAP) {
+        submitTimes.delete(submitTimes.keys().next().value);
+      }
       const chunk = new EncodedVideoChunkCtor({
         type: assembled.keyframe ? 'key' : 'delta',
-        timestamp: assembled.ptsUs || 0,
+        timestamp: ts,
         data: assembled.data,
       });
       decoder.decode(chunk);
-      if (assembled.keyframe) awaitingKey = false;
+      if (assembled.keyframe) {
+        awaitingKey = false;
+        awaitingKeySinceMs = 0;
+        clearDeferredPliTimer();
+      }
       return true;
     } catch (err) {
       if (typeof onError === 'function') onError(err);
@@ -372,9 +636,17 @@ export function createMachWebCodecsDecoder({
   function close() {
     activeConfigKey = '';
     awaitingKey = true;
+    awaitingKeySinceMs = 0;
+    highQueueSinceMs = 0;
+    lastOverflowPliAt = 0;
+    lastPliSentAt = 0;
     slowStreakStartMs = 0;
     videoWidth = 0;
     videoHeight = 0;
+    clearPendingFrame();
+    clearDeferredPliTimer();
+    closeFlushChannel();
+    submitTimes.clear();
     if (canvas && typeof canvas.removeEventListener === 'function') {
       if (glContextLostHandler) canvas.removeEventListener('webglcontextlost', glContextLostHandler);
       if (glContextRestoredHandler) canvas.removeEventListener('webglcontextrestored', glContextRestoredHandler);
@@ -398,6 +670,7 @@ export function createMachWebCodecsDecoder({
     return {
       decodedFrames,
       droppedQueueFrames,
+      coalescedFrames,
       videoWidth,
       videoHeight,
       lastDecodeMs: Math.round(lastDecodeMs * 10) / 10,

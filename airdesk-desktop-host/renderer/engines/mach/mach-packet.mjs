@@ -191,6 +191,8 @@ export function createMachFrameReassembler({
   let droppedFrames = 0;
   let completedFrames = 0;
   let invalidPackets = 0;
+  let reorderGraceTriggers = 0;
+  let reorderGraceMaxWaitMs = 0;
 
   function clearReorderTimer() {
     if (reorderTimerId !== null) {
@@ -295,12 +297,16 @@ export function createMachFrameReassembler({
     return frame;
   }
 
-  function flushInOrderReady() {
+  function flushInOrderReady(now = nowFn()) {
     let lastFrame = null;
     while (lastCompletedFrameId >= 0 && readyFrames.has(lastCompletedFrameId + 1)) {
       const nextId = lastCompletedFrameId + 1;
       const nextSlot = readyFrames.get(nextId);
       readyFrames.delete(nextId);
+      if (nextSlot && typeof nextSlot.graceHeldAt === 'number') {
+        const waitMs = Math.max(0, Math.round(now - nextSlot.graceHeldAt));
+        if (waitMs > reorderGraceMaxWaitMs) reorderGraceMaxWaitMs = waitMs;
+      }
       lastFrame = commitSlot(nextSlot);
     }
     if (readyFrames.size === 0) {
@@ -333,6 +339,12 @@ export function createMachFrameReassembler({
         }
       }
       if (!stillWithinGrace) {
+        for (const [, rSlot] of readyFrames.entries()) {
+          if (rSlot && typeof rSlot.graceHeldAt === 'number') {
+            const waitMs = Math.max(0, Math.round(now - rSlot.graceHeldAt));
+            if (waitMs > reorderGraceMaxWaitMs) reorderGraceMaxWaitMs = waitMs;
+          }
+        }
         for (const [oldId] of slots.entries()) {
           if (oldId < minReadyId) {
             slots.delete(oldId);
@@ -461,6 +473,8 @@ export function createMachFrameReassembler({
         }
       }
       if (canGraceHold) {
+        slot.graceHeldAt = now;
+        reorderGraceTriggers += 1;
         readyFrames.set(pkt.frameId, slot);
         scheduleReorderTimerIfNeeded();
         return null;
@@ -488,7 +502,7 @@ export function createMachFrameReassembler({
     }
 
     const committed = commitSlot(slot);
-    flushInOrderReady();
+    flushInOrderReady(now);
     return committed;
   }
 
@@ -501,6 +515,8 @@ export function createMachFrameReassembler({
     awaitingKeyframe = true;
     lastPliAt = 0;
     pliTimestamps.length = 0;
+    reorderGraceTriggers = 0;
+    reorderGraceMaxWaitMs = 0;
   }
 
   function getStats() {
@@ -511,6 +527,8 @@ export function createMachFrameReassembler({
       awaitingKeyframe,
       pendingSlots: slots.size,
       recentPliCount: pliTimestamps.length,
+      reorderGraceTriggers,
+      reorderGraceMaxWaitMs,
     };
   }
 

@@ -11368,6 +11368,603 @@ async function runInputGuardAndCursorUxTests() {
   );
   assert.ok(mainCppPhaseB.includes('lastFrameHadDesktopUpdate()'), 'B3: main.cpp must gate static clarity refresh on real desktop updates');
   assert.ok(mainCppPhaseB.includes('\\"idrAuto\\"'), 'Phase B stats must emit idrAuto / idrForced / bitrateUpdates / reinitCount');
+
+  // T6: Stale 22s ICE STUN RTT deduplication + fresh diag:rx.rttMs takeover + WAN 0.25 light-motion ramp
+  const { createMachRttSourceTracker } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const rttTracker = createMachRttSourceTracker({ iceFreshTimeoutMs: 1500 });
+  let t6Clock = 1000000;
+  const t6Pipe = createMachHostPipeline({ getDataChannel: () => idleDc, nowFn: () => t6Clock });
+  t6Pipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2912, minKbps: 800, isWanPath: true });
+  // Establish clean 46ms baseline
+  const s0 = rttTracker.onIcePairStats({ pairId: 'p1', currentRoundTripTime: 0.046, responsesReceived: 10, nowMs: t6Clock });
+  assert.equal(s0.fresh, true);
+  t6Pipe.handleRttFeedback(s0.rttMs);
+  // Real-world replay: 1 transient 118ms spike on STUN response #11, then frozen at 118ms for 22s while app ping recovers to 52ms
+  t6Clock += 2000;
+  const sSpike = rttTracker.onIcePairStats({ pairId: 'p1', currentRoundTripTime: 0.118, responsesReceived: 11, nowMs: t6Clock });
+  assert.equal(sSpike.fresh, true);
+  t6Pipe.handleRttFeedback(sSpike.rttMs); // bloatStreak = 1 (single spike, no cut)
+  // Same tick app ping must be suppressed (within 1.5s of fresh ICE sample)
+  assert.equal(rttTracker.onAppRttSample({ rttMs: 121, nowMs: t6Clock + 200 }).accept, false);
+  // Next 8 ticks (16s): ICE responsesReceived stays 11 with stale 118ms, while fresh app ping reports 52ms
+  for (let i = 0; i < 8; i++) {
+    t6Clock += 2000;
+    const stale = rttTracker.onIcePairStats({ pairId: 'p1', currentRoundTripTime: 0.118, responsesReceived: 11, nowMs: t6Clock });
+    assert.equal(stale.fresh, false, 'T6: unchanged responsesReceived must be rejected as stale ICE RTT');
+    const app = rttTracker.onAppRttSample({ rttMs: 52, nowMs: t6Clock });
+    assert.equal(app.accept, true, 'T6: fresh app ping RTT must take over once ICE STUN is >1.5s old');
+    t6Pipe.handleRttFeedback(app.rttMs);
+  }
+  assert.ok(
+    t6Pipe.getStats().currentBitrateKbps >= 2912,
+    'T6: 22s stale ICE 118ms spike must NEVER slash bitrate down toward 800kbps when live ping RTT recovered to 52ms'
+  );
+  // Next genuine STUN response #12 must be accepted even if RTT value is unchanged
+  t6Clock += 2000;
+  const sNext = rttTracker.onIcePairStats({ pairId: 'p1', currentRoundTripTime: 0.052, responsesReceived: 12, nowMs: t6Clock });
+  assert.equal(sNext.fresh, true, 'T6: incremented responsesReceived must mark ICE sample fresh');
+
+  // Light interactive desktop motion (~30% of 2600 = ~780 kbps) must ramp above 2600 kbps on clean WAN
+  let lightClock = 1100000;
+  const lightPipe = createMachHostPipeline({ getDataChannel: () => idleDc, nowFn: () => lightClock });
+  lightPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2600, minKbps: 800, isWanPath: true });
+  const lightFrame = new Uint8Array(24 + 50000); // 50KB per 500ms = ~800 kbps (~31% of 2600)
+  lightFrame[0] = 0x41; lightFrame[1] = 0x4d; lightFrame[2] = 0x01;
+  lightFrame[3] = encodeAmf1Flags({ keyframe: false, hasConfig: false, codec: 'hevc' });
+  lightPipe.handleSidecarFrame(lightFrame);
+  lightClock += 500;
+  lightPipe.handleSidecarFrame(lightFrame);
+  lightClock += 2600;
+  lightPipe.handleRttFeedback(48);
+  lightClock += 2600;
+  const lightUp = lightPipe.handleRttFeedback(48);
+  assert.ok(
+    lightUp && lightUp.action === 'step_up' && lightUp.bitrateKbps > 2600,
+    'T6: light desktop interaction (~31% tx) must ramp above 2600 kbps on clean WAN'
+  );
+
+  // T7-1..T7-5: Mach WebCodecs Decoder burst-aware overload, PLI cooldown/watchdog, Drop-Stale coalescing & timestamp Ring-Map
+  {
+    const makeMockFrame = (ts, tracker) => {
+      const f = {
+        timestamp: ts,
+        displayWidth: 1920,
+        displayHeight: 1080,
+        closed: false,
+        close() {
+          if (!this.closed) {
+            this.closed = true;
+            tracker.closed += 1;
+          }
+        },
+      };
+      tracker.created += 1;
+      return f;
+    };
+
+    // T7-1: DERP 8-frame burst (decodeQueueSize 1..8) must NOT drop or emit PLI
+    let t71Now = 10000;
+    const t71Plis = [];
+    let t71Inst = null;
+    class T71Decoder {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; t71Inst = this; }
+      configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
+      decode() {}
+      close() { this.state = 'closed'; }
+    }
+    class T71Chunk { constructor(o) { Object.assign(this, o); } }
+    const t71Dec = createMachWebCodecsDecoder({
+      canvas: { width: 0, height: 0, getContext: () => null },
+      VideoDecoderCtor: T71Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      nowMs: () => t71Now,
+      onRequestPli: (r) => t71Plis.push(r),
+    });
+    t71Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    assert.equal(t71Dec.decodeFrame({ keyframe: true, ptsUs: 1000, data: new Uint8Array([0, 0, 0, 1]) }), true);
+    for (let q = 1; q <= 8; q++) {
+      t71Inst.decodeQueueSize = q;
+      t71Now += 5;
+      assert.equal(
+        t71Dec.decodeFrame({ keyframe: false, ptsUs: 1000 + q * 16667, data: new Uint8Array([0, 0, 0, 1, q]) }),
+        true,
+        `T7-1: burst q=${q} must be accepted without false overflow`
+      );
+    }
+    assert.equal(t71Dec.getStats().droppedQueueFrames, 0, 'T7-1: 8-frame DERP burst must have 0 droppedQueueFrames');
+    assert.equal(t71Plis.length, 0, 'T7-1: 8-frame DERP burst must emit 0 PLI');
+    t71Dec.close();
+
+    // T7-2: Sustained backlog (q=4 for >= 150ms) must trigger decoder_queue_overflow PLI
+    let t72Now = 20000;
+    const t72Plis = [];
+    let t72Inst = null;
+    class T72Decoder {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; t72Inst = this; }
+      configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
+      decode() {}
+      close() { this.state = 'closed'; }
+    }
+    const t72Dec = createMachWebCodecsDecoder({
+      canvas: { width: 0, height: 0, getContext: () => null },
+      VideoDecoderCtor: T72Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      nowMs: () => t72Now,
+      onRequestPli: (r) => t72Plis.push(r),
+    });
+    t72Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    t72Dec.decodeFrame({ keyframe: true, ptsUs: 1000, data: new Uint8Array([0, 0, 0, 1]) });
+    t72Inst.decodeQueueSize = 4;
+    assert.equal(t72Dec.decodeFrame({ keyframe: false, ptsUs: 17000, data: new Uint8Array([1]) }), true);
+    t72Now += 100;
+    assert.equal(t72Dec.decodeFrame({ keyframe: false, ptsUs: 33000, data: new Uint8Array([2]) }), true);
+    t72Now += 60; // total 160ms >= 150ms
+    assert.equal(t72Dec.decodeFrame({ keyframe: false, ptsUs: 50000, data: new Uint8Array([3]) }), false);
+    assert.equal(t72Dec.getStats().droppedQueueFrames, 1, 'T7-2: sustained q=4 >=150ms must drop 1 frame');
+    assert.deepEqual(t72Plis, ['decoder_queue_overflow'], 'T7-2: sustained q=4 >=150ms must trigger decoder_queue_overflow PLI');
+    t72Dec.close();
+
+    // T7-3: PLI cooldown (1000ms) + hardAbortQueueSize (>16) deferred PLI + awaitingKey watchdog anti-deadlock
+    let t73Now = 30000;
+    const t73Plis = [];
+    const t73Timers = new Map();
+    let t73NextTid = 1;
+    let t73Inst = null;
+    class T73Decoder {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; t73Inst = this; }
+      configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
+      decode() {}
+      close() { this.state = 'closed'; }
+    }
+    const t73Dec = createMachWebCodecsDecoder({
+      canvas: { width: 0, height: 0, getContext: () => null },
+      VideoDecoderCtor: T73Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      nowMs: () => t73Now,
+      setTimerFn: (fn, ms) => { const id = t73NextTid++; t73Timers.set(id, { fn, at: t73Now + ms }); return id; },
+      clearTimerFn: (id) => { t73Timers.delete(id); },
+      onRequestPli: (r) => t73Plis.push(r),
+    });
+    t73Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    t73Dec.decodeFrame({ keyframe: true, ptsUs: 1000, data: new Uint8Array([0, 0, 0, 1]) });
+    // First burst overflow (q=9) -> immediate PLI #1
+    t73Inst.decodeQueueSize = 9;
+    assert.equal(t73Dec.decodeFrame({ keyframe: false, ptsUs: 17000, data: new Uint8Array([1]) }), false);
+    assert.equal(t73Plis.length, 1);
+    // Recover via keyframe within cooldown (t+200ms)
+    t73Now += 200;
+    t73Inst.decodeQueueSize = 0;
+    assert.equal(t73Dec.decodeFrame({ keyframe: true, ptsUs: 33000, data: new Uint8Array([0, 0, 0, 1]) }), true);
+    // Within 1000ms cooldown, extreme q=17 -> drops & sets awaitingKey=true WITHOUT immediate PLI spam, schedules deferred PLI
+    t73Now += 100;
+    t73Inst.decodeQueueSize = 17;
+    assert.equal(t73Dec.decodeFrame({ keyframe: false, ptsUs: 50000, data: new Uint8Array([2]) }), false);
+    assert.equal(t73Plis.length, 1, 'T7-3: hardAbort during cooldown must not spam immediate PLI');
+    assert.equal(t73Timers.size, 1, 'T7-3: hardAbort during cooldown must schedule deferred PLI timer');
+    // Fire deferred PLI at cooldown expiry
+    const [tid, entry] = t73Timers.entries().next().value;
+    t73Timers.delete(tid);
+    t73Now = entry.at;
+    entry.fn();
+    assert.equal(t73Plis.length, 2, 'T7-3: deferred PLI must fire when cooldown expires');
+    // If still awaitingKey after 1200ms with deltas arriving, watchdog must re-emit PLI
+    t73Now += 1250;
+    t73Inst.decodeQueueSize = 0;
+    assert.equal(t73Dec.decodeFrame({ keyframe: false, ptsUs: 66000, data: new Uint8Array([3]) }), false);
+    assert.equal(t73Plis[2], 'awaiting_key_watchdog', 'T7-3: awaitingKey watchdog must prevent deadlock');
+    // Keyframe recovers cleanly
+    assert.equal(t73Dec.decodeFrame({ keyframe: true, ptsUs: 83000, data: new Uint8Array([0, 0, 0, 1]) }), true);
+    t73Dec.close();
+
+    // T7-4: Render Drop-Stale coalescing & zero VideoFrame leak (normal burst + configure + close + webglcontextlost)
+    let t74Now = 40000;
+    let t74Draws = 0;
+    const t74Frames = { created: 0, closed: 0 };
+    let t74Inst = null;
+    class T74Decoder {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; t74Inst = this; }
+      configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
+      decode() {}
+      close() { this.state = 'closed'; }
+    }
+    const t74Canvas2d = {
+      width: 0,
+      height: 0,
+      getContext(type) {
+        if (type === '2d') return { drawImage() { t74Draws += 1; } };
+        return null;
+      },
+    };
+    const t74Dec = createMachWebCodecsDecoder({
+      canvas: t74Canvas2d,
+      VideoDecoderCtor: T74Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      preferWebGl2: false,
+      nowMs: () => t74Now,
+      setTimerFn: () => 1,
+      clearTimerFn: () => {},
+    });
+    t74Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    // Burst of 3 frames with q>0 -> coalesced, 0 draws; 4th frame with q===0 -> 1 draw, all 4 closed
+    t74Inst.decodeQueueSize = 3;
+    t74Inst.init.output(makeMockFrame(1000, t74Frames));
+    t74Inst.decodeQueueSize = 2;
+    t74Inst.init.output(makeMockFrame(2000, t74Frames));
+    t74Inst.decodeQueueSize = 1;
+    t74Inst.init.output(makeMockFrame(3000, t74Frames));
+    assert.equal(t74Draws, 0, 'T7-4: intermediate burst frames with q>0 must not draw synchronously');
+    assert.equal(t74Frames.closed, 2, 'T7-4: superseded pending frames must close immediately');
+    t74Inst.decodeQueueSize = 0;
+    t74Inst.init.output(makeMockFrame(4000, t74Frames));
+    assert.equal(t74Draws, 1, 'T7-4: final burst frame with q===0 must draw once');
+    assert.equal(t74Frames.closed, 4, 'T7-4: all 4 VideoFrames must be closed with zero leak');
+    assert.equal(t74Dec.getStats().coalescedFrames, 3, 'T7-4: coalescedFrames must equal 3');
+    // configure() & close() must close any pending frame
+    t74Inst.decodeQueueSize = 2;
+    t74Inst.init.output(makeMockFrame(5000, t74Frames));
+    t74Dec.configure({ codec: 'h264', width: 1920, height: 1080 });
+    assert.equal(t74Frames.closed, 5, 'T7-4: configure() reset must close pending VideoFrame');
+    t74Inst.decodeQueueSize = 2;
+    t74Inst.init.output(makeMockFrame(6000, t74Frames));
+    t74Dec.close();
+    assert.equal(t74Frames.closed, 6, 'T7-4: close() must close pending VideoFrame');
+
+    // webglcontextlost must close pending VideoFrame
+    const glListeners = {};
+    const mockGl = {
+      VERTEX_SHADER: 1, FRAGMENT_SHADER: 2, COMPILE_STATUS: 3, LINK_STATUS: 4,
+      TEXTURE_2D: 5, TEXTURE_WRAP_S: 6, TEXTURE_WRAP_T: 7, CLAMP_TO_EDGE: 8,
+      TEXTURE_MIN_FILTER: 9, TEXTURE_MAG_FILTER: 10, LINEAR: 11, TEXTURE0: 12,
+      RGBA: 13, UNSIGNED_BYTE: 14, TRIANGLES: 15,
+      createShader: () => ({}), shaderSource() {}, compileShader() {}, getShaderParameter: () => true,
+      createProgram: () => ({}), attachShader() {}, linkProgram() {}, getProgramParameter: () => true,
+      createTexture: () => ({}), bindTexture() {}, texParameteri() {}, getUniformLocation: () => ({}),
+      viewport() {}, useProgram() {}, activeTexture() {}, texImage2D() {}, uniform1i() {}, uniform2f() {},
+      uniform1f() {}, drawArrays() {}, deleteTexture() {}, deleteProgram() {}, deleteShader() {},
+    };
+    const glCanvas = {
+      width: 0, height: 0,
+      getContext: (t) => (t === 'webgl2' ? mockGl : null),
+      addEventListener: (ev, fn) => { glListeners[ev] = fn; },
+      removeEventListener: (ev) => { delete glListeners[ev]; },
+    };
+    const glFrames = { created: 0, closed: 0 };
+    const t74GlDec = createMachWebCodecsDecoder({
+      canvas: glCanvas,
+      VideoDecoderCtor: T74Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      preferWebGl2: true,
+      nowMs: () => t74Now,
+      setTimerFn: () => 1,
+      clearTimerFn: () => {},
+    });
+    t74GlDec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    t74Inst.decodeQueueSize = 0;
+    t74Inst.init.output(makeMockFrame(7000, glFrames)); // initializes WebGL2 & attaches webglcontextlost
+    t74Inst.decodeQueueSize = 2;
+    t74Inst.init.output(makeMockFrame(8000, glFrames)); // held as pendingFrame
+    assert.equal(glFrames.closed, 1);
+    glListeners.webglcontextlost({ preventDefault() {} });
+    assert.equal(glFrames.closed, 2, 'T7-4: webglcontextlost must close pending VideoFrame');
+    t74GlDec.close();
+
+    // T7-5: timestamp Ring-Map (cap 64) measures true per-frame decode latency
+    let t75Now = 50000;
+    const t75Frames = { created: 0, closed: 0 };
+    let t75Inst = null;
+    class T75Decoder {
+      constructor(init) { this.init = init; this.state = 'unconfigured'; this.decodeQueueSize = 0; t75Inst = this; }
+      configure() { this.state = 'configured'; }
+      reset() { this.state = 'unconfigured'; }
+      decode() {}
+      close() { this.state = 'closed'; }
+    }
+    const t75Dec = createMachWebCodecsDecoder({
+      canvas: { width: 0, height: 0, getContext: () => null },
+      VideoDecoderCtor: T75Decoder,
+      EncodedVideoChunkCtor: T71Chunk,
+      nowMs: () => t75Now,
+    });
+    t75Dec.configure({ codec: 'hevc', width: 1920, height: 1080 });
+    t75Dec.decodeFrame({ keyframe: true, ptsUs: 1000, data: new Uint8Array([0, 0, 0, 1]) });
+    // Submit 70 frames (>64 cap), each 10ms apart
+    for (let i = 1; i <= 70; i++) {
+      t75Now += 10;
+      t75Dec.decodeFrame({ keyframe: false, ptsUs: 1000 + i * 1000, data: new Uint8Array([i]) });
+    }
+    // Frame 68 was submitted at 50000 + 680 = 50680; now is 50700 -> advance +3ms -> true decodeMs = 23ms (not 3ms from lastSubmitAt!)
+    t75Now += 3;
+    t75Inst.init.output(makeMockFrame(1000 + 68 * 1000, t75Frames));
+    assert.equal(t75Dec.getStats().lastDecodeMs, 23, 'T7-5: lastDecodeMs must match frame timestamp submit time, not overwritten lastSubmitAt');
+    t75Dec.close();
+  }
+
+  // T8-1..T8-4: Dynamic WAN SCTP thresholds, PLI coalescing, mid-waterline anti-freeze, minBitrateKbps=500 & new telemetry
+  {
+    const makeFrameBuf = (isKey, payloadLen = 128) => {
+      const b = new Uint8Array(24 + payloadLen);
+      b[0] = 0x41; b[1] = 0x4d; b[2] = 0x01;
+      b[3] = encodeAmf1Flags({ keyframe: isKey, hasConfig: isKey, codec: 'hevc' });
+      return b;
+    };
+
+    // T8-1: Dynamic WAN thresholds at 800 kbps vs LAN zero regression
+    let t81Clock = 2000000;
+    const t81Dc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+    const t81Pipe = createMachHostPipeline({ getDataChannel: () => t81Dc, nowFn: () => t81Clock });
+    t81Pipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 1000, minKbps: 800, isWanPath: true });
+    // At 1000 kbps (125 KB/s), effStepDown = max(24KB, 15KB) = 24KB; 25KB triggers bp_cut (1000 -> 850)
+    t81Dc.bufferedAmount = 25 * 1024;
+    assert.equal(t81Pipe.handleSidecarFrame(makeFrameBuf(false)).sent, true, 'T8-1: 25KB < 32KB baseDeltaDrop must still send');
+    assert.equal(t81Pipe.getStats().currentBitrateKbps, 850, 'T8-1: 25KB > 24KB effStepDown must trigger bp_cut at 800-1000 kbps WAN');
+    // Send IDR -> enters 400ms keyframe grace where effDeltaDrop = 48KB -> 40KB must NOT drop
+    t81Dc.bufferedAmount = 0;
+    assert.equal(t81Pipe.handleSidecarFrame(makeFrameBuf(true, 20000)).sent, true);
+    t81Clock += 100;
+    t81Dc.bufferedAmount = 40 * 1024;
+    assert.equal(t81Pipe.handleSidecarFrame(makeFrameBuf(false)).sent, true, 'T8-1: within 400ms keyframe grace at 850kbps, 40KB < 48KB must not drop');
+    // Past 400ms grace: baseDeltaDrop = 32KB -> 34KB triggers backpressure_drop_delta
+    t81Clock += 400;
+    t81Dc.bufferedAmount = 34 * 1024;
+    assert.equal(t81Pipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'backpressure_drop_delta', 'T8-1: 34KB > 32KB baseDeltaDrop must drop delta on WAN');
+    // LAN path: 200KB must neither step down nor drop
+    const t81LanDc = { readyState: 'open', bufferedAmount: 200 * 1024, sent: [], send(b) { this.sent.push(b); } };
+    const t81LanPipe = createMachHostPipeline({ getDataChannel: () => t81LanDc, nowFn: () => t81Clock });
+    t81LanPipe.configure({ bitrateKbps: 40000, initialBitrateKbps: 20000, minKbps: 800, isWanPath: false });
+    assert.equal(t81LanPipe.handleSidecarFrame(makeFrameBuf(false)).sent, true, 'T8-1: LAN 200KB must not drop');
+    assert.equal(t81LanPipe.getStats().currentBitrateKbps, 20000, 'T8-1: LAN 200KB must not step down');
+
+    // T8-2: Backpressure PLI coalescing (suppress external PLIs during needIdrAfterDrain, emit 1 merged IDR on drain)
+    let t82Clock = 2100000;
+    const t82Idrs = [];
+    const t82Dc = { readyState: 'open', bufferedAmount: 40 * 1024, sent: [], send(b) { this.sent.push(b); } };
+    const t82Pipe = createMachHostPipeline({
+      getDataChannel: () => t82Dc,
+      nowFn: () => t82Clock,
+      onRequestIdr: (r) => t82Idrs.push(r),
+    });
+    t82Pipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 800, minKbps: 800, isWanPath: true });
+    assert.equal(t82Pipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'backpressure_drop_delta');
+    t82Clock += 250;
+    assert.equal(t82Pipe.handlePli('frame_gap'), false, 'T8-2: external frame_gap PLI must be suppressed during needIdrAfterDrain');
+    t82Clock += 250;
+    assert.equal(t82Pipe.handlePli('decoder_queue_overflow'), false, 'T8-2: external overflow PLI must be suppressed during needIdrAfterDrain');
+    assert.equal(t82Idrs.length, 0, 'T8-2: 0 IDR emitted while queue still congested');
+    // Drain below effDrainResume (8KB) -> emits single merged IDR
+    t82Dc.bufferedAmount = 4 * 1024;
+    t82Clock += 50;
+    assert.equal(t82Pipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'awaiting_idr_after_drop');
+    assert.deepEqual(t82Idrs, ['backpressure_drain'], 'T8-2: drain below 8KB must emit exactly 1 merged IDR');
+
+    // T8-2b: When lastPliAt is < 200ms ago, throttled backpressure_drain must NOT burn 1500ms cooldown;
+    // once >200ms passes it emits immediately and records into machNative.timeline
+    let t82bClock = 2150000;
+    const t82bIdrs = [];
+    const t82bDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+    const t82bPipe = createMachHostPipeline({
+      getDataChannel: () => t82bDc,
+      nowFn: () => t82bClock,
+      onRequestIdr: (r) => t82bIdrs.push(r),
+    });
+    t82bPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 800, minKbps: 800, isWanPath: true });
+    // Fire an unthrottled PLI at t=0 -> sets lastPliAt = t82bClock
+    assert.equal(t82bPipe.handlePli('manual_refresh'), true);
+    assert.deepEqual(t82bIdrs, ['manual_refresh']);
+    // 50ms later, queue spikes and drops delta -> needIdrAfterDrain=true
+    t82bClock += 50;
+    t82bDc.bufferedAmount = 40 * 1024;
+    assert.equal(t82bPipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'backpressure_drop_delta');
+    // 50ms later (total 100ms < 200ms pliThrottleMs), queue drains below 8KB -> throttled, must NOT lock 1500ms cooldown
+    t82bClock += 50;
+    t82bDc.bufferedAmount = 4 * 1024;
+    assert.equal(t82bPipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'awaiting_idr_after_drop');
+    assert.equal(t82bIdrs.length, 1, 'T8-2b: within 200ms pliThrottleMs, backpressure_drain must be throttled');
+    // Advance +120ms (total 220ms >= 200ms, well under 1500ms) -> must immediately emit backpressure_drain
+    t82bClock += 120;
+    assert.equal(t82bPipe.handleSidecarFrame(makeFrameBuf(false)).reason, 'awaiting_idr_after_drop');
+    assert.deepEqual(t82bIdrs, ['manual_refresh', 'backpressure_drain'], 'T8-2b: throttled drain PLI must not burn 1500ms cooldown');
+    // Advance +500ms to flush timeline sample and verify backpressure_drain is recorded
+    t82bClock += 500;
+    t82bPipe.handleSidecarFrame(makeFrameBuf(false));
+    const t82bTl = t82bPipe.getTimeline(5);
+    assert.ok(
+      t82bTl.some((s) => s.pliRxCount >= 1 && s.lastPliReason === 'backpressure_drain'),
+      'T8-2b: backpressure_drain must be recorded in machNative.timeline for A/B parity'
+    );
+
+    // T8-3: Mid-waterline PLI anti-freeze (buffered=28KB > 24KB effStepDown, < 32KB baseDeltaDrop, needIdrAfterDrain=false)
+    let t83Clock = 2200000;
+    const t83IdrsA = [];
+    const t83DcA = { readyState: 'open', bufferedAmount: 28 * 1024, sent: [], send(b) { this.sent.push(b); } };
+    const t83PipeA = createMachHostPipeline({
+      getDataChannel: () => t83DcA,
+      nowFn: () => t83Clock,
+      onRequestIdr: (r) => t83IdrsA.push(r),
+    });
+    t83PipeA.configure({ bitrateKbps: 12000, initialBitrateKbps: 800, minKbps: 800, isWanPath: true });
+    assert.equal(t83PipeA.handlePli('frame_gap'), false, 'T8-3a: PLI at 28KB > 24KB effStepDown must be deferred');
+    assert.equal(t83IdrsA.length, 0);
+    // Drop to 6KB (< 8KB effDrainResume) -> next frame immediately flushes deferred PLI
+    t83DcA.bufferedAmount = 6 * 1024;
+    t83Clock += 50;
+    t83PipeA.handleSidecarFrame(makeFrameBuf(false));
+    assert.deepEqual(t83IdrsA, ['frame_gap'], 'T8-3a: dropping below 8KB must immediately flush deferred PLI');
+
+    // T8-3b: Hovering at 20KB (between 8KB and 24KB) for >= 600ms -> force-emits deferred PLI
+    let t83ClockB = 2300000;
+    const t83IdrsB = [];
+    const t83DcB = { readyState: 'open', bufferedAmount: 28 * 1024, sent: [], send(b) { this.sent.push(b); } };
+    const t83PipeB = createMachHostPipeline({
+      getDataChannel: () => t83DcB,
+      nowFn: () => t83ClockB,
+      onRequestIdr: (r) => t83IdrsB.push(r),
+    });
+    t83PipeB.configure({ bitrateKbps: 12000, initialBitrateKbps: 800, minKbps: 800, isWanPath: true });
+    assert.equal(t83PipeB.handlePli('frame_gap'), false);
+    t83DcB.bufferedAmount = 20 * 1024;
+    t83ClockB += 300;
+    t83PipeB.handleSidecarFrame(makeFrameBuf(false));
+    assert.equal(t83IdrsB.length, 0, 'T8-3b: must wait before 600ms timeout while hovering at 20KB');
+    t83ClockB += 350; // total 650ms >= 600ms
+    t83PipeB.handleSidecarFrame(makeFrameBuf(false));
+    assert.deepEqual(t83IdrsB, ['frame_gap'], 'T8-3b: hovering <=24KB for >=600ms must force-flush deferred PLI');
+
+    // T8-4: Forward-compat minKbps=800 default vs explicit minKbps=500 + reorderGrace stats + sanitizeRxDiag passthrough
+    let t84Clock = 2400000;
+    const t84Dc = { readyState: 'open', bufferedAmount: 40 * 1024, sent: [], send(b) { this.sent.push(b); } };
+    const t84PipeDef = createMachHostPipeline({ getDataChannel: () => t84Dc, nowFn: () => t84Clock });
+    t84PipeDef.configure({ bitrateKbps: 12000, initialBitrateKbps: 800, isWanPath: true });
+    t84PipeDef.handleSidecarFrame(makeFrameBuf(false));
+    assert.equal(t84PipeDef.getStats().currentBitrateKbps, 800, 'T8-4: default minKbps=800 must clamp at 800 for legacy sidecar compat');
+
+    const t84Pipe500 = createMachHostPipeline({ getDataChannel: () => t84Dc, nowFn: () => t84Clock });
+    t84Pipe500.configure({ bitrateKbps: 12000, initialBitrateKbps: 700, minKbps: 500, isWanPath: true });
+    t84Pipe500.handleSidecarFrame(makeFrameBuf(false));
+    assert.equal(t84Pipe500.getStats().currentBitrateKbps, 595, 'T8-4: explicit minKbps=500 must allow step-down below 800');
+
+    // Reassembler reorderGraceTriggers & reorderGraceMaxWaitMs
+    const {
+      createMachFrameReassembler: createT84Reasm,
+      fragmentMachFrame: fragT84,
+    } = await import('../renderer/engines/mach/mach-packet.mjs');
+    let t84ReasmClock = 2500000;
+    const t84Reasm = createT84Reasm({
+      nowFn: () => t84ReasmClock,
+      setTimerFn: () => 1,
+      clearTimerFn: () => {},
+    });
+    const kFlags = encodeAmf1Flags({ keyframe: true, hasConfig: true, codec: 'hevc' });
+    const dFlags = encodeAmf1Flags({ keyframe: false, hasConfig: false, codec: 'hevc' });
+    const p1 = fragT84(new Uint8Array(64), { frameId: 1, ptsUs: 1000, width: 1920, height: 1080, flags: kFlags, maxPayloadBytes: 1200 });
+    const p2 = fragT84(new Uint8Array(2400), { frameId: 2, ptsUs: 17000, width: 1920, height: 1080, flags: dFlags, maxPayloadBytes: 1200 });
+    const p3 = fragT84(new Uint8Array(64), { frameId: 3, ptsUs: 33000, width: 1920, height: 1080, flags: dFlags, maxPayloadBytes: 1200 });
+    t84Reasm.pushPacket(p1[0]);
+    t84ReasmClock += 5;
+    t84Reasm.pushPacket(p2[0]); // frame 2 frag 0/2
+    t84ReasmClock += 4;
+    t84Reasm.pushPacket(p3[0]); // frame 3 completes early -> held in grace
+    t84ReasmClock += 9;
+    t84Reasm.pushPacket(p2[1]); // frame 2 completes -> flushes frame 3 after 9ms wait
+    const rStats84 = t84Reasm.getStats();
+    assert.equal(rStats84.reorderGraceTriggers, 1, 'T8-4: reorderGraceTriggers must increment to 1');
+    assert.equal(rStats84.reorderGraceMaxWaitMs, 9, 'T8-4: reorderGraceMaxWaitMs must record 9ms');
+
+    // encoder-diagnostics.cjs sanitizeRxDiag passthrough
+    const { updateEncoderDiagnostics, clearEncoderDiagnostics } = require('../electron/modules/encoder-diagnostics.cjs');
+    const snap84 = updateEncoderDiagnostics({
+      pipeline: 'mach_native',
+      rx: {
+        rxFps: 60,
+        reorderGraceTriggers: 3,
+        reorderGraceMaxWaitMs: 14,
+        coalescedFrames: 5,
+      },
+    });
+    assert.equal(snap84.rx.reorderGraceTriggers, 3, 'T8-4: sanitizeRxDiag must pass reorderGraceTriggers');
+    assert.equal(snap84.rx.reorderGraceMaxWaitMs, 14, 'T8-4: sanitizeRxDiag must pass reorderGraceMaxWaitMs');
+    assert.equal(snap84.rx.coalescedFrames, 5, 'T8-4: sanitizeRxDiag must pass coalescedFrames');
+    clearEncoderDiagnostics();
+
+    // T8-5: Phase 1.5 precision收口 — bp_cut ceiling/safeCap, rtt_idle_jitter drop guard, high-RTT WAN 1400kbps static heal cap
+    // T8-5a: bp_cut sets congestionCeilingKbps (<= 1.05x) and caps post-clear static self-heal at <= 1.15x
+    let t85aClock = 3000000;
+    const t85aDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+    const t85aPipe = createMachHostPipeline({ getDataChannel: () => t85aDc, nowFn: () => t85aClock });
+    t85aPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 1600, minKbps: 800, isWanPath: true });
+    // Establish static low-traffic sample (sentFrames > 0, tiny actualTxKbps) & 48ms baseline RTT
+    t85aPipe.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85aClock += 600;
+    t85aPipe.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85aPipe.handleRttFeedback(48);
+    // Trigger bp_cut via bufferedAmount > effStepDown (1600kbps -> 200KB/s -> 24KB effStepDown; 26KB < 32KB baseDeltaDrop)
+    t85aClock += 2600;
+    t85aDc.bufferedAmount = 26 * 1024;
+    t85aPipe.handleSidecarFrame(makeFrameBuf(false, 64));
+    const afterBp = t85aPipe.getStats();
+    const expectedNewBr = Math.round(1600 * 0.85); // 1360
+    assert.equal(afterBp.currentBitrateKbps, expectedNewBr, 'T8-5a: bp_cut must step down 1600 -> 1360');
+    assert.ok(
+      afterBp.congestionCeilingKbps !== null && afterBp.congestionCeilingKbps <= Math.round(expectedNewBr * 1.05),
+      'T8-5a: bp_cut must establish congestionCeilingKbps <= 1.05x newBitrate'
+    );
+    // Drain & wait >20s clean static RTT so congestionCeilingKbps clears; static self-heal must stay <= 1.15x (1564)
+    t85aDc.bufferedAmount = 0;
+    t85aClock += 21000;
+    for (let i = 0; i < 12; i++) {
+      t85aClock += 2600;
+      t85aPipe.handleRttFeedback(48);
+    }
+    const maxSafeCap = Math.round(expectedNewBr * 1.15); // 1564
+    assert.equal(t85aPipe.getStats().congestionCeilingKbps, null, 'T8-5a: congestionCeilingKbps must clear after 20s clean');
+    assert.ok(
+      t85aPipe.getStats().currentBitrateKbps <= maxSafeCap,
+      `T8-5a: static self-heal after bp_cut must not exceed safeCap ${maxSafeCap} (got ${t85aPipe.getStats().currentBitrateKbps})`
+    );
+
+    // T8-5b: Backpressure drop (low actualTxKbps + hadDropsSinceLastRtt=true) + severe RTT spike must classify as rtt_bloat (not rtt_idle_jitter)
+    let t85bClock = 3100000;
+    const t85bDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+    const t85bPipe = createMachHostPipeline({ getDataChannel: () => t85bDc, nowFn: () => t85bClock });
+    t85bPipe.configure({ bitrateKbps: 12000, initialBitrateKbps: 2000, minKbps: 800, isWanPath: true });
+    // Produce low actualTxKbps sample (< 0.5x currentBitrateKbps)
+    t85bPipe.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85bClock += 600;
+    t85bPipe.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85bPipe.handleRttFeedback(50);
+    // Trigger backpressure_drop_delta so hadDropsSinceLastRtt becomes true (without triggering bp_cut via keyframe grace or wait cooldown)
+    t85bClock += 2600;
+    t85bDc.bufferedAmount = 80 * 1024;
+    assert.equal(t85bPipe.handleSidecarFrame(makeFrameBuf(false, 64)).reason, 'backpressure_drop_delta');
+    // Drain buffer to 0 so hasQueuePressure=false, wait past 2500ms cooldown, feed severe RTT spike -> must be rtt_bloat with ceiling
+    t85bDc.bufferedAmount = 0;
+    t85bClock += 2600;
+    const bloatRes = t85bPipe.handleRttFeedback(240);
+    assert.ok(bloatRes && bloatRes.action === 'step_down' && bloatRes.saturated === true, 'T8-5b: drops + RTT spike must be saturated step_down');
+    const t85bTlLast = t85bPipe.getTimeline(1)[0];
+    assert.equal(
+      t85bPipe.getStats().lastAbrEvent || (t85bTlLast && t85bTlLast.lastAbrEvent),
+      'rtt_bloat',
+      'T8-5b: must classify as rtt_bloat rather than rtt_idle_jitter'
+    );
+    assert.ok(t85bPipe.getStats().congestionCeilingKbps !== null, 'T8-5b: rtt_bloat must establish congestionCeilingKbps');
+
+    // T8-5c: High-latency WAN (baselineRttMs=185ms) caps static self-heal at 1400 kbps, while 48ms WAN still heals above 1400 toward 2600
+    let t85cClock = 3200000;
+    const t85cDc = { readyState: 'open', bufferedAmount: 0, sent: [], send(b) { this.sent.push(b); } };
+    const t85cHigh = createMachHostPipeline({ getDataChannel: () => t85cDc, nowFn: () => t85cClock });
+    t85cHigh.configure({ bitrateKbps: 12000, initialBitrateKbps: 1100, minKbps: 800, isWanPath: true });
+    t85cHigh.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85cClock += 600;
+    t85cHigh.handleSidecarFrame(makeFrameBuf(false, 64));
+    for (let i = 0; i < 16; i++) {
+      t85cClock += 2600;
+      t85cHigh.handleRttFeedback(185);
+    }
+    assert.equal(
+      t85cHigh.getStats().currentBitrateKbps,
+      1400,
+      `T8-5c: 185ms high-RTT WAN static self-heal must stop at 1400 kbps (got ${t85cHigh.getStats().currentBitrateKbps})`
+    );
+
+    let t85cCtrlClock = 3300000;
+    const t85cCtrl = createMachHostPipeline({ getDataChannel: () => t85cDc, nowFn: () => t85cCtrlClock });
+    t85cCtrl.configure({ bitrateKbps: 12000, initialBitrateKbps: 1100, minKbps: 800, isWanPath: true });
+    t85cCtrl.handleSidecarFrame(makeFrameBuf(false, 64));
+    t85cCtrlClock += 600;
+    t85cCtrl.handleSidecarFrame(makeFrameBuf(false, 64));
+    for (let i = 0; i < 16; i++) {
+      t85cCtrlClock += 2600;
+      t85cCtrl.handleRttFeedback(48);
+    }
+    assert.ok(
+      t85cCtrl.getStats().currentBitrateKbps > 1400 && t85cCtrl.getStats().currentBitrateKbps <= 2600,
+      `T8-5c: 48ms direct WAN control must still static self-heal above 1400 toward 2600 (got ${t85cCtrl.getStats().currentBitrateKbps})`
+    );
+  }
 }
 
 await runInputGuardAndCursorUxTests();

@@ -125,6 +125,10 @@ function createMachNativeManager({
             h264444: parsed.h264444 === true,
             h264420: parsed.h264420 === true,
             maxFps: Number.isFinite(Number(parsed.maxFps)) ? Math.round(Number(parsed.maxFps)) : 60,
+            minBitrateKbps:
+              Number.isFinite(Number(parsed.minBitrateKbps)) && Number(parsed.minBitrateKbps) >= 500
+                ? Math.round(Number(parsed.minBitrateKbps))
+                : 800,
           });
         } catch {
           finish({ supported: false, reason: 'probe_parse_failed', vendor: 'unknown', captureApis: [] });

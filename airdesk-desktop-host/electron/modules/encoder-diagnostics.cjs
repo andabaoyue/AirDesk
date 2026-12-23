@@ -70,6 +70,9 @@ function sanitizeRxDiag(rx) {
     reasmDrops: isNum(rx.reasmDrops) ? Math.round(rx.reasmDrops) : null,
     reasmPlis: isNum(rx.reasmPlis) ? Math.round(rx.reasmPlis) : null,
     decQueueDrops: isNum(rx.decQueueDrops) ? Math.round(rx.decQueueDrops) : null,
+    reorderGraceTriggers: isNum(rx.reorderGraceTriggers) ? Math.round(rx.reorderGraceTriggers) : null,
+    reorderGraceMaxWaitMs: isNum(rx.reorderGraceMaxWaitMs) ? Math.round(rx.reorderGraceMaxWaitMs) : null,
+    coalescedFrames: isNum(rx.coalescedFrames) ? Math.round(rx.coalescedFrames) : null,
     canvasW: isNum(rx.canvasW) ? Math.round(rx.canvasW) : null,
     canvasH: isNum(rx.canvasH) ? Math.round(rx.canvasH) : null,
   };

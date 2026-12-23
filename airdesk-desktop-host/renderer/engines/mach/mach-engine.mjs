@@ -117,7 +117,7 @@ export function createMachEngine() {
               ? 20000
               : 10000;
       const startRaw = Number(requestedStartKbps) > 0 ? Math.round(Number(requestedStartKbps)) : defaultStart;
-      const startKbps = Math.max(wanScoped ? 800 : 2000, Math.min(maxKbps, startRaw));
+      const startKbps = Math.max(wanScoped ? 500 : 2000, Math.min(maxKbps, startRaw));
 
       // Keep a flexible GCC pressure-relief floor (<= 60% of maxKbps) so transient Wi-Fi jitter
       // never triggers NACK storms or 400ms+ JitterBuffer bloat.
@@ -129,8 +129,8 @@ export function createMachEngine() {
             ? 8000
             : 6000;
       const minRaw = Number(requestedMinKbps) > 0 ? Math.round(Number(requestedMinKbps)) : defaultMin;
-      const maxAllowedMin = Math.max(wanScoped ? 800 : 1000, Math.floor(maxKbps * 0.6));
-      const minKbps = Math.max(wanScoped ? 800 : 1000, Math.min(startKbps, Math.min(maxAllowedMin, minRaw)));
+      const maxAllowedMin = Math.max(wanScoped ? 500 : 1000, Math.floor(maxKbps * 0.6));
+      const minKbps = Math.max(wanScoped ? 500 : 1000, Math.min(startKbps, Math.min(maxAllowedMin, minRaw)));
 
       state.baseMaxKbps = maxKbps;
       state.minFloorKbps = minKbps;
