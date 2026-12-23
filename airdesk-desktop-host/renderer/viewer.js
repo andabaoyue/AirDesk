@@ -1119,7 +1119,55 @@ function clearPendingEngineSwitch() {
   pendingEngineSwitchTarget = null;
 }
 
-function requestSessionEngineSwitch(nextMode, force = false) {
+// B7-11: Non-blocking modal confirm dialog (never freezes WebCodecs frame pump or WS heartbeats like window.confirm).
+let activeConfirmResolver = null;
+function showViewerConfirm(message) {
+  const modal = document.getElementById('vConfirmModal');
+  const msgEl = document.getElementById('vConfirmModalMsg');
+  const okBtn = document.getElementById('vConfirmModalOkBtn');
+  const cancelBtn = document.getElementById('vConfirmModalCancelBtn');
+  if (!modal || !msgEl || !okBtn || !cancelBtn) {
+    return Promise.resolve(true);
+  }
+  if (activeConfirmResolver) {
+    activeConfirmResolver(false);
+    activeConfirmResolver = null;
+  }
+  const prevFocus = document.activeElement;
+  msgEl.textContent = String(message || '');
+  modal.style.display = 'flex';
+  okBtn.focus();
+  return new Promise((resolve) => {
+    const finish = (val) => {
+      modal.style.display = 'none';
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      modal.onclick = null;
+      document.removeEventListener('keydown', onKey, true);
+      if (activeConfirmResolver === finish) activeConfirmResolver = null;
+      if (prevFocus && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus(); } catch {}
+      }
+      resolve(Boolean(val));
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish(false);
+      }
+    };
+    activeConfirmResolver = finish;
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    modal.onclick = (ev) => {
+      if (ev.target === modal) finish(false);
+    };
+    document.addEventListener('keydown', onKey, true);
+  });
+}
+
+async function requestSessionEngineSwitch(nextMode, force = false) {
   const normalized = normalizeEngineMode(nextMode);
   if (!ws || ws.readyState !== WebSocket.OPEN || !pc) {
     activeEngineMode = normalized;
@@ -1138,10 +1186,14 @@ function requestSessionEngineSwitch(nextMode, force = false) {
   }
   if (!force) {
     const label = normalized === ENGINE_MODES.MACH ? '音爆 · Mach' : '巡航 · Cruise';
-    const ok = window.confirm(
+    const ok = await showViewerConfirm(
       `切换至「${label}」将短暂重启媒体通道（约 1 秒），键鼠与认证会话保持不断开。是否继续？`
     );
-    if (!ok) return false;
+    if (!ok) {
+      if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+      return false;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN || !pc || pendingEngineSwitchTarget) return false;
   }
   pendingEngineSwitchTarget = normalized;
   if (pendingEngineSwitchTimer) clearTimeout(pendingEngineSwitchTimer);
@@ -4303,10 +4355,23 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       updateHudUi();
     } else if (msg.type === 'session:engine_ready') {
       if (msg.ok === false && msg.busyMcp === true) {
-        const forceOk = window.confirm(
+        // Pause switch timeout while waiting for non-blocking user confirmation so reading >10s doesn't clear pendingEngineSwitchTarget.
+        if (pendingEngineSwitchTimer) {
+          clearTimeout(pendingEngineSwitchTimer);
+          pendingEngineSwitchTimer = null;
+        }
+        const forceOk = await showViewerConfirm(
           '被控端当前有正在执行的 AI / MCP 任务。是否中断在途任务并强制切换引擎模式？'
         );
         if (forceOk && pendingEngineSwitchTarget) {
+          pendingEngineSwitchTimer = setTimeout(() => {
+            pendingEngineSwitchTimer = null;
+            if (pendingEngineSwitchTarget) {
+              pendingEngineSwitchTarget = null;
+              if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+              setViewerStatus('引擎模式切换超时，请重试', true);
+            }
+          }, ENGINE_SWITCH_TIMEOUT_MS);
           sendWs({
             type: 'session:engine_switch',
             engineMode: pendingEngineSwitchTarget,
@@ -5622,8 +5687,18 @@ async function initViewer() {
   const trafficModal = document.getElementById('trafficStatsModal');
   const btnCloseTrafficModal = document.getElementById('btnCloseTrafficModal');
   const btnClearTrafficStats = document.getElementById('btnClearTrafficStats');
+  let trafficModalPrevFocus = null;
+  const closeTrafficModal = () => {
+    if (!trafficModal || trafficModal.style.display === 'none') return;
+    trafficModal.style.display = 'none';
+    if (trafficModalPrevFocus && typeof trafficModalPrevFocus.focus === 'function') {
+      try { trafficModalPrevFocus.focus(); } catch {}
+    }
+    trafficModalPrevFocus = null;
+  };
   if (btnTrafficStats && trafficModal) {
     btnTrafficStats.onclick = async () => {
+      trafficModalPrevFocus = document.activeElement;
       if (window.airdeskAPI && typeof window.airdeskAPI.viewerGetTrafficStats === 'function') {
         try {
           const latest = await window.airdeskAPI.viewerGetTrafficStats();
@@ -5631,21 +5706,27 @@ async function initViewer() {
         } catch {}
       }
       trafficModal.style.display = 'flex';
+      if (btnCloseTrafficModal) btnCloseTrafficModal.focus();
     };
   }
   if (btnCloseTrafficModal && trafficModal) {
-    btnCloseTrafficModal.onclick = () => {
-      trafficModal.style.display = 'none';
-    };
+    btnCloseTrafficModal.onclick = closeTrafficModal;
   }
   if (trafficModal) {
     trafficModal.onclick = (ev) => {
-      if (ev.target === trafficModal) trafficModal.style.display = 'none';
+      if (ev.target === trafficModal) closeTrafficModal();
     };
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && trafficModal.style.display !== 'none') {
+        ev.preventDefault();
+        closeTrafficModal();
+      }
+    });
   }
   if (btnClearTrafficStats) {
     btnClearTrafficStats.onclick = async () => {
-      if (!window.confirm('确定清空全部累计流量和历史连接记录吗？此操作不可撤销。')) return;
+      const ok = await showViewerConfirm('确定清空全部累计流量和历史连接记录吗？此操作不可撤销。');
+      if (!ok) return;
       if (window.airdeskAPI && typeof window.airdeskAPI.viewerClearTrafficStats === 'function') {
         try {
           const cleared = await window.airdeskAPI.viewerClearTrafficStats();

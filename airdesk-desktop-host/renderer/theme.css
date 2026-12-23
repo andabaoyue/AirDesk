@@ -2549,7 +2549,7 @@ body.viewer-popout-mode #vHudCollapseBtn,
 }
 
 .viewer-cursor-hint-bar.is-warn {
-  border-color: var(--warning, #f59e0b);
+  border-color: var(--warn, #f59e0b);
 }
 
 .viewer-esc-hold-bar {

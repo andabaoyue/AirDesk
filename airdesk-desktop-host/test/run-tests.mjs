@@ -73,12 +73,16 @@ for (const file of cjsFiles) {
 
 const mjsFiles = [
   ...collectFiles(path.join(rootDir, 'renderer', 'modules'), '.mjs'),
+  ...collectFiles(path.join(rootDir, 'renderer', 'engines'), '.mjs'),
+  ...collectFiles(path.join(rootDir, 'scripts'), '.mjs'),
+  ...collectFiles(path.join(rootDir, 'bin'), '.mjs'),
   ...collectFiles(path.join(rootDir, 'test'), '.mjs'),
 ];
-assert.ok(mjsFiles.length >= 5, 'Expected at least 5 .mjs files across renderer/modules and test/');
+assert.ok(mjsFiles.length >= 5, 'Expected at least 5 .mjs files across renderer/modules, engines, scripts, bin, and test/');
 for (const file of mjsFiles) {
   execFileSync(process.execPath, ['--check', file], { stdio: 'inherit' });
 }
+execFileSync(process.execPath, ['--check', path.join(rootDir, 'renderer', 'viewer.js')], { stdio: 'inherit' });
 
 const hostJsPath = path.join(rootDir, 'renderer', 'host.js');
 execFileSync(process.execPath, ['--input-type=module', '--check'], {
@@ -13143,6 +13147,39 @@ async function runBatch11Tests() {
 
 await runBatch11Tests();
 
+// v0.28.1 Batch 12A+12B Regressions (B7-10 CSS/lint, B7-11 a11y & non-blocking confirm, B7-12 static DOM ID & syntax gates)
+async function runBatch12Tests() {
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'theme.css'), 'utf8');
+
+  // 1. B7-12: Static DOM ID cross-check for all el('...') bindings in viewer.js against index.html
+  const htmlIds = new Set();
+  for (const m of htmlSrc.matchAll(/\bid="([^"]+)"/g)) {
+    htmlIds.add(m[1]);
+  }
+  const missingViewerIds = [];
+  for (const m of viewerSrc.matchAll(/\bel\(['"]([A-Za-z0-9_-]+)['"]\)/g)) {
+    if (!htmlIds.has(m[1])) missingViewerIds.push(m[1]);
+  }
+  assert.deepEqual(
+    missingViewerIds,
+    [],
+    `B7-12: viewer.js el(...) references missing DOM IDs in index.html: ${missingViewerIds.join(', ')}`
+  );
+
+  // 2. B7-10: No undefined var(--warning) in theme.css
+  assert.ok(!/var\(\s*--warning\b/.test(cssSrc), 'B7-10: theme.css must use var(--warn) instead of undefined var(--warning)');
+
+  // 3. B7-11: Zero synchronous window.confirm() in viewer.js; a11y attributes & Escape close on trafficStatsModal
+  assert.ok(!viewerSrc.includes('window.confirm('), 'B7-11: viewer.js must not call blocking window.confirm()');
+  assert.ok(viewerSrc.includes('function showViewerConfirm(') && htmlSrc.includes('id="vConfirmModal"'), 'B7-11: viewer must use non-blocking #vConfirmModal');
+  assert.ok(htmlSrc.includes('id="vHudDisplaySelect" aria-label='), 'B7-11: #vHudDisplaySelect must have aria-label');
+  assert.ok(viewerSrc.includes("ev.key === 'Escape' && trafficModal.style.display !== 'none'"), 'B7-11: #trafficStatsModal must close on Escape and restore focus');
+}
+
+await runBatch12Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B.`
 );

@@ -969,9 +969,9 @@
             </span>
           </div>
           <div class="hud-group">
-            <select id="vHudDisplaySelect" style="display:none; width:auto; height:26px; padding:0 8px; font-size:11.5px;"></select>
+            <select id="vHudDisplaySelect" aria-label="选择远端显示器" style="display:none; width:auto; height:26px; padding:0 8px; font-size:11.5px;"></select>
             <div class="hud-quality-wrap">
-              <button id="vHudQualityBtn" type="button" class="secondary sm" title="画质预设、画面比例与延迟微调">
+              <button id="vHudQualityBtn" type="button" class="secondary sm" aria-haspopup="dialog" aria-expanded="false" title="画质预设、画面比例与延迟微调">
                 <svg class="hud-icon-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="4" y1="21" x2="4" y2="14"></line>
                   <line x1="4" y1="10" x2="4" y2="3"></line>
@@ -1348,6 +1348,18 @@
       <div id="vSavedHostsList" class="hk-grid">暂无常用电脑；成功连接一次后会自动保存在这里。</div>
     </div>
   </section>
+  <div id="vConfirmModal" class="traffic-modal-backdrop" style="display:none;" role="alertdialog" aria-modal="true" aria-label="确认操作">
+    <div class="traffic-modal-card" style="max-width:420px; padding:16px;">
+      <div class="traffic-modal-header">
+        <strong style="font-size:14px;">确认操作</strong>
+      </div>
+      <div id="vConfirmModalMsg" style="font-size:13px; line-height:1.5; color:var(--text-secondary); padding:6px 0 12px;"></div>
+      <div class="row" style="justify-content:flex-end; gap:8px;">
+        <button id="vConfirmModalCancelBtn" type="button" class="secondary sm">取消</button>
+        <button id="vConfirmModalOkBtn" type="button" class="primary sm">确认</button>
+      </div>
+    </div>
+  </div>
   <div id="trafficStatsModal" class="traffic-modal-backdrop" style="display:none;" role="dialog" aria-modal="true" aria-label="流量消耗统计">
     <div class="traffic-modal-card">
       <div class="traffic-modal-header">
