@@ -516,9 +516,11 @@ async function restartMachNativeForDisplay(displayId) {
     sourceWidth: srcW,
     sourceHeight: srcH,
   });
+  const hostDisplayHz = getActiveDisplayRefreshRateHz();
+  const probedMachMaxFps = Number(cachedHostMachNative && cachedHostMachNative.maxFps) || 120;
   const effectiveMachFps = neg.isWanMachPath
     ? Math.min(activeSessionTargetFps || 60, 60)
-    : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
+    : Math.max(30, Math.min(activeSessionTargetFps || hostDisplayHz, probedMachMaxFps, hostDisplayHz));
   const curMachStats = machHostPipeline.getStats();
   const effectiveFullBitrate = neg.isWanMachPath
     ? Math.min(neg.fullBitrateKbps || activeTargetBitrateKbps || 12000, 12000)
@@ -3981,9 +3983,11 @@ async function handleOffer(remoteSdp) {
             sourceWidth: srcW,
             sourceHeight: srcH,
           });
+          const hostDisplayHz = getActiveDisplayRefreshRateHz();
+          const probedMachMaxFps = Number(cachedHostMachNative && cachedHostMachNative.maxFps) || 120;
           const effectiveMachFps = isWanMachPath
             ? Math.min(activeSessionTargetFps || 60, 60)
-            : Math.min(activeSessionTargetFps || getActiveDisplayRefreshRateHz(), 60);
+            : Math.max(30, Math.min(activeSessionTargetFps || hostDisplayHz, probedMachMaxFps, hostDisplayHz));
           const rawMachBitrateKbps = activeTargetBitrateKbps || 40000;
           const fullMachBitrateKbps = isWanMachPath
             ? Math.min(rawMachBitrateKbps, 12000)
@@ -4346,6 +4350,10 @@ async function init() {
       } else if (evt.event === 'paused_secure_desktop' && reliableDc && reliableDc.readyState === 'open') {
         try {
           reliableDc.send(JSON.stringify({ t: 'mach:state', active: false, pausedReason: 'secure_desktop' }));
+        } catch {}
+      } else if (evt.event === 'resumed_secure_desktop' && reliableDc && reliableDc.readyState === 'open') {
+        try {
+          reliableDc.send(JSON.stringify({ t: 'mach:state', active: true, pausedReason: '' }));
         } catch {}
       }
     });

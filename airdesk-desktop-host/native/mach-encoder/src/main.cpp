@@ -45,9 +45,31 @@ std::string extractJsonString(const std::string& json, const std::string& key, c
   if (pos == std::string::npos) return fallback;
   size_t q1 = json.find('"', pos + 1);
   if (q1 == std::string::npos) return fallback;
-  size_t q2 = json.find('"', q1 + 1);
-  if (q2 == std::string::npos) return fallback;
-  return json.substr(q1 + 1, q2 - q1 - 1);
+  std::string out;
+  out.reserve(64);
+  for (size_t i = q1 + 1; i < json.size(); ++i) {
+    char c = json[i];
+    if (c == '\\' && i + 1 < json.size()) {
+      char next = json[++i];
+      if (next == '\\' || next == '"' || next == '/') {
+        out.push_back(next);
+      } else if (next == 'n') {
+        out.push_back('\n');
+      } else if (next == 'r') {
+        out.push_back('\r');
+      } else if (next == 't') {
+        out.push_back('\t');
+      } else {
+        out.push_back(next);
+      }
+      continue;
+    }
+    if (c == '"') {
+      return out;
+    }
+    out.push_back(c);
+  }
+  return fallback;
 }
 
 int extractJsonInt(const std::string& json, const std::string& key, int fallback) {
@@ -221,7 +243,15 @@ void runEncodeLoop(
     const uint32_t srcH = capture.height() & ~1u;
     const uint32_t outW = (activeTargetW >= 64 && activeTargetW <= srcW) ? (activeTargetW & ~1u) : srcW;
     const uint32_t outH = (activeTargetH >= 64 && activeTargetH <= srcH) ? (activeTargetH & ~1u) : srcH;
-    if (!csc.init(capture.device(), capture.context(), srcW, srcH, outW, outH, err)) {
+    if (!csc.init(
+            capture.device(),
+            capture.context(),
+            srcW,
+            srcH,
+            outW,
+            outH,
+            err,
+            static_cast<DXGI_FORMAT>(capture.desktopFormat()))) {
       emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
       return false;
     }
@@ -270,7 +300,8 @@ void runEncodeLoop(
   double maxEncMsInSec = 0.0;
   uint32_t encMsCountInSec = 0;
   uint32_t drainTimeoutsInSec = 0;
-  uint32_t initialFailStreak = 0;
+  uint32_t consecutiveFailStreak = 0;
+  bool runtimeReinitAttempted = false;
   bool inSecureDesktop = false;
   bool pendingIdrFlush = true;
   bool forcedIdrPendingForStats = true;
@@ -374,6 +405,7 @@ void runEncodeLoop(
     }
     if (inSecureDesktop) {
       inSecureDesktop = false;
+      emitJsonLine("{\"event\":\"resumed_secure_desktop\"}");
       encoder.requestIdr();
       pendingIdrFlush = true;
       forcedIdrPendingForStats = true;
@@ -524,19 +556,36 @@ void runEncodeLoop(
             }
             ++framesInSec;
             bytesInSec += pkt.data.size();
-            initialFailStreak = 0;
+            consecutiveFailStreak = 0;
+            runtimeReinitAttempted = false;
           }
-        } else if (frameId == 0 && !encoder.lastError().empty()) {
-          if (++initialFailStreak >= 30) {
-            emitJsonLine("{\"event\":\"error\",\"reason\":\"encode_or_csc_failed:" + encoder.lastError() + "\"}");
-            break;
+        } else if (!encoder.lastError().empty()) {
+          // B1-1: Track runtime encode failures globally (not just frameId==0); try 1 full reinit before falling back.
+          if (++consecutiveFailStreak >= 30) {
+            if (!runtimeReinitAttempted) {
+              runtimeReinitAttempted = true;
+              consecutiveFailStreak = 0;
+              if (initPipeline()) {
+                ++reinitCountInSec;
+                codecIdBits = static_cast<uint8_t>((airdesk::codecNameToId(encoder.activeCodec()) & 0x07) << 5);
+                encoder.requestIdr();
+                pendingIdrFlush = true;
+                forcedIdrPendingForStats = true;
+              } else {
+                emitJsonLine("{\"event\":\"error\",\"reason\":\"runtime_encode_failed:" + encoder.lastError() + "\"}");
+                break;
+              }
+            } else {
+              emitJsonLine("{\"event\":\"error\",\"reason\":\"runtime_encode_failed:" + encoder.lastError() + "\"}");
+              break;
+            }
           }
         }
         if (pipeFailed) break;
       } else {
         ++cscFailInSec;
-        if (frameId == 0 && ++initialFailStreak >= 30) {
-          emitJsonLine("{\"event\":\"error\",\"reason\":\"encode_or_csc_failed:csc_convert_failed\"}");
+        if (++consecutiveFailStreak >= 30) {
+          emitJsonLine("{\"event\":\"error\",\"reason\":\"runtime_encode_failed:csc_convert_failed\"}");
           break;
         }
       }
@@ -720,6 +769,19 @@ int main(int argc, char** argv) {
     const std::string cmd = extractJsonString(line, "cmd", "");
     if (cmd == "stop" || line.find("\"stop\"") != std::string::npos) {
       break;
+    } else if (cmd == "auth") {
+      // B6-4: Accept pipe secret over private stdin rather than process command line.
+      // Prefer unescaped CLI --pipe path when present to eliminate JSON escaping edge cases.
+      const std::string authPipe = !pipeName.empty() ? pipeName : extractJsonString(line, "pipe", "");
+      const std::string authSecret = extractJsonString(line, "secret", "");
+      if (!authPipe.empty() && !authSecret.empty()) {
+        std::string err;
+        if (!pipe.connectAndAuthenticate(authPipe, authSecret, err)) {
+          emitJsonLine("{\"event\":\"error\",\"reason\":\"" + err + "\"}");
+          return 3;
+        }
+      }
+      continue;
     } else if (cmd == "start") {
       stopWorker();
       SessionParams sp;

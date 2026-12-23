@@ -164,6 +164,7 @@ bool DxgiCapture::recreateDuplication(std::string& errOut) {
   duplication_->GetDesc(&desc);
   width_ = desc.ModeDesc.Width;
   height_ = desc.ModeDesc.Height;
+  desktopFormat_ = static_cast<uint32_t>(DXGI_FORMAT_B8G8R8A8_UNORM);
   consecutiveTimeouts_ = 0;
   hasFrame_ = false;
   // Preserve last cached pointerShape_ across DXGI_ERROR_ACCESS_LOST (e.g. fullscreen switch)
@@ -468,10 +469,16 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     duplication_.Reset();
     return CaptureStatus::SecureDesktop;
   }
-  if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
+  if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
     std::string err;
     if (!recreateDuplication(err)) {
-      return err == "secure_desktop" ? CaptureStatus::SecureDesktop : CaptureStatus::FatalError;
+      if (err == "secure_desktop") {
+        return CaptureStatus::SecureDesktop;
+      }
+      // B1-3: Two-stage recovery — if lightweight DuplicateOutput fails, rebuild the entire DXGI/D3D11 device.
+      if (!init(targetBounds_, err)) {
+        return err == "secure_desktop" ? CaptureStatus::SecureDesktop : CaptureStatus::FatalError;
+      }
     }
     return CaptureStatus::Reconfigured;
   }
@@ -488,15 +495,17 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
     D3D11_TEXTURE2D_DESC desc{};
     frameTex->GetDesc(&desc);
     const bool sizeChanged = (desc.Width != width_ || desc.Height != height_);
+    const bool formatChanged = (static_cast<uint32_t>(desc.Format) != desktopFormat_);
     // When remote cursor compositing is disabled (viewer uses zero-lag local cursor),
     // ignore mouse-only DXGI wakeups on a static desktop so the 5fps idle throttle stays intact.
-    if (!cursorCompositeEnabled_ && frameInfo.LastPresentTime.QuadPart == 0 && hasFrame_ && !sizeChanged) {
+    if (!cursorCompositeEnabled_ && frameInfo.LastPresentTime.QuadPart == 0 && hasFrame_ && !sizeChanged && !formatChanged) {
       duplication_->ReleaseFrame();
       return CaptureStatus::Timeout;
     }
     width_ = desc.Width;
     height_ = desc.Height;
-    const bool desktopUpdated = (frameInfo.LastPresentTime.QuadPart != 0 || !hasFrame_ || sizeChanged);
+    desktopFormat_ = static_cast<uint32_t>(desc.Format);
+    const bool desktopUpdated = (frameInfo.LastPresentTime.QuadPart != 0 || !hasFrame_ || sizeChanged || formatChanged);
     lastFrameHadDesktopUpdate_ = desktopUpdated;
     if (ensureCopyTexture(width_, height_, desc.Format)) {
       if (desktopUpdated) {
@@ -508,7 +517,7 @@ CaptureStatus DxgiCapture::acquireFrame(uint32_t timeoutMs) {
       }
     }
     duplication_->ReleaseFrame();
-    return sizeChanged ? CaptureStatus::Reconfigured : CaptureStatus::Ok;
+    return (sizeChanged || formatChanged) ? CaptureStatus::Reconfigured : CaptureStatus::Ok;
   }
 
   duplication_->ReleaseFrame();

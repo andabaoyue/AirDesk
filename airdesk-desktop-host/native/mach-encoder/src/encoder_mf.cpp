@@ -200,7 +200,11 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   wanMode_ = cfg.wanMode;
   lastEncodeMs_ = 0.0;
   lastDrainTimedOut_ = false;
-  const uint32_t effectiveKbps = cfg.bitrateKbps >= 500u ? (cfg.bitrateKbps > 100000u ? 100000u : cfg.bitrateKbps) : 40000u;
+  // B1-5: clamp non-zero bitrate to [500, 100000] kbps instead of jumping <500 up to 40000.
+  const uint32_t effectiveKbps =
+      cfg.bitrateKbps == 0
+          ? 40000u
+          : (cfg.bitrateKbps < 500u ? 500u : (cfg.bitrateKbps > 100000u ? 100000u : cfg.bitrateKbps));
   lastBitrateKbps_ = effectiveKbps;
   const uint32_t bitrateBps = effectiveKbps * 1000u;
   const uint32_t maxRatePct = wanMode_ ? 105u : 115u;
@@ -248,7 +252,20 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   MFSetAttributeSize(outType.Get(), MF_MT_FRAME_SIZE, cfg.width, cfg.height);
   MFSetAttributeRatio(outType.Get(), MF_MT_FRAME_RATE, fps, 1);
   MFSetAttributeRatio(outType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+  // B1-6: Explicit BT.709 limited-range VUI metadata to prevent BT.601 color shifts.
+  outType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+  outType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+  outType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+  outType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
   hr = mft_->SetOutputType(outStreamId_, outType.Get(), 0);
+  if (FAILED(hr)) {
+    // Some strict AMD/Intel HW MFTs reject explicit BT.709 color tags during negotiation; retry once without them.
+    outType->DeleteItem(MF_MT_YUV_MATRIX);
+    outType->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+    outType->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+    outType->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+    hr = mft_->SetOutputType(outStreamId_, outType.Get(), 0);
+  }
   if (FAILED(hr)) {
     errOut = hrTag("mf_set_output_type", hr);
     return false;
@@ -265,7 +282,18 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
   MFSetAttributeSize(inType.Get(), MF_MT_FRAME_SIZE, cfg.width, cfg.height);
   MFSetAttributeRatio(inType.Get(), MF_MT_FRAME_RATE, fps, 1);
   MFSetAttributeRatio(inType.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+  inType->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
+  inType->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+  inType->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
+  inType->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
   hr = mft_->SetInputType(inStreamId_, inType.Get(), 0);
+  if (FAILED(hr)) {
+    inType->DeleteItem(MF_MT_YUV_MATRIX);
+    inType->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+    inType->DeleteItem(MF_MT_TRANSFER_FUNCTION);
+    inType->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
+    hr = mft_->SetInputType(inStreamId_, inType.Get(), 0);
+  }
   if (FAILED(hr)) {
     errOut = hrTag("mf_set_input_type", hr);
     return false;
@@ -496,9 +524,29 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     }
   }
 
-  for (int waitIter = 0; pendingNeedInputCount_ <= 0 && waitIter < 8; ++waitIter) {
+  // B1-2: Non-blocking async MFT wait with 150ms deadline + MFT_MESSAGE_COMMAND_FLUSH recovery (never block forever in GetEvent(0)).
+  const auto needInputDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+  while (pendingNeedInputCount_ <= 0) {
     ComPtr<IMFMediaEvent> evt;
-    HRESULT hr = eventGen_->GetEvent(0, &evt);
+    HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, &evt);
+    if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+      if (std::chrono::steady_clock::now() >= needInputDeadline) {
+        mft_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        pendingNeedInputCount_ = 0;
+        lastDrainTimedOut_ = true;
+        lastError_ = "async_wait_timeout";
+        return false;
+      }
+      if (drainTimer_) {
+        LARGE_INTEGER due{};
+        due.QuadPart = -10000LL; // 1.0ms
+        SetWaitableTimer(drainTimer_, &due, 0, nullptr, nullptr, FALSE);
+        WaitForSingleObject(drainTimer_, 2);
+      } else {
+        Sleep(1);
+      }
+      continue;
+    }
     if (FAILED(hr) || !evt) break;
     MediaEventType met = MEUnknown;
     evt->GetType(&met);

@@ -5,11 +5,13 @@ const { spawn } = require('child_process');
 const crypto = require('crypto');
 const fs = require('fs');
 const net = require('net');
+const os = require('os');
 const path = require('path');
 
 const MAX_PIPE_FRAME_BYTES = 8 * 1024 * 1024;
 const MIN_PIPE_FRAME_BYTES = 24;
 const PIPE_SECRET_BYTES = 32;
+const PIPE_AUTH_TIMEOUT_MS = 3000;
 
 function createMachNativeManager({
   app,
@@ -24,6 +26,7 @@ function createMachNativeManager({
   let activePipeServer = null;
   let activePipeSocket = null;
   let activePortMain = null;
+  let pipeAuthTimer = null;
   let sessionActive = false;
   let expectedSecretBuf = null;
   let pipeAuthed = false;
@@ -176,6 +179,10 @@ function createMachNativeManager({
         return;
       }
       pipeAuthed = true;
+      if (pipeAuthTimer) {
+        clearTimeout(pipeAuthTimer);
+        pipeAuthTimer = null;
+      }
     }
 
     let framesThisTick = 0;
@@ -219,14 +226,22 @@ function createMachNativeManager({
   }
 
   function stopSession(reason = 'stopped', opts = {}) {
+    const rawExpectedGen = opts && typeof opts === 'object' ? opts.expectedGen : undefined;
     const expectedGen =
-      opts && typeof opts === 'object' && Number.isSafeInteger(Number(opts.expectedGen))
-        ? Number(opts.expectedGen)
+      rawExpectedGen !== undefined &&
+      rawExpectedGen !== null &&
+      rawExpectedGen !== '' &&
+      Number.isSafeInteger(Number(rawExpectedGen))
+        ? Number(rawExpectedGen)
         : null;
     if (expectedGen !== null && expectedGen !== sessionGen) {
       return { ok: true, ignored: true, reason: 'stale_stop_ignored' };
     }
     sessionGen += 1;
+    if (pipeAuthTimer) {
+      clearTimeout(pipeAuthTimer);
+      pipeAuthTimer = null;
+    }
     const wasActive = sessionActive;
     sessionActive = false;
     pipeAuthed = false;
@@ -289,10 +304,17 @@ function createMachNativeManager({
     }
 
     const tokenHex = crypto.randomBytes(8).toString('hex');
-    const pipeName =
-      platform === 'win32'
-        ? `\\\\.\\pipe\\AirDeskMachVideo-${process.pid}-${tokenHex}`
-        : path.join('/tmp', `airdesk-mach-${process.pid}-${tokenHex}.sock`);
+    let pipeName;
+    if (platform === 'win32') {
+      pipeName = `\\\\.\\pipe\\AirDeskMachVideo-${process.pid}-${tokenHex}`;
+    } else {
+      const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+      const sockDir = path.join(os.tmpdir(), `airdesk-mach-${uid}`);
+      try {
+        fs.mkdirSync(sockDir, { recursive: true, mode: 0o700 });
+      } catch {}
+      pipeName = path.join(sockDir, `airdesk-mach-${process.pid}-${tokenHex}.sock`);
+    }
     expectedSecretBuf = crypto.randomBytes(PIPE_SECRET_BYTES);
     const secretHex = expectedSecretBuf.toString('hex');
     pipeAuthed = false;
@@ -333,6 +355,11 @@ function createMachNativeManager({
           resolve({ ok: false, reason: 'stale_session_start' });
           return;
         }
+        if (platform !== 'win32') {
+          try {
+            fs.chmodSync(pipeName, 0o600);
+          } catch {}
+        }
         activePipeServer = server;
         const win = getMainWindow();
         if (MessageChannelMain && win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
@@ -344,7 +371,8 @@ function createMachNativeManager({
         }
 
         try {
-          const args = ['--pipe', pipeName, '--secret', secretHex, '--parent-pid', String(process.pid)];
+          // B6-4: Never pass pipe secret on CLI (--secret); deliver via private stdin `auth` command.
+          const args = ['--pipe', pipeName, '--parent-pid', String(process.pid)];
           activeProc = spawnOverride
             ? spawnOverride(args, { pipeName, secretHex })
             : spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
@@ -355,6 +383,14 @@ function createMachNativeManager({
         }
 
         sessionActive = true;
+        pipeAuthTimer = setTimeout(() => {
+          pipeAuthTimer = null;
+          if (sessionActive && myGen === sessionGen && !pipeAuthed) {
+            stopSession('pipe_auth_timeout');
+            sendHostEvent('airdesk:mach-native-event', { event: 'error', reason: 'pipe_auth_timeout' });
+          }
+        }, PIPE_AUTH_TIMEOUT_MS);
+        if (typeof pipeAuthTimer.unref === 'function') pipeAuthTimer.unref();
         const procRef = activeProc;
         let outBuf = '';
         if (procRef.stdout) {
@@ -396,6 +432,7 @@ function createMachNativeManager({
           }
         });
 
+        sendControl({ cmd: 'auth', pipe: pipeName, secret: secretHex });
         sendControl({ cmd: 'start', ...opts });
         resolve({ ok: true, pipeName, sessionGen: myGen });
       });

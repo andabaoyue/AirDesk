@@ -10263,7 +10263,10 @@ async function runTrafficMeterAndStoreTests() {
   );
   assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap peak bitrate');
   assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonBufferSize'), 'encoder_mf.cpp must configure tight VBV buffer');
-  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 500u'), 'encoder_mf.cpp must allow 500 kbps WAN floor');
+  assert.ok(
+    encMfSrc.includes('cfg.bitrateKbps >= 500u') || encMfSrc.includes('cfg.bitrateKbps < 500u ? 500u'),
+    'encoder_mf.cpp must allow 500 kbps WAN floor'
+  );
   assert.ok(encMfSrc.includes('eAVEncCommonRateControlMode_CBR'), 'encoder_mf.cpp must support strict CBR in WAN mode');
   const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
   assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
@@ -12509,6 +12512,75 @@ async function runBatch3Tests() {
 
 await runBatch3Tests();
 
+// v0.28.1 Batch 5 Regressions (B1-1/2/3/4/5/6, B2-5, B6-4 Named Pipe stdin auth)
+async function runBatch5Tests() {
+  const EventEmitter = require('events');
+  const { createMachNativeManager } = require('../electron/modules/mach-native-manager.cjs');
+  const encoderCpp = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'encoder_mf.cpp'), 'utf8');
+  const captureCpp = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'capture_dxgi.cpp'), 'utf8');
+  const cscCpp = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'csc_d3d11.cpp'), 'utf8');
+  const mainCpp = fs.readFileSync(path.join(__dirname, '..', 'native', 'mach-encoder', 'src', 'main.cpp'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+
+  // 1. C++20 sidecar static invariants (verified by MSVC CI)
+  assert.ok(encoderCpp.includes('MF_MT_YUV_MATRIX'), 'B1-6: encoder_mf.cpp must set BT.709 VUI matrix');
+  assert.ok(encoderCpp.includes('MF_MT_VIDEO_NOMINAL_RANGE'), 'B1-6: encoder_mf.cpp must set limited nominal range');
+  assert.ok(encoderCpp.includes('DeleteItem(MF_MT_YUV_MATRIX)'), 'B1-6: encoder_mf.cpp must retry without BT.709 tags on strict MFTs');
+  assert.ok(encoderCpp.includes('MFT_MESSAGE_COMMAND_FLUSH'), 'B1-2: encoder_mf.cpp must flush on async wait timeout');
+  assert.equal(encoderCpp.includes('GetEvent(0,'), false, 'B1-2: encoder_mf.cpp must not block indefinitely in GetEvent(0)');
+  assert.ok(captureCpp.includes('DXGI_ERROR_DEVICE_REMOVED'), 'B1-3: capture_dxgi.cpp must handle DEVICE_REMOVED');
+  assert.ok(captureCpp.includes('formatChanged'), 'B1-6: capture_dxgi.cpp must trigger Reconfigured on DXGI format change (HDR)');
+  assert.ok(cscCpp.includes('VideoProcessorSetStreamColorSpace1'), 'B1-6: csc_d3d11.cpp must use ID3D11VideoContext1 for HDR->SDR');
+  assert.ok(mainCpp.includes('consecutiveFailStreak'), 'B1-1: main.cpp must track runtime encode failures globally');
+  assert.ok(mainCpp.includes('resumed_secure_desktop'), 'B1-10: main.cpp must emit resumed_secure_desktop');
+  assert.ok(mainCpp.includes('cmd == "auth"'), 'B6-4: main.cpp must accept pipe auth over stdin');
+  assert.ok(mainCpp.includes("!pipeName.empty() ? pipeName"), 'B6-4: main.cpp must prefer unescaped CLI pipeName');
+
+  // 2. B6-4 runtime test: no --secret on CLI args, stdin receives { cmd: 'auth', pipe, secret }
+  let capturedArgs = null;
+  const stdinLines = [];
+  const machMgr = createMachNativeManager({ app: { isPackaged: false }, platform: 'win32' });
+  const startRes = await machMgr.startSession(
+    { fps: 120 },
+    {
+      spawnOverride: (args) => {
+        capturedArgs = args;
+        const p = new EventEmitter();
+        p.killed = false;
+        p.stdin = {
+          writable: true,
+          write(s) { stdinLines.push(String(s)); },
+          end() {},
+        };
+        p.stdout = new EventEmitter();
+        p.stderr = new EventEmitter();
+        p.kill = () => { p.killed = true; };
+        return p;
+      },
+    }
+  );
+  assert.equal(startRes.ok, true);
+  assert.equal(capturedArgs.includes('--secret'), false, 'B6-4: CLI args must NOT expose --secret');
+  const authLine = stdinLines.find((l) => l.includes('"cmd":"auth"'));
+  assert.ok(authLine, 'B6-4: pipe auth secret must be sent via private stdin');
+  const authObj = JSON.parse(authLine.trim());
+  assert.equal(authObj.pipe, startRes.pipeName);
+  assert.ok(typeof authObj.secret === 'string' && authObj.secret.length === 64);
+
+  // expectedGen: null must NOT coerce to 0 and ignore stop
+  const stopNullRes = machMgr.stopSession('manual_stop', { expectedGen: null });
+  assert.equal(stopNullRes.ignored, undefined, 'expectedGen: null must stop normally');
+  assert.equal(machMgr.isActive(), false);
+
+  // 3. B1-4 / B2-5 / resumed_secure_desktop checks
+  assert.ok(hostSrc.includes('probedMachMaxFps'), 'B1-4: LAN Mach fps cap must use probed maxFps instead of hard 60');
+  assert.ok(hostSrc.includes("evt.event === 'resumed_secure_desktop'"), 'host.js must clear secure desktop banner on resume');
+  assert.ok(viewerSrc.includes('Swap canvas visibility atomically on first decoded frame'), 'B2-5: viewer.js must defer is-active until onFirstFrame');
+}
+
+await runBatch5Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security + Batch 2 + Batch 3.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + Batch 5.`
 );

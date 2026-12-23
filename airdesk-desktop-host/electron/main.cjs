@@ -1472,9 +1472,14 @@ ipcMain.handle('airdesk:mach-native-stop', (event, payload) => {
   validateIpcSender(event, 'host');
   if (payload && typeof payload === 'object') {
     const reason = typeof payload.reason === 'string' ? payload.reason : 'stopped';
-    const expectedGen = Number.isSafeInteger(Number(payload.expectedGen))
-      ? Number(payload.expectedGen)
-      : null;
+    const rawExpectedGen = payload.expectedGen;
+    const expectedGen =
+      rawExpectedGen !== undefined &&
+      rawExpectedGen !== null &&
+      rawExpectedGen !== '' &&
+      Number.isSafeInteger(Number(rawExpectedGen))
+        ? Number(rawExpectedGen)
+        : null;
     return machNativeManager.stopSession(reason, expectedGen !== null ? { expectedGen } : {});
   }
   return machNativeManager.stopSession(typeof payload === 'string' ? payload : 'stopped');

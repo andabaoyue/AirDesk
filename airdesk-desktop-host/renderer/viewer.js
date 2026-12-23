@@ -3552,6 +3552,9 @@ async function startRtc(
                 machFirstFrameTimer = null;
               }
               machFirstFrameRendered = true;
+              // B2-5: Swap canvas visibility atomically on first decoded frame so WebRTC stays visible with zero flash-black.
+              if (viewerMachCanvas) viewerMachCanvas.classList.add('is-active');
+              if (viewerVideo) viewerVideo.classList.add('is-mach-backing');
               syncViewerCursorStyle();
               stopFallbackSnapshotPreview({ clearImage: true });
               if (typeof clearIceDiagUi === 'function') clearIceDiagUi();
@@ -3569,8 +3572,6 @@ async function startRtc(
           });
           if (okCfg) {
             machNativeActive = true;
-            viewerMachCanvas.classList.add('is-active');
-            if (viewerVideo) viewerVideo.classList.add('is-mach-backing');
             updateMachPipelineBadgeUi();
             // Request an immediate IDR after decoder is active, with a 300ms retry
             // in case an earlier mach_dc_open PLI hit the host's 200ms PLI throttle.

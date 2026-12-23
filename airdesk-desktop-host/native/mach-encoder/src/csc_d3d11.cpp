@@ -44,7 +44,8 @@ bool D3D11ColorConverter::init(
     uint32_t inHeight,
     uint32_t outWidth,
     uint32_t outHeight,
-    std::string& errOut) {
+    std::string& errOut,
+    DXGI_FORMAT inputFmt) {
   shutdown();
   if (!device || !context || inWidth < 2 || inHeight < 2) {
     errOut = "csc_invalid_args";
@@ -89,22 +90,41 @@ bool D3D11ColorConverter::init(
     return false;
   }
 
-  // Configure BT.709 RGB full-range input -> BT.709 YCbCr limited-range NV12 output
-  D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
-  inCs.Usage = 0;          // playback
-  inCs.RGB_Range = 0;      // full range 0-255
-  inCs.YCbCr_Matrix = 1;   // BT.709
-  inCs.YCbCr_xvYCC = 0;
-  inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
-  videoContext_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &inCs);
+  // Configure BT.709 RGB full-range input -> BT.709 YCbCr limited-range NV12 output,
+  // with hardware HDR->SDR tone mapping via ID3D11VideoContext1 when FP16 / 10-bit input is detected (B1-6).
+  const bool isHdrInput =
+      (inputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT || inputFmt == DXGI_FORMAT_R10G10B10A2_UNORM);
+  bool usedCs1 = false;
+  if (isHdrInput) {
+    ComPtr<ID3D11VideoContext1> videoContext1;
+    if (SUCCEEDED(videoContext_.As(&videoContext1)) && videoContext1) {
+      const DXGI_COLOR_SPACE_TYPE inSpace =
+          inputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT
+              ? DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+              : DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+      videoContext1->VideoProcessorSetStreamColorSpace1(vp_.Get(), 0, inSpace);
+      videoContext1->VideoProcessorSetOutputColorSpace1(
+          vp_.Get(), DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+      usedCs1 = true;
+    }
+  }
+  if (!usedCs1) {
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs{};
+    inCs.Usage = 0;          // playback
+    inCs.RGB_Range = 0;      // full range 0-255
+    inCs.YCbCr_Matrix = 1;   // BT.709
+    inCs.YCbCr_xvYCC = 0;
+    inCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_0_255;
+    videoContext_->VideoProcessorSetStreamColorSpace(vp_.Get(), 0, &inCs);
 
-  D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
-  outCs.Usage = 0;
-  outCs.RGB_Range = 1;     // studio/limited
-  outCs.YCbCr_Matrix = 1;  // BT.709
-  outCs.YCbCr_xvYCC = 0;
-  outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
-  videoContext_->VideoProcessorSetOutputColorSpace(vp_.Get(), &outCs);
+    D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs{};
+    outCs.Usage = 0;
+    outCs.RGB_Range = 1;     // studio/limited
+    outCs.YCbCr_Matrix = 1;  // BT.709
+    outCs.YCbCr_xvYCC = 0;
+    outCs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+    videoContext_->VideoProcessorSetOutputColorSpace(vp_.Get(), &outCs);
+  }
   videoContext_->VideoProcessorSetStreamAutoProcessingMode(vp_.Get(), 0, FALSE);
 
   D3D11_TEXTURE2D_DESC td{};

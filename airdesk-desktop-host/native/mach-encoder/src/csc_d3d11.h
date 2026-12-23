@@ -24,7 +24,8 @@ class D3D11ColorConverter {
       uint32_t inHeight,
       uint32_t outWidth,
       uint32_t outHeight,
-      std::string& errOut);
+      std::string& errOut,
+      DXGI_FORMAT inputFmt = DXGI_FORMAT_B8G8R8A8_UNORM);
 
   bool init(ID3D11Device* device, ID3D11DeviceContext* context, uint32_t width, uint32_t height, std::string& errOut) {
     return init(device, context, width, height, width, height, errOut);
