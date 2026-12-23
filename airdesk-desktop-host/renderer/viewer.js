@@ -3970,6 +3970,47 @@ function scheduleSilentWsReconnect() {
   }, delayMs);
 }
 
+let viewerWsPingTimer = null;
+let viewerWsPongTimeoutTimer = null;
+const VIEWER_WS_PING_INTERVAL_MS = 25000;
+const VIEWER_WS_PONG_TIMEOUT_MS = 10000;
+
+function clearViewerWsHeartbeat() {
+  if (viewerWsPingTimer) {
+    clearInterval(viewerWsPingTimer);
+    viewerWsPingTimer = null;
+  }
+  if (viewerWsPongTimeoutTimer) {
+    clearTimeout(viewerWsPongTimeoutTimer);
+    viewerWsPongTimeoutTimer = null;
+  }
+}
+
+function startViewerWsHeartbeat(sock, myWsGen) {
+  clearViewerWsHeartbeat();
+  viewerWsPingTimer = setInterval(() => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock || sock.readyState !== WebSocket.OPEN) {
+      clearViewerWsHeartbeat();
+      return;
+    }
+    try {
+      sock.send(JSON.stringify({ type: 'ws:ping', ts: Date.now() }));
+    } catch {
+      return;
+    }
+    if (!viewerWsPongTimeoutTimer) {
+      viewerWsPongTimeoutTimer = setTimeout(() => {
+        viewerWsPongTimeoutTimer = null;
+        if (!manualDisconnect && wsGen === myWsGen && ws === sock && sock.readyState === WebSocket.OPEN) {
+          try {
+            sock.close(4008, 'pong timeout');
+          } catch {}
+        }
+      }, VIEWER_WS_PONG_TIMEOUT_MS);
+    }
+  }, VIEWER_WS_PING_INTERVAL_MS);
+}
+
 async function openSignalingSocket({ attachExisting = false } = {}) {
   const ep = activeEndpoint;
   if (!ep) return;
@@ -3980,6 +4021,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   }
 
   const myWsGen = ++wsGen;
+  clearViewerWsHeartbeat();
   if (ws) {
     try {
       ws.close();
@@ -3994,6 +4036,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   sock.onopen = () => {
     if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
     wsReconnectAttempt = 0;
+    startViewerWsHeartbeat(sock, myWsGen);
     const joinPayload = buildViewerJoinPayload({
       deviceLabel: localDeviceLabel,
       platformHint: 'Desktop Viewer',
@@ -4019,6 +4062,14 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
     try {
       msg = JSON.parse(String(evt.data));
     } catch {
+      return;
+    }
+
+    if (msg.type === 'ws:pong') {
+      if (viewerWsPongTimeoutTimer) {
+        clearTimeout(viewerWsPongTimeoutTimer);
+        viewerWsPongTimeoutTimer = null;
+      }
       return;
     }
 
@@ -4371,6 +4422,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   };
 
   sock.onclose = () => {
+    if (ws === sock) clearViewerWsHeartbeat();
     if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
     ws = null;
     if (pc && ep.sessionToken) {
@@ -6279,6 +6331,7 @@ async function initViewer() {
         setViewerStatus('本机剪贴板为空');
         return;
       }
+      lastAutoSyncedClip = text;
       sendReliable({ t: 'clip:push', text });
       setViewerStatus(`已推送本机剪贴板到远端 (${text.length} 字符)`);
     };

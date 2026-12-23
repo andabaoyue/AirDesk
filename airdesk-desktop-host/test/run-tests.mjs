@@ -12686,6 +12686,52 @@ async function runBatch6ATests() {
 
 await runBatch6ATests();
 
+// v0.28.1 Batch 6B Regressions (B3-8 dual-stack, B3-9 viewer heartbeat, B4-3 baseline & manual clip, B4-6 bounded .part resume, B2-6/B2-7 cruise SFB sync)
+async function runBatch6BTests() {
+  const lanSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+
+  // 1. B3-8: Dual-stack listen with automatic fallback to 0.0.0.0 on EAFNOSUPPORT / EADDRNOTAVAIL
+  assert.ok(
+    lanSrc.includes("host: '::', ipv6Only: false"),
+    'B3-8: lan-server must attempt dual-stack IPv6 listen with ipv6Only: false'
+  );
+  assert.ok(
+    lanSrc.includes("err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL'") &&
+      lanSrc.includes("server.listen(localSignalingPort, '0.0.0.0', onListening)"),
+    'B3-8: lan-server must fall back to 0.0.0.0 when IPv6 is disabled'
+  );
+
+  // 2. B3-9: Viewer WS 25s ping / 10s pongTimeout heartbeat
+  assert.ok(viewerSrc.includes('VIEWER_WS_PING_INTERVAL_MS = 25000'), 'B3-9: viewer heartbeat interval must be 25s');
+  assert.ok(viewerSrc.includes('VIEWER_WS_PONG_TIMEOUT_MS = 10000'), 'B3-9: viewer pong timeout must be 10s');
+  assert.ok(viewerSrc.includes("type: 'ws:ping'") && viewerSrc.includes("msg.type === 'ws:pong'"), 'B3-9: viewer must send ws:ping and clear timeout on ws:pong');
+
+  // 3. B4-3: Host silent initial clipboard baseline & Viewer manual clip:push sync
+  assert.ok(hostSrc.includes('let hostClipboardBaselineCaptured = false;'), 'B4-3: host must track initial clipboard baseline capture');
+  assert.ok(hostSrc.includes('if (!hostClipboardBaselineCaptured)'), 'B4-3: host auto-poll must silently record initial clipboard baseline');
+  assert.ok(
+    /lastAutoSyncedClip = text;\r?\n\s+sendReliable\(\{ t: 'clip:push', text \}\);/.test(viewerSrc),
+    'B4-3: viewer manual clip:push must update lastAutoSyncedClip'
+  );
+
+  // 4. B2-6/B2-7: Sync user SFB checkbox preference INTO newly created CruiseEngine (never overwrite checkbox with default true)
+  assert.ok(
+    hostSrc.includes('cruiseSfb.setEnabled(Boolean(enableStaticFrameBoostCheckbox.checked))'),
+    'B2-6: setActiveSessionEngine(cruise) must apply enableStaticFrameBoostCheckbox.checked to cruiseSfb'
+  );
+
+  // 5. B4-6: Bounded .part resume staging table & legacy offset=0 rewrite compatibility
+  assert.ok(mainSrc.includes('STAGED_PART_MAX_ENTRIES = 4'), 'B4-6: .part staging must cap entry count to 4');
+  assert.ok(mainSrc.includes('STAGED_PART_MAX_TOTAL_BYTES = 1024 * 1024 * 1024'), 'B4-6: .part staging must cap total bytes to 1GB');
+  assert.ok(mainSrc.includes('STAGED_PART_TTL_MS = 15 * 60 * 1000'), 'B4-6: .part staging TTL must be 15 minutes');
+  assert.ok(mainSrc.includes("fs.promises.open(staged.tempPath, 'r+')") && mainSrc.includes("fs.promises.open(tempPath, 'w')"), 'B4-6: .part resume must open r+ on valid resumeOffset and truncate w on legacy offset=0');
+}
+
+await runBatch6BTests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A + 6B.`
 );

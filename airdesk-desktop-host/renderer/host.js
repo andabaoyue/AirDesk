@@ -801,6 +801,7 @@ function startStaticBoostMotionPoll() {
 }
 let lastAppliedVideoParams = null;
 let lastSyncedClipboardText = '';
+let hostClipboardBaselineCaptured = false;
 let syncingClipboardPending = false;
 let lastPliHandledAt = 0;
 let disconnectGraceTimer = null;
@@ -863,6 +864,11 @@ function setActiveSessionEngine(mode) {
   activeSessionCapReason = null;
   if (normalized === ENGINE_MODES.MACH && isIdleThrottled) {
     isIdleThrottled = false;
+  } else if (normalized === ENGINE_MODES.CRUISE && enableStaticFrameBoostCheckbox) {
+    const cruiseSfb = getCruiseStaticBoost();
+    if (cruiseSfb && typeof cruiseSfb.setEnabled === 'function') {
+      cruiseSfb.setEnabled(Boolean(enableStaticFrameBoostCheckbox.checked));
+    }
   }
   if (prevMode !== normalized) {
     activeCaptureModeSignature = '';
@@ -2108,6 +2114,12 @@ function startRtcStatsMonitor() {
           .then((clipRes) => {
             const txt = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
             const normTxt = String(txt || '').replace(/\r\n/g, '\n');
+            if (!hostClipboardBaselineCaptured) {
+              // B4-3: Silently record initial clipboard baseline on first poll so connecting never auto-pushes stale text.
+              lastSyncedClipboardText = normTxt;
+              hostClipboardBaselineCaptured = true;
+              return;
+            }
             if (normTxt && normTxt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
               lastSyncedClipboardText = normTxt;
               reliableDc.send(JSON.stringify({ t: 'clip:data', text: txt, auto: true }));
@@ -2155,6 +2167,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
   lastSyncedClipboardText = '';
+  hostClipboardBaselineCaptured = false;
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionMediaMode = 'av';

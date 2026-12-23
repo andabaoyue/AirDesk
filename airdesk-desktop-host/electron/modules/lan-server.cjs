@@ -1883,7 +1883,14 @@ function createLanServerManager({
         updateActiveTrustedTokenModeCallback = null;
       });
 
-      server.once('error', (err) => {
+      let triedIpv4Fallback = false;
+      const onListenError = (err) => {
+        if (!triedIpv4Fallback && err && (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL')) {
+          triedIpv4Fallback = true;
+          server.once('error', onListenError);
+          server.listen(localSignalingPort, '0.0.0.0', onListening);
+          return;
+        }
         clearInterval(ttlTimer);
         clearInterval(pingTimer);
         localSignalingRunning = false;
@@ -1891,9 +1898,10 @@ function createLanServerManager({
         revokeOneTrustedTokenCallback = null;
         updateActiveTrustedTokenModeCallback = null;
         reject(err);
-      });
+      };
 
-      server.listen(localSignalingPort, '0.0.0.0', () => {
+      const onListening = () => {
+        server.removeListener('error', onListenError);
         // With port 0 the OS picks the real port; capture it so every URL and
         // discovery reply reports the bound port instead of 0.
         const bound = server.address();
@@ -1940,7 +1948,11 @@ function createLanServerManager({
           console.warn('[AirDesk Discovery UDP] Failed to bind:', udpErr.message);
         }
         resolve(getLocalSignalingInfo());
-      });
+      };
+
+      server.once('error', onListenError);
+      // B3-8: Dual-stack listen with automatic fallback to 0.0.0.0 when IPv6 is disabled.
+      server.listen({ port: localSignalingPort, host: '::', ipv6Only: false }, onListening);
     });
   }
 

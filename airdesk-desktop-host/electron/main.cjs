@@ -178,7 +178,58 @@ const activePressedKeys = new Set();
 const activePressedMouseButtons = new Set();
 
 const MAX_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
+const STAGED_PART_MAX_ENTRIES = 4;
+const STAGED_PART_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const STAGED_PART_TTL_MS = 15 * 60 * 1000;
 const activeFileReceives = new Map();
+const stagedFileParts = new Map(); // fingerprint -> { tempPath, finalPath, finalName, expectedSize, receivedBytes, updatedAt }
+
+function removeFileQuietly(filePath) {
+  try {
+    if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {}
+}
+
+function pruneStagedFileParts(now = Date.now()) {
+  for (const [fp, entry] of Array.from(stagedFileParts.entries())) {
+    if (!entry || now - entry.updatedAt > STAGED_PART_TTL_MS || !entry.tempPath || !fs.existsSync(entry.tempPath)) {
+      stagedFileParts.delete(fp);
+      if (entry && entry.tempPath) removeFileQuietly(entry.tempPath);
+    }
+  }
+  const entries = Array.from(stagedFileParts.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  let totalBytes = entries.reduce((sum, [, e]) => sum + (Number(e.receivedBytes) || 0), 0);
+  while (
+    entries.length > STAGED_PART_MAX_ENTRIES ||
+    (totalBytes > STAGED_PART_MAX_TOTAL_BYTES && entries.length > 0)
+  ) {
+    const [oldestFp, oldest] = entries.shift();
+    stagedFileParts.delete(oldestFp);
+    totalBytes -= Number(oldest.receivedBytes) || 0;
+    removeFileQuietly(oldest.tempPath);
+  }
+}
+
+function stagePartialFile(rec) {
+  if (!rec || !rec.fingerprint || !rec.tempPath || rec.receivedBytes <= 0 || rec.receivedBytes >= rec.expectedSize) {
+    if (rec && rec.tempPath) removeFileQuietly(rec.tempPath);
+    return false;
+  }
+  const existing = stagedFileParts.get(rec.fingerprint);
+  if (existing && existing.tempPath && existing.tempPath !== rec.tempPath) {
+    removeFileQuietly(existing.tempPath);
+  }
+  stagedFileParts.set(rec.fingerprint, {
+    tempPath: rec.tempPath,
+    finalPath: rec.finalPath,
+    finalName: rec.finalName,
+    expectedSize: rec.expectedSize,
+    receivedBytes: rec.receivedBytes,
+    updatedAt: Date.now(),
+  });
+  pruneStagedFileParts();
+  return stagedFileParts.has(rec.fingerprint);
+}
 
 function getAirDeskDownloadsDir() {
   const dir = path.join(app.getPath('downloads'), 'AirDesk');
@@ -2289,7 +2340,39 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
     return { ok: false, reason: '重复的传输任务 ID' };
   }
   try {
+    pruneStagedFileParts();
+    const fingerprint = typeof meta.fingerprint === 'string' ? meta.fingerprint.slice(0, 128) : '';
+    const requestedOffset = Number(meta.resumeOffset);
     const dir = getAirDeskDownloadsDir();
+    // B4-6: Reuse staged .part only when fingerprint matches and sender requests a valid resumeOffset > 0.
+    // Legacy senders omitting resumeOffset (or passing 0) always truncate and rewrite from byte 0.
+    if (fingerprint && Number.isFinite(requestedOffset) && requestedOffset > 0) {
+      const staged = stagedFileParts.get(fingerprint);
+      if (staged && staged.expectedSize === expectedSize && staged.tempPath && fs.existsSync(staged.tempPath)) {
+        const st = fs.statSync(staged.tempPath);
+        if (st.size === requestedOffset && st.size < expectedSize) {
+          stagedFileParts.delete(fingerprint);
+          const fh = await fs.promises.open(staged.tempPath, 'r+');
+          activeFileReceives.set(transferId, {
+            fh,
+            tempPath: staged.tempPath,
+            finalPath: staged.finalPath,
+            finalName: staged.finalName,
+            expectedSize,
+            receivedBytes: st.size,
+            fingerprint,
+          });
+          return { ok: true, finalName: staged.finalName, resumeOffset: st.size };
+        }
+        stagedFileParts.delete(fingerprint);
+        removeFileQuietly(staged.tempPath);
+      }
+    } else if (fingerprint && stagedFileParts.has(fingerprint)) {
+      const oldStaged = stagedFileParts.get(fingerprint);
+      stagedFileParts.delete(fingerprint);
+      if (oldStaged && oldStaged.tempPath) removeFileQuietly(oldStaged.tempPath);
+    }
+
     const safeName = sanitizeFileName(meta.name);
     const { finalName, finalPath } = allocateUniqueFilePath(dir, safeName);
     const tempPath = finalPath + '.part';
@@ -2301,8 +2384,9 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
       finalName,
       expectedSize,
       receivedBytes: 0,
+      fingerprint,
     });
-    return { ok: true, finalName };
+    return { ok: true, finalName, resumeOffset: 0 };
   } catch (err) {
     return { ok: false, reason: '创建本地接收文件失败: ' + err.message };
   }
@@ -2332,7 +2416,7 @@ ipcMain.handle('airdesk:file-recv-chunk', async (event, payload) => {
     if (rec.receivedBytes + buf.length > Math.min(MAX_FILE_TRANSFER_BYTES, rec.expectedSize)) {
       return { ok: false, reason: 'file_size_exceeded' };
     }
-    await rec.fh.write(buf, 0, buf.length);
+    await rec.fh.write(buf, 0, buf.length, rec.receivedBytes);
     rec.receivedBytes += buf.length;
     return { ok: true, receivedBytes: rec.receivedBytes };
   } catch (err) {
@@ -2374,6 +2458,10 @@ ipcMain.handle('airdesk:file-recv-end', async (event, payload) => {
         savedPath: rec.finalPath,
         receivedBytes: rec.receivedBytes,
       };
+    }
+    if (payload.keepForResume && rec.fingerprint && authoritativeControlEnabled && sessionCapabilities.isFileTransferAllowed()) {
+      stagePartialFile(rec);
+      return { ok: true, aborted: true, stagedForResume: true, receivedBytes: rec.receivedBytes };
     }
     if (fs.existsSync(rec.tempPath)) fs.unlinkSync(rec.tempPath);
     return { ok: true, aborted: true };
