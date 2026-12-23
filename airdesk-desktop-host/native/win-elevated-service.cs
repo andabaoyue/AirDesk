@@ -82,7 +82,22 @@ namespace AirDeskElevatedService
         public const PipeOptions PipeOptionFirstInstance = (PipeOptions)0x00080000;
         public const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         public const uint MAPVK_VK_TO_VSC = 0;
+        public const uint WM_GETTITLEBARINFOEX = 0x033F;
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct RECT { public int Left, Top, Right, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TITLEBARINFOEX
+        {
+            public uint cbSize;
+            public RECT rcTitleBar;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            public uint[] rgstate;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            public RECT[] rgrect;
+        }
 
         [StructLayout(LayoutKind.Sequential)]
         public struct INPUT { public int type; public InputUnion u; }
@@ -750,9 +765,25 @@ namespace AirDeskElevatedService
                         PipeAccessRights.FullControl,
                         AccessControlType.Allow));
                     ps.AddAccessRule(new PipeAccessRule(
-                        new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
-                        PipeAccessRights.ReadWrite,
+                        new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+                        PipeAccessRights.FullControl,
                         AccessControlType.Allow));
+                    SecurityIdentifier ownerSid = TryLoadConfiguredOwnerSid();
+                    if (ownerSid != null)
+                    {
+                        ps.AddAccessRule(new PipeAccessRule(
+                            ownerSid,
+                            PipeAccessRights.ReadWrite,
+                            AccessControlType.Allow));
+                    }
+                    else
+                    {
+                        // Preserve compatibility for legacy installations without owner.sid
+                        ps.AddAccessRule(new PipeAccessRule(
+                            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+                            PipeAccessRights.ReadWrite,
+                            AccessControlType.Allow));
+                    }
                     ps.AddAccessRule(new PipeAccessRule(
                         new SecurityIdentifier(WellKnownSidType.NetworkSid, null),
                         PipeAccessRights.FullControl,
@@ -1279,7 +1310,7 @@ namespace AirDeskElevatedService
                 {
                     return false;
                 }
-                int ht = hitResult.ToInt32();
+                int ht = ResolveCaptionButtonHit(root, pt, hitResult.ToInt32());
                 if (ht == NativeApi.HTMINBUTTON)
                 {
                     NativeApi.PostMessage(root, NativeApi.WM_SYSCOMMAND, (IntPtr)NativeApi.SC_MINIMIZE, IntPtr.Zero);
@@ -1306,6 +1337,71 @@ namespace AirDeskElevatedService
             }
             catch { }
             return false;
+        }
+
+        private static SecurityIdentifier TryLoadConfiguredOwnerSid()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "owner.sid"),
+                @"C:\ProgramData\AirDesk\owner.sid"
+            };
+            foreach (string path in candidates)
+            {
+                try
+                {
+                    if (!File.Exists(path)) continue;
+                    string raw = File.ReadAllText(path, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(raw))
+                    {
+                        SecurityIdentifier sid = new SecurityIdentifier(raw);
+                        if (sid.IsAccountSid()) return sid;
+                    }
+                }
+                catch { }
+            }
+            return null;
+        }
+
+        private static bool PointInRect(NativeApi.RECT r, NativeApi.POINT pt)
+        {
+            return r.Right > r.Left && r.Bottom > r.Top &&
+                   pt.X >= r.Left && pt.X < r.Right &&
+                   pt.Y >= r.Top && pt.Y < r.Bottom;
+        }
+
+        // B4-8: Port WM_GETTITLEBARINFOEX rgrect resolution from win-input-helper.cs
+        // so elevated title-bar clicks never miss Restore/Min/Close buttons on Win10/11 Electron frames.
+        private static int ResolveCaptionButtonHit(IntPtr root, NativeApi.POINT pt, int fallbackHt)
+        {
+            IntPtr buf = IntPtr.Zero;
+            try
+            {
+                int size = Marshal.SizeOf(typeof(NativeApi.TITLEBARINFOEX));
+                NativeApi.TITLEBARINFOEX tb = new NativeApi.TITLEBARINFOEX();
+                tb.cbSize = (uint)size;
+                tb.rgstate = new uint[6];
+                tb.rgrect = new NativeApi.RECT[6];
+                buf = Marshal.AllocHGlobal(size);
+                Marshal.StructureToPtr(tb, buf, false);
+                IntPtr res;
+                if (NativeApi.SendMessageTimeout(root, NativeApi.WM_GETTITLEBARINFOEX, IntPtr.Zero, buf, NativeApi.SMTO_ABORTIFHUNG, 50, out res) != IntPtr.Zero)
+                {
+                    tb = (NativeApi.TITLEBARINFOEX)Marshal.PtrToStructure(buf, typeof(NativeApi.TITLEBARINFOEX));
+                    if (tb.rgrect != null && tb.rgrect.Length >= 6)
+                    {
+                        if (PointInRect(tb.rgrect[2], pt)) return NativeApi.HTMINBUTTON;
+                        if (PointInRect(tb.rgrect[3], pt)) return NativeApi.HTMAXBUTTON;
+                        if (PointInRect(tb.rgrect[5], pt)) return NativeApi.HTCLOSE;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (buf != IntPtr.Zero) Marshal.FreeHGlobal(buf);
+            }
+            return fallbackHt;
         }
 
         private static void ReleaseAllKeysAndMouse()
