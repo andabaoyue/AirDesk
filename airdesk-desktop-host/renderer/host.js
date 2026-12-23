@@ -565,7 +565,14 @@ async function restartMachNativeForDisplay(displayId) {
           ? { displayId: targetId }
           : {}),
     });
-    if (seq !== machDisplaySwitchSeq || !activeMachNativeNegotiation) return;
+    if (seq !== machDisplaySwitchSeq || !activeMachNativeNegotiation) {
+      if (startRes && startRes.ok && window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
+        window.airdeskAPI
+          .machNativeStop({ reason: 'stale_display_switch', expectedGen: startRes.sessionGen })
+          .catch(() => {});
+      }
+      return;
+    }
     if (startRes && startRes.ok) {
       pauseWebRtcVideoForMachNative(true);
       machHostPipeline.configure({
@@ -828,6 +835,8 @@ window.addEventListener('airdesk:engine-mode-changed', () => {
 });
 
 let activeCaptureModeSignature = '';
+let engineSwitchInFlight = false;
+let lastDisplaySwitchPromise = Promise.resolve();
 
 function setActiveSessionEngine(mode) {
   const prevMode = activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE;
@@ -845,7 +854,9 @@ function setActiveSessionEngine(mode) {
     if (typeof mediaCapture !== 'undefined' && mediaCapture) {
       mediaCapture.clearWarmDisplayTracks();
       if (mediaCapture.getLocalStream() && displaySelect && displaySelect.value) {
-        mediaCapture.switchActiveDisplay(displaySelect.value, true).catch(() => {});
+        lastDisplaySwitchPromise = mediaCapture.switchActiveDisplay(displaySelect.value, true).catch(() => {});
+      } else {
+        lastDisplaySwitchPromise = Promise.resolve();
       }
     }
   }
@@ -3007,8 +3018,19 @@ async function handleSignalingMessage(channel, msg, sock) {
     if (window.airdeskAPI && typeof window.airdeskAPI.injectInput === 'function') {
       window.airdeskAPI.injectInput({ t: 'k:release_all', reason: 'engine_switch' }).catch(() => {});
     }
-    cleanupPeerConnection(false, { preserveSessionPolicy: true });
-    setActiveSessionEngine(targetMode);
+    if (engineSwitchInFlight) return;
+    engineSwitchInFlight = true;
+    try {
+      cleanupPeerConnection(false, { preserveSessionPolicy: true });
+      setActiveSessionEngine(targetMode);
+      // B2-2: await active display re-capture before signalling session:engine_ready so rtc:offer never races track stop().
+      await Promise.race([
+        lastDisplaySwitchPromise,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
+    } finally {
+      engineSwitchInFlight = false;
+    }
     if (sock && sock.readyState === WebSocket.OPEN) {
       sock.send(
         JSON.stringify({
@@ -3364,6 +3386,10 @@ async function handleOffer(remoteSdp) {
 
   const resetOnConnectionLost = async (stateLabel) => {
     if (pc !== currentPc) return;
+    // B3-3: inform signaling server before tearing down so silent reattach cannot revive a dead session.
+    try {
+      sendOnActiveSignaling({ type: 'session:close', reason: 'webrtc_connection_lost' });
+    } catch {}
     hasActivePeer = false;
     currentControlEnabled = false;
     activeSignalingChannel = null;
@@ -3374,6 +3400,8 @@ async function handleOffer(remoteSdp) {
     await window.airdeskAPI.setSessionActive(false);
     statusEl.textContent = 'WebRTC 链路已断开（' + stateLabel + '），已自动切回只读并释放所有按键';
   };
+
+  const getHostDisconnectGraceMs = () => (activeSignalingChannel === 'relay' ? 22000 : 18000);
 
   currentPc.onconnectionstatechange = async () => {
     if (pc !== currentPc) return;
@@ -3404,7 +3432,7 @@ async function handleOffer(remoteSdp) {
           if (pc === currentPc && currentPc.connectionState !== 'connected') {
             resetOnConnectionLost(currentPc.connectionState).catch(() => {});
           }
-        }, 12000);
+        }, getHostDisconnectGraceMs());
       }
     } else if (state === 'failed') {
       const wsReadyOrReconnecting =
@@ -3418,7 +3446,7 @@ async function handleOffer(remoteSdp) {
             if (pc === currentPc && currentPc.connectionState !== 'connected') {
               resetOnConnectionLost(currentPc.connectionState).catch(() => {});
             }
-          }, 12000);
+          }, getHostDisconnectGraceMs());
         }
       } else {
         if (disconnectGraceTimer) {
@@ -3993,6 +4021,14 @@ async function handleOffer(remoteSdp) {
                 }
               : {}),
           });
+          if (pc !== currentPc || !reliableDc || reliableDc.readyState !== 'open') {
+            if (startRes && startRes.ok && window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
+              window.airdeskAPI
+                .machNativeStop({ reason: 'stale_offer_abort', expectedGen: startRes.sessionGen })
+                .catch(() => {});
+            }
+            return;
+          }
           if (startRes && startRes.ok) {
             activeMachNativeNegotiation = {
               ...decision,

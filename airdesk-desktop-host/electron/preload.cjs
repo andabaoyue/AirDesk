@@ -444,8 +444,20 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.invoke('airdesk:mach-native-probe', opts && typeof opts === 'object' ? opts : {}),
   machNativeStart: (opts) =>
     ipcRenderer.invoke('airdesk:mach-native-start', opts && typeof opts === 'object' ? opts : {}),
-  machNativeStop: (reason) =>
-    ipcRenderer.invoke('airdesk:mach-native-stop', typeof reason === 'string' ? reason : 'stopped'),
+  machNativeStop: (reasonOrOpts) =>
+    ipcRenderer.invoke(
+      'airdesk:mach-native-stop',
+      reasonOrOpts && typeof reasonOrOpts === 'object'
+        ? {
+            reason: typeof reasonOrOpts.reason === 'string' ? reasonOrOpts.reason : 'stopped',
+            ...(Number.isSafeInteger(Number(reasonOrOpts.expectedGen))
+              ? { expectedGen: Number(reasonOrOpts.expectedGen) }
+              : {}),
+          }
+        : typeof reasonOrOpts === 'string'
+          ? reasonOrOpts
+          : 'stopped'
+    ),
   machNativeReconfigure: (opts) =>
     ipcRenderer.invoke(
       'airdesk:mach-native-reconfigure',

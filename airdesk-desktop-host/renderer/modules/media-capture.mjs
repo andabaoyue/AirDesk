@@ -66,8 +66,8 @@ export function createMediaCaptureManager({
   let switchingDisplayChain = Promise.resolve();
 
   function initialTrackContentHint() {
-    const pref = getContentHintPref() || 'auto';
-    return pref === 'motion' ? 'motion' : 'detail';
+    // Hard constraint: never return 'motion' (Electron 33 Windows MF NVENC falls back to OpenH264).
+    return 'detail';
   }
 
   function applyContentHintToActiveTrack() {

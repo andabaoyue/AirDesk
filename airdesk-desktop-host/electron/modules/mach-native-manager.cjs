@@ -19,6 +19,7 @@ function createMachNativeManager({
   platform = process.platform,
 } = {}) {
   let cachedProbe = null;
+  let sessionGen = 0;
   let activeProc = null;
   let activePipeServer = null;
   let activePipeSocket = null;
@@ -217,7 +218,15 @@ function createMachNativeManager({
     }
   }
 
-  function stopSession(reason = 'stopped') {
+  function stopSession(reason = 'stopped', opts = {}) {
+    const expectedGen =
+      opts && typeof opts === 'object' && Number.isSafeInteger(Number(opts.expectedGen))
+        ? Number(opts.expectedGen)
+        : null;
+    if (expectedGen !== null && expectedGen !== sessionGen) {
+      return { ok: true, ignored: true, reason: 'stale_stop_ignored' };
+    }
+    sessionGen += 1;
     const wasActive = sessionActive;
     sessionActive = false;
     pipeAuthed = false;
@@ -270,6 +279,7 @@ function createMachNativeManager({
 
   function startSession(opts = {}, { onFrame = null, spawnOverride = null } = {}) {
     stopSession('restart');
+    const myGen = ++sessionGen;
     if (platform !== 'win32' && !spawnOverride) {
       return Promise.resolve({ ok: false, reason: 'host_non_windows' });
     }
@@ -308,11 +318,21 @@ function createMachNativeManager({
       });
 
       server.on('error', (err) => {
+        if (myGen !== sessionGen) {
+          try { server.close(); } catch {}
+          resolve({ ok: false, reason: 'stale_session_start' });
+          return;
+        }
         stopSession('pipe_server_error');
         resolve({ ok: false, reason: 'pipe_server_error', detail: err.message });
       });
 
       server.listen(pipeName, () => {
+        if (myGen !== sessionGen) {
+          try { server.close(); } catch {}
+          resolve({ ok: false, reason: 'stale_session_start' });
+          return;
+        }
         activePipeServer = server;
         const win = getMainWindow();
         if (MessageChannelMain && win && !win.isDestroyed() && win.webContents && !win.webContents.isDestroyed()) {
@@ -339,14 +359,14 @@ function createMachNativeManager({
         let outBuf = '';
         if (procRef.stdout) {
           procRef.stdout.on('data', (chunk) => {
-            if (!sessionActive || activeProc !== procRef) return;
+            if (!sessionActive || activeProc !== procRef || myGen !== sessionGen) return;
             outBuf += chunk.toString('utf8');
             let nl;
             while ((nl = outBuf.indexOf('\n')) >= 0) {
               const line = outBuf.slice(0, nl).trim();
               outBuf = outBuf.slice(nl + 1);
               if (!line) continue;
-              if (!sessionActive || activeProc !== procRef) return;
+              if (!sessionActive || activeProc !== procRef || myGen !== sessionGen) return;
               try {
                 const evt = JSON.parse(line);
                 lastEvent = evt;
@@ -356,7 +376,8 @@ function createMachNativeManager({
             }
           });
         }
-        activeProc.on('exit', (code) => {
+        procRef.on('exit', (code) => {
+          if (activeProc !== procRef || myGen !== sessionGen) return;
           const unexpected = sessionActive;
           if (unexpected) {
             stopSession('sidecar_crashed');
@@ -367,7 +388,8 @@ function createMachNativeManager({
             });
           }
         });
-        activeProc.on('error', () => {
+        procRef.on('error', () => {
+          if (activeProc !== procRef || myGen !== sessionGen) return;
           if (sessionActive) {
             stopSession('sidecar_error');
             sendHostEvent('airdesk:mach-native-event', { event: 'error', reason: 'sidecar_error' });
@@ -375,7 +397,7 @@ function createMachNativeManager({
         });
 
         sendControl({ cmd: 'start', ...opts });
-        resolve({ ok: true, pipeName });
+        resolve({ ok: true, pipeName, sessionGen: myGen });
       });
     });
   }

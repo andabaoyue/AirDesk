@@ -3949,7 +3949,15 @@ async function startRtc(
 
 function scheduleSilentWsReconnect() {
   if (manualDisconnect || !pc || !activeEndpoint || !activeEndpoint.sessionToken) return;
-  if (wsReconnectTimer || wsReconnectAttempt >= 4) return;
+  if (wsReconnectTimer) return;
+  if (wsReconnectAttempt >= 4) {
+    // B3-5: clean up zombie RTCPeerConnection/timers when all reconnect attempts are exhausted.
+    flushTrafficSessionToStore();
+    cleanupRtc().catch(() => {});
+    setViewerStatus('信令重连已耗尽，连接已中断，请点击重连', true);
+    updateHudUi();
+    return;
+  }
   const delays = [1000, 2000, 4000, 8000];
   const delayMs = delays[Math.min(wsReconnectAttempt, delays.length - 1)];
   wsReconnectAttempt += 1;
@@ -4100,7 +4108,12 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
 
       if (msg.reattached === true && pc) {
-        setViewerStatus('信令已静默重连，画面保持中');
+        if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+          setViewerStatus('信令已静默重连，正在恢复媒体链路 (ICE restart)...');
+          tryIceRestart(pc, rtcGen).catch(() => {});
+        } else {
+          setViewerStatus('信令已静默重连，画面保持中');
+        }
         updateHudUi();
         return;
       }
@@ -4156,6 +4169,12 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         console.error('[AirDesk Viewer] startRtc failed:', err);
         setViewerStatus('建立媒体通道异常：' + (err && err.message ? err.message : String(err)), true);
       }
+    } else if (msg.type === 'session:signaling_resumed') {
+      if (pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+        setViewerStatus('对端信令已恢复，正在恢复媒体链路 (ICE restart)...');
+        tryIceRestart(pc, rtcGen).catch(() => {});
+      }
+      updateHudUi();
     } else if (msg.type === 'session:engine_ready') {
       if (msg.ok === false && msg.busyMcp === true) {
         const forceOk = window.confirm(
@@ -4669,8 +4688,23 @@ async function startViewerConnect(options = {}) {
   }
 
   // Flush any prior session (e.g. direct host switch A -> B or post involuntary drop)
-  // before activeEndpoint is overwritten so bytes from Host A never bleed into Host B.
+  // before activeEndpoint is overwritten so bytes/reconnect timers from Host A never bleed into Host B.
+  wsGen += 1;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {}
+    ws = null;
+  }
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  wsReconnectAttempt = 0;
   flushTrafficSessionToStore();
+  if (pc) {
+    await cleanupRtc();
+  }
   manualDisconnect = false;
   activeEndpoint = {
     mode,

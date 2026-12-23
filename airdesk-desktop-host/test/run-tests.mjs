@@ -12353,6 +12353,162 @@ async function runBatch2Tests() {
 
 await runBatch2Tests();
 
+// v0.28.1 Batch 3 Regressions (B2-1 contentHint motion ban, B2-2 engine_switch await, B3-3/B3-5 grace align & viewer reconnect, B3-4 sessionGen)
+async function runBatch3Tests() {
+  const indexHtml = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const mediaCaptureSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'modules', 'media-capture.mjs'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const machMgrSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'mach-native-manager.cjs'), 'utf8');
+
+  // 1. B2-1: contentHint='motion' completely banned from UI and media-capture.mjs
+  assert.equal(indexHtml.includes('value="motion"'), false, 'B2-1: #contentHintSelect must not expose option value="motion"');
+  const mediaCaptureCodeOnly = mediaCaptureSrc.replace(/\/\/.*$/gm, '');
+  assert.equal(/return\s+[^;\n]*['"]motion['"]/.test(mediaCaptureCodeOnly), false, 'B2-1: media-capture.mjs must never return motion contentHint');
+
+  // 2. B2-2: session:engine_switch awaits display switch promise with reentrancy guard
+  assert.ok(hostSrc.includes('engineSwitchInFlight'), 'B2-2: host.js must guard session:engine_switch against reentrancy');
+  assert.ok(hostSrc.includes('lastDisplaySwitchPromise'), 'B2-2: host.js must await lastDisplaySwitchPromise before session:engine_ready');
+
+  // 3. B3-3 / B3-5: grace period > signaling grace & session:close emitted on resetOnConnectionLost
+  assert.ok(hostSrc.includes('getHostDisconnectGraceMs'), 'B3-3: host.js must use channel-aware disconnect grace period');
+  assert.ok(hostSrc.includes("reason: 'webrtc_connection_lost'"), 'B3-3: resetOnConnectionLost must notify signaling server with session:close');
+  assert.ok(viewerSrc.includes("msg.type === 'session:signaling_resumed'"), 'B3-3: viewer.js must handle session:signaling_resumed');
+  assert.ok(viewerSrc.includes('tryIceRestart(pc, rtcGen)'), 'B3-3: viewer.js must trigger iceRestart when reattached with disconnected/failed ICE');
+
+  // 4. B3-4: mach-native-manager monotonic sessionGen guard (static + runtime behavioral tests)
+  assert.ok(machMgrSrc.includes('stale_session_start'), 'B3-4: mach-native-manager must abort stale server.listen callbacks');
+  assert.ok(hostSrc.includes('stale_offer_abort'), 'B3-4: host.js must stop sidecar if pc/dc became stale during start');
+  assert.ok(hostSrc.includes('stale_display_switch'), 'B3-4: host.js must stop sidecar if display switch became stale');
+  assert.ok(hostSrc.includes('expectedGen: startRes.sessionGen'), 'B3-4: stale stop calls must be guarded by expectedGen');
+
+  const EventEmitter = require('events');
+  const { createMachNativeManager } = require('../electron/modules/mach-native-manager.cjs');
+  const spawnedProcs = [];
+  const makeFakeProc = () => {
+    const p = new EventEmitter();
+    p.killed = false;
+    p.stdin = { writable: true, write() {}, end() {} };
+    p.stdout = new EventEmitter();
+    p.stderr = new EventEmitter();
+    p.kill = () => { p.killed = true; };
+    return p;
+  };
+  const machMgr = createMachNativeManager({ app: { isPackaged: false }, platform: 'win32' });
+  const r1 = await machMgr.startSession(
+    { fps: 60 },
+    { spawnOverride: () => { const p = makeFakeProc(); spawnedProcs.push(p); return p; } }
+  );
+  const r2 = await machMgr.startSession(
+    { fps: 60 },
+    { spawnOverride: () => { const p = makeFakeProc(); spawnedProcs.push(p); return p; } }
+  );
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.ok(r2.sessionGen > r1.sessionGen, 'B3-4: sessionGen must strictly increase across starts');
+
+  // Old proc exiting must NOT kill the newer session
+  spawnedProcs[0].emit('exit', 1);
+  assert.equal(machMgr.isActive(), true, 'B3-4: stale proc exit must not tear down active newer session');
+
+  // Stale stopSession with old expectedGen must be ignored
+  const staleStopRes = machMgr.stopSession('stale_display_switch', { expectedGen: r1.sessionGen });
+  assert.equal(staleStopRes.ignored, true, 'B3-4: stopSession with stale expectedGen must be ignored');
+  assert.equal(machMgr.isActive(), true, 'B3-4: newer session must stay active after ignored stale stop');
+
+  // Matching stopSession shuts it down cleanly
+  const realStopRes = machMgr.stopSession('cleanup', { expectedGen: r2.sessionGen });
+  assert.equal(realStopRes.ignored, undefined);
+  assert.equal(machMgr.isActive(), false);
+
+  // 5. B3-3 / B3-10: LAN server must not return reattached:true when host has no active session,
+  //    and Host session:close must clear detached grace token.
+  const b3TmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-b3-grace-'));
+  const b3Trust = createTrustStore({ userDataDir: b3TmpDir });
+  const b3Tok = b3Trust.issueToken({ mode: 'full_control', deviceLabel: 'PhoneB3', source: 'lan' });
+  let b3HostActive = true;
+  const b3Lan = createLanServerManager({
+    appVersion: '0.28.1-test',
+    trustStore: b3Trust,
+    getMainWindow: () => null,
+    getHasActiveSession: () => b3HostActive,
+    getAuthoritativeControl: () => true,
+    getAirDeskDownloadsDir: () => b3TmpDir,
+    sanitizeFileName: (n) => path.basename(String(n || 'f')),
+    allocateUniqueFilePath: (d, n) => ({ finalName: n, finalPath: path.join(d, n) }),
+    maxFileTransferBytes: 1024 * 1024,
+    buildEmbeddedMobileClientHtml: () => '<html></html>',
+    clientGracePeriodMs: 500,
+  });
+  const b3Srv = await b3Lan.startLocalSignalingServer(0);
+  const b3Url = `ws://127.0.0.1:${b3Srv.port}/ws/signaling`;
+  const b3Wait = (sock, pred, timeoutMs = 4000) =>
+    new Promise((resolve, reject) => {
+      const t = setTimeout(() => reject(new Error('Batch3 ws wait timeout')), timeoutMs);
+      const onMsg = (raw) => {
+        const m = JSON.parse(raw.toString('utf8'));
+        if (pred(m)) {
+          clearTimeout(t);
+          sock.off('message', onMsg);
+          resolve(m);
+        }
+      };
+      sock.on('message', onMsg);
+    });
+  const b3Opened = [];
+  try {
+    const hWs = new WebSocket(b3Url);
+    b3Opened.push(hWs);
+    await new Promise((r) => hWs.once('open', r));
+    const createdP = b3Wait(hWs, (m) => m.type === 'host:created');
+    hWs.send(JSON.stringify({ type: 'host:create', hostLabel: 'B3Host', localHostToken: b3Srv.localHostToken }));
+    await createdP;
+
+    const c1 = new WebSocket(b3Url);
+    b3Opened.push(c1);
+    await new Promise((r) => c1.once('open', r));
+    const app1P = b3Wait(c1, (m) => m.type === 'client:approved');
+    c1.send(JSON.stringify({ type: 'client:join', sessionToken: b3Tok.sessionToken, deviceLabel: 'PhoneB3' }));
+    await app1P;
+
+    // Simulate client drop into grace window, but Host already tore down active session
+    c1.terminate();
+    await new Promise((r) => setTimeout(r, 40));
+    b3HostActive = false;
+
+    const c2 = new WebSocket(b3Url);
+    b3Opened.push(c2);
+    await new Promise((r) => c2.once('open', r));
+    const app2P = b3Wait(c2, (m) => m.type === 'client:approved');
+    c2.send(JSON.stringify({ type: 'client:join', sessionToken: b3Tok.sessionToken, attachExisting: true, deviceLabel: 'PhoneB3' }));
+    const app2 = await app2P;
+    assert.equal(app2.reattached, false, 'B3-3: must not return reattached:true when host has no active session');
+
+    // Host session:close must clear detached grace token immediately
+    b3HostActive = true;
+    const closedP = b3Wait(c2, (m) => m.type === 'session:closed');
+    hWs.send(JSON.stringify({ type: 'session:close', reason: 'host_teardown' }));
+    await closedP;
+    await new Promise((r) => setTimeout(r, 30));
+
+    const c3 = new WebSocket(b3Url);
+    b3Opened.push(c3);
+    await new Promise((r) => c3.once('open', r));
+    const app3P = b3Wait(c3, (m) => m.type === 'client:approved');
+    c3.send(JSON.stringify({ type: 'client:join', sessionToken: b3Tok.sessionToken, attachExisting: true, deviceLabel: 'PhoneB3' }));
+    const app3 = await app3P;
+    assert.equal(app3.reattached, false, 'B3-10: after host session:close, client must not reattach to cleared grace token');
+  } finally {
+    for (const s of b3Opened) {
+      try { s.close(); } catch {}
+    }
+    await b3Lan.stopLocalSignalingServer();
+    fs.rmSync(b3TmpDir, { recursive: true, force: true });
+  }
+}
+
+await runBatch3Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security + Batch 2.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1 Security + Batch 2 + Batch 3.`
 );

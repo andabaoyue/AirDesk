@@ -444,6 +444,7 @@ function createLanServerManager({
       ) {
         const canReattach = Boolean(
           attachExisting &&
+            getHasActiveSession() &&
             sessionToken &&
             (room.activeSessionToken === sessionToken || room.detachedSessionToken === sessionToken)
         );
@@ -1397,7 +1398,17 @@ function createLanServerManager({
               sendWs(ws, { type: 'error', message: '该电脑当前已有设备正在连接' });
               return;
             }
-            clearClientGraceTimer(room);
+            if (room.detachedSessionToken) {
+              room.detachedSessionToken = null;
+              clearClientGraceTimer(room);
+              room.activeSessionEphemeral = false;
+              room.activeSessionCapabilities = null;
+              if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+                sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '宽限期被新连接打断' });
+              }
+            } else {
+              clearClientGraceTimer(room);
+            }
             room.failedAttempts = 0;
             room.pendingClientWs = ws;
             const requestedSessionKind = msg.sessionKind === 'ephemeral' ? 'ephemeral' : 'persistent';
@@ -1768,6 +1779,8 @@ function createLanServerManager({
               });
             }
             if (role === 'host') {
+              clearClientGraceTimer(room);
+              room.detachedSessionToken = null;
               if (room.activeClientWs) {
                 const activeWs = room.activeClientWs;
                 room.activeClientWs = null;

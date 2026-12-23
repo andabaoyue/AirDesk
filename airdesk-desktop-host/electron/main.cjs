@@ -1468,9 +1468,16 @@ ipcMain.handle('airdesk:mach-native-start', (event, opts) => {
   return machNativeManager.startSession(nextOpts);
 });
 
-ipcMain.handle('airdesk:mach-native-stop', (event, reason) => {
+ipcMain.handle('airdesk:mach-native-stop', (event, payload) => {
   validateIpcSender(event, 'host');
-  return machNativeManager.stopSession(typeof reason === 'string' ? reason : 'stopped');
+  if (payload && typeof payload === 'object') {
+    const reason = typeof payload.reason === 'string' ? payload.reason : 'stopped';
+    const expectedGen = Number.isSafeInteger(Number(payload.expectedGen))
+      ? Number(payload.expectedGen)
+      : null;
+    return machNativeManager.stopSession(reason, expectedGen !== null ? { expectedGen } : {});
+  }
+  return machNativeManager.stopSession(typeof payload === 'string' ? payload : 'stopped');
 });
 
 ipcMain.handle('airdesk:mach-native-reconfigure', (event, opts) => {
