@@ -571,7 +571,7 @@ class MainActivity : FlutterActivity() {
                         val height = call.argument<Int>("height") ?: 1080
                         if (machVideoDecoder == null) {
                             machVideoDecoder = MachVideoDecoder(flutterEngine.renderer) { evt ->
-                                runOnUiThread { appIntentSink?.success(evt) }
+                                runOnUiThread { dispatchAppIntent(evt) }
                             }.also { it.attachBinaryChannel(flutterEngine.dartExecutor.binaryMessenger) }
                         }
                         val texId = machVideoDecoder!!.start(codec, width, height)

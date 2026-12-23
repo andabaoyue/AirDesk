@@ -88,6 +88,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   MachConfig _lastUiMachConfig = const MachConfig();
   int _lastUiHostRefreshHz = 60;
   String? _lastUiMachFallbackNotice;
+  int? _lastUiMachTextureId;
+  String _lastUiMachPipeline = 'mach_webrtc';
+  int _lastUiMachWidth = 0;
+  int _lastUiMachHeight = 0;
   bool _machGuardDialogOpen = false;
   bool _busyMcpDialogOpen = false;
   final CruiseCasShaderController _casShaderCtrl = CruiseCasShaderController();
@@ -140,6 +144,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     widget.session.remoteCursorNorm.addListener(_onRemoteCursorUpdated);
     widget.session.remoteRenderer.addListener(_onRendererValueChanged);
     _lastUiCruiseCasLevel = widget.session.cruiseCasLevel;
+    _lastUiMachTextureId = widget.session.machNativeTextureId;
+    _lastUiMachPipeline = widget.session.machActivePipeline;
+    _lastUiMachWidth = widget.session.machNativeWidth;
+    _lastUiMachHeight = widget.session.machNativeHeight;
     if (widget.session.engineMode == EngineMode.cruise &&
         widget.session.cruiseCasLevel != CruiseCasLevel.off) {
       _ensureCasShaderLoaded();
@@ -428,6 +436,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.machConfig != _lastUiMachConfig ||
         s.hostDisplayRefreshHz != _lastUiHostRefreshHz ||
         s.machFallbackNotice != _lastUiMachFallbackNotice ||
+        s.machNativeTextureId != _lastUiMachTextureId ||
+        s.machActivePipeline != _lastUiMachPipeline ||
+        s.machNativeWidth != _lastUiMachWidth ||
+        s.machNativeHeight != _lastUiMachHeight ||
         s.cruiseCasLevel != _lastUiCruiseCasLevel ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
@@ -457,6 +469,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _lastUiMachConfig = s.machConfig;
     _lastUiHostRefreshHz = s.hostDisplayRefreshHz;
     _lastUiMachFallbackNotice = s.machFallbackNotice;
+    _lastUiMachTextureId = s.machNativeTextureId;
+    _lastUiMachPipeline = s.machActivePipeline;
+    _lastUiMachWidth = s.machNativeWidth;
+    _lastUiMachHeight = s.machNativeHeight;
     _lastUiCruiseCasLevel = s.cruiseCasLevel;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
