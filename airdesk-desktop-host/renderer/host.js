@@ -645,6 +645,12 @@ async function resumeWebRtcVideoAfterMachFallback() {
     if (curTrack && curTrack.readyState === 'live') {
       curTrack.enabled = true;
       setWebRtcVideoSenderActive(true);
+      lastAppliedVideoParams = null;
+      await applyVideoParameters(
+        activeTargetBitrateKbps || abr.state.currentTargetKbps || 15000,
+        activeSessionTargetFps || captureMaxFps(),
+        1.0
+      ).catch(() => {});
       return;
     }
     await mediaCapture.ensureLocalCaptureReady();
@@ -657,6 +663,12 @@ async function resumeWebRtcVideoAfterMachFallback() {
       await videoSender.replaceTrack(nextTrack);
     }
     setWebRtcVideoSenderActive(true);
+    lastAppliedVideoParams = null;
+    await applyVideoParameters(
+      activeTargetBitrateKbps || abr.state.currentTargetKbps || 15000,
+      activeSessionTargetFps || captureMaxFps(),
+      1.0
+    ).catch(() => {});
   } catch (err) {
     console.warn('[AirDesk Mach Fallback] failed to restore WebRTC video track:', err && err.message ? err.message : err);
   }
@@ -839,6 +851,7 @@ window.addEventListener('airdesk:engine-mode-changed', () => {
 let activeCaptureModeSignature = '';
 let engineSwitchInFlight = false;
 let lastDisplaySwitchPromise = Promise.resolve();
+let ctrlMsgChain = Promise.resolve();
 
 function setActiveSessionEngine(mode) {
   const prevMode = activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE;
@@ -2094,8 +2107,9 @@ function startRtcStatsMonitor() {
           .readClipboard()
           .then((clipRes) => {
             const txt = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
-            if (txt && txt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
-              lastSyncedClipboardText = txt;
+            const normTxt = String(txt || '').replace(/\r\n/g, '\n');
+            if (normTxt && normTxt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
+              lastSyncedClipboardText = normTxt;
               reliableDc.send(JSON.stringify({ t: 'clip:data', text: txt, auto: true }));
             }
           })
@@ -3647,9 +3661,15 @@ async function handleOffer(remoteSdp) {
         await window.airdeskAPI.sendHeartbeat();
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'pong', ts: data.ts }));
       } else if (data.t === 'display:switch' && data.displayId) {
-        await mediaCapture.switchActiveDisplay(data.displayId);
-        await restartMachNativeForDisplay(data.displayId);
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
+            await mediaCapture.switchActiveDisplay(data.displayId);
+            await restartMachNativeForDisplay(data.displayId);
+          })
+          .catch(() => {}));
       } else if (data.t === 'policy') {
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
         if (data.machScalePolicy === 'auto' || data.machScalePolicy === 'native') {
           lastMachScalePolicy = data.machScalePolicy;
           machHostPipeline.setScalePolicy(lastMachScalePolicy);
@@ -3715,6 +3735,14 @@ async function handleOffer(remoteSdp) {
           lastAppliedVideoParams = null;
           if (!machNativeWebRtcPaused) {
             await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
+          } else if (
+            activeMachNativeNegotiation &&
+            activeMachNativeNegotiation.pipeline === 'mach_native'
+          ) {
+            // B2-4: Update machHostPipeline bitrate ceiling so ABR respects both lowering and raising policy caps.
+            const nextFullKbps = isWanMachPolicy ? Math.min(env.maxKbps, 12000) : env.maxKbps;
+            activeMachNativeNegotiation.fullBitrateKbps = nextFullKbps;
+            machHostPipeline.updateBitrateCeiling(nextFullKbps);
           }
         } else {
           let needRecapture = false;
@@ -3787,6 +3815,8 @@ async function handleOffer(remoteSdp) {
           lastAppliedVideoParams = null;
           await applyVideoParameters(abr.state.currentTargetKbps, targetFps);
         }
+          })
+          .catch(() => {}));
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
@@ -3803,6 +3833,9 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
+        const normalizedText = String(data.text || '').replace(/\r\n/g, '\n');
+        // B4-3: Update lastSyncedClipboardText before writing so the host auto-poll never echoes it back.
+        lastSyncedClipboardText = normalizedText;
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
         if (!activeSessionCapabilities.clipboardSync) return;
@@ -3818,7 +3851,9 @@ async function handleOffer(remoteSdp) {
           }
         }
         const res = await window.airdeskAPI.readClipboard();
-        if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: res.text || '' }));
+        const pulledText = String((res && res.text) || '');
+        lastSyncedClipboardText = pulledText.replace(/\r\n/g, '\n');
+        if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: pulledText }));
       } else if (data.t === 'audio:set') {
         if (!currentControlEnabled) {
           if (dc.readyState === 'open') {
@@ -3937,6 +3972,8 @@ async function handleOffer(remoteSdp) {
           }
         }
       } else if (data.t === 'mach:hello') {
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
         if (!cachedHostMachNative && machNativeProbePromise) {
           await Promise.race([
             machNativeProbePromise,
@@ -4096,6 +4133,8 @@ async function handleOffer(remoteSdp) {
             })
           );
         }
+          })
+          .catch(() => {}));
       } else if (data.t === 'mach:fallback') {
         stopMachNativeSession(data.reason || 'client_fallback', false);
       } else if (data.t === 'video:pli') {

@@ -486,6 +486,24 @@ export function createMachHostPipeline({
     }
   }
 
+  function updateBitrateCeiling(nextMaxKbps) {
+    const clampedMax = Math.max(500, Math.round(Number(nextMaxKbps) || configuredMaxBitrateKbps));
+    configuredMaxBitrateKbps = clampedMax;
+    maxBitrateKbps = isWanPath ? Math.min(clampedMax, 12000) : clampedMax;
+    if (minBitrateKbps > maxBitrateKbps) {
+      minBitrateKbps = maxBitrateKbps;
+    }
+    if (congestionCeilingKbps !== null && congestionCeilingKbps > maxBitrateKbps) {
+      congestionCeilingKbps = maxBitrateKbps;
+    }
+    if (currentBitrateKbps > maxBitrateKbps) {
+      currentBitrateKbps = maxBitrateKbps;
+      lastAbrEvent = 'policy_ceiling_cut';
+      if (active) onReconfigureBitrate(currentBitrateKbps);
+    }
+    return { maxBitrateKbps, currentBitrateKbps };
+  }
+
   function evaluateAdaptiveScaleTier(now = nowFn(), rttMs = null) {
     if (!active || sourceWidth < 64 || sourceHeight < 64) return null;
     if (!isWanPath || scalePolicy === 'native') {
@@ -1075,6 +1093,7 @@ export function createMachHostPipeline({
     configure,
     setWanPath,
     setScalePolicy,
+    updateBitrateCeiling,
     evaluateAdaptiveScaleTier,
     stop,
     handlePli,

@@ -223,9 +223,14 @@ function createInputRouter({
     // Platform-accurate multi-monitor DPI & Retina coordinate mapping
     if (msg.t === 'm:abs') {
       const target = resolveTargetDisplay(msg.displayId);
+      const minX = target.bounds.x;
+      const minY = target.bounds.y;
+      const maxX = target.bounds.x + Math.max(0, target.bounds.width - 1);
+      const maxY = target.bounds.y + Math.max(0, target.bounds.height - 1);
+      // B4-5: Clamp normalized msg.x/msg.y=1.0 inside display bounds so mixed-DPI layouts never jump to adjacent monitors.
       const dipPoint = {
-        x: Math.round(target.bounds.x + msg.x * target.bounds.width),
-        y: Math.round(target.bounds.y + msg.y * target.bounds.height),
+        x: Math.min(maxX, Math.max(minX, Math.round(minX + msg.x * target.bounds.width))),
+        y: Math.min(maxY, Math.max(minY, Math.round(minY + msg.y * target.bounds.height))),
       };
       if (process.platform === 'win32') {
         // Electron's dipToScreenPoint handles mixed-DPI multi-monitor layouts accurately

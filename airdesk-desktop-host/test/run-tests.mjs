@@ -8285,8 +8285,8 @@ async function runV0191VpnAgnosticTurnAndUxTests() {
       allowVirtualNet: true,
       activePeerIsOverlay: true,
     }),
-    true,
-    'relay + TURN must drop Tailscale IPv4 100.64/10 host candidates so DERP cannot hijack UDP TURN'
+    false,
+    'B3-8: relay + TURN must keep Tailscale IPv4 100.64/10 host candidates to race against TURN when virtual net is allowed'
   );
   assert.equal(
     sdpCodec.shouldDropIceCandidate({
@@ -8295,8 +8295,19 @@ async function runV0191VpnAgnosticTurnAndUxTests() {
       hasTurnServer: true,
       allowVirtualNet: true,
     }),
+    false,
+    'B3-8: relay + TURN must keep Tailscale IPv6 fd7a:115c:a1e0:: host candidates when virtual net is allowed'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: tsIpv4Host,
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+      allowVirtualNet: false,
+      activePeerIsOverlay: false,
+    }),
     true,
-    'relay + TURN must drop Tailscale IPv6 fd7a:115c:a1e0:: host candidates'
+    'B3-8: relay + TURN must drop Tailscale IPv4 host candidates when virtual net is disabled'
   );
   assert.equal(
     sdpCodec.shouldDropIceCandidate({
@@ -12581,6 +12592,100 @@ async function runBatch5Tests() {
 
 await runBatch5Tests();
 
+// v0.28.1 Batch 6A Regressions (B2-4, B3-8, B3-12, B4-3, B4-5)
+async function runBatch6ATests() {
+  const { createInputRouter } = require('../electron/modules/input-router.cjs');
+  const sdpCodec = await import('../renderer/modules/sdp-codec.mjs');
+  const iceDiag = await import('../renderer/modules/ice-diagnostics.mjs');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const mrSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'managed-relay.cjs'), 'utf8');
+
+  // 1. B4-5: Mixed-DPI clamping keeps normalized msg.x=1.0, msg.y=1.0 inside display bounds
+  const sent = [];
+  const fakeDisplay = { id: 1, bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, scaleFactor: 1 };
+  const router = createInputRouter({
+    screen: {
+      getAllDisplays: () => [fakeDisplay],
+      getPrimaryDisplay: () => fakeDisplay,
+      getCursorScreenPoint: () => ({ x: 1920, y: 0 }),
+      dipToScreenPoint: (p) => p,
+      screenToDipPoint: (p) => p,
+    },
+    getMainWindow: () => null,
+    getHasActiveSession: () => true,
+    getAuthoritativeControl: () => true,
+    getPhysicalMouseSilencedUntil: () => 0,
+    updateLastHeartbeat: () => {},
+    activePressedKeys: new Set(),
+    activePressedMouseButtons: new Set(),
+    releaseAllInputs: () => {},
+    sendToHelper: (msg) => sent.push(msg),
+    getActiveDisplayId: () => '1',
+    isDisplayBoundsActive: () => true,
+  });
+  router.handleValidatedInput({ t: 'm:abs', x: 1.0, y: 1.0, displayId: '1' });
+  const absMsg = sent.find((m) => m.t === 'm:abs');
+  assert.ok(absMsg, 'B4-5: m:abs must be forwarded to helper');
+  assert.equal(absMsg.px, 3839, 'B4-5: x=1.0 must clamp to bounds.x + width - 1');
+  assert.equal(absMsg.py, 1079, 'B4-5: y=1.0 must clamp to bounds.y + height - 1');
+
+  // 2. B3-12: Mihomo/sing-box TUN (172.19.0.1/2, fdfe:dcba:9876:) filtering and diagnostics
+  assert.equal(iceDiag.isProxyTunIpv4('198.18.0.1'), true);
+  assert.equal(iceDiag.isProxyTunIpv4('172.19.0.1'), true);
+  assert.equal(iceDiag.isProxyTunIpv4('172.19.0.2'), true);
+  assert.equal(iceDiag.isProxyTunIpv4('fdfe:dcba:9876::1'), true);
+  assert.equal(iceDiag.isProxyTunIpv4('192.168.1.10'), false);
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: 'candidate:1 1 udp 2122260223 172.19.0.1 54321 typ host',
+      effectiveChannel: 'lan',
+    }),
+    true,
+    'B3-12: sing-box TUN host candidate must be dropped'
+  );
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: 'candidate:2 1 udp 2122260223 fdfe:dcba:9876::1 54321 typ host',
+      effectiveChannel: 'lan',
+    }),
+    true,
+    'B3-12: Fake-IPv6 host candidate must be dropped'
+  );
+
+  // 3. B3-8: Keep Tailscale overlay candidates when allowVirtualNet=true even if TURN is present
+  assert.equal(
+    sdpCodec.shouldDropIceCandidate({
+      candidateStr: 'candidate:3 1 udp 2122260223 100.127.63.64 54321 typ host',
+      effectiveChannel: 'relay',
+      hasTurnServer: true,
+      allowVirtualNet: true,
+    }),
+    false,
+    'B3-8: Tailscale overlay candidate must race against TURN when virtual net is allowed'
+  );
+
+  // 4. B2-4 / B4-3 / managed-relay stop() race guards
+  const { createMachHostPipeline } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
+  const reconfLog = [];
+  const pipe = createMachHostPipeline({
+    onReconfigureBitrate: (kbps) => reconfLog.push(kbps),
+  });
+  pipe.configure({ bitrateKbps: 60000, initialBitrateKbps: 40000, minKbps: 1000, isWanPath: false });
+  const lowered = pipe.updateBitrateCeiling(20000);
+  assert.equal(lowered.maxBitrateKbps, 20000, 'B2-4: updateBitrateCeiling must lower maxBitrateKbps');
+  assert.equal(lowered.currentBitrateKbps, 20000, 'B2-4: updateBitrateCeiling must clamp currentBitrateKbps when above new cap');
+  assert.deepEqual(reconfLog, [20000], 'B2-4: lowering ceiling below current bitrate must invoke onReconfigureBitrate immediately');
+  const raised = pipe.updateBitrateCeiling(60000);
+  assert.equal(raised.maxBitrateKbps, 60000, 'B2-4: updateBitrateCeiling must raise maxBitrateKbps ceiling for ABR ramp');
+  assert.equal(raised.currentBitrateKbps, 20000, 'B2-4: raising ceiling must not jump currentBitrateKbps instantaneously');
+  assert.ok(hostSrc.includes('let ctrlMsgChain = Promise.resolve()'), 'B2-4: host.js must declare ctrlMsgChain');
+  assert.ok(hostSrc.includes('machHostPipeline.updateBitrateCeiling(nextFullKbps)'), 'B2-4: policy must update machHostPipeline bitrate ceiling');
+  assert.ok(hostSrc.includes('lastSyncedClipboardText = normalizedText'), 'B4-3: clip:push must normalize and update lastSyncedClipboardText');
+  assert.ok(mrSrc.includes('await startPromise'), 'B3-12: managed-relay stop() must wait for in-flight startPromise');
+}
+
+await runBatch6ATests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + Batch 5.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A.`
 );

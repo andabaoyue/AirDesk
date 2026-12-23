@@ -347,6 +347,12 @@ function createManagedRelay({
   }
 
   async function stop() {
+    // B3-12: Wait for any in-flight start() before closing so rapid start->stop never leaves a running instance.
+    if (startPromise) {
+      try {
+        await startPromise;
+      } catch {}
+    }
     if (!instance) {
       return getStatus();
     }
