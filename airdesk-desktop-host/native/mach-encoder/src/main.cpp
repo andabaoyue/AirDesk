@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
@@ -265,6 +266,10 @@ void runEncodeLoop(
   uint32_t deltaFramesInSec = 0;
   uint32_t bitrateUpdatesInSec = 0;
   uint32_t reinitCountInSec = 0;
+  double encMsSumInSec = 0.0;
+  double maxEncMsInSec = 0.0;
+  uint32_t encMsCountInSec = 0;
+  uint32_t drainTimeoutsInSec = 0;
   uint32_t initialFailStreak = 0;
   bool inSecureDesktop = false;
   bool pendingIdrFlush = true;
@@ -410,9 +415,9 @@ void runEncodeLoop(
     }
 
     const auto preEncodeNow = std::chrono::steady_clock::now();
-    // B3: Controlled one-shot static clarity refresh only after sustained real desktop motion (>= 500ms),
-    // with >= 4s cooldown and >= 2000 kbps budget, eliminating mouse-move IDR spikes and move-blur/stop-flash contrast.
-    if (status == airdesk::CaptureStatus::Timeout && staticRefreshArmed && frameId > 0) {
+    // B3: Controlled one-shot static clarity refresh only on LAN (!activeWanMode) after sustained real desktop motion (>= 500ms),
+    // with >= 4s cooldown and >= 2000 kbps budget; WAN relies on lightweight 3-frame staticBoostFramesLeft delta sharpening instead of 100KB full IDRs.
+    if (!activeWanMode && status == airdesk::CaptureStatus::Timeout && staticRefreshArmed && frameId > 0) {
       const auto idleAfterMotionMs =
           std::chrono::duration_cast<std::chrono::milliseconds>(preEncodeNow - lastDesktopMotionAt).count();
       const auto sinceLastRefreshMs =
@@ -429,6 +434,9 @@ void runEncodeLoop(
         staticRefreshArmed = false;
         inDesktopMotion = false;
       }
+    } else if (activeWanMode && staticRefreshArmed) {
+      staticRefreshArmed = false;
+      inDesktopMotion = false;
     }
     const int64_t rawIdleUs =
         std::chrono::duration_cast<std::chrono::microseconds>(preEncodeNow - lastEncodedAt).count();
@@ -461,7 +469,17 @@ void runEncodeLoop(
         std::vector<airdesk::EncodedPacket> pkts;
         bool pipeFailed = false;
         ++encCallsInSec;
-        if (encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, sampleDurationUs, pkts)) {
+        const bool encodedOk = encoder.encodeNv12Texture(csc.nv12Texture(), ptsUs, sampleDurationUs, pkts);
+        const double encMs = encoder.lastEncodeMs();
+        encMsSumInSec += encMs;
+        if (encMs > maxEncMsInSec) {
+          maxEncMsInSec = encMs;
+        }
+        ++encMsCountInSec;
+        if (encoder.lastDrainTimedOut()) {
+          ++drainTimeoutsInSec;
+        }
+        if (encodedOk) {
           for (const auto& pkt : pkts) {
             if (pkt.data.empty()) continue;
             ++frameId;
@@ -530,6 +548,11 @@ void runEncodeLoop(
       const double kbps = (static_cast<double>(bytesInSec) * 8.0) / static_cast<double>(statsElapsedMs);
       const uint32_t avgDeltaBytes =
           deltaFramesInSec > 0 ? static_cast<uint32_t>(deltaBytesInSec / deltaFramesInSec) : 0u;
+      const double avgEncMs = encMsCountInSec > 0 ? (encMsSumInSec / static_cast<double>(encMsCountInSec)) : 0.0;
+      char avgEncMsBuf[32];
+      char maxEncMsBuf[32];
+      std::snprintf(avgEncMsBuf, sizeof(avgEncMsBuf), "%.1f", avgEncMs);
+      std::snprintf(maxEncMsBuf, sizeof(maxEncMsBuf), "%.1f", maxEncMsInSec);
       std::ostringstream oss;
       oss << "{\"event\":\"stats\",\"fps\":" << framesInSec
           << ",\"kbps\":" << static_cast<uint32_t>(kbps)
@@ -543,6 +566,9 @@ void runEncodeLoop(
           << ",\"cscOk\":" << cscOkInSec
           << ",\"cscFail\":" << cscFailInSec
           << ",\"encCalls\":" << encCallsInSec
+          << ",\"avgEncMs\":" << avgEncMsBuf
+          << ",\"maxEncMs\":" << maxEncMsBuf
+          << ",\"drainTimeouts\":" << drainTimeoutsInSec
           << ",\"idrAuto\":" << idrAutoInSec
           << ",\"idrForced\":" << idrForcedInSec
           << ",\"maxIdrBytes\":" << maxIdrBytesInSec
@@ -569,6 +595,10 @@ void runEncodeLoop(
       deltaFramesInSec = 0;
       bitrateUpdatesInSec = 0;
       reinitCountInSec = 0;
+      encMsSumInSec = 0.0;
+      maxEncMsInSec = 0.0;
+      encMsCountInSec = 0;
+      drainTimeoutsInSec = 0;
       lastStatsAt = now;
     }
 
@@ -650,7 +680,8 @@ int main(int argc, char** argv) {
         << "\"av1420\":" << (p.av1420 ? "true" : "false") << ","
         << "\"h264444\":" << (p.h264444 ? "true" : "false") << ","
         << "\"h264420\":" << (p.h264420 ? "true" : "false") << ","
-        << "\"maxFps\":" << p.maxFps
+        << "\"maxFps\":" << p.maxFps << ","
+        << "\"minBitrateKbps\":500"
         << "}";
     emitJsonLine(oss.str());
     return 0;

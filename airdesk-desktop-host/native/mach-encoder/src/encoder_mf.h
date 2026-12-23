@@ -59,6 +59,8 @@ class MfHardwareEncoder {
   const std::string& lastError() const { return lastError_; }
   bool isAsync() const { return isAsync_; }
   bool usingD3dManager() const { return useD3dManager_; }
+  double lastEncodeMs() const { return lastEncodeMs_; }
+  bool lastDrainTimedOut() const { return lastDrainTimedOut_; }
 
  private:
   bool createInputSample(ID3D11Texture2D* nv12Tex, uint64_t ptsUs, uint64_t durationUs, Microsoft::WRL::ComPtr<IMFSample>& sampleOut);
@@ -89,6 +91,8 @@ class MfHardwareEncoder {
   HANDLE drainTimer_ = nullptr;
   std::string activeCodec_ = "h264";
   std::string lastError_;
+  double lastEncodeMs_ = 0.0;
+  bool lastDrainTimedOut_ = false;
   std::atomic<bool> forceIdrPending_{ true };
 };
 

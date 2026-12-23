@@ -116,6 +116,8 @@ void MfHardwareEncoder::shutdown() {
   lastBitrateKbps_ = 0;
   pendingNeedInputCount_ = 0;
   outBufSize_ = 0;
+  lastEncodeMs_ = 0.0;
+  lastDrainTimedOut_ = false;
 }
 
 bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, std::string& errOut) {
@@ -196,15 +198,19 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
 
   const uint32_t fps = cfg.fps >= 30 && cfg.fps <= 240 ? cfg.fps : 60;
   wanMode_ = cfg.wanMode;
-  const uint32_t effectiveKbps = cfg.bitrateKbps >= 800 ? (cfg.bitrateKbps > 100000 ? 100000 : cfg.bitrateKbps) : 40000;
+  lastEncodeMs_ = 0.0;
+  lastDrainTimedOut_ = false;
+  const uint32_t effectiveKbps = cfg.bitrateKbps >= 500u ? (cfg.bitrateKbps > 100000u ? 100000u : cfg.bitrateKbps) : 40000u;
   lastBitrateKbps_ = effectiveKbps;
   const uint32_t bitrateBps = effectiveKbps * 1000u;
+  const uint32_t maxRatePct = wanMode_ ? 105u : 115u;
   const uint32_t maxBitrateBps = static_cast<uint32_t>(
-      static_cast<uint64_t>(bitrateBps) * 115u / 100u);
+      static_cast<uint64_t>(bitrateBps) * maxRatePct / 100u);
   const uint32_t rawVbvBytes = wanMode_
-      ? static_cast<uint32_t>((static_cast<uint64_t>(bitrateBps) / 8u) * 350u / 1000u) // ~350ms VBV for WAN (0ms encode delay, prevents QP-51 smear)
+      ? static_cast<uint32_t>((static_cast<uint64_t>(bitrateBps) / 8u) * 250u / 1000u) // ~250ms VBV for WAN (tightens CBR burst overshoot)
       : (bitrateBps / 8u) / 4u;                                                        // ~250ms VBV for LAN
-  const uint32_t vbvBufferBytes = rawVbvBytes < (128u * 1024u) ? (128u * 1024u) : rawVbvBytes;
+  const uint32_t minVbvBytes = wanMode_ ? (32u * 1024u) : (128u * 1024u);
+  const uint32_t vbvBufferBytes = rawVbvBytes < minVbvBytes ? minVbvBytes : rawVbvBytes;
 
   // Set ICodecAPI low-latency properties BEFORE SetOutputType (required by many HW MFTs)
   if (SUCCEEDED(mft_.As(&codecApi_)) && codecApi_) {
@@ -226,7 +232,7 @@ bool MfHardwareEncoder::init(ID3D11Device* device, const MfEncoderConfig& cfg, s
     // Best-effort H.264/HEVC QP guardrails (never applied to AV1 0..255 qindex; range-verified <= 51).
     if (outSubtype != MFVideoFormat_AV1) {
       trySetQpIfH26xRange(codecApi_.Get(), CODECAPI_AVEncVideoMinQP, 14u);
-      trySetQpIfH26xRange(codecApi_.Get(), CODECAPI_AVEncVideoMaxQP, 42u);
+      trySetQpIfH26xRange(codecApi_.Get(), CODECAPI_AVEncVideoMaxQP, wanMode_ ? 46u : 42u);
     }
   }
 
@@ -288,7 +294,7 @@ void MfHardwareEncoder::requestIdr() {
 
 bool MfHardwareEncoder::updateBitrateKbps(uint32_t bitrateKbps) {
   if (!codecApi_) return false;
-  const uint32_t clamped = bitrateKbps < 800 ? 800 : (bitrateKbps > 100000 ? 100000 : bitrateKbps);
+  const uint32_t clamped = bitrateKbps < 500u ? 500u : (bitrateKbps > 100000u ? 100000u : bitrateKbps);
   // >= 5% deadband avoids frequent ICodecAPI::SetValue churn without skipping JS +8% recovery steps.
   if (lastBitrateKbps_ > 0) {
     const uint32_t diff = clamped >= lastBitrateKbps_ ? (clamped - lastBitrateKbps_) : (lastBitrateKbps_ - clamped);
@@ -298,8 +304,9 @@ bool MfHardwareEncoder::updateBitrateKbps(uint32_t bitrateKbps) {
   }
   lastBitrateKbps_ = clamped;
   const uint32_t bitrateBps = clamped * 1000u;
+  const uint32_t maxRatePct = wanMode_ ? 105u : 115u;
   const uint32_t maxBitrateBps = static_cast<uint32_t>(
-      static_cast<uint64_t>(bitrateBps) * 115u / 100u);
+      static_cast<uint64_t>(bitrateBps) * maxRatePct / 100u);
   // Never overwrite CODECAPI_AVEncCommonBufferSize at runtime (triggers VBV/RC reset on NVENC/QSV MFTs).
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMeanBitRate, bitrateBps);
   setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncCommonMaxBitRate, maxBitrateBps);
@@ -562,6 +569,9 @@ bool MfHardwareEncoder::processAsyncFrame(IMFSample* inputSample, std::vector<En
     }
   }
 
+  if (outPackets.empty()) {
+    lastDrainTimedOut_ = true;
+  }
   return !outPackets.empty();
 }
 
@@ -572,6 +582,14 @@ bool MfHardwareEncoder::encodeNv12Texture(
     std::vector<EncodedPacket>& outPackets) {
   if (!mft_ || !nv12Tex) return false;
   outPackets.clear();
+  const auto encStart = std::chrono::steady_clock::now();
+  lastEncodeMs_ = 0.0;
+  lastDrainTimedOut_ = false;
+  auto finishEncode = [&](bool ok) {
+    lastEncodeMs_ = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - encStart).count();
+    return ok;
+  };
 
   if (forceIdrPending_.exchange(false) && codecApi_) {
     setVariantUInt32(codecApi_.Get(), CODECAPI_AVEncVideoForceKeyFrame, 1);
@@ -579,11 +597,11 @@ bool MfHardwareEncoder::encodeNv12Texture(
 
   ComPtr<IMFSample> sample;
   if (!createInputSample(nv12Tex, ptsUs, durationUs, sample)) {
-    return false;
+    return finishEncode(false);
   }
 
   if (isAsync_) {
-    return processAsyncFrame(sample.Get(), outPackets);
+    return finishEncode(processAsyncFrame(sample.Get(), outPackets));
   }
 
   HRESULT hr = mft_->ProcessInput(inStreamId_, sample.Get(), 0);
@@ -593,15 +611,15 @@ bool MfHardwareEncoder::encodeNv12Texture(
       useD3dManager_ = false;
       mft_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0);
     }
-    return false;
+    return finishEncode(false);
   }
   lastError_.clear();
   EncodedPacket pkt;
   if (drainOutputSync(pkt) && !pkt.data.empty()) {
     outPackets.push_back(std::move(pkt));
-    return true;
+    return finishEncode(true);
   }
-  return false;
+  return finishEncode(false);
 }
 
 } // namespace airdesk

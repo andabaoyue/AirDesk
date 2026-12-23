@@ -10232,7 +10232,7 @@ async function runTrafficMeterAndStoreTests() {
   );
   assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonMaxBitRate'), 'encoder_mf.cpp must cap peak bitrate');
   assert.ok(encMfSrc.includes('CODECAPI_AVEncCommonBufferSize'), 'encoder_mf.cpp must configure tight VBV buffer');
-  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 800'), 'encoder_mf.cpp must allow 800 kbps WAN floor');
+  assert.ok(encMfSrc.includes('cfg.bitrateKbps >= 500u'), 'encoder_mf.cpp must allow 500 kbps WAN floor');
   assert.ok(encMfSrc.includes('eAVEncCommonRateControlMode_CBR'), 'encoder_mf.cpp must support strict CBR in WAN mode');
   const hostSrcCheck = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
   assert.ok(hostSrcCheck.includes('if (viaOverlay && !activePeerIsOverlay)'), 'host.js must sync activePeerIsOverlay from ICE stats');
@@ -11368,6 +11368,19 @@ async function runInputGuardAndCursorUxTests() {
   );
   assert.ok(mainCppPhaseB.includes('lastFrameHadDesktopUpdate()'), 'B3: main.cpp must gate static clarity refresh on real desktop updates');
   assert.ok(mainCppPhaseB.includes('\\"idrAuto\\"'), 'Phase B stats must emit idrAuto / idrForced / bitrateUpdates / reinitCount');
+
+  // T9: Phase 2 Sidecar C++20 contract assertions (500kbps floor, 32KB WAN VBV, 105% WAN CBR cap, WAN MaxQP=46 w/ AV1 guard, LAN-only B3 IDR, encMs/drainTimeouts stats)
+  assert.ok(encMfPhaseB.includes('32u * 1024u'), 'T9: encoder_mf.cpp must tighten WAN VBV floor to 32KB');
+  assert.ok(encMfPhaseB.includes('105u'), 'T9: encoder_mf.cpp must tighten WAN CBR maxBitrate to 105%');
+  assert.ok(updateBrBlock.includes('500u'), 'T9: updateBitrateKbps must unlock 500kbps floor');
+  assert.ok(encMfPhaseB.includes('wanMode_ ? 46u : 42u'), 'T9: encoder_mf.cpp must relax WAN MaxQP to 46 while keeping LAN at 42');
+  assert.ok(encMfPhaseB.includes('lastEncodeMs_') && encMfPhaseB.includes('lastDrainTimedOut_'), 'T9: encoder_mf.cpp must track lastEncodeMs_ and lastDrainTimedOut_');
+  assert.ok(mainCppPhaseB.includes('\\"minBitrateKbps\\":500'), 'T9: main.cpp --probe must advertise minBitrateKbps=500');
+  assert.ok(mainCppPhaseB.includes('!activeWanMode && status == airdesk::CaptureStatus::Timeout && staticRefreshArmed'), 'T9: main.cpp must gate B3 full-frame static IDR to LAN (!activeWanMode)');
+  assert.ok(
+    mainCppPhaseB.includes('\\"avgEncMs\\"') && mainCppPhaseB.includes('\\"maxEncMs\\"') && mainCppPhaseB.includes('\\"drainTimeouts\\"'),
+    'T9: main.cpp 1s stats must emit avgEncMs, maxEncMs, and drainTimeouts'
+  );
 
   // T6: Stale 22s ICE STUN RTT deduplication + fresh diag:rx.rttMs takeover + WAN 0.25 light-motion ramp
   const { createMachRttSourceTracker } = await import('../renderer/engines/mach/mach-host-pipeline.mjs');
