@@ -31,10 +31,10 @@ const { createVirtualAudioManager } = require('./modules/virtual-audio.cjs');
 const { createNativeHelperManager } = require('./modules/native-helper.cjs');
 const { createViewerKbdHookManager } = require('./modules/viewer-kbd-hook.cjs');
 const { createMachNativeManager } = require('./modules/mach-native-manager.cjs');
-const { createInputRouter } = require('./modules/input-router.cjs');
+const { createInputRouter, getInputDiagnostics } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
-const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
+const { createMainLoopWatchdog, getMainLoopDiagnostics } = require('./modules/main-loop-watchdog.cjs');
 const { createProcessPriorityManager } = require('./modules/process-priority.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
@@ -88,6 +88,24 @@ app.on('second-instance', () => {
   }
 });
 
+// B7-6: Fixed-capacity rotating log helper (2MB x 2 backups, mode 0o600)
+function appendRotatingLog(logPath, line, { maxBytes = 2 * 1024 * 1024, maxBackups = 2 } = {}) {
+  if (!logPath) return;
+  try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= maxBytes) {
+      for (let i = maxBackups; i >= 1; i -= 1) {
+        const src = i === 1 ? logPath : `${logPath}.${i - 1}`;
+        const dst = `${logPath}.${i}`;
+        if (fs.existsSync(src)) {
+          try { if (fs.existsSync(dst)) fs.unlinkSync(dst); } catch {}
+          fs.renameSync(src, dst);
+        }
+      }
+    }
+    fs.appendFileSync(logPath, line, { encoding: 'utf8', mode: 0o600 });
+  } catch {}
+}
+
 // Process-level exception safety net so transient async errors do not silently kill the tray host
 function recordMainProcessError(kind, err) {
   try {
@@ -95,7 +113,7 @@ function recordMainProcessError(kind, err) {
     console.error(`[AirDesk Main ${kind}]`, detail);
     if (app && typeof app.getPath === 'function') {
       const logPath = path.join(app.getPath('userData'), 'main-process-errors.log');
-      fs.appendFileSync(logPath, `${new Date().toISOString()} [${kind}] ${detail}\n`, 'utf8');
+      appendRotatingLog(logPath, `${new Date().toISOString()} [${kind}] ${detail}\n`);
     }
   } catch {}
 }
@@ -2111,6 +2129,13 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
     tailscaleStatus: tsStatus,
     proxyTunStatus,
     agentAuditEntries: auditEntries,
+    streamingDiagnostics: {
+      encoder: encoderDiagnostics.getEncoderDiagnostics(),
+      machNative: typeof machNativeManager !== 'undefined' && machNativeManager ? machNativeManager.getDiagnostics() : null,
+      machTimeline: typeof encoderDiagnostics.getMachTimeline === 'function' ? encoderDiagnostics.getMachTimeline() : [],
+      mainLoop: getMainLoopDiagnostics(),
+      input: getInputDiagnostics(),
+    },
   });
   const serialized = JSON.stringify(bundle, null, 2) + '\n';
   fs.writeFileSync(saveRes.filePath, serialized, { encoding: 'utf8', mode: 0o600 });

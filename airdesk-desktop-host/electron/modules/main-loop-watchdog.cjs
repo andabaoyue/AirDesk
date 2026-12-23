@@ -48,10 +48,23 @@ let inStall = false;
 let stallStartedAt = 0;
 let lastLoggedAt = 0;
 
+const LOG_MAX_BYTES = 2 * 1024 * 1024;
+const LOG_MAX_BACKUPS = 2;
+
 function appendLine(line) {
   if (!logPath) return;
   try {
-    fs.appendFileSync(logPath, line + '\\n', 'utf8');
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= LOG_MAX_BYTES) {
+      for (let i = LOG_MAX_BACKUPS; i >= 1; i -= 1) {
+        const src = i === 1 ? logPath : logPath + '.' + (i - 1);
+        const dst = logPath + '.' + i;
+        if (fs.existsSync(src)) {
+          try { if (fs.existsSync(dst)) fs.unlinkSync(dst); } catch {}
+          fs.renameSync(src, dst);
+        }
+      }
+    }
+    fs.appendFileSync(logPath, line + '\\n', { encoding: 'utf8', mode: 0o600 });
   } catch {}
 }
 

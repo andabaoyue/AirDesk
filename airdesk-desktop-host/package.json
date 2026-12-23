@@ -40,12 +40,22 @@
       "electron/**/*",
       "electron/modules/**/*",
       "native/**/*",
+      "!native/mach-encoder/**",
+      "!native/**/*.cs",
+      "!native/**/*.swift",
+      "!native/**/*.pdb",
+      "!native/**/*.obj",
       "renderer/**/*",
       "renderer/modules/**/*"
     ],
     "asarUnpack": [
       "bin/**/*",
-      "native/**/*"
+      "native/**/*",
+      "!native/mach-encoder/**",
+      "!native/**/*.cs",
+      "!native/**/*.swift",
+      "!native/**/*.pdb",
+      "!native/**/*.obj"
     ],
     "extraResources": [
       {

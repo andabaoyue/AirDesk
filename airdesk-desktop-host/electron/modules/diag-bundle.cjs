@@ -21,7 +21,7 @@ const EXTRA_REDACTION_PATTERNS = [
     '$1[REDACTED]',
   ],
   [
-    /("(?:accessKey|apiToken|cloudflareTurnApiToken|sessionToken|hostSecret|passwordHash|passwordSalt|turnSecret|cookie|authorization|privateKey|credential)"\s*:\s*)"[^"]*"/gi,
+    /("(?:accessKey|apiToken|cloudflareTurnApiToken|sessionToken|hostSecret|passwordHash|passwordSalt|turnSecret|cookie|authorization|privateKey|credential|token|secret|localHostToken)"\s*:\s*)"[^"]*"/gi,
     '$1"[REDACTED]"',
   ],
 ];
@@ -327,6 +327,7 @@ function buildDiagnosticBundle({
   tailscaleStatus = null,
   proxyTunStatus = null,
   agentAuditEntries = null,
+  streamingDiagnostics = null,
   networkInterfaces = null,
   now = new Date(),
 } = {}) {
@@ -371,6 +372,18 @@ function buildDiagnosticBundle({
     tailscaleFunnel: sanitizeTailscaleStatus(tailscaleStatus),
     proxyTunSummary: sanitizeProxyTunSummary(proxyTunStatus),
     agentAuditRecent: recentAudit,
+    streaming: {
+      encoder: streamingDiagnostics && streamingDiagnostics.encoder ? streamingDiagnostics.encoder : null,
+      machNative: streamingDiagnostics && streamingDiagnostics.machNative ? streamingDiagnostics.machNative : null,
+      machTimeline: Array.isArray(streamingDiagnostics && streamingDiagnostics.machTimeline)
+        ? streamingDiagnostics.machTimeline.slice(-120)
+        : [],
+      mainLoop: streamingDiagnostics && streamingDiagnostics.mainLoop ? streamingDiagnostics.mainLoop : null,
+      input: streamingDiagnostics && streamingDiagnostics.input ? streamingDiagnostics.input : null,
+      telemetryRecent: userDataDir
+        ? tailRedactedLogLines(path.join(userDataDir, 'stream-telemetry.jsonl'), 200)
+        : [],
+    },
     logs: {
       mainProcessErrors: userDataDir
         ? tailRedactedLogLines(path.join(userDataDir, 'main-process-errors.log'), 100)

@@ -182,9 +182,10 @@ function updateMachPipelineBadgeUi() {
   const badgeEl = document.getElementById('vMachHudPipelineBadge');
   if (!badgeEl) return;
   const label = formatMachPipelineBadge(machNativeMeta);
-  badgeEl.textContent = machNativeMeta.fallbackReason
-    ? `${label} · ${machNativeMeta.fallbackReason}`
-    : label;
+  const zhFallback = machNativeMeta.fallbackReason
+    ? formatFallbackReasonZh(machNativeMeta.fallbackReason)
+    : '';
+  badgeEl.textContent = zhFallback ? `${label} · ${zhFallback}` : label;
 }
 
 const cursorStallDetector = createCursorStallDetector({
@@ -416,6 +417,10 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
     fallbackReason: clearFallbackReason ? '' : reason || machNativeMeta.fallbackReason || '',
   };
   updateMachPipelineBadgeUi();
+  if (wasActive && !clearFallbackReason && typeof setViewerStatus === 'function') {
+    const zhReason = formatFallbackReasonZh(reason);
+    if (zhReason) setViewerStatus(zhReason, false);
+  }
   if (typeof syncViewerCursorStyle === 'function') syncViewerCursorStyle();
   if (wasActive && pc) {
     // Drain any stale WebRTC jitterBufferMinimumDelay (e.g. 226ms) built up while
@@ -787,7 +792,31 @@ const vHudDisconnectBtn = el('vHudDisconnectBtn');
 
 // Dual-mode Mach UI elements
 const vMachTrafficGuardBanner = el('vMachTrafficGuardBanner');
-const vMachGuardEstimateText = el('vMachGuardEstimateText');
+const vMachGuardEstimateText = el('vMachTrafficGuardDesc');
+const vHudToast = el('vHudToast');
+let vHudToastTimer = null;
+
+const FALLBACK_REASON_ZH = Object.freeze({
+  first_frame_timeout: '音爆首帧超时，已自动切回 WebRTC 兼容通路',
+  slow_decode_fallback: '本机硬解偏慢，已自动切回 WebRTC 兼容通路',
+  no_common_hw_codec: '双端无共同硬件编码器，已自动回退 WebRTC',
+  no_444_hw_codec: '硬件不支持 4:4:4 色度，已自动回退 4:2:0 / WebRTC',
+  relay_cap_too_low: '当前中继带宽上限较低，已自动回退 WebRTC',
+  runtime_encode_failed: '被控端硬件编码异常，已无痕切回 WebRTC',
+  user_webrtc_compat: '已按设置为 WebRTC 兼容模式',
+  user_webrtc_only: '已按设置为 WebRTC 兼容模式',
+  host_native_unavailable: '被控端未启用音爆原生编码器，已使用 WebRTC',
+  client_native_unavailable: '本机暂不支持 WebCodecs 硬解，已使用 WebRTC',
+});
+
+function formatFallbackReasonZh(reason) {
+  const key = String(reason || '').trim();
+  if (!key) return '';
+  if (FALLBACK_REASON_ZH[key]) return FALLBACK_REASON_ZH[key];
+  if (key.startsWith('pli_storm')) return '网络丢包波动触发高频关键帧请求，已切回 WebRTC 稳态通路';
+  if (key.startsWith('runtime_encode_failed')) return FALLBACK_REASON_ZH.runtime_encode_failed;
+  return key;
+}
 const vMachGuardContinueBtn = el('vMachGuardContinueBtn');
 const vMachGuardCap20Btn = el('vMachGuardCap20Btn');
 const vMachGuardCruiseBtn = el('vMachGuardCruiseBtn');
@@ -821,7 +850,7 @@ function loadMachPrefs() {
   const defaults = {
     fps: 60,
     maxBitrateKbps: 60000,
-    codecPreference: 'hevc',
+    codecPreference: 'auto',
     pipelinePreference: 'auto',
     chromaPreference: 'auto',
     scalePolicy: 'auto',
@@ -835,9 +864,9 @@ function loadMachPrefs() {
     const maxBitrateKbps = [20000, 40000, 60000, 80000, 100000].includes(Number(parsed.maxBitrateKbps))
       ? Number(parsed.maxBitrateKbps)
       : 60000;
-    const codecPreference = ['hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
+    const codecPreference = ['auto', 'hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
       ? String(parsed.codecPreference)
-      : 'hevc';
+      : 'auto';
     const pipelinePreference = ['auto', 'webrtc_only'].includes(String(parsed.pipelinePreference))
       ? String(parsed.pipelinePreference)
       : 'auto';
@@ -882,9 +911,14 @@ function detectSupportedVideoDecoders() {
 
 function resolveViewerCodecPreference() {
   if (activeEngineMode === ENGINE_MODES.MACH) {
-    const pref = machPrefs.codecPreference || 'hevc';
+    const pref = machPrefs.codecPreference || 'auto';
+    const supported = detectSupportedVideoDecoders();
+    if (pref === 'auto') {
+      if (supported.includes('hevc')) return 'hevc';
+      if (supported.includes('av1')) return 'av1';
+      return 'h264';
+    }
     if (pref === 'hevc' || pref === 'av1') {
-      const supported = detectSupportedVideoDecoders();
       if (!supported.includes(pref)) {
         updateMachCapBadge('codec_fallback', 'H.264');
         return 'h264';
@@ -1347,6 +1381,18 @@ function setViewerStatus(text, isError = false) {
   if (IS_POPOUT_WINDOW && !pc && vHudModeBadge && text) {
     vHudModeBadge.textContent = String(text).slice(0, 42);
     vHudModeBadge.className = 'pill ' + (isError ? 'err' : 'waiting');
+  }
+  // B7-3: Surface status/error notices via non-intrusive stage HUD toast when connected, popout, or fullscreen.
+  const stageVisible = Boolean(viewerStageCard && viewerStageCard.style.display !== 'none');
+  if (vHudToast && text && (stageVisible || IS_POPOUT_WINDOW || Boolean(document.fullscreenElement))) {
+    vHudToast.textContent = String(text);
+    vHudToast.classList.toggle('err', Boolean(isError));
+    vHudToast.classList.add('visible');
+    if (vHudToastTimer) clearTimeout(vHudToastTimer);
+    vHudToastTimer = setTimeout(() => {
+      vHudToastTimer = null;
+      if (vHudToast) vHudToast.classList.remove('visible');
+    }, 3500);
   }
 }
 
@@ -6637,8 +6683,8 @@ async function initViewer() {
   }
   if (vMachCodecSelect) {
     vMachCodecSelect.onchange = () => {
-      const nextCodec = String(vMachCodecSelect.value || 'hevc');
-      if (['hevc', 'h264', 'av1'].includes(nextCodec)) {
+      const nextCodec = String(vMachCodecSelect.value || 'auto');
+      if (['auto', 'hevc', 'h264', 'av1'].includes(nextCodec)) {
         machPrefs.codecPreference = nextCodec;
         saveMachPrefs();
         syncMachControlsUi();

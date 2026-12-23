@@ -12974,6 +12974,64 @@ async function runBatch8BTests() {
 
 await runBatch8BTests();
 
+// v0.28.1 Batch 9 Regressions (B7-1..B7-8 UI/UX, HUD toast, fallback zh, log rotation, streaming diag bundle, packaging slimdown)
+async function runBatch9Tests() {
+  const { buildDiagnosticBundle } = require('../electron/modules/diag-bundle.cjs');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'theme.css'), 'utf8');
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'main.cjs'), 'utf8');
+  const wdSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'main-loop-watchdog.cjs'), 'utf8');
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+
+  // 1. B7-1..B7-5: UI bindings, auto codec, HUD toast, Chinese fallback map, popover scroll
+  assert.ok(viewerSrc.includes("el('vMachTrafficGuardDesc')"), 'B7-1: viewer must bind vMachTrafficGuardDesc');
+  assert.ok(viewerSrc.includes("codecPreference: 'auto'") && viewerSrc.includes("if (pref === 'auto')"), 'B7-2: viewer Mach prefs must support codecPreference=auto');
+  assert.ok(htmlSrc.includes('id="vHudToast"') && viewerSrc.includes("el('vHudToast')"), 'B7-3: HUD toast element must be wired');
+  assert.ok(viewerSrc.includes('FALLBACK_REASON_ZH') && viewerSrc.includes('formatFallbackReasonZh(reason)'), 'B7-4: Mach fallback reasons must be localized in Chinese');
+  assert.ok(cssSrc.includes('max-height: calc(100vh - 96px);') && cssSrc.includes('overflow-y: auto;'), 'B7-5: hud-quality-popover must be scrollable on 720p/150% DPI');
+
+  // 2. B7-6 & B7-7: Log rotation (2MB x 2 backups, 0o600) and main.cjs diagnostic imports
+  assert.ok(mainSrc.includes('function appendRotatingLog(') && mainSrc.includes('2 * 1024 * 1024'), 'B7-6: main.cjs must rotate main-process-errors.log at 2MB');
+  assert.ok(wdSrc.includes('LOG_MAX_BYTES = 2 * 1024 * 1024') && wdSrc.includes('mode: 0o600'), 'B7-6: main-loop-watchdog must rotate main-freeze-diag.log at 2MB with mode 0o600');
+  assert.ok(
+    mainSrc.includes('const { createInputRouter, getInputDiagnostics }') &&
+      mainSrc.includes('const { createMainLoopWatchdog, getMainLoopDiagnostics }'),
+    'B7-7: main.cjs must import getInputDiagnostics and getMainLoopDiagnostics for export-diag-bundle'
+  );
+
+  // 3. B7-7: Redacted diagnostic bundle includes streaming section
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-b9-diag-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'stream-telemetry.jsonl'), '{"ts":1,"fps":60,"token":"secret_val"}\n', 'utf8');
+    const bundle = buildDiagnosticBundle({
+      appVersion: '0.28.1',
+      userDataDir: tmpDir,
+      streamingDiagnostics: {
+        encoder: { activeCodec: 'hevc' },
+        machNative: { running: true },
+        machTimeline: [{ ts: 1, bitrateKbps: 12000 }],
+        mainLoop: { freezeCount: 0 },
+        input: { rxTotal: 10 },
+      },
+    });
+    assert.ok(bundle.streaming && bundle.streaming.encoder && bundle.streaming.encoder.activeCodec === 'hevc', 'B7-7: bundle must include streaming.encoder');
+    assert.ok(Array.isArray(bundle.streaming.machTimeline) && bundle.streaming.machTimeline.length === 1, 'B7-7: bundle must include streaming.machTimeline');
+    assert.ok(bundle.streaming.mainLoop && bundle.streaming.mainLoop.freezeCount === 0, 'B7-7: bundle must include streaming.mainLoop');
+    assert.ok(Array.isArray(bundle.streaming.telemetryRecent) && bundle.streaming.telemetryRecent.length === 1, 'B7-7: bundle must include streaming.telemetryRecent');
+    assert.ok(!JSON.stringify(bundle.streaming.telemetryRecent).includes('secret_val'), 'B7-7: streaming telemetry must remain redacted');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  // 4. B7-8: Packaging exclusions for mach-encoder source/build and native C#/Swift sources
+  assert.ok(pkg.build.files.includes('!native/mach-encoder/**'), 'B7-8: package.json build.files must exclude native/mach-encoder/**');
+  assert.ok(pkg.build.files.includes('!native/**/*.cs'), 'B7-8: package.json build.files must exclude native/**/*.cs');
+  assert.ok(pkg.build.asarUnpack.includes('!native/mach-encoder/**'), 'B7-8: package.json asarUnpack must exclude native/mach-encoder/**');
+}
+
+await runBatch9Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9.`
 );
