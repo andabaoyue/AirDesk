@@ -120,10 +120,10 @@ void main() {
       expect(dSoft.sendPli, isTrue);
       expect(guard.jbBloated, isFalse);
 
-      // Escalate to hard (>160ms for 3 ticks, >600ms triggers track rebind)
+      // Escalate to hard (>160ms for 3 ticks within 3s soft cooldown, >600ms triggers track rebind)
+      expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 4000), isNull);
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 5000), isNull);
-      expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 7000), isNull);
-      final dHard = guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 9000);
+      final dHard = guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 6000);
       expect(dHard, isNotNull);
       expect(dHard!.action, JitterBufferAction.hardEscalate);
       expect(dHard.jbBloated, isTrue);
