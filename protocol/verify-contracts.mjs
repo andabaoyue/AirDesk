@@ -174,16 +174,49 @@ for (const [label, src] of [
   }
 }
 
+function listFilesRecursive(relDir, ext) {
+  const full = path.join(repoRoot, relDir);
+  if (!fs.existsSync(full)) return [];
+  const out = [];
+  for (const entry of fs.readdirSync(full, { withFileTypes: true })) {
+    const childRel = path.posix.join(relDir, entry.name);
+    if (entry.isDirectory()) out.push(...listFilesRecursive(childRel, ext));
+    else if (entry.name.endsWith(ext)) out.push(childRel);
+  }
+  return out;
+}
+
+const desktopEngineFiles = listFilesRecursive('airdesk-desktop-host/renderer/engines', '.mjs');
+for (const rel of desktopEngineFiles) {
+  const src = readRel(rel);
+  for (const t of extractDcTypes(src)) {
+    if (!allDataChannelTypes.has(t)) {
+      fail(`[datachannel] Unknown DataChannel type "${t}" in ${rel}`);
+    }
+  }
+}
+
 // 5. Android Dart & Embedded Web PWA colon-scoped protocol literals check
-const ANDROID_IGNORE = new Set(['dart:async', 'dart:convert', 'dart:io', 'dart:ui']);
-const androidColonLiterals = extractMatches(
-  androidRtcSrc,
-  /['"]([a-z]+:[a-z0-9_]+)['"]/g
-);
-for (const lit of androidColonLiterals) {
-  if (ANDROID_IGNORE.has(lit)) continue;
-  if (!allSignaling.has(lit) && !allDataChannelTypes.has(lit)) {
-    fail(`[android] Unregistered protocol literal "${lit}" in webrtc_session_service.dart`);
+const ANDROID_IGNORE = new Set([
+  'dart:async',
+  'dart:convert',
+  'dart:io',
+  'dart:ui',
+  'dart:typed_data',
+  'dart:math',
+  'dart:isolate',
+  'package:flutter',
+  'airdesk:here', // UDP LAN discovery beacon, not WS/DC
+]);
+const androidServiceFiles = listFilesRecursive('airdesk-android/lib/services', '.dart');
+for (const rel of androidServiceFiles) {
+  const src = readRel(rel);
+  const colonLiterals = extractMatches(src, /['"]([a-z]+:[a-z0-9_]+)['"]/g);
+  for (const lit of colonLiterals) {
+    if (ANDROID_IGNORE.has(lit) || lit.startsWith('http:') || lit.startsWith('https:') || lit.startsWith('ws:') || lit.startsWith('wss:')) continue;
+    if (!allSignaling.has(lit) && !allDataChannelTypes.has(lit)) {
+      fail(`[android] Unregistered protocol literal "${lit}" in ${rel}`);
+    }
   }
 }
 

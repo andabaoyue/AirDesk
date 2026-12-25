@@ -187,11 +187,13 @@ async function sendWakeOnLan({
   }
 
   if (targets.length === 0) {
-    targets = Array.from(
-      new Set(
-        collectDefaultBroadcastTargets().filter((addr) => isAllowedWolBroadcast(addr))
-      )
-    );
+    try {
+      const defaults =
+        typeof collectDefaultBroadcastTargets === 'function' ? collectDefaultBroadcastTargets() : [];
+      targets = Array.from(new Set(defaults.filter((addr) => isAllowedWolBroadcast(addr))));
+    } catch {
+      targets = [];
+    }
   }
   if (targets.length === 0) {
     targets = ['255.255.255.255'];

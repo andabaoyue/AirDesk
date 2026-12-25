@@ -5,6 +5,7 @@ import '../../models/airdesk_models.dart';
 import '../../services/display_mode_selector.dart';
 import '../../services/engines/cruise_cas_shader.dart';
 import '../../services/keyboard_remap.dart';
+import '../../services/traffic_meter.dart';
 import '../../services/webrtc_session_service.dart';
 import '../../theme/airdesk_theme.dart';
 import 'stage_host_display_panel.dart';
@@ -864,6 +865,27 @@ class StageControlDrawer extends StatelessWidget {
                   selected: cfg.codecPreference == item.$1,
                   onSelected: (_) => session.updateMachConfig(
                     cfg.copyWith(codecPreference: item.$1),
+                    rebuildIfCodecChanged: true,
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text('底层管线（异常自动回退 WebRTC）', style: TextStyle(fontSize: 12, color: c.textSecondary)),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final item in const [
+                ('auto', '原生硬解优先'),
+                ('webrtc_only', 'WebRTC 兼容'),
+              ])
+                ChoiceChip(
+                  label: Text(item.$2, style: const TextStyle(fontSize: 11.5)),
+                  selected: cfg.pipelinePreference == item.$1,
+                  onSelected: (_) => session.updateMachConfig(
+                    cfg.copyWith(pipelinePreference: item.$1),
                     rebuildIfCodecChanged: true,
                   ),
                 ),
@@ -1936,6 +1958,45 @@ class StageControlDrawer extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 8),
+          ListenableBuilder(
+            listenable: session,
+            builder: (context, _) {
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(color: c.divider),
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '速率 ↓ ${formatTrafficRate(session.currentRxBytesPerSec)} · ↑ ${formatTrafficRate(session.currentTxBytesPerSec)}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: c.textPrimary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      '本次 ${formatTrafficBytes(session.sessionTotalTrafficBytes)}',
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: c.textSecondary,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
           Container(
             padding: const EdgeInsets.all(3),
             decoration: BoxDecoration(

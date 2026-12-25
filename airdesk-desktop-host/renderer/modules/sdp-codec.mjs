@@ -1,8 +1,59 @@
 export const PLAYOUT_DELAY_EXT_URI = 'http://www.webrtc.org/experiments/rtp-hdrext/playout-delay';
 
 const CLASH_FAKE_IP_RE = /^198\.1[89]\./;
+const SINGBOX_TUN_IPV4_RE = /^172\.19\.0\.[12]$/;
+const FAKE_IPV6_RE = /^fdfe:dcba:9876:/i;
 const TAILSCALE_IPV4_RE = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
 const TAILSCALE_IPV6_RE = /^fd7a:115c:a1e0:/i;
+const PRIVATE_LAN_IPV4_RE = /^(?:10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|127\.|169\.254\.)/;
+
+export function isOverlayAddress(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  return TAILSCALE_IPV4_RE.test(ip) || TAILSCALE_IPV6_RE.test(ip);
+}
+
+/**
+ * Returns true if an ICE candidate IP represents an overlay (Tailscale IPv4/IPv6)
+ * or public internet address (IPv4 or global IPv6 2000::/3), i.e. NOT a local private LAN.
+ */
+export function isNonLanAddress(rawIp) {
+  const ip = String(rawIp || '').trim().replace(/^\[|\]$/g, '');
+  if (!ip) return false;
+  if (isOverlayAddress(ip)) return true;
+  if (ip.includes(':')) {
+    const low = ip.toLowerCase();
+    // Loopback, link-local (fe80::), or non-Tailscale ULA (fc00::/7) are local
+    if (low === '::1' || low.startsWith('fe80:') || /^f[cd][0-9a-f]{2}:/.test(low)) return false;
+    return true;
+  }
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip)) {
+    return !PRIVATE_LAN_IPV4_RE.test(ip);
+  }
+  return false;
+}
+
+/**
+ * Classifies whether an active ICE candidate pair is a true WAN / Overlay / Relay path.
+ * Distinguishes dual-stack local LAN global IPv6 (e.g. 240e:: at 2-5ms RTT) from real WAN.
+ */
+export function isWanCandidatePath({
+  localIp = '',
+  remoteIp = '',
+  localType = '',
+  remoteType = '',
+  rttMs = null,
+} = {}) {
+  if (localType === 'relay' || remoteType === 'relay') return true;
+  if (isOverlayAddress(localIp) || isOverlayAddress(remoteIp)) return true;
+  if (isNonLanAddress(localIp) || isNonLanAddress(remoteIp)) {
+    if (rttMs === null || rttMs === undefined) return false;
+    const rtt = Number(rttMs);
+    if (!Number.isFinite(rtt) || rtt <= 0) return false;
+    return rtt > 18;
+  }
+  return false;
+}
 
 export function hasTurnServerInIceList(iceServers) {
   if (!Array.isArray(iceServers) || iceServers.length === 0) return false;
@@ -35,18 +86,15 @@ export function shouldDropIceCandidate({
   const typIdx = parts.indexOf('typ');
   const candType = typIdx >= 0 && parts[typIdx + 1] ? parts[typIdx + 1].toLowerCase() : '';
 
-  if (CLASH_FAKE_IP_RE.test(address)) {
-    // Only filter Fake-IP / Clash TUN local host candidates; never block valid relay/srflx candidates
+  if (CLASH_FAKE_IP_RE.test(address) || SINGBOX_TUN_IPV4_RE.test(address) || FAKE_IPV6_RE.test(address)) {
+    // Only filter Fake-IP / Clash / Mihomo / sing-box TUN local host candidates; never block valid relay/srflx candidates
     return !candType || candType === 'host';
   }
 
   const isTailscaleOverlay = TAILSCALE_IPV4_RE.test(address) || TAILSCALE_IPV6_RE.test(address);
   if (isTailscaleOverlay) {
-    // On relay sessions backed by TURN, drop Tailscale virtual overlay host candidates so
-    // high-priority TCP DERP does not hijack native UDP TURN media.
-    if (effectiveChannel === 'relay' && hasTurnServer) {
-      return true;
-    }
+    // B3-8: Keep Tailscale overlay candidates when allowVirtualNet or activePeerIsOverlay is enabled
+    // so ICE can race direct/Tailscale against TURN instead of blindly discarding a working path.
     if (!allowVirtualNet && !activePeerIsOverlay) {
       return true;
     }

@@ -39,6 +39,7 @@ function createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes,
   buildEmbeddedMobileClientHtml,
+  getMachNativeDiagnostics = null,
   // Called when a client presents a still-valid trusted token but no room is
   // available yet (host just restarted, or auto-host has not run). The main
   // process uses this to wake the renderer into startHost(). Never called for
@@ -402,6 +403,40 @@ function createLanServerManager({
         return null;
       }
 
+      function normalizeHostMachNative(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+        const vendorRaw = typeof raw.vendor === 'string' ? raw.vendor.trim().toLowerCase() : '';
+        const vendor =
+          vendorRaw === 'nvidia' || vendorRaw === 'amd' || vendorRaw === 'intel' || vendorRaw === 'software'
+            ? vendorRaw
+            : 'unknown';
+        const captureApis = Array.isArray(raw.captureApis)
+          ? raw.captureApis
+              .filter((a) => a === 'dxgi_dd' || a === 'wgc')
+              .filter((v, idx, arr) => arr.indexOf(v) === idx)
+          : [];
+        const maxFpsNum = Number(raw.maxFps);
+        const maxFps =
+          Number.isFinite(maxFpsNum) && maxFpsNum >= 30 && maxFpsNum <= 240 ? Math.round(maxFpsNum) : 60;
+        const minBrNum = Number(raw.minBitrateKbps);
+        const minBitrateKbps =
+          Number.isFinite(minBrNum) && minBrNum >= 300 && minBrNum <= 10000 ? Math.round(minBrNum) : undefined;
+        return {
+          supported: raw.supported === true,
+          vendor,
+          captureApis,
+          hevc444: raw.hevc444 === true,
+          hevc10: raw.hevc10 === true,
+          hevc420: raw.hevc420 === true,
+          av1444: raw.av1444 === true,
+          av1420: raw.av1420 === true,
+          h264444: raw.h264444 === true,
+          h264420: raw.h264420 === true,
+          maxFps,
+          ...(minBitrateKbps !== undefined ? { minBitrateKbps } : {}),
+        };
+      }
+
       function bindClientToRoom(
         room,
         ws,
@@ -413,6 +448,7 @@ function createLanServerManager({
       ) {
         const canReattach = Boolean(
           attachExisting &&
+            getHasActiveSession() &&
             sessionToken &&
             (room.activeSessionToken === sessionToken || room.detachedSessionToken === sessionToken)
         );
@@ -466,6 +502,7 @@ function createLanServerManager({
           reattached: canReattach,
           ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
           ...(reconnectMac ? { macAddress: reconnectMac } : {}),
         });
         sendWs(room.hostWs, {
@@ -705,8 +742,24 @@ function createLanServerManager({
       const isLanSignalingRateLimited = (ip) => isIpBucketLimited(lanSignalingIpBuckets, ip, 15);
       const recordLanSignalingFailure = (ip) => recordIpBucketFailure(lanSignalingIpBuckets, ip);
 
+      const safeEqualToken = (a, b) => {
+        if (typeof a !== 'string' || typeof b !== 'string' || !a || a.length !== b.length) return false;
+        try {
+          return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+        } catch {
+          return false;
+        }
+      };
+
+      const recordPinAttemptFailure = (room) => {
+        if (!room) return;
+        room.failedAttempts = (room.failedAttempts || 0) + 1;
+        if (room.failedAttempts >= 5) {
+          rotateCode(room, 'pin_bruteforce_rotated');
+        }
+      };
+
       const verifyLanFileAuth = (req, requireWrite = false) => {
-        const nowTs = Date.now();
         const clientIp = String((req.socket && req.socket.remoteAddress) || 'LAN').replace(/^::ffff:/, '');
         if (isLanFileRateLimited(clientIp)) {
           return { ok: false, status: 429, error: '尝试次数过多，请 1 分钟后再试' };
@@ -725,33 +778,52 @@ function createLanServerManager({
         ) {
           return { ok: false, status: 403, error: '当前会话已禁用文件传输（隐私保护）' };
         }
-        const tok = String(req.headers['x-airdesk-token'] || '').trim();
-        if (tok && tok.length >= 16) {
-          const matchedRec = trustStore.getValidTokenRecord(tok);
+
+        // Security (B6-2): require an active approved session and reject bare 6-digit PIN or idle token access.
+        const sessionHdr = String(req.headers['x-airdesk-session'] || '').trim();
+        const tokHdr = String(req.headers['x-airdesk-token'] || '').trim();
+        const pinHdr = String(req.headers['x-airdesk-pin'] || '').trim();
+        const candidateToken = sessionHdr || tokHdr;
+
+        const hasLiveApprovedSession = Boolean(
+          hasActiveSession &&
+            liveRoomForFile &&
+            liveRoomForFile.activeClientWs &&
+            liveRoomForFile.activeClientWs.readyState === 1 &&
+            typeof liveRoomForFile.activeSessionToken === 'string' &&
+            liveRoomForFile.activeSessionToken.length >= 16
+        );
+
+        if (candidateToken && candidateToken.length >= 16) {
+          if (!hasLiveApprovedSession) {
+            recordLanFileFailure(clientIp);
+            return { ok: false, status: 401, error: '未授权：请先在电脑端审批并建立活跃会话后再传输文件' };
+          }
+          if (!safeEqualToken(candidateToken, liveRoomForFile.activeSessionToken)) {
+            recordLanFileFailure(clientIp);
+            return { ok: false, status: 401, error: '未授权：会话凭证与当前活跃会话不匹配' };
+          }
+          const matchedRec = trustStore.getValidTokenRecord(candidateToken);
           if (matchedRec) {
-            if (requireWrite && ((hasActiveSession && !authoritativeControlEnabled) || matchedRec.mode !== 'full_control')) {
+            if (requireWrite && (!authoritativeControlEnabled || matchedRec.mode !== 'full_control')) {
               return { ok: false, status: 403, error: '当前为只读模式，禁止向电脑上传文件' };
             }
             return { ok: true };
           }
+          recordLanFileFailure(clientIp);
+          return { ok: false, status: 401, error: '未授权：会话凭证已失效' };
         }
 
-        const pin = String(req.headers['x-airdesk-pin'] || '').replace(/\D/g, '');
-        if (pin.length === 6) {
-          const room = roomsByCode.get(pin);
-          if (room && nowTs <= room.expiresAt) {
-            if (requireWrite && hasActiveSession && !authoritativeControlEnabled) {
-              return { ok: false, status: 403, error: '当前电脑处于只读模式，禁止上传文件' };
-            }
-            room.failedAttempts = 0;
-            return { ok: true };
-          }
+        if (pinHdr) {
           recordLanFileFailure(clientIp);
-        } else if (tok || req.headers['x-airdesk-pin']) {
+          return { ok: false, status: 403, error: '未授权：禁止凭 6 位配对码直接读写文件，请先建立已审批会话' };
+        }
+
+        if (sessionHdr || tokHdr) {
           recordLanFileFailure(clientIp);
         }
 
-        return { ok: false, status: 401, error: '未授权：请先免密配对或输入有效 6 位配对码' };
+        return { ok: false, status: 401, error: '未授权：请先建立已审批活跃会话后再传输文件' };
       };
 
       const server = http.createServer((req, res) => {
@@ -763,25 +835,38 @@ function createLanServerManager({
           return;
         }
         if (urlPath === '/api/health') {
+          const remoteAddr = String((req.socket && req.socket.remoteAddress) || '');
+          const isLoopbackHealth =
+            remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+          const stripLocalPaths = (obj) => {
+            if (Array.isArray(obj)) return obj.map(stripLocalPaths);
+            if (!obj || typeof obj !== 'object') return obj;
+            const out = {};
+            for (const [k, v] of Object.entries(obj)) {
+              if (/(?:logPath|savedPath|telemetryLogPath|userDataDir|exePath|binaryPath|helperPath|pipeName)$/i.test(k)) continue;
+              out[k] = v && typeof v === 'object' ? stripLocalPaths(v) : v;
+            }
+            return out;
+          };
+          const payload = {
+            ok: true,
+            mode: 'local_embedded_signaling',
+            version: appVersion,
+            port: localSignalingPort,
+            lanFileTransfer: true,
+            controlEnabled: getAuthoritativeControl(),
+            hasActiveSession: getHasActiveSession(),
+            input: getInputDiagnostics(),
+            encoder: getEncoderDiagnostics(),
+            machNative: typeof getMachNativeDiagnostics === 'function' ? getMachNativeDiagnostics() : null,
+            mainLoop: getMainLoopDiagnostics(),
+          };
           res.writeHead(200, {
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': 'no-store',
             Connection: 'close',
           });
-          res.end(
-            JSON.stringify({
-              ok: true,
-              mode: 'local_embedded_signaling',
-              version: appVersion,
-              port: localSignalingPort,
-              lanFileTransfer: true,
-              controlEnabled: getAuthoritativeControl(),
-              hasActiveSession: getHasActiveSession(),
-              input: getInputDiagnostics(),
-              encoder: getEncoderDiagnostics(),
-              mainLoop: getMainLoopDiagnostics(),
-            })
-          );
+          res.end(JSON.stringify(isLoopbackHealth ? payload : stripLocalPaths(payload)));
           return;
         }
         if (urlPath === '/api/discover') {
@@ -997,7 +1082,43 @@ function createLanServerManager({
       server.headersTimeout = 10000;
       // requestTimeout 保持 Node 默认（不设）：局域网大文件上传/下载是单请求
       // 长时间传输，设成 15s 会把超过 15 秒的传输直接掐断。
-      const wss = new WebSocketServer({ server, path: '/ws/signaling', maxPayload: 256 * 1024 });
+      // Security (B6-1): block cross-origin browser WebSocket upgrades (CSWSH protection).
+      const isAllowedWsOrigin = (info) => {
+        const origin = String(
+          (info && info.origin) ||
+            (info && info.req && info.req.headers && info.req.headers.origin) ||
+            ''
+        ).trim();
+        if (!origin) return true;
+        // Reject `Origin: null` (sandboxed cross-origin iframe CSWSH bypass); allow Electron `file://` renderer.
+        if (origin === 'file://' || origin.startsWith('file://')) return true;
+        const reqHost = String(
+          (info && info.req && info.req.headers && info.req.headers.host) || ''
+        )
+          .trim()
+          .toLowerCase();
+        if (!reqHost) return false;
+        try {
+          const parsed = new URL(origin);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+          return parsed.host.toLowerCase() === reqHost;
+        } catch {
+          return false;
+        }
+      };
+
+      const wss = new WebSocketServer({
+        server,
+        path: '/ws/signaling',
+        maxPayload: 256 * 1024,
+        verifyClient: (info, cb) => {
+          if (isAllowedWsOrigin(info)) {
+            cb(true);
+            return;
+          }
+          cb(false, 403, 'Forbidden: cross-origin WebSocket rejected');
+        },
+      });
 
       const ttlTimer = setInterval(() => {
         const now = Date.now();
@@ -1065,14 +1186,35 @@ function createLanServerManager({
                 );
               } catch {}
             }
-            if (!isLoopback && !hasValidSecret) {
+            if (!isLoopback || !hasValidSecret) {
               sendWs(ws, { type: 'error', message: 'Forbidden: host registration is restricted to local desktop host' });
               try { ws.close(1008, 'Forbidden'); } catch {}
               return;
             }
             const prevMeta = socketRoom.get(ws);
-            if (prevMeta && prevMeta.room) {
-              roomsByCode.delete(prevMeta.room.code);
+            if (prevMeta) {
+              if (prevMeta.role !== 'host') {
+                sendWs(ws, { type: 'error', message: 'Forbidden: client socket cannot register as host' });
+                try { ws.close(1008, 'Forbidden'); } catch {}
+                return;
+              }
+              if (prevMeta.room) {
+                clearClientGraceTimer(prevMeta.room);
+                if (prevMeta.room.activeClientWs) {
+                  const oldClient = prevMeta.room.activeClientWs;
+                  prevMeta.room.activeClientWs = null;
+                  socketRoom.delete(oldClient);
+                  sendWs(oldClient, { type: 'session:closed', reason: '电脑端正在重新上线' });
+                }
+                if (prevMeta.room.pendingClientWs) {
+                  const oldPending = prevMeta.room.pendingClientWs;
+                  prevMeta.room.pendingClientWs = null;
+                  prevMeta.room.pendingClientMeta = null;
+                  socketRoom.delete(oldPending);
+                  sendWs(oldPending, { type: 'session:closed', reason: '电脑端正在重新上线' });
+                }
+                roomsByCode.delete(prevMeta.room.code);
+              }
               socketRoom.delete(ws);
             }
             const code = genCode();
@@ -1084,6 +1226,7 @@ function createLanServerManager({
               audioEnabled: Boolean(msg.audioEnabled),
               hostVideoEncoders: normalizeVideoEncoders(msg.hostVideoEncoders),
               hostPlatform: normalizeHostPlatform(msg.hostPlatform) || normalizeHostPlatform(process.platform),
+              hostMachNative: normalizeHostMachNative(msg.hostMachNative),
               pendingClientWs: null,
               activeClientWs: null,
               activeSessionToken: null,
@@ -1258,6 +1401,7 @@ function createLanServerManager({
             const room = roomsByCode.get(clean);
             if (!room) {
               recordLanSignalingFailure(maskedIp);
+              recordPinAttemptFailure(findLiveRoom());
               sendWs(ws, { type: 'error', message: '配对码无效或已过期，请核对电脑端最新 6 位码' });
               return;
             }
@@ -1270,7 +1414,17 @@ function createLanServerManager({
               sendWs(ws, { type: 'error', message: '该电脑当前已有设备正在连接' });
               return;
             }
-            clearClientGraceTimer(room);
+            if (room.detachedSessionToken) {
+              room.detachedSessionToken = null;
+              clearClientGraceTimer(room);
+              room.activeSessionEphemeral = false;
+              room.activeSessionCapabilities = null;
+              if (room.hostWs && room.hostWs.readyState === WebSocket.OPEN) {
+                sendWs(room.hostWs, { type: 'host:client_disconnected', reason: '宽限期被新连接打断' });
+              }
+            } else {
+              clearClientGraceTimer(room);
+            }
             room.failedAttempts = 0;
             room.pendingClientWs = ws;
             const requestedSessionKind = msg.sessionKind === 'ephemeral' ? 'ephemeral' : 'persistent';
@@ -1318,6 +1472,10 @@ function createLanServerManager({
             const updatedPlatform = normalizeHostPlatform(msg.hostPlatform);
             if (updatedPlatform) {
               room.hostPlatform = updatedPlatform;
+            }
+            const updatedMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (updatedMachNative) {
+              room.hostMachNative = updatedMachNative;
             }
             if (msg.activeMode === 'full_control' || msg.activeMode === 'view_only') {
               if (room.activeSessionToken) {
@@ -1388,6 +1546,8 @@ function createLanServerManager({
             if (decisionEncoders) room.hostVideoEncoders = decisionEncoders;
             const decisionPlatform = normalizeHostPlatform(msg.hostPlatform);
             if (decisionPlatform) room.hostPlatform = decisionPlatform;
+            const decisionMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (decisionMachNative) room.hostMachNative = decisionMachNative;
             if (isEphemeral) {
               // Ephemeral one-time support: never issue or persist a trusted token,
               // and immediately burn/rotate the 6-digit pairing code so it cannot be reused.
@@ -1409,6 +1569,7 @@ function createLanServerManager({
                 ...(approvedHostHz !== null ? { hostDisplayFrequency: approvedHostHz } : {}),
                 ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
                 hostId: getPublicHostId(),
                 hostLabel: room.hostLabel,
                 audioEnabled: Boolean(room.audioEnabled),
@@ -1444,6 +1605,7 @@ function createLanServerManager({
               ...(approvedHostHzTrusted !== null ? { hostDisplayFrequency: approvedHostHzTrusted } : {}),
               ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
               hostId: getPublicHostId(),
               hostLabel: room.hostLabel,
               audioEnabled: Boolean(room.audioEnabled),
@@ -1510,6 +1672,8 @@ function createLanServerManager({
             if (readyEncoders) room.hostVideoEncoders = readyEncoders;
             const readyPlatform = normalizeHostPlatform(msg.hostPlatform);
             if (readyPlatform) room.hostPlatform = readyPlatform;
+            const readyMachNative = normalizeHostMachNative(msg.hostMachNative);
+            if (readyMachNative) room.hostMachNative = readyMachNative;
             sendWs(room.activeClientWs, {
               type: 'session:engine_ready',
               engineMode: nextMode,
@@ -1519,6 +1683,7 @@ function createLanServerManager({
                 : {}),
               ...(room.hostVideoEncoders ? { hostVideoEncoders: room.hostVideoEncoders } : {}),
               ...(room.hostPlatform ? { hostPlatform: room.hostPlatform } : {}),
+              ...(room.hostMachNative ? { hostMachNative: room.hostMachNative } : {}),
               ...(msg.busyMcp === true ? { busyMcp: true } : {}),
               ...(typeof msg.reason === 'string' && msg.reason ? { reason: msg.reason.slice(0, 160) } : {}),
             });
@@ -1562,12 +1727,22 @@ function createLanServerManager({
                 sendWs(ws, { type: 'error', message: 'Invalid agent:e2ee_init payload' });
                 return;
               }
+              const hasValidAuthTag =
+                msg.authVersion === 2 &&
+                typeof msg.authTag === 'string' &&
+                msg.authTag.length >= 32 &&
+                msg.authTag.length <= 128;
               if (peer) {
-                sendWs(peer, {
+                const fwdInit = {
                   type: 'agent:e2ee_init',
                   pubKeyJwk: { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y },
                   saltB64: msg.saltB64,
-                });
+                  ...(hasValidAuthTag ? { authVersion: 2, authTag: msg.authTag } : {}),
+                  ...(role === 'client' && room.activeSessionToken
+                    ? { localSessionToken: room.activeSessionToken }
+                    : {}),
+                };
+                sendWs(peer, fwdInit);
               }
               return;
             }
@@ -1620,6 +1795,8 @@ function createLanServerManager({
               });
             }
             if (role === 'host') {
+              clearClientGraceTimer(room);
+              room.detachedSessionToken = null;
               if (room.activeClientWs) {
                 const activeWs = room.activeClientWs;
                 room.activeClientWs = null;
@@ -1722,7 +1899,14 @@ function createLanServerManager({
         updateActiveTrustedTokenModeCallback = null;
       });
 
-      server.once('error', (err) => {
+      let triedIpv4Fallback = false;
+      const onListenError = (err) => {
+        if (!triedIpv4Fallback && err && (err.code === 'EAFNOSUPPORT' || err.code === 'EADDRNOTAVAIL')) {
+          triedIpv4Fallback = true;
+          server.once('error', onListenError);
+          server.listen(localSignalingPort, '0.0.0.0', onListening);
+          return;
+        }
         clearInterval(ttlTimer);
         clearInterval(pingTimer);
         localSignalingRunning = false;
@@ -1730,9 +1914,10 @@ function createLanServerManager({
         revokeOneTrustedTokenCallback = null;
         updateActiveTrustedTokenModeCallback = null;
         reject(err);
-      });
+      };
 
-      server.listen(localSignalingPort, '0.0.0.0', () => {
+      const onListening = () => {
+        server.removeListener('error', onListenError);
         // With port 0 the OS picks the real port; capture it so every URL and
         // discovery reply reports the bound port instead of 0.
         const bound = server.address();
@@ -1779,7 +1964,11 @@ function createLanServerManager({
           console.warn('[AirDesk Discovery UDP] Failed to bind:', udpErr.message);
         }
         resolve(getLocalSignalingInfo());
-      });
+      };
+
+      server.once('error', onListenError);
+      // B3-8: Dual-stack listen with automatic fallback to 0.0.0.0 when IPv6 is disabled.
+      server.listen({ port: localSignalingPort, host: '::', ipv6Only: false }, onListening);
     });
   }
 

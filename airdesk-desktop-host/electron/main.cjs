@@ -16,6 +16,7 @@ const {
   systemPreferences,
   nativeTheme,
   session,
+  MessageChannelMain,
 } = require('electron');
 const path = require('path');
 const os = require('os');
@@ -28,10 +29,12 @@ const APP_VERSION = require('../package.json').version;
 const { buildEmbeddedMobileClientHtml } = require('./modules/web-client-template.cjs');
 const { createVirtualAudioManager } = require('./modules/virtual-audio.cjs');
 const { createNativeHelperManager } = require('./modules/native-helper.cjs');
-const { createInputRouter } = require('./modules/input-router.cjs');
+const { createViewerKbdHookManager } = require('./modules/viewer-kbd-hook.cjs');
+const { createMachNativeManager } = require('./modules/mach-native-manager.cjs');
+const { createInputRouter, getInputDiagnostics } = require('./modules/input-router.cjs');
 const { createLanServerManager } = require('./modules/lan-server.cjs');
 const encoderDiagnostics = require('./modules/encoder-diagnostics.cjs');
-const { createMainLoopWatchdog } = require('./modules/main-loop-watchdog.cjs');
+const { createMainLoopWatchdog, getMainLoopDiagnostics } = require('./modules/main-loop-watchdog.cjs');
 const { createProcessPriorityManager } = require('./modules/process-priority.cjs');
 const { createTrustStore } = require('./modules/trust-store.cjs');
 const { createViewerStore } = require('./modules/viewer-store.cjs');
@@ -85,6 +88,24 @@ app.on('second-instance', () => {
   }
 });
 
+// B7-6: Fixed-capacity rotating log helper (2MB x 2 backups, mode 0o600)
+function appendRotatingLog(logPath, line, { maxBytes = 2 * 1024 * 1024, maxBackups = 2 } = {}) {
+  if (!logPath) return;
+  try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size >= maxBytes) {
+      for (let i = maxBackups; i >= 1; i -= 1) {
+        const src = i === 1 ? logPath : `${logPath}.${i - 1}`;
+        const dst = `${logPath}.${i}`;
+        if (fs.existsSync(src)) {
+          try { if (fs.existsSync(dst)) fs.unlinkSync(dst); } catch {}
+          fs.renameSync(src, dst);
+        }
+      }
+    }
+    fs.appendFileSync(logPath, line, { encoding: 'utf8', mode: 0o600 });
+  } catch {}
+}
+
 // Process-level exception safety net so transient async errors do not silently kill the tray host
 function recordMainProcessError(kind, err) {
   try {
@@ -92,7 +113,7 @@ function recordMainProcessError(kind, err) {
     console.error(`[AirDesk Main ${kind}]`, detail);
     if (app && typeof app.getPath === 'function') {
       const logPath = path.join(app.getPath('userData'), 'main-process-errors.log');
-      fs.appendFileSync(logPath, `${new Date().toISOString()} [${kind}] ${detail}\n`, 'utf8');
+      appendRotatingLog(logPath, `${new Date().toISOString()} [${kind}] ${detail}\n`);
     }
   } catch {}
 }
@@ -175,7 +196,58 @@ const activePressedKeys = new Set();
 const activePressedMouseButtons = new Set();
 
 const MAX_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
+const STAGED_PART_MAX_ENTRIES = 4;
+const STAGED_PART_MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
+const STAGED_PART_TTL_MS = 15 * 60 * 1000;
 const activeFileReceives = new Map();
+const stagedFileParts = new Map(); // fingerprint -> { tempPath, finalPath, finalName, expectedSize, receivedBytes, updatedAt }
+
+function removeFileQuietly(filePath) {
+  try {
+    if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {}
+}
+
+function pruneStagedFileParts(now = Date.now()) {
+  for (const [fp, entry] of Array.from(stagedFileParts.entries())) {
+    if (!entry || now - entry.updatedAt > STAGED_PART_TTL_MS || !entry.tempPath || !fs.existsSync(entry.tempPath)) {
+      stagedFileParts.delete(fp);
+      if (entry && entry.tempPath) removeFileQuietly(entry.tempPath);
+    }
+  }
+  const entries = Array.from(stagedFileParts.entries()).sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  let totalBytes = entries.reduce((sum, [, e]) => sum + (Number(e.receivedBytes) || 0), 0);
+  while (
+    entries.length > STAGED_PART_MAX_ENTRIES ||
+    (totalBytes > STAGED_PART_MAX_TOTAL_BYTES && entries.length > 0)
+  ) {
+    const [oldestFp, oldest] = entries.shift();
+    stagedFileParts.delete(oldestFp);
+    totalBytes -= Number(oldest.receivedBytes) || 0;
+    removeFileQuietly(oldest.tempPath);
+  }
+}
+
+function stagePartialFile(rec) {
+  if (!rec || !rec.fingerprint || !rec.tempPath || rec.receivedBytes <= 0 || rec.receivedBytes >= rec.expectedSize) {
+    if (rec && rec.tempPath) removeFileQuietly(rec.tempPath);
+    return false;
+  }
+  const existing = stagedFileParts.get(rec.fingerprint);
+  if (existing && existing.tempPath && existing.tempPath !== rec.tempPath) {
+    removeFileQuietly(existing.tempPath);
+  }
+  stagedFileParts.set(rec.fingerprint, {
+    tempPath: rec.tempPath,
+    finalPath: rec.finalPath,
+    finalName: rec.finalName,
+    expectedSize: rec.expectedSize,
+    receivedBytes: rec.receivedBytes,
+    updatedAt: Date.now(),
+  });
+  pruneStagedFileParts();
+  return stagedFileParts.has(rec.fingerprint);
+}
 
 function getAirDeskDownloadsDir() {
   const dir = path.join(app.getPath('downloads'), 'AirDesk');
@@ -256,10 +328,18 @@ const helperManager = createNativeHelperManager({
     if (active && typeof privacyCurtain !== 'undefined' && privacyCurtain) {
       privacyCurtain.disable('secure_desktop_entered');
     }
+    if (!active && typeof machNativeManager !== 'undefined' && machNativeManager && machNativeManager.isActive()) {
+      machNativeManager.requestIdr('secure_desktop_exit');
+    }
   },
   onDisplayModeEvent: (evt) => {
     if (typeof displayModeManager !== 'undefined' && displayModeManager) {
       displayModeManager.handleHelperEvent(evt);
+    }
+  },
+  onSendInputError: (evt) => {
+    if (typeof inputRouter !== 'undefined' && inputRouter && typeof inputRouter.recordSendInputError === 'function') {
+      inputRouter.recordSendInputError(evt);
     }
   },
   activePressedKeys,
@@ -542,6 +622,80 @@ const proxyTunHelper = createProxyTunHelper({
   appDataDir: app.getPath('appData'),
 });
 let viewerHotkeyCaptureActive = false;
+let viewerPointerLockGameMode = false;
+let activeCaptureWebContentsId = null;
+let activeCaptureHwndStr = '0';
+
+function getWindowHwndString(win) {
+  if (!win || win.isDestroyed() || process.platform !== 'win32') return '0';
+  try {
+    const buf = win.getNativeWindowHandle();
+    if (!buf || !Buffer.isBuffer(buf)) return '0';
+    if (buf.length >= 8) return buf.readBigUInt64LE(0).toString();
+    if (buf.length >= 4) return String(buf.readUInt32LE(0));
+  } catch {}
+  return '0';
+}
+
+function getActiveCaptureWebContents() {
+  if (activeCaptureWebContentsId === null) return null;
+  const candidates = [viewerPopoutWindow, mainWindow];
+  for (const w of candidates) {
+    if (w && !w.isDestroyed() && w.webContents && w.webContents.id === activeCaptureWebContentsId) {
+      return w.webContents;
+    }
+  }
+  return null;
+}
+
+const viewerKbdHookManager = createViewerKbdHookManager({
+  app,
+  appRootDir: APP_ROOT_DIR,
+  onHookEvent: (evt) => {
+    if (!evt || typeof evt !== 'object') return;
+    const wc = getActiveCaptureWebContents();
+    if (evt.event === 'hotkey_emergency_exit') {
+      setViewerHotkeyCaptureActive(false);
+      if (wc && !wc.isDestroyed()) {
+        wc.send('airdesk:viewer-captured-key', { type: 'escape', code: 'KeyF' });
+      }
+      return;
+    }
+    if (!wc || wc.isDestroyed()) return;
+    if (evt.event === 'hotkey_toggle_exclusive') {
+      wc.send('airdesk:viewer-captured-key', { type: 'toggle_exclusive_hotkey', code: 'KeyL' });
+      return;
+    }
+    if (evt.event === 'game_escape_down') {
+      wc.send('airdesk:viewer-captured-key', {
+        type: 'game_escape_down',
+        code: 'Escape',
+        isAutoRepeat: Boolean(evt.repeat),
+      });
+      return;
+    }
+    if (evt.event === 'game_escape_up') {
+      wc.send('airdesk:viewer-captured-key', {
+        type: 'game_escape_up',
+        code: 'Escape',
+        isAutoRepeat: false,
+      });
+      return;
+    }
+    if (evt.event === 'key' && typeof evt.code === 'string' && evt.code) {
+      wc.send('airdesk:viewer-captured-key', {
+        type: evt.type === 'keyUp' ? 'keyUp' : 'keyDown',
+        code: evt.code,
+        isAutoRepeat: Boolean(evt.repeat),
+      });
+    }
+  },
+  log: (msg) => {
+    try {
+      console.warn(msg);
+    } catch {}
+  },
+});
 
 const lanServerManager = createLanServerManager({
   appVersion: APP_VERSION,
@@ -555,6 +709,12 @@ const lanServerManager = createLanServerManager({
   allocateUniqueFilePath,
   maxFileTransferBytes: MAX_FILE_TRANSFER_BYTES,
   buildEmbeddedMobileClientHtml,
+  getMachNativeDiagnostics: () =>
+    machNativeManager
+      ? Object.assign({}, machNativeManager.getDiagnostics(), {
+          timeline: encoderDiagnostics.getMachTimeline(),
+        })
+      : null,
   onWakeHostForReconnect: () => wakeHostForReconnect(),
 });
 
@@ -590,6 +750,9 @@ function wakeHostForReconnect() {
 
 function triggerEmergencyStop(reason) {
   authoritativeControlEnabled = false;
+  if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+    machNativeManager.stopSession(reason || 'emergency_stop_hotkey');
+  }
   privacyCurtain.disable(reason || 'emergency_stop_hotkey');
   displayModeManager.onEmergencyStop().catch(() => {});
   sessionCapabilities.reset();
@@ -627,6 +790,65 @@ function toggleAuthoritativeControlFromHotkey() {
     authoritativeControlEnabled ? 'full_control' : 'view_only'
   );
   dispatchHotkeyAction('toggle-control', { controlEnabled: authoritativeControlEnabled });
+}
+
+function syncHostGlobalShortcuts() {
+  try {
+    globalShortcut.unregisterAll();
+    if (!isQuitting && !viewerHotkeyCaptureActive && !viewerPointerLockGameMode) {
+      registerGlobalShortcuts();
+    }
+  } catch {}
+}
+
+function setViewerHotkeyCaptureActive(next, senderMeta = null) {
+  let wantCapture = false;
+  let wantGameMode = false;
+  if (next && typeof next === 'object') {
+    wantCapture = Boolean(next.active);
+    wantGameMode = Boolean(next.pointerLockGameMode);
+  } else {
+    wantCapture = Boolean(next);
+    wantGameMode = false;
+  }
+  // B4-7: Multi-window hotkey capture isolation — a non-owning window must never turn off another window's capture.
+  if (
+    !wantCapture &&
+    !wantGameMode &&
+    senderMeta &&
+    typeof senderMeta.webContentsId === 'number' &&
+    activeCaptureWebContentsId !== null &&
+    senderMeta.webContentsId !== activeCaptureWebContentsId
+  ) {
+    return;
+  }
+  const nextWcId =
+    wantCapture || wantGameMode
+      ? senderMeta && typeof senderMeta.webContentsId === 'number'
+        ? senderMeta.webContentsId
+        : activeCaptureWebContentsId
+      : null;
+  const nextHwndStr =
+    wantCapture || wantGameMode
+      ? senderMeta && typeof senderMeta.hwndStr === 'string' && senderMeta.hwndStr
+        ? senderMeta.hwndStr
+        : activeCaptureHwndStr
+      : '0';
+  const changed =
+    viewerHotkeyCaptureActive !== wantCapture ||
+    viewerPointerLockGameMode !== wantGameMode ||
+    activeCaptureWebContentsId !== nextWcId ||
+    activeCaptureHwndStr !== nextHwndStr;
+  if (!changed) return;
+  viewerHotkeyCaptureActive = wantCapture;
+  viewerPointerLockGameMode = wantGameMode;
+  activeCaptureWebContentsId = nextWcId;
+  activeCaptureHwndStr = nextHwndStr;
+  syncHostGlobalShortcuts();
+  viewerKbdHookManager.setExclusiveState({
+    enabled: viewerPointerLockGameMode,
+    hwndStr: activeCaptureHwndStr,
+  });
 }
 
 function registerGlobalShortcuts() {
@@ -670,6 +892,10 @@ function registerGlobalShortcuts() {
   ];
 
   registeredShortcuts = definitions.map((def) => {
+    const isSessionOnly = def.accelerator !== 'CommandOrControl+Alt+S';
+    if (isSessionOnly && !hasActiveSession) {
+      return { label: def.label, desc: def.desc, active: false };
+    }
     let ok = false;
     try {
       ok = globalShortcut.register(def.accelerator, def.handler);
@@ -780,11 +1006,11 @@ function attachViewerHotkeyCapture(win) {
         return;
       }
     }
-    if (!viewerHotkeyCaptureActive) return;
+    if (!viewerHotkeyCaptureActive && !viewerPointerLockGameMode) return;
     // Safety escape hatch: Ctrl+Alt+Shift+F always exits capture & fullscreen
     if (input.control && input.alt && input.shift && code === 'KeyF') {
       if (input.type === 'keyDown') {
-        viewerHotkeyCaptureActive = false;
+        setViewerHotkeyCaptureActive(false);
         if (!win.isDestroyed()) {
           win.webContents.send('airdesk:viewer-captured-key', {
             type: 'escape',
@@ -795,27 +1021,84 @@ function attachViewerHotkeyCapture(win) {
       event.preventDefault();
       return;
     }
+    // Always pass Ctrl+Alt+Shift+L through to renderer keydown so requestPointerLock keeps a valid user gesture
+    if (input.control && input.alt && input.shift && !input.meta && code === 'KeyL') {
+      return;
+    }
+    // Pointer Lock Game Mode: intercept unmodified Escape BEFORE Chromium ExclusiveAccessManager
+    // so short-tap Esc opens the remote game menu and 3.333s long-press exits Pointer Lock cleanly.
+    // On keyUp, always emit game_escape_up even if a modifier was pressed mid-hold (prevents ghost exit).
+    if ((viewerPointerLockGameMode || viewerHotkeyCaptureActive) && code === 'Escape') {
+      const unmodified = !input.control && !input.alt && !input.shift && !input.meta;
+      if (input.type === 'keyDown' && unmodified) {
+        event.preventDefault();
+        if (!win.isDestroyed()) {
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'game_escape_down',
+            code: 'Escape',
+            isAutoRepeat: Boolean(input.isAutoRepeat),
+          });
+        }
+        return;
+      }
+      if (input.type === 'keyUp') {
+        if (!win.isDestroyed()) {
+          win.webContents.send('airdesk:viewer-captured-key', {
+            type: 'game_escape_up',
+            code: 'Escape',
+            isAutoRepeat: false,
+          });
+        }
+        if (unmodified) {
+          event.preventDefault();
+          return;
+        }
+      }
+    }
     const shouldIntercept =
+      input.meta ||
       code === 'MetaLeft' ||
       code === 'MetaRight' ||
       code === 'F11' ||
-      (input.alt && (code === 'Tab' || code === 'F4' || code === 'Escape')) ||
-      (input.control && (code === 'KeyW' || code === 'KeyR' || code === 'Tab'));
+      (viewerPointerLockGameMode &&
+        (code === 'F5' || code === 'F12' || code === 'AltLeft' || code === 'AltRight')) ||
+      (input.alt &&
+        (viewerPointerLockGameMode ||
+          code === 'Tab' ||
+          code === 'F4' ||
+          code === 'Escape' ||
+          code === 'Space' ||
+          code === 'Enter')) ||
+      (input.control &&
+        (code === 'KeyW' ||
+          code === 'KeyR' ||
+          code === 'KeyT' ||
+          code === 'Tab' ||
+          code === 'Equal' ||
+          code === 'Minus' ||
+          code === 'Digit0' ||
+          (input.shift && (code === 'KeyI' || code === 'Escape'))));
     if (!shouldIntercept) return;
     event.preventDefault();
     if (!win.isDestroyed()) {
       win.webContents.send('airdesk:viewer-captured-key', {
         type: input.type,
         code,
+        isAutoRepeat: Boolean(input.isAutoRepeat),
       });
     }
   });
 
+  const winWcId = win.webContents.id;
   win.on('blur', () => {
-    viewerHotkeyCaptureActive = false;
+    if (winWcId === activeCaptureWebContentsId) {
+      setViewerHotkeyCaptureActive(false);
+    }
   });
   win.on('leave-full-screen', () => {
-    viewerHotkeyCaptureActive = false;
+    if (!viewerPointerLockGameMode && winWcId === activeCaptureWebContentsId) {
+      setViewerHotkeyCaptureActive(false);
+    }
   });
 }
 
@@ -850,6 +1133,9 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
       backgroundThrottling: false,
     },
   });
+  if (process.platform !== 'darwin') {
+    viewerPopoutWindow.setMenu(null);
+  }
   viewerPopoutWindow.setMenuBarVisibility(false);
 
   viewerPopoutWindow.webContents.on('will-navigate', (e, url) => {
@@ -859,13 +1145,16 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
   attachViewerHotkeyCapture(viewerPopoutWindow);
 
   const targetWin = viewerPopoutWindow;
+  const popoutWebContentsId = targetWin.webContents.id;
   targetWin.webContents.once('did-finish-load', () => {
     if (!targetWin.isDestroyed()) {
       targetWin.webContents.send('airdesk:viewer-popout-connect', safeSpec);
     }
   });
   targetWin.on('closed', () => {
-    viewerHotkeyCaptureActive = false;
+    if (popoutWebContentsId === activeCaptureWebContentsId) {
+      setViewerHotkeyCaptureActive(false);
+    }
     if (viewerPopoutWindow === targetWin) {
       viewerPopoutWindow = null;
     }
@@ -910,6 +1199,10 @@ function createWindow(startHidden = false) {
       backgroundThrottling: true,
     },
   });
+  if (process.platform !== 'darwin') {
+    Menu.setApplicationMenu(null);
+    mainWindow.setMenu(null);
+  }
   mainWindow.setMenuBarVisibility(false);
 
   mainWindow.webContents.on('will-navigate', (e, url) => {
@@ -1092,9 +1385,13 @@ app.on('child-process-gone', (_event, details) => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  viewerKbdHookManager.stop();
 });
 
 app.on('will-quit', () => {
+  if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+    machNativeManager.stopSession('app_quit');
+  }
   privacyCurtain.disable('app_quit');
   displayModeManager.onAppQuit();
   stopHeartbeatWatchdog();
@@ -1226,6 +1523,56 @@ ipcMain.handle('airdesk:restart-input-helper', (event) => {
   const snapshot = getMacPermissionsSnapshot();
   lastMacAccessibilityTrusted = snapshot.accessibility;
   return { ...res, macPermissions: snapshot };
+});
+
+const machNativeManager = createMachNativeManager({
+  app,
+  getMainWindow: () => mainWindow,
+  MessageChannelMain,
+});
+
+ipcMain.handle('airdesk:mach-native-probe', (event, opts) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.probeCapabilities(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:mach-native-start', (event, opts) => {
+  validateIpcSender(event, 'host');
+  const nextOpts = opts && typeof opts === 'object' ? Object.assign({}, opts) : {};
+  if (nextOpts.displayId && typeof resolvePhysicalDisplayBounds === 'function') {
+    const physBounds = resolvePhysicalDisplayBounds(String(nextOpts.displayId));
+    if (physBounds && physBounds.width > 0 && physBounds.height > 0) {
+      nextOpts.displayBounds = physBounds;
+    }
+  }
+  return machNativeManager.startSession(nextOpts);
+});
+
+ipcMain.handle('airdesk:mach-native-stop', (event, payload) => {
+  validateIpcSender(event, 'host');
+  if (payload && typeof payload === 'object') {
+    const reason = typeof payload.reason === 'string' ? payload.reason : 'stopped';
+    const rawExpectedGen = payload.expectedGen;
+    const expectedGen =
+      rawExpectedGen !== undefined &&
+      rawExpectedGen !== null &&
+      rawExpectedGen !== '' &&
+      Number.isSafeInteger(Number(rawExpectedGen))
+        ? Number(rawExpectedGen)
+        : null;
+    return machNativeManager.stopSession(reason, expectedGen !== null ? { expectedGen } : {});
+  }
+  return machNativeManager.stopSession(typeof payload === 'string' ? payload : 'stopped');
+});
+
+ipcMain.handle('airdesk:mach-native-reconfigure', (event, opts) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.reconfigure(opts && typeof opts === 'object' ? opts : {});
+});
+
+ipcMain.handle('airdesk:mach-native-idr', (event, reason) => {
+  validateIpcSender(event, 'host');
+  return machNativeManager.requestIdr(typeof reason === 'string' ? reason : 'pli');
 });
 
 ipcMain.handle('airdesk:get-elevated-service-status', async (event) => {
@@ -1494,8 +1841,12 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
     activeSessionMediaMode = hasActiveSession ? mediaMode : 'av';
     mainLoopWatchdog.setSessionActive(hasActiveSession);
     syncBackgroundThrottling();
+    syncHostGlobalShortcuts();
     helperManager.sendToHelper({ t: 'sys:session_state', active: hasActiveSession });
     if (!hasActiveSession) {
+      if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+        machNativeManager.stopSession('session_inactive');
+      }
       privacyCurtain.disable('session_inactive');
       displayModeManager.onSessionClose().catch(() => {});
       stopHeartbeatWatchdog();
@@ -1517,6 +1868,9 @@ ipcMain.handle('airdesk:set-session-active', (event, activeOrOpts) => {
       helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
     } else {
       if (activeSessionMediaMode !== 'av') {
+        if (typeof machNativeManager !== 'undefined' && machNativeManager) {
+          machNativeManager.stopSession('session_data_only');
+        }
         privacyCurtain.disable('data_only_mode');
       }
       startHeartbeatWatchdog();
@@ -1633,7 +1987,15 @@ ipcMain.handle('airdesk:managed-relay-status', (event) => {
 ipcMain.handle('airdesk:managed-relay-start', async (event, opts) => {
   validateIpcSender(event, 'host');
   try {
-    const status = await managedRelay.start(opts && typeof opts === 'object' ? opts : {});
+    const raw = opts && typeof opts === 'object' ? opts : {};
+    const safeOpts = {};
+    if (raw.port !== undefined) safeOpts.port = raw.port;
+    if (typeof raw.accessKey === 'string') safeOpts.accessKey = raw.accessKey;
+    if (typeof raw.cloudflareTurnKeyId === 'string') safeOpts.cloudflareTurnKeyId = raw.cloudflareTurnKeyId;
+    if (typeof raw.cloudflareTurnApiToken === 'string') safeOpts.cloudflareTurnApiToken = raw.cloudflareTurnApiToken;
+    if (raw.cloudflareTurnTtlSec !== undefined) safeOpts.cloudflareTurnTtlSec = raw.cloudflareTurnTtlSec;
+    if (raw.relayMaxBitrateKbps !== undefined) safeOpts.relayMaxBitrateKbps = raw.relayMaxBitrateKbps;
+    const status = await managedRelay.start(safeOpts);
     return { ok: true, ...status };
   } catch (err) {
     return { ok: false, error: (err && err.message) || String(err), ...managedRelay.getStatus() };
@@ -1778,6 +2140,13 @@ ipcMain.handle('airdesk:export-diag-bundle', async (event) => {
     tailscaleStatus: tsStatus,
     proxyTunStatus,
     agentAuditEntries: auditEntries,
+    streamingDiagnostics: {
+      encoder: encoderDiagnostics.getEncoderDiagnostics(),
+      machNative: typeof machNativeManager !== 'undefined' && machNativeManager ? machNativeManager.getDiagnostics() : null,
+      machTimeline: typeof encoderDiagnostics.getMachTimeline === 'function' ? encoderDiagnostics.getMachTimeline() : [],
+      mainLoop: getMainLoopDiagnostics(),
+      input: getInputDiagnostics(),
+    },
   });
   const serialized = JSON.stringify(bundle, null, 2) + '\n';
   fs.writeFileSync(saveRes.filePath, serialized, { encoding: 'utf8', mode: 0o600 });
@@ -2007,7 +2376,40 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
     return { ok: false, reason: '重复的传输任务 ID' };
   }
   try {
+    pruneStagedFileParts();
+    const fingerprint = typeof meta.fingerprint === 'string' ? meta.fingerprint.slice(0, 128) : '';
+    const resumeCapable = meta.resumeCapable === true;
     const dir = getAirDeskDownloadsDir();
+    // B4-6: Receiver disk size is the single source of truth. Reuse staged .part only when
+    // fingerprint matches AND sender declares resumeCapable === true; legacy senders always
+    // truncate and rewrite from byte 0.
+    if (fingerprint && resumeCapable) {
+      const staged = stagedFileParts.get(fingerprint);
+      if (staged && staged.expectedSize === expectedSize && staged.tempPath && fs.existsSync(staged.tempPath)) {
+        const st = fs.statSync(staged.tempPath);
+        if (st.size > 0 && st.size < expectedSize) {
+          stagedFileParts.delete(fingerprint);
+          const fh = await fs.promises.open(staged.tempPath, 'r+');
+          activeFileReceives.set(transferId, {
+            fh,
+            tempPath: staged.tempPath,
+            finalPath: staged.finalPath,
+            finalName: staged.finalName,
+            expectedSize,
+            receivedBytes: st.size,
+            fingerprint,
+          });
+          return { ok: true, finalName: staged.finalName, resumeOffset: st.size };
+        }
+        stagedFileParts.delete(fingerprint);
+        removeFileQuietly(staged.tempPath);
+      }
+    } else if (fingerprint && stagedFileParts.has(fingerprint)) {
+      const oldStaged = stagedFileParts.get(fingerprint);
+      stagedFileParts.delete(fingerprint);
+      if (oldStaged && oldStaged.tempPath) removeFileQuietly(oldStaged.tempPath);
+    }
+
     const safeName = sanitizeFileName(meta.name);
     const { finalName, finalPath } = allocateUniqueFilePath(dir, safeName);
     const tempPath = finalPath + '.part';
@@ -2019,8 +2421,9 @@ ipcMain.handle('airdesk:file-recv-begin', async (event, meta) => {
       finalName,
       expectedSize,
       receivedBytes: 0,
+      fingerprint,
     });
-    return { ok: true, finalName };
+    return { ok: true, finalName, resumeOffset: 0 };
   } catch (err) {
     return { ok: false, reason: '创建本地接收文件失败: ' + err.message };
   }
@@ -2050,7 +2453,7 @@ ipcMain.handle('airdesk:file-recv-chunk', async (event, payload) => {
     if (rec.receivedBytes + buf.length > Math.min(MAX_FILE_TRANSFER_BYTES, rec.expectedSize)) {
       return { ok: false, reason: 'file_size_exceeded' };
     }
-    await rec.fh.write(buf, 0, buf.length);
+    await rec.fh.write(buf, 0, buf.length, rec.receivedBytes);
     rec.receivedBytes += buf.length;
     return { ok: true, receivedBytes: rec.receivedBytes };
   } catch (err) {
@@ -2093,6 +2496,10 @@ ipcMain.handle('airdesk:file-recv-end', async (event, payload) => {
         receivedBytes: rec.receivedBytes,
       };
     }
+    if (payload.keepForResume && rec.fingerprint && authoritativeControlEnabled && sessionCapabilities.isFileTransferAllowed()) {
+      stagePartialFile(rec);
+      return { ok: true, aborted: true, stagedForResume: true, receivedBytes: rec.receivedBytes };
+    }
     if (fs.existsSync(rec.tempPath)) fs.unlinkSync(rec.tempPath);
     return { ok: true, aborted: true };
   } catch (err) {
@@ -2116,8 +2523,36 @@ ipcMain.handle('airdesk:viewer-get-state', (event) => {
     hosts: viewerStore.listHosts(),
     prefs: viewerStore.getPrefs(),
     lastEndpoint: viewerStore.getLastEndpoint(),
+    trafficStats: viewerStore.getTrafficStats(),
     localHostname: os.hostname(),
   };
+});
+
+ipcMain.handle('airdesk:viewer-get-traffic-stats', (event) => {
+  validateIpcSender(event, 'viewer');
+  return viewerStore.getTrafficStats();
+});
+
+ipcMain.handle('airdesk:viewer-record-traffic-session', (event, entry) => {
+  validateIpcSender(event, 'viewer');
+  const next = viewerStore.recordTrafficSession(entry && typeof entry === 'object' ? entry : null);
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('airdesk:traffic-stats-updated', next);
+    } catch {}
+  }
+  return next;
+});
+
+ipcMain.handle('airdesk:viewer-clear-traffic-stats', (event) => {
+  validateIpcSender(event, 'viewer');
+  const next = viewerStore.clearTrafficStats();
+  if (mainWindow && !mainWindow.isDestroyed() && mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    try {
+      mainWindow.webContents.send('airdesk:traffic-stats-updated', next);
+    } catch {}
+  }
+  return next;
 });
 
 ipcMain.handle('airdesk:viewer-save-last-endpoint', (event, patch) => {
@@ -2157,8 +2592,12 @@ ipcMain.handle('airdesk:viewer-update-prefs', (event, patch) => {
 
 ipcMain.handle('airdesk:viewer-set-hotkey-capture', (event, active) => {
   validateIpcSender(event, 'viewer');
-  viewerHotkeyCaptureActive = Boolean(active);
-  return { ok: true, active: viewerHotkeyCaptureActive };
+  const senderWin = BrowserWindow.fromWebContents(event.sender);
+  setViewerHotkeyCaptureActive(active, {
+    webContentsId: event.sender.id,
+    hwndStr: getWindowHwndString(senderWin),
+  });
+  return { ok: true, active: viewerHotkeyCaptureActive, pointerLockGameMode: viewerPointerLockGameMode };
 });
 
 ipcMain.handle('airdesk:viewer-open-window', (event, connectSpec) => {

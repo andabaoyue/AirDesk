@@ -13,6 +13,7 @@ airdesk-android/android/**/build/
 .gradle/
 airdesk-desktop-host/native/*.exe
 airdesk-desktop-host/native/airdesk-mac-helper
+airdesk-desktop-host/native/mach-encoder/build/
 airdesk-android/release/
 
 # Android / signing / local env secrets

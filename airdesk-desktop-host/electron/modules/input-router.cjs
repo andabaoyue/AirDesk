@@ -26,10 +26,39 @@ const inputDiagnostics = {
   lastAt: null, // 最后一次收到输入的时间
   lastType: null, // 最后一次输入类型
   lastDropReason: null, // 最后一次被丢弃的原因
+  sendInputFailCount: 0, // Helper SendInput 实际失败次数
+  lastSendInputError: null, // Helper 最近一次 Win32 错误码
+  lastSendInputErrorAt: null, // Helper 最近一次 SendInput 失败时间
+  lastSendInputDetail: null, // Helper 最近一次 SendInput 失败现场（op/cbSize/is64/sent/expected/desktop/elevated）
 };
 
 function bumpDiag(key) {
   if (typeof inputDiagnostics[key] === 'number') inputDiagnostics[key] += 1;
+}
+
+function recordSendInputError(evt) {
+  if (!evt || typeof evt !== 'object') return;
+  const reportedCount = Number(evt.failedCount);
+  if (Number.isFinite(reportedCount) && reportedCount > inputDiagnostics.sendInputFailCount) {
+    inputDiagnostics.sendInputFailCount = Math.round(reportedCount);
+  } else {
+    inputDiagnostics.sendInputFailCount += 1;
+  }
+  const errCode = Number(evt.lastError);
+  if (Number.isFinite(errCode)) {
+    inputDiagnostics.lastSendInputError = Math.round(errCode);
+  }
+  inputDiagnostics.lastSendInputErrorAt = Date.now();
+  inputDiagnostics.lastSendInputDetail = {
+    op: typeof evt.op === 'string' && evt.op.trim() ? evt.op.trim().slice(0, 32) : null,
+    cbSize: Number.isFinite(Number(evt.cbSize)) ? Math.round(Number(evt.cbSize)) : null,
+    is64: typeof evt.is64 === 'boolean' ? evt.is64 : null,
+    sent: Number.isFinite(Number(evt.sent)) ? Math.round(Number(evt.sent)) : null,
+    expected: Number.isFinite(Number(evt.expected)) ? Math.round(Number(evt.expected)) : null,
+    lastError: Number.isFinite(errCode) ? Math.round(errCode) : null,
+    desktop: typeof evt.desktop === 'string' && evt.desktop.trim() ? evt.desktop.trim().slice(0, 64) : null,
+    elevated: typeof evt.elevated === 'boolean' ? evt.elevated : null,
+  };
 }
 
 function getInputDiagnostics() {
@@ -194,9 +223,14 @@ function createInputRouter({
     // Platform-accurate multi-monitor DPI & Retina coordinate mapping
     if (msg.t === 'm:abs') {
       const target = resolveTargetDisplay(msg.displayId);
+      const minX = target.bounds.x;
+      const minY = target.bounds.y;
+      const maxX = target.bounds.x + Math.max(0, target.bounds.width - 1);
+      const maxY = target.bounds.y + Math.max(0, target.bounds.height - 1);
+      // B4-5: Clamp normalized msg.x/msg.y=1.0 inside display bounds so mixed-DPI layouts never jump to adjacent monitors.
       const dipPoint = {
-        x: Math.round(target.bounds.x + msg.x * target.bounds.width),
-        y: Math.round(target.bounds.y + msg.y * target.bounds.height),
+        x: Math.min(maxX, Math.max(minX, Math.round(minX + msg.x * target.bounds.width))),
+        y: Math.min(maxY, Math.max(minY, Math.round(minY + msg.y * target.bounds.height))),
       };
       if (process.platform === 'win32') {
         // Electron's dipToScreenPoint handles mixed-DPI multi-monitor layouts accurately
@@ -228,10 +262,12 @@ function createInputRouter({
     clearCursorSyncTimer,
     handleValidatedInput,
     getInputDiagnostics,
+    recordSendInputError,
   };
 }
 
 module.exports = {
   createInputRouter,
   getInputDiagnostics,
+  recordSendInputError,
 };

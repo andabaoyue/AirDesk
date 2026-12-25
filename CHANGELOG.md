@@ -2,6 +2,27 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.28.0] - 2026-12-17
+
+### 音爆模式二期（P13）：Windows 原生抓屏硬编 Sidecar + WebCodecs / Android MediaCodec 硬解插槽
+- **协议、中继透传与 AMF1 帧分片契约（Batch 0）**：
+  - `protocol/airdesk-protocol.v2.json` 登记可选字段 `hostMachNative`、`ctrl-reliable` 协商消息（`mach:hello` / `mach:config` / `mach:state` / `mach:fallback`）、非可靠无序视频通道 `mach-video` 与客户端能力 `machPhase2Native`；
+  - `airdesk-relay-server/server.mjs` 与 `airdesk-desktop-host/electron/modules/lan-server.cjs` 新增 `normalizeHostMachNative` 归一化透传，旧主机与旧客户端 100% 透明兼容（Relay 冒烟测试增至 21/21 项）；
+  - 新建 JS/Dart 对称 AMF1（24 字节帧头 + 动态 SCTP 安全分片上限 + 4 槽滑动重组 + PLI 节流与风暴熔断）模块 `mach-packet.mjs` / `mach_packet.dart` 与能力协商矩阵 `mach-negotiator.mjs`。
+- **Windows 原生 C++20 Sidecar 与 Host 管线（Batch 1）**：
+  - 新建 C++20/CMake 原生编码器 `native/mach-encoder/`（`/MT` 静态单文件，零内核驱动、零 FFmpeg DLL），支持 `--self-test`、`--probe`（DXGI / MF HW MFT 诚实探测）与 `--pipe --secret --parent-pid` 命名管道孤儿保护模式，实现 DXGI 1.2 Desktop Duplication → D3D11 `VideoProcessorBlt` BT.709 NV12（4:2:0）→ Media Foundation 硬件 MFT（同步/异步双模式 + `IMFDXGIDeviceManager`）真实出帧管线（4:4:4 协议与协商插槽已预留给后续直连 NVENC 阶段）；
+  - 新建主进程 `electron/modules/mach-native-manager.cjs`（32 字节会话密钥握手、单帧长度硬限 `24B ~ 8MB`、通过 `MessagePortMain` + `webContents.postMessage` 零 JSON 转发至渲染进程、异常崩溃自动触发回退），`preload.cjs` 严格隔离原生 `MessagePort` 不直出至 `contextBridge`；
+  - 新建 `renderer/engines/mach/mach-host-pipeline.mjs`（`512KB` 丢 delta / `1.5MB` 降码率 / `2MB` 丢 IDR 背压控制与 `video:pli` 桥接），并在 `ci.yml` / `release.yml` 的 `windows-latest` 任务中接入 `prebuild:mach-win` 自动实编与打包；缺失 Sidecar 时优雅回报 `sidecar_binary_missing` 并无感回退一期 WebRTC 音爆。
+- **桌面端 WebCodecs 硬解渲染插槽（Batch 2）**：
+  - 新建 `renderer/engines/mach/mach-capability-probe.mjs` 与 `mach-webcodecs-decoder.mjs`（Annex-B 关键帧内联参数集、`Canvas 2D desynchronized` 零拷贝绘制、`VideoFrame.close()` 显存防泄漏、慢解码 `>12ms` 持续 3 秒自动回退）；
+  - `#viewerVideoWrap` 新增 `pointer-events: none` 覆盖层 `#viewerMachCanvas`，保留 `#viewerVideo` 作为指针锁定与归一化坐标载体，统一 `getActiveVideoDimensions()` / `hasActiveVideoFrame()` 与 3 秒首帧看门狗。
+- **Android MediaCodec 硬解 + SurfaceProducer 纹理插槽（Batch 3）**：
+  - 新建 `MachVideoDecoder.kt`（`TextureRegistry.SurfaceProducer` + 异步 `MediaCodec` + `BinaryCodec` 通道 `dev.airdesk.app/mach_video_frames`），支持 `onSurfaceCleanup` / `onSurfaceAvailable` 与生命周期安全释放；
+  - `MainActivity.kt` 扩展硬件解码探测（HEVC/AV1 Main10、`FEATURE_LowLatency`、4:4:4 诚实探测避免花屏），`StageVideoLayer` 新增原生 `Texture(textureId)` 低耦合插槽并接入 `RemoteStagePage`。
+- **HUD 管线徽章、诊断与版本号对齐（Batch 4）**：
+  - 桌面端 `#vMachHudTelemetry` 新增 `#vMachHudPipelineBadge`（区分 `Mach Native (4:4:4)` / `Mach Native (4:2:0)` / `Mach WebRTC (4:2:0)` 与回退原因），`#vMachControlStrip` 新增音爆管线与色彩采样偏好下拉；Android `StageTelemetryHud` 同步展示当前音爆管线徽章；
+  - `encoder-diagnostics.cjs` 扩展记录 `pipeline` / `chroma` / `bitDepth` / `captureApi` / `fallbackReason`；三端版本升级至 **`v0.28.0`**（Desktop `0.28.0` / `index.html` `v0.28.0` / Android `0.28.0+2800`）。
+
 ## [v0.27.0] - 2026-12-17
 
 ### 全平台拓展：Android 平板大屏深度适配 + macOS Apple Silicon 双模式闭环

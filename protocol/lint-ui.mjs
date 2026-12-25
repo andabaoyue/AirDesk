@@ -67,9 +67,24 @@ if (!/@media\s*\(\s*prefers-reduced-motion\s*:\s*reduce\s*\)/i.test(themeCss)) {
   fail('desktop-reduced-motion', 'theme.css is missing @media (prefers-reduced-motion: reduce)');
 }
 
-// Rule 3: Desktop index.html must not hardcode stale v0.18.1
+// Rule 3: Desktop index.html must not hardcode stale version & theme.css must not use undefined --warning
+const hostPkg = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, 'airdesk-desktop-host', 'package.json'), 'utf8')
+);
 if (indexHtml.includes('v0.18.1')) {
   fail('desktop-stale-version', 'index.html still contains stale version string "v0.18.1"');
+}
+if (!hostPkg || typeof hostPkg.version !== 'string' || !/^\d+\.\d+\.\d+/.test(hostPkg.version)) {
+  fail('desktop-package-version', 'airdesk-desktop-host/package.json is missing a valid semver version');
+}
+if (/var\(\s*--warning\b/.test(themeCss)) {
+  fail('desktop-undefined-css-var', 'theme.css references undefined var(--warning); use var(--warn)');
+}
+// Basic smoke check for embedded Web PWA template
+const webClientPath = path.join(repoRoot, 'airdesk-desktop-host', 'electron', 'modules', 'web-client-template.cjs');
+const webClientSrc = fs.readFileSync(webClientPath, 'utf8');
+if (!/<!doctype\s+html>/i.test(webClientSrc) || !webClientSrc.includes('module.exports')) {
+  fail('web-pwa-template', 'web-client-template.cjs is missing expected HTML document or exports');
 }
 
 // Rule 4: Android UI files must not regress to old cold-blue Slate hexes

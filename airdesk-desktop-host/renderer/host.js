@@ -16,9 +16,17 @@ import {
   parseIceServerInput,
   hasTurnServerInIceList,
   shouldDropIceCandidate,
+  isOverlayAddress,
+  isWanCandidatePath,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
+import { negotiateMachPipeline } from './engines/mach/mach-negotiator.mjs';
+import {
+  createMachHostPipeline,
+  createMachRttSourceTracker,
+  resolveInitialScaleTier,
+} from './engines/mach/mach-host-pipeline.mjs';
 import { createFileTransferManager, formatFileBytes } from './modules/file-transfer.mjs';
 import {
   createSignalingClient,
@@ -39,6 +47,7 @@ import {
   canRenegotiateInPlace,
   createAgentRpcTransport,
   hasVideoMediaInSdp,
+  hasActiveVideoMediaInSdp,
   normalizeAgentBridgeMode,
 } from './modules/agent-rpc.mjs';
 import {
@@ -235,6 +244,8 @@ function computeTieredVideoBitrates() {
     return activeSessionEngine.resolveBitrateEnvelope({
       requestedMaxKbps: activeTargetBitrateKbps >= 20000 ? activeTargetBitrateKbps : 60000,
       relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+      isOverlay: activePeerIsOverlay,
+      isWanPath: Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay'),
     });
   }
   const isRelay = getEffectiveChannel() === 'relay';
@@ -434,6 +445,285 @@ let isIdleThrottled = false;
 let activeTargetBitrateKbps = 15000;
 let cachedHostVideoEncoders = null;
 let cachedHostPlatform = null;
+let cachedHostMachNative = null;
+let machVideoDc = null;
+let activeMachNativeNegotiation = null;
+let lastMachScalePolicy = 'auto';
+let lastMachNativeStats = null;
+const machRttTracker = createMachRttSourceTracker({ iceFreshTimeoutMs: 1500 });
+const machHostPipeline = createMachHostPipeline({
+  getDataChannel: () => machVideoDc,
+  getSctpMaxMessageSize: () => (pc && pc.sctp ? pc.sctp.maxMessageSize : 16384),
+  onRequestIdr: (reason) => {
+    if (window.airdeskAPI && typeof window.airdeskAPI.machNativeRequestIdr === 'function') {
+      window.airdeskAPI.machNativeRequestIdr(reason).catch(() => {});
+    }
+  },
+  onReconfigureBitrate: (bitrateKbps) => {
+    if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
+      window.airdeskAPI.machNativeReconfigure({ bitrateKbps }).catch(() => {});
+    }
+  },
+  onReconfigureResolution: ({ width, height }) => {
+    if (
+      width >= 64 &&
+      height >= 64 &&
+      window.airdeskAPI &&
+      typeof window.airdeskAPI.machNativeReconfigure === 'function'
+    ) {
+      window.airdeskAPI.machNativeReconfigure({ targetWidth: width, targetHeight: height }).catch(() => {});
+    }
+  },
+  onWanPathChanged: (isWan, scaleTarget = null) => {
+    if (activeMachNativeNegotiation) {
+      activeMachNativeNegotiation.isWanMachPath = Boolean(isWan);
+      if (window.airdeskAPI && typeof window.airdeskAPI.machNativeReconfigure === 'function') {
+        const patch = { wanMode: Boolean(isWan) };
+        if (scaleTarget && scaleTarget.width >= 64 && scaleTarget.height >= 64) {
+          patch.targetWidth = scaleTarget.width;
+          patch.targetHeight = scaleTarget.height;
+        }
+        window.airdeskAPI.machNativeReconfigure(patch).catch(() => {});
+      }
+    }
+  },
+  onFallback: (reason) => {
+    stopMachNativeSession(reason, true);
+  },
+});
+
+let machNativeWebRtcPaused = false;
+let machNativeProbePromise = null;
+let machDisplaySwitchSeq = 0;
+let lastMachCursorComposite = true;
+
+async function restartMachNativeForDisplay(displayId) {
+  if (!activeMachNativeNegotiation || activeMachNativeNegotiation.pipeline !== 'mach_native') return;
+  if (!window.airdeskAPI || typeof window.airdeskAPI.machNativeStart !== 'function') return;
+  const seq = ++machDisplaySwitchSeq;
+  const neg = activeMachNativeNegotiation;
+  const targetId = String(displayId || (displaySelect ? displaySelect.value : '') || '');
+  const activeDisp =
+    Array.isArray(screenSources)
+      ? screenSources.find((s) => String(s.displayId || s.id) === targetId) || screenSources[0] || null
+      : null;
+  const dispScale =
+    activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
+      ? Number(activeDisp.scaleFactor)
+      : 1;
+  const srcW = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.width) || 0) * dispScale) : 0;
+  const srcH = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.height) || 0) * dispScale) : 0;
+  const initScale = resolveInitialScaleTier({
+    isWanPath: Boolean(neg.isWanMachPath),
+    scalePolicy: lastMachScalePolicy,
+    sourceWidth: srcW,
+    sourceHeight: srcH,
+  });
+  const hostDisplayHz = getActiveDisplayRefreshRateHz();
+  const probedMachMaxFps = Number(cachedHostMachNative && cachedHostMachNative.maxFps) || 120;
+  const effectiveMachFps = neg.isWanMachPath
+    ? Math.min(activeSessionTargetFps || 60, 60)
+    : Math.max(30, Math.min(activeSessionTargetFps || hostDisplayHz, probedMachMaxFps, hostDisplayHz));
+  const curMachStats = machHostPipeline.getStats();
+  const effectiveFullBitrate = neg.isWanMachPath
+    ? Math.min(neg.fullBitrateKbps || activeTargetBitrateKbps || 12000, 12000)
+    : neg.fullBitrateKbps || activeTargetBitrateKbps || 40000;
+  const minMachBitrateKbps = Math.max(
+    500,
+    Math.min(800, Number(cachedHostMachNative && cachedHostMachNative.minBitrateKbps) || 800)
+  );
+  const effectiveStartBitrate = Math.max(
+    minMachBitrateKbps,
+    Math.min(
+      effectiveFullBitrate,
+      curMachStats && curMachStats.currentBitrateKbps > 0
+        ? curMachStats.currentBitrateKbps
+        : neg.isWanMachPath
+          ? 1800
+          : neg.initialBitrateKbps || 12000
+    )
+  );
+  try {
+    const startRes = await window.airdeskAPI.machNativeStart({
+      codec: neg.codec,
+      chroma: neg.chroma,
+      bitDepth: neg.bitDepth,
+      captureApi: neg.captureApi,
+      fps: effectiveMachFps,
+      bitrateKbps: effectiveStartBitrate,
+      cursorComposite: lastMachCursorComposite,
+      wanMode: Boolean(neg.isWanMachPath),
+      ...(initScale.width >= 64 && initScale.height >= 64
+        ? { targetWidth: initScale.width, targetHeight: initScale.height }
+        : {}),
+      ...(activeDisp && activeDisp.bounds
+        ? {
+            displayId: String(activeDisp.displayId || activeDisp.id || ''),
+            displayBounds: {
+              x: Math.round((Number(activeDisp.bounds.x) || 0) * dispScale),
+              y: Math.round((Number(activeDisp.bounds.y) || 0) * dispScale),
+              width: srcW,
+              height: srcH,
+            },
+          }
+        : targetId
+          ? { displayId: targetId }
+          : {}),
+    });
+    if (seq !== machDisplaySwitchSeq || !activeMachNativeNegotiation) {
+      if (startRes && startRes.ok && window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
+        window.airdeskAPI
+          .machNativeStop({ reason: 'stale_display_switch', expectedGen: startRes.sessionGen })
+          .catch(() => {});
+      }
+      return;
+    }
+    if (startRes && startRes.ok) {
+      pauseWebRtcVideoForMachNative(true);
+      machHostPipeline.configure({
+        bitrateKbps: effectiveFullBitrate,
+        initialBitrateKbps: effectiveStartBitrate,
+        minKbps: minMachBitrateKbps,
+        isWanPath: Boolean(neg.isWanMachPath),
+        scalePolicy: lastMachScalePolicy,
+        sourceWidth: srcW,
+        sourceHeight: srcH,
+        initialScaleTier: initScale.tier,
+      });
+      machHostPipeline.handlePli('display_switch');
+    } else {
+      stopMachNativeSession('display_switch_failed', true);
+    }
+  } catch {
+    if (seq === machDisplaySwitchSeq && activeMachNativeNegotiation) {
+      stopMachNativeSession('display_switch_error', true);
+    }
+  }
+}
+
+function setWebRtcVideoSenderActive(active) {
+  if (!videoSender || typeof videoSender.getParameters !== 'function' || typeof videoSender.setParameters !== 'function') {
+    return;
+  }
+  try {
+    const params = videoSender.getParameters();
+    if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) return;
+    let changed = false;
+    for (const enc of params.encodings) {
+      if (enc && enc.active !== active) {
+        enc.active = active;
+        changed = true;
+      }
+    }
+    if (changed) {
+      videoSender.setParameters(params).catch(() => {});
+    }
+  } catch {}
+}
+
+function pauseWebRtcVideoForMachNative(force = false) {
+  if (machNativeWebRtcPaused && !force) return;
+  machNativeWebRtcPaused = true;
+  const stream = mediaCapture.getLocalStream();
+  if (stream && typeof stream.getVideoTracks === 'function') {
+    for (const track of stream.getVideoTracks()) {
+      try {
+        track.enabled = false;
+      } catch {}
+    }
+  }
+  setWebRtcVideoSenderActive(false);
+}
+
+async function resumeWebRtcVideoAfterMachFallback() {
+  if (!machNativeWebRtcPaused) return;
+  machNativeWebRtcPaused = false;
+  if (!pc || pc.connectionState === 'closed' || activeSessionMediaMode === 'data_only') return;
+  try {
+    const stream = mediaCapture.getLocalStream();
+    const curTrack =
+      stream && typeof stream.getVideoTracks === 'function'
+        ? stream.getVideoTracks()[0] || null
+        : null;
+    if (curTrack && curTrack.readyState === 'live') {
+      curTrack.enabled = true;
+      setWebRtcVideoSenderActive(true);
+      lastAppliedVideoParams = null;
+      await applyVideoParameters(
+        activeTargetBitrateKbps || abr.state.currentTargetKbps || 15000,
+        activeSessionTargetFps || captureMaxFps(),
+        1.0
+      ).catch(() => {});
+      return;
+    }
+    await mediaCapture.ensureLocalCaptureReady();
+    const nextStream = mediaCapture.getLocalStream();
+    const nextTrack =
+      nextStream && typeof nextStream.getVideoTracks === 'function'
+        ? nextStream.getVideoTracks()[0] || null
+        : null;
+    if (nextTrack && videoSender && typeof videoSender.replaceTrack === 'function') {
+      await videoSender.replaceTrack(nextTrack);
+    }
+    setWebRtcVideoSenderActive(true);
+    lastAppliedVideoParams = null;
+    await applyVideoParameters(
+      activeTargetBitrateKbps || abr.state.currentTargetKbps || 15000,
+      activeSessionTargetFps || captureMaxFps(),
+      1.0
+    ).catch(() => {});
+  } catch (err) {
+    console.warn('[AirDesk Mach Fallback] failed to restore WebRTC video track:', err && err.message ? err.message : err);
+  }
+}
+
+function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
+  machHostPipeline.stop();
+  const prevPipeline = activeMachNativeNegotiation ? activeMachNativeNegotiation.pipeline : 'mach_webrtc';
+  activeMachNativeNegotiation = null;
+  lastMachNativeStats = null;
+  if (machVideoDc && reason === 'pc_cleanup') {
+    try {
+      machVideoDc.close();
+    } catch {}
+    machVideoDc = null;
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
+    window.airdeskAPI.machNativeStop(reason).catch(() => {});
+  }
+  if (reason === 'pc_cleanup' || reason === 'downgrade_data_only') {
+    lastMachCursorComposite = true;
+    lastMachScalePolicy = 'auto';
+    machRttTracker.reset();
+    machNativeWebRtcPaused = false;
+    if (reason === 'pc_cleanup') {
+      const stream = mediaCapture.getLocalStream();
+      if (stream && typeof stream.getVideoTracks === 'function') {
+        for (const track of stream.getVideoTracks()) {
+          if (track && track.readyState === 'live') {
+            try {
+              track.enabled = true;
+            } catch {}
+          }
+        }
+      }
+    }
+  } else if (machNativeWebRtcPaused) {
+    resumeWebRtcVideoAfterMachFallback().catch(() => {});
+  }
+  if (notifyClient && reliableDc && reliableDc.readyState === 'open') {
+    try {
+      reliableDc.send(
+        JSON.stringify({
+          t: 'mach:fallback',
+          reason: String(reason || 'fallback'),
+          fromPipeline: prevPipeline,
+          toPipeline: 'mach_webrtc',
+        })
+      );
+    } catch {}
+  }
+}
 let cruiseHevcOverloadStreak = 0;
 let cruiseHevcFallbackReason = null;
 let staticBoostPollTimer = null;
@@ -500,11 +790,17 @@ function startStaticBoostMotionPoll() {
           });
           stopStaticBoostMotionPoll();
           if (wake && wake.shouldWake) {
-            if (wake.keepFullScale) abr.state.adaptiveScaleDownBy = 1.0;
+            isIdleThrottled = false;
+            const wakeScale = wake.keepFullScale
+              ? 1.0
+              : wake.restoreScaleDownBy !== null
+              ? wake.restoreScaleDownBy
+              : abr.state.adaptiveScaleDownBy;
+            abr.state.adaptiveScaleDownBy = wakeScale;
             applyVideoParameters(
               abr.state.currentTargetKbps,
               abr.state.adaptiveFpsCap || captureMaxFps(),
-              wake.restoreScaleDownBy !== null ? wake.restoreScaleDownBy : abr.state.adaptiveScaleDownBy
+              wakeScale
             ).catch(() => {});
           }
         }
@@ -512,10 +808,14 @@ function startStaticBoostMotionPoll() {
       staticBoostPrevBytesSent = bytesSent;
       staticBoostPrevTs = ts;
     } catch {}
-  }, 500);
+  }, 200);
 }
+let cruiseSwEncodeBadSinceMs = 0;
+let cruiseSwEncodeGoodSinceMs = 0;
+let cruiseSwEncodeWarnActive = false;
 let lastAppliedVideoParams = null;
 let lastSyncedClipboardText = '';
+let hostClipboardBaselineCaptured = false;
 let syncingClipboardPending = false;
 let lastPliHandledAt = 0;
 let disconnectGraceTimer = null;
@@ -564,6 +864,9 @@ window.addEventListener('airdesk:engine-mode-changed', () => {
 });
 
 let activeCaptureModeSignature = '';
+let engineSwitchInFlight = false;
+let lastDisplaySwitchPromise = Promise.resolve();
+let ctrlMsgChain = Promise.resolve();
 
 function setActiveSessionEngine(mode) {
   const prevMode = activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE;
@@ -575,13 +878,20 @@ function setActiveSessionEngine(mode) {
   activeSessionCapReason = null;
   if (normalized === ENGINE_MODES.MACH && isIdleThrottled) {
     isIdleThrottled = false;
+  } else if (normalized === ENGINE_MODES.CRUISE && enableStaticFrameBoostCheckbox) {
+    const cruiseSfb = getCruiseStaticBoost();
+    if (cruiseSfb && typeof cruiseSfb.setEnabled === 'function') {
+      cruiseSfb.setEnabled(Boolean(enableStaticFrameBoostCheckbox.checked));
+    }
   }
   if (prevMode !== normalized) {
     activeCaptureModeSignature = '';
     if (typeof mediaCapture !== 'undefined' && mediaCapture) {
       mediaCapture.clearWarmDisplayTracks();
       if (mediaCapture.getLocalStream() && displaySelect && displaySelect.value) {
-        mediaCapture.switchActiveDisplay(displaySelect.value, true).catch(() => {});
+        lastDisplaySwitchPromise = mediaCapture.switchActiveDisplay(displaySelect.value, true).catch(() => {});
+      } else {
+        lastDisplaySwitchPromise = Promise.resolve();
       }
     }
   }
@@ -1188,7 +1498,12 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate, scaleDownBy = 
     ? clampRefreshFps(maxFramerate, getActiveDisplayRefreshRateHz()).effectiveFps
     : Math.min(maxFramerate, captureMaxFps());
   activeSessionTargetFps = effectiveFps;
-  const effectiveScale = isMach ? 1.0 : clampScaleDownBy(scaleDownBy);
+  const sfbForScale = getCruiseStaticBoost();
+  const sfbActiveNow = Boolean(sfbForScale && sfbForScale.isActive && sfbForScale.isActive());
+  const swEncodeScaleFloor = !isMach && cruiseSwEncodeWarnActive && !sfbActiveNow ? 1.5 : 1.0;
+  const effectiveScale = isMach
+    ? 1.0
+    : clampScaleDownBy(Math.max(Number(scaleDownBy) || 1.0, swEncodeScaleFloor));
   const currentTrack = videoSender.track || null;
   if (
     lastAppliedVideoParams &&
@@ -1359,9 +1674,26 @@ function startRtcStatsMonitor() {
       let iceLabel = '探测中';
       let color = 'var(--text-secondary)';
       let kpiTone = '';
+      let iceRttSample = { fresh: false, rttMs: null, source: 'none' };
       if (activePair) {
+        iceRttSample = machRttTracker.onIcePairStats({
+          pairId: activePair.id || '',
+          currentRoundTripTime: activePair.currentRoundTripTime,
+          responsesReceived: activePair.responsesReceived,
+          nowMs: Date.now(),
+        });
         if (typeof activePair.currentRoundTripTime === 'number') {
           rttMs = Math.round(activePair.currentRoundTripTime * 1000);
+        }
+        const freshClientRttMs =
+          lastClientDiag &&
+          Date.now() - lastClientDiagAt < 5000 &&
+          Number.isFinite(Number(lastClientDiag.rttMs)) &&
+          Number(lastClientDiag.rttMs) > 0
+            ? Math.round(Number(lastClientDiag.rttMs))
+            : null;
+        if (activeMachNativeNegotiation && !iceRttSample.fresh && freshClientRttMs !== null) {
+          rttMs = freshClientRttMs;
         }
         const lc = localCands.get(activePair.localCandidateId);
         const rc = remoteCands.get(activePair.remoteCandidateId);
@@ -1369,8 +1701,24 @@ function startRtcStatsMonitor() {
         const rType = (rc && rc.candidateType) || '';
         const lIp = (lc && (lc.address || lc.ip)) || '';
         const rIp = (rc && (rc.address || rc.ip)) || '';
-        const tsRe = /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./;
-        const viaOverlay = activePeerIsOverlay || tsRe.test(lIp) || tsRe.test(rIp);
+        const isHardTransportWan =
+          lType === 'relay' ||
+          rType === 'relay' ||
+          isOverlayAddress(lIp) ||
+          isOverlayAddress(rIp);
+        const viaOverlay =
+          activePeerIsOverlay ||
+          isHardTransportWan ||
+          isWanCandidatePath({ localIp: lIp, remoteIp: rIp, localType: lType, remoteType: rType, rttMs });
+        if (viaOverlay && !activePeerIsOverlay) {
+          if (isHardTransportWan) {
+            activePeerIsOverlay = true;
+            const reason = lType === 'relay' || rType === 'relay' ? 'relay' : 'ice_overlay';
+            machHostPipeline.setWanPath(true, { reason, locked: true });
+          } else if (iceRttSample.fresh || freshClientRttMs !== null) {
+            machHostPipeline.setWanPath(true, { reason: 'ice_public_rtt', locked: false });
+          }
+        }
         if (lType === 'relay' || rType === 'relay') {
           iceLabel = 'TURN 中转 (relay · 注意流量)';
           color = 'var(--danger)';
@@ -1499,6 +1847,9 @@ function startRtcStatsMonitor() {
 
       const isMachSession = Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
       const cruiseSfb = isMachSession ? null : getCruiseStaticBoost();
+      if (activeMachNativeNegotiation && iceRttSample.fresh && iceRttSample.rttMs > 0) {
+        machHostPipeline.handleRttFeedback(iceRttSample.rttMs);
+      }
       if (isMachSession) {
         renderHostRemoteMachBanner(txMbps);
       } else {
@@ -1544,8 +1895,11 @@ function startRtcStatsMonitor() {
             startStaticBoostMotionPoll();
           } else if (sfbDecision.actionKind === 'exit_boost') {
             stopStaticBoostMotionPoll();
+            // B2-8: Always clear idle throttle and keep abr.state.adaptiveScaleDownBy in sync on SFB exit.
+            isIdleThrottled = false;
             const restoreScale =
               sfbDecision.scaleDownBy !== undefined ? sfbDecision.scaleDownBy : abr.state.adaptiveScaleDownBy;
+            abr.state.adaptiveScaleDownBy = restoreScale;
             await applyVideoParameters(
               abr.state.currentTargetKbps,
               abr.state.adaptiveFpsCap || captureMaxFps(),
@@ -1617,35 +1971,112 @@ function startRtcStatsMonitor() {
       const effectiveScaleDiag = getEffectiveCruiseScaleDownBy();
       const staticBoostActiveDiag = Boolean(cruiseSfb && cruiseSfb.isActive());
 
+      const isMachNativeLive = Boolean(
+        activeMachNativeNegotiation && activeMachNativeNegotiation.pipeline === 'mach_native'
+      );
+      const machStatsDiag = isMachNativeLive ? machHostPipeline.getStats() : null;
+      const sidecarStatsDiag = isMachNativeLive ? lastMachNativeStats : null;
+      const diagW = isMachNativeLive
+        ? (sidecarStatsDiag && Number(sidecarStatsDiag.width)) ||
+          (machStatsDiag && machStatsDiag.currentEncodedWidth) ||
+          frameW
+        : frameW;
+      const diagH = isMachNativeLive
+        ? (sidecarStatsDiag && Number(sidecarStatsDiag.height)) ||
+          (machStatsDiag && machStatsDiag.currentEncodedHeight) ||
+          frameH
+        : frameH;
+      const diagTxFps =
+        isMachNativeLive && sidecarStatsDiag && Number.isFinite(Number(sidecarStatsDiag.fps))
+          ? Number(sidecarStatsDiag.fps)
+          : fps;
+      const diagTxKbps = isMachNativeLive && machStatsDiag ? machStatsDiag.actualTxKbps : txKbps;
+      const diagTxMbps =
+        typeof diagTxKbps === 'number' && Number.isFinite(diagTxKbps)
+          ? Math.round((diagTxKbps / 1000) * 100) / 100
+          : txMbps;
+      const diagMachEncodeMs =
+        isMachNativeLive && sidecarStatsDiag && Number.isFinite(Number(sidecarStatsDiag.avgEncMs))
+          ? Number(sidecarStatsDiag.avgEncMs)
+          : null;
+
+      if (!isMachSession && !isMachNativeLive && videoSender) {
+        const nowSw = Date.now();
+        const isSwOrSlowEnc =
+          (outboundStat && outboundStat.powerEfficientEncoder === false) ||
+          (typeof encodeMs === 'number' && Number.isFinite(encodeMs) && encodeMs > 18);
+        if (isSwOrSlowEnc) {
+          cruiseSwEncodeGoodSinceMs = 0;
+          if (!cruiseSwEncodeBadSinceMs) cruiseSwEncodeBadSinceMs = nowSw;
+          if (!cruiseSwEncodeWarnActive && nowSw - cruiseSwEncodeBadSinceMs >= 5000) {
+            cruiseSwEncodeWarnActive = true;
+            if (!staticBoostActiveDiag) {
+              applyVideoParameters(
+                abr.state.currentTargetKbps,
+                abr.state.adaptiveFpsCap || getEffectiveCaptureMaxFps(),
+                Math.max(abr.state.adaptiveScaleDownBy || 1.0, 1.5)
+              ).catch(() => {});
+            }
+          }
+        } else {
+          cruiseSwEncodeBadSinceMs = 0;
+          if (cruiseSwEncodeWarnActive) {
+            if (!cruiseSwEncodeGoodSinceMs) cruiseSwEncodeGoodSinceMs = nowSw;
+            if (nowSw - cruiseSwEncodeGoodSinceMs >= 6000) {
+              cruiseSwEncodeWarnActive = false;
+              cruiseSwEncodeGoodSinceMs = 0;
+              applyVideoParameters(
+                abr.state.currentTargetKbps,
+                abr.state.adaptiveFpsCap || getEffectiveCaptureMaxFps(),
+                abr.state.adaptiveScaleDownBy
+              ).catch(() => {});
+            }
+          }
+        }
+      }
+
       if (reliableDc && reliableDc.readyState === 'open') {
         const activeVt = localStream && localStream.getVideoTracks()[0];
         reliableDc.send(
           JSON.stringify({
             t: 'diag:tx',
-            txFps: fps,
+            txFps: diagTxFps,
             targetFps: activeSessionTargetFps,
-            encodeMs,
-            encoder: encoderImpl,
-            hw: outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
-              ? outboundStat.powerEfficientEncoder
-              : null,
-            codec: codecMime,
-            profile: codecProfile,
-            txKbps,
-            txMbps,
-            targetKbps: isMachSession ? activeTargetBitrateKbps : abr.state.currentTargetKbps,
-            effectiveBitrateKbps: activeTargetBitrateKbps,
+            encodeMs: isMachNativeLive ? diagMachEncodeMs : encodeMs,
+            encoder: isMachNativeLive ? 'AirDeskMachSidecar' : encoderImpl,
+            hw: isMachNativeLive
+              ? true
+              : (outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
+                ? outboundStat.powerEfficientEncoder
+                : null),
+            swEncodeWarn: Boolean(!isMachSession && !isMachNativeLive && cruiseSwEncodeWarnActive),
+            codec: isMachNativeLive ? (activeMachNativeNegotiation.codec || codecMime) : codecMime,
+            profile: isMachNativeLive ? null : codecProfile,
+            txKbps: diagTxKbps,
+            txMbps: diagTxMbps,
+            targetKbps: isMachNativeLive && machStatsDiag
+              ? machStatsDiag.currentBitrateKbps
+              : isMachSession
+                ? activeTargetBitrateKbps
+                : abr.state.currentTargetKbps,
+            effectiveBitrateKbps: isMachNativeLive && machStatsDiag
+              ? machStatsDiag.currentBitrateKbps
+              : activeTargetBitrateKbps,
             engineMode: activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE,
             capReason: activeSessionCapReason,
-            abrState: isMachSession ? 'mach_locked' : abr.state.state,
+            abrState: isMachNativeLive
+              ? (machStatsDiag && machStatsDiag.isWanPath ? 'mach_wan' : 'mach_lan')
+              : isMachSession
+                ? 'mach_locked'
+                : abr.state.state,
             scaleDownBy: effectiveScaleDiag,
             staticBoostActive: staticBoostActiveDiag,
             codecFallbackReason: isMachSession ? null : cruiseHevcFallbackReason,
-            w: frameW,
-            h: frameH,
-            sourceW: sourceWidth,
-            sourceH: sourceHeight,
-            limit: limitReason,
+            w: diagW,
+            h: diagH,
+            sourceW: (sidecarStatsDiag && Number(sidecarStatsDiag.srcW)) || sourceWidth,
+            sourceH: (sidecarStatsDiag && Number(sidecarStatsDiag.srcH)) || sourceHeight,
+            limit: isMachNativeLive ? 'none' : limitReason,
             rttMs,
             contentHint: (activeVt && activeVt.contentHint) || '',
           })
@@ -1656,34 +2087,54 @@ function startRtcStatsMonitor() {
       // answer "which encoder is actually running, and is it hardware?".
       // Throttled: this only needs to be fresh enough to read by hand.
       if (
-        outboundStat &&
+        (outboundStat || isMachNativeLive) &&
         window.airdeskAPI &&
         typeof window.airdeskAPI.reportEncoderDiag === 'function' &&
         Date.now() - lastEncoderDiagAt >= 2000
       ) {
         lastEncoderDiagAt = Date.now();
         const activeVtDiag = localStream && localStream.getVideoTracks()[0];
+        const machStats = machStatsDiag;
+        const sidecarStats = sidecarStatsDiag;
         window.airdeskAPI
           .reportEncoderDiag({
-            encoder: encoderImpl || null,
-            hw: typeof outboundStat.powerEfficientEncoder === 'boolean'
-              ? outboundStat.powerEfficientEncoder
-              : null,
-            codec: codecMime || null,
-            profile: codecProfile || null,
-            txFps: fps,
-            encodeMs,
-            w: frameW,
-            h: frameH,
-            sourceW: sourceWidth,
-            sourceH: sourceHeight,
-            txKbps,
+            encoder: isMachNativeLive ? 'AirDeskMachSidecar' : (encoderImpl || null),
+            hw: isMachNativeLive
+              ? true
+              : (outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
+                ? outboundStat.powerEfficientEncoder
+                : null),
+            codec: isMachNativeLive
+              ? (activeMachNativeNegotiation.codec || codecMime || null)
+              : (codecMime || null),
+            profile: isMachNativeLive ? null : (codecProfile || null),
+            txFps: isMachNativeLive && sidecarStats && Number.isFinite(Number(sidecarStats.fps))
+              ? Number(sidecarStats.fps)
+              : fps,
+            encodeMs: isMachNativeLive ? diagMachEncodeMs : encodeMs,
+            w: diagW,
+            h: diagH,
+            sourceW: (sidecarStats && Number(sidecarStats.srcW)) || sourceWidth,
+            sourceH: (sidecarStats && Number(sidecarStats.srcH)) || sourceHeight,
+            txKbps: isMachNativeLive && machStats ? machStats.actualTxKbps : txKbps,
             rttMs,
-            abrKbps: abr.state.currentTargetKbps,
-            abrState: abr.state.state,
+            abrKbps: isMachNativeLive && machStats ? machStats.currentBitrateKbps : abr.state.currentTargetKbps,
+            abrState: isMachNativeLive
+              ? (machStats && machStats.isWanPath ? 'mach_wan' : 'mach_lan')
+              : abr.state.state,
             scaleDownBy: effectiveScaleDiag,
-            limit: limitReason,
+            limit: isMachNativeLive ? 'none' : limitReason,
             contentHint: (activeVtDiag && activeVtDiag.contentHint) || '',
+            pipeline: isMachNativeLive
+              ? 'mach_native'
+              : (activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH ? 'mach_webrtc' : 'cruise_webrtc'),
+            chroma: isMachNativeLive ? activeMachNativeNegotiation.chroma || null : null,
+            bitDepth: isMachNativeLive ? activeMachNativeNegotiation.bitDepth || null : null,
+            captureApi: isMachNativeLive ? activeMachNativeNegotiation.captureApi || null : null,
+            isWanPath: isMachNativeLive && machStats ? Boolean(machStats.isWanPath) : Boolean(activePeerIsOverlay),
+            droppedDeltaFrames: isMachNativeLive && machStats ? machStats.droppedDeltaFrames : null,
+            congestionCeilingKbps: isMachNativeLive && machStats ? machStats.congestionCeilingKbps : null,
+            machTimeline: isMachNativeLive ? machHostPipeline.getTimeline(120) : null,
             rx: lastClientDiag && Date.now() - lastClientDiagAt < 5000 ? lastClientDiag : null,
           })
           .catch(() => {});
@@ -1720,8 +2171,15 @@ function startRtcStatsMonitor() {
           .readClipboard()
           .then((clipRes) => {
             const txt = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
-            if (txt && txt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
-              lastSyncedClipboardText = txt;
+            const normTxt = String(txt || '').replace(/\r\n/g, '\n');
+            if (!hostClipboardBaselineCaptured) {
+              // B4-3: Silently record initial clipboard baseline on first poll so connecting never auto-pushes stale text.
+              lastSyncedClipboardText = normTxt;
+              hostClipboardBaselineCaptured = true;
+              return;
+            }
+            if (normTxt && normTxt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
+              lastSyncedClipboardText = normTxt;
               reliableDc.send(JSON.stringify({ t: 'clip:data', text: txt, auto: true }));
             }
           })
@@ -1767,6 +2225,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
   lastSyncedClipboardText = '';
+  hostClipboardBaselineCaptured = false;
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionMediaMode = 'av';
@@ -1800,6 +2259,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
     unreliableDc.close();
     unreliableDc = null;
   }
+  stopMachNativeSession('pc_cleanup', false);
   if (pc) {
     pc.onicecandidate = null;
     pc.onconnectionstatechange = null;
@@ -1815,6 +2275,9 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   staticBoostPrevClientDropped = null;
   cruiseHevcOverloadStreak = 0;
   cruiseHevcFallbackReason = null;
+  cruiseSwEncodeBadSinceMs = 0;
+  cruiseSwEncodeGoodSinceMs = 0;
+  cruiseSwEncodeWarnActive = false;
   const sfbReset = getCruiseStaticBoost();
   if (sfbReset && typeof sfbReset.reset === 'function') sfbReset.reset();
   mediaCapture.applyContentHintToActiveTrack();
@@ -1921,6 +2384,7 @@ const relaySignalingClient = createSignalingClient({
       capabilities: buildHostSessionCapabilities(false),
       ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
     };
     if (activeSignalingChannel === 'relay' && hasLivePc) {
       createPayload.resumeIfActive = true;
@@ -2034,6 +2498,7 @@ const localSignalingClient = createSignalingClient({
       capabilities: buildHostSessionCapabilities(false),
       ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
     };
     if (hostIdentity && hostIdentity.hostId && hostIdentity.hostSecret) {
       createPayload.hostId = hostIdentity.hostId;
@@ -2306,9 +2771,15 @@ async function handleSignalingMessage(channel, msg, sock) {
         hostAgentWssE2ee.close('reinit');
         hostAgentWssE2ee = null;
       }
+      const sessionToken =
+        channel === 'lan'
+          ? (typeof msg.localSessionToken === 'string' && msg.localSessionToken) || ''
+          : activeRelaySessionToken || '';
       const e2ee = createAgentWssE2eeChannel({
         role: 'host',
         hostId: (hostIdentity && hostIdentity.hostId) || '',
+        sessionToken,
+        requireAuth: true,
         sendSignaling: (payload) => sendOnChannel(channel, payload),
         onError: (err) => console.warn('[AirDesk Agent E2EE Host]:', err && err.message ? err.message : err),
       });
@@ -2436,6 +2907,7 @@ async function handleSignalingMessage(channel, msg, sock) {
         capabilities: buildHostSessionCapabilities(false),
         ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
         code: (verifyRes && verifyRes.code) || '',
         message: (verifyRes && verifyRes.message) || '',
       };
@@ -2480,6 +2952,7 @@ async function handleSignalingMessage(channel, msg, sock) {
         capabilities: buildHostSessionCapabilities(false),
         ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
         reason: (verifyRes && verifyRes.reason) || '',
       };
       if (approved && verifyRes && verifyRes.macAddress) {
@@ -2537,7 +3010,7 @@ async function handleSignalingMessage(channel, msg, sock) {
     if (msg.iceRestart === true && pc && pc.signalingState !== 'closed') {
       await handleIceRestartOffer(msg.sdp);
     } else if (msg.renegotiate === true && canRenegotiateInPlace(pc)) {
-      await handleMediaUpgradeOffer(msg.sdp);
+      await handleMediaUpgradeOffer(msg.sdp, { mediaMode: msg.mediaMode });
     } else {
       await handleOffer(msg.sdp);
     }
@@ -2635,8 +3108,19 @@ async function handleSignalingMessage(channel, msg, sock) {
     if (window.airdeskAPI && typeof window.airdeskAPI.injectInput === 'function') {
       window.airdeskAPI.injectInput({ t: 'k:release_all', reason: 'engine_switch' }).catch(() => {});
     }
-    cleanupPeerConnection(false, { preserveSessionPolicy: true });
-    setActiveSessionEngine(targetMode);
+    if (engineSwitchInFlight) return;
+    engineSwitchInFlight = true;
+    try {
+      cleanupPeerConnection(false, { preserveSessionPolicy: true });
+      setActiveSessionEngine(targetMode);
+      // B2-2: await active display re-capture before signalling session:engine_ready so rtc:offer never races track stop().
+      await Promise.race([
+        lastDisplaySwitchPromise,
+        new Promise((resolve) => setTimeout(resolve, 3000)),
+      ]);
+    } finally {
+      engineSwitchInFlight = false;
+    }
     if (sock && sock.readyState === WebSocket.OPEN) {
       sock.send(
         JSON.stringify({
@@ -2647,6 +3131,7 @@ async function handleSignalingMessage(channel, msg, sock) {
           hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
           ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
         })
       );
     }
@@ -2736,7 +3221,25 @@ async function attachMediaTracksToPc(targetPc, remoteSdp, localStream) {
   // Decouple video and audio into separate MediaStreams (distinct SDP msid) so
   // Chromium RtpStreamsSynchronizer never lets audio NetEQ spikes drag video jbMinMs.
   const videoStream = new MediaStream([vTrack]);
-  videoSender = targetPc.addTrack(vTrack, videoStream);
+  const existingVideoTransceiver = targetPc
+    .getTransceivers()
+    .find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'video') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'video')
+    );
+  if (existingVideoTransceiver) {
+    existingVideoTransceiver.direction = 'sendonly';
+    videoSender = existingVideoTransceiver.sender;
+    if (videoSender) {
+      if (typeof videoSender.setStreams === 'function') {
+        videoSender.setStreams(videoStream);
+      }
+      await videoSender.replaceTrack(vTrack);
+    }
+  } else {
+    videoSender = targetPc.addTrack(vTrack, videoStream);
+  }
 
   const audioTransceiver = targetPc
     .getTransceivers()
@@ -2812,16 +3315,19 @@ async function attachMediaTracksToPc(targetPc, remoteSdp, localStream) {
   }
 }
 
-async function handleMediaUpgradeOffer(remoteSdp) {
+async function handleMediaUpgradeOffer(remoteSdp, { mediaMode } = {}) {
   if (!canRenegotiateInPlace(pc) || !activeSignalingWs || activeSignalingWs.readyState !== WebSocket.OPEN) {
     return handleOffer(remoteSdp);
   }
   const currentPc = pc;
-  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  const wantsVideo = mediaMode === 'data_only' ? false : hasActiveVideoMediaInSdp(remoteSdp);
+  const hasLiveVideoSender = Boolean(
+    videoSender && videoSender.track && videoSender.track.readyState === 'live'
+  );
   mediaCapture.cancelIdleCaptureRelease();
 
   let localStream = null;
-  if (wantsVideo && !videoSender) {
+  if (wantsVideo && !hasLiveVideoSender) {
     // Acquire screen capture BEFORE touching signalingState so lock-screen / UAC
     // capture failures leave currentPc cleanly in 'stable' (never wedged in have-remote-offer).
     try {
@@ -2837,7 +3343,16 @@ async function handleMediaUpgradeOffer(remoteSdp) {
   }
 
   try {
-    const tier = computeTieredVideoBitrates();
+    const rawTier = computeTieredVideoBitrates();
+    // B2-9: Preserve active Viewer policy bitrate ceiling across in-place media upgrades.
+    const tier =
+      activeTargetBitrateKbps > 0 && activeTargetBitrateKbps < rawTier.maxKbps
+        ? {
+            ...rawTier,
+            maxKbps: activeTargetBitrateKbps,
+            startKbps: Math.min(rawTier.startKbps, activeTargetBitrateKbps),
+          }
+        : rawTier;
     if (wantsVideo) activeSessionCapReason = tier.capReason || null;
     const boostedOfferSdp = wantsVideo
       ? boostVideoSdpBitrate(remoteSdp, tier.minKbps, tier.startKbps, tier.maxKbps)
@@ -2852,8 +3367,38 @@ async function handleMediaUpgradeOffer(remoteSdp) {
     }
     if (pc !== currentPc) return;
 
-    const wasAlreadyStreamingVideo = Boolean(wantsVideo && videoSender);
-    if (wantsVideo && !videoSender && localStream) {
+    const wasAlreadyStreamingVideo = Boolean(wantsVideo && hasLiveVideoSender);
+    if (!wantsVideo) {
+      stopMachNativeSession('downgrade_data_only', false);
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      stopStaticBoostMotionPoll();
+      const sfbReset = getCruiseStaticBoost();
+      if (sfbReset && typeof sfbReset.reset === 'function') sfbReset.reset();
+      for (const t of currentPc.getTransceivers()) {
+        const kind =
+          (t.sender && t.sender.track && t.sender.track.kind) ||
+          (t.receiver && t.receiver.track && t.receiver.track.kind) ||
+          '';
+        if (kind === 'video' || kind === 'audio') {
+          if (t.sender && typeof t.sender.replaceTrack === 'function') {
+            await t.sender.replaceTrack(null).catch(() => {});
+          }
+          try {
+            t.direction = 'inactive';
+          } catch {}
+        }
+      }
+      videoSender = null;
+      audioSender = null;
+      lastAppliedVideoParams = null;
+      cruiseSwEncodeBadSinceMs = 0;
+      cruiseSwEncodeGoodSinceMs = 0;
+      cruiseSwEncodeWarnActive = false;
+      mediaCapture.releaseLocalCaptureMedia();
+    } else if (wantsVideo && !hasLiveVideoSender && localStream) {
       await attachMediaTracksToPc(currentPc, remoteSdp, localStream);
       if (pc !== currentPc) return;
     } else if (wasAlreadyStreamingVideo) {
@@ -2895,7 +3440,8 @@ async function handleMediaUpgradeOffer(remoteSdp) {
       await currentPc.setLocalDescription(answer);
     }
     if (pc !== currentPc) return;
-    if (!sendOnActiveSignaling({ type: 'rtc:answer', sdp: sentAnswer.sdp, renegotiate: true })) {
+    const nextMediaMode = wantsVideo ? 'av' : 'data_only';
+    if (!sendOnActiveSignaling({ type: 'rtc:answer', sdp: sentAnswer.sdp, renegotiate: true, mediaMode: nextMediaMode })) {
       return;
     }
 
@@ -2909,12 +3455,21 @@ async function handleMediaUpgradeOffer(remoteSdp) {
       statusEl.textContent = wasAlreadyStreamingVideo
         ? '已完成原地编码重协商，画面持续串流中'
         : '已从纯数据通道原地升轨至画面串流（AI 通道保持不中断）';
+    } else {
+      activeSessionMediaMode = 'data_only';
+      await window.airdeskAPI.setSessionActive({ active: true, mediaMode: 'data_only' });
+      setLivePill('live', '纯数据通道');
+      statusEl.textContent = '已原地关闭画面，退回纯数据通道（AI 通道保持不中断，零视频流量）';
     }
   } catch (err) {
     if (pc === currentPc && currentPc.signalingState === 'have-remote-offer') {
       await currentPc.setLocalDescription({ type: 'rollback' }).catch(() => {});
     }
-    showNotice('原地升轨画面失败（数据通道保持活跃）：' + (err && err.message ? err.message : err));
+    showNotice(
+      (wantsVideo ? '原地升轨画面失败' : '原地关闭画面失败') +
+        '（数据通道保持活跃）：' +
+        (err && err.message ? err.message : err)
+    );
   }
 }
 
@@ -2922,7 +3477,7 @@ async function handleOffer(remoteSdp) {
   mediaCapture.cancelIdleCaptureRelease();
   cleanupPeerConnection(false, { preserveSessionPolicy: true });
 
-  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  const wantsVideo = hasActiveVideoMediaInSdp(remoteSdp);
   activeSessionMediaMode = wantsVideo ? 'av' : 'data_only';
 
   const resolvedIceServers = buildIceServers();
@@ -2991,6 +3546,10 @@ async function handleOffer(remoteSdp) {
 
   const resetOnConnectionLost = async (stateLabel) => {
     if (pc !== currentPc) return;
+    // B3-3: inform signaling server before tearing down so silent reattach cannot revive a dead session.
+    try {
+      sendOnActiveSignaling({ type: 'session:close', reason: 'webrtc_connection_lost' });
+    } catch {}
     hasActivePeer = false;
     currentControlEnabled = false;
     activeSignalingChannel = null;
@@ -3001,6 +3560,8 @@ async function handleOffer(remoteSdp) {
     await window.airdeskAPI.setSessionActive(false);
     statusEl.textContent = 'WebRTC 链路已断开（' + stateLabel + '），已自动切回只读并释放所有按键';
   };
+
+  const getHostDisconnectGraceMs = () => (activeSignalingChannel === 'relay' ? 22000 : 18000);
 
   currentPc.onconnectionstatechange = async () => {
     if (pc !== currentPc) return;
@@ -3031,7 +3592,7 @@ async function handleOffer(remoteSdp) {
           if (pc === currentPc && currentPc.connectionState !== 'connected') {
             resetOnConnectionLost(currentPc.connectionState).catch(() => {});
           }
-        }, 12000);
+        }, getHostDisconnectGraceMs());
       }
     } else if (state === 'failed') {
       const wsReadyOrReconnecting =
@@ -3045,7 +3606,7 @@ async function handleOffer(remoteSdp) {
             if (pc === currentPc && currentPc.connectionState !== 'connected') {
               resetOnConnectionLost(currentPc.connectionState).catch(() => {});
             }
-          }, 12000);
+          }, getHostDisconnectGraceMs());
         }
       } else {
         if (disconnectGraceTimer) {
@@ -3065,6 +3626,30 @@ async function handleOffer(remoteSdp) {
 
   pc.ondatachannel = (ev) => {
     const dc = ev.channel;
+    if (dc.label === 'mach-video') {
+      machVideoDc = dc;
+      machVideoDc.binaryType = 'arraybuffer';
+      const triggerOpenIdr = () => {
+        if (
+          machVideoDc === dc &&
+          activeMachNativeNegotiation &&
+          activeMachNativeNegotiation.pipeline === 'mach_native'
+        ) {
+          machHostPipeline.handlePli('mach_dc_open');
+        }
+      };
+      machVideoDc.onopen = triggerOpenIdr;
+      if (machVideoDc.readyState === 'open') {
+        triggerOpenIdr();
+      }
+      machVideoDc.onclose = () => {
+        if (machVideoDc === dc) {
+          machVideoDc = null;
+          stopMachNativeSession('mach_dc_closed', false);
+        }
+      };
+      return;
+    }
     if (dc.label === AGENT_RPC_DC_LABEL) {
       agentDc = dc;
       if (hostAgentWssE2ee && hostAgentWssE2ee.isOpen()) {
@@ -3190,12 +3775,13 @@ async function handleOffer(remoteSdp) {
           : null;
         if (sfbWake && sfbWake.shouldWake) {
           stopStaticBoostMotionPoll();
-          if (sfbWake.keepFullScale) {
-            abr.state.adaptiveScaleDownBy = 1.0;
-          }
           isIdleThrottled = false;
-          const wakeScale =
-            sfbWake.restoreScaleDownBy !== null ? sfbWake.restoreScaleDownBy : abr.state.adaptiveScaleDownBy;
+          const wakeScale = sfbWake.keepFullScale
+            ? 1.0
+            : sfbWake.restoreScaleDownBy !== null
+            ? sfbWake.restoreScaleDownBy
+            : abr.state.adaptiveScaleDownBy;
+          abr.state.adaptiveScaleDownBy = wakeScale;
           applyVideoParameters(
             abr.state.currentTargetKbps,
             abr.state.adaptiveFpsCap || captureMaxFps(),
@@ -3220,8 +3806,33 @@ async function handleOffer(remoteSdp) {
         await window.airdeskAPI.sendHeartbeat();
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'pong', ts: data.ts }));
       } else if (data.t === 'display:switch' && data.displayId) {
-        await mediaCapture.switchActiveDisplay(data.displayId);
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
+            await mediaCapture.switchActiveDisplay(data.displayId);
+            await restartMachNativeForDisplay(data.displayId);
+          })
+          .catch(() => {}));
       } else if (data.t === 'policy') {
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
+        if (data.machScalePolicy === 'auto' || data.machScalePolicy === 'native') {
+          lastMachScalePolicy = data.machScalePolicy;
+          machHostPipeline.setScalePolicy(lastMachScalePolicy);
+        }
+        if (typeof data.cursorComposite === 'boolean') {
+          lastMachCursorComposite = data.cursorComposite;
+          if (
+            activeMachNativeNegotiation &&
+            activeMachNativeNegotiation.pipeline === 'mach_native' &&
+            window.airdeskAPI &&
+            typeof window.airdeskAPI.machNativeReconfigure === 'function'
+          ) {
+            window.airdeskAPI
+              .machNativeReconfigure({ cursorComposite: data.cursorComposite })
+              .catch(() => {});
+          }
+          if (data.cursorOnly === true) return;
+        }
         const isMachPolicy =
           data.engineMode === ENGINE_MODES.MACH ||
           Boolean(activeSessionEngine && activeSessionEngine.mode === ENGINE_MODES.MACH);
@@ -3245,15 +3856,39 @@ async function handleOffer(remoteSdp) {
             mediaCapture.clearWarmDisplayTracks();
             await mediaCapture.switchActiveDisplay(displaySelect.value, true);
             activeCaptureModeSignature = desiredCaptureSig;
+            if (machNativeWebRtcPaused) {
+              const nextStream = mediaCapture.getLocalStream();
+              if (nextStream && typeof nextStream.getVideoTracks === 'function') {
+                for (const track of nextStream.getVideoTracks()) {
+                  try {
+                    track.enabled = false;
+                  } catch {}
+                }
+              }
+            }
           }
+          const isWanMachPolicy = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
           const env = activeSessionEngine.resolveBitrateEnvelope({
             requestedMaxKbps: Number(data.maxBitrateKbps) || 60000,
             relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+            isOverlay: activePeerIsOverlay,
+            isWanPath: isWanMachPolicy,
           });
           activeSessionCapReason = env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null);
           resetAdaptiveBitrate(env.maxKbps);
+          activeTargetBitrateKbps = env.maxKbps;
           lastAppliedVideoParams = null;
-          await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
+          if (!machNativeWebRtcPaused) {
+            await applyVideoParameters(env.maxKbps, fpsClamp.effectiveFps, 1.0);
+          } else if (
+            activeMachNativeNegotiation &&
+            activeMachNativeNegotiation.pipeline === 'mach_native'
+          ) {
+            // B2-4: Update machHostPipeline bitrate ceiling so ABR respects both lowering and raising policy caps.
+            const nextFullKbps = isWanMachPolicy ? Math.min(env.maxKbps, 12000) : env.maxKbps;
+            activeMachNativeNegotiation.fullBitrateKbps = nextFullKbps;
+            machHostPipeline.updateBitrateCeiling(nextFullKbps);
+          }
         } else {
           let needRecapture = false;
           const normalizedRes = data.resolution === '900p' ? '1080p' : data.resolution;
@@ -3325,11 +3960,27 @@ async function handleOffer(remoteSdp) {
           lastAppliedVideoParams = null;
           await applyVideoParameters(abr.state.currentTargetKbps, targetFps);
         }
+          })
+          .catch(() => {}));
       } else if (data.t === 'diag:rx') {
         lastClientDiag = data;
         lastClientDiagAt = Date.now();
+        // Use fresh 1Hz app-layer ping/pong RTT whenever ICE STUN consent has not refreshed in >1.5s
+        // (Chromium/libwebrtc backs off STUN pings to ~22s during active traffic, leaving currentRoundTripTime stale).
+        if (activeMachNativeNegotiation) {
+          const appRtt = machRttTracker.onAppRttSample({
+            rttMs: data.rttMs,
+            nowMs: lastClientDiagAt,
+          });
+          if (appRtt.accept && appRtt.rttMs > 0) {
+            machHostPipeline.handleRttFeedback(appRtt.rttMs);
+          }
+        }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
+        const normalizedText = String(data.text || '').replace(/\r\n/g, '\n');
+        // B4-3: Update lastSyncedClipboardText before writing so the host auto-poll never echoes it back.
+        lastSyncedClipboardText = normalizedText;
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
         if (!activeSessionCapabilities.clipboardSync) return;
@@ -3345,7 +3996,9 @@ async function handleOffer(remoteSdp) {
           }
         }
         const res = await window.airdeskAPI.readClipboard();
-        if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: res.text || '' }));
+        const pulledText = String((res && res.text) || '');
+        lastSyncedClipboardText = pulledText.replace(/\r\n/g, '\n');
+        if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: pulledText }));
       } else if (data.t === 'audio:set') {
         if (!currentControlEnabled) {
           if (dc.readyState === 'open') {
@@ -3463,8 +4116,175 @@ async function handleOffer(remoteSdp) {
             });
           }
         }
+      } else if (data.t === 'mach:hello') {
+        await (ctrlMsgChain = ctrlMsgChain
+          .then(async () => {
+        if (!cachedHostMachNative && machNativeProbePromise) {
+          await Promise.race([
+            machNativeProbePromise,
+            new Promise((resolve) => setTimeout(resolve, 1500)),
+          ]).catch(() => {});
+        }
+        const decision = negotiateMachPipeline({
+          hostCaps: cachedHostMachNative,
+          clientCaps: data.clientCaps || data,
+          machPrefs: {
+            pipelinePref: data.pipelinePref,
+            chromaPref: data.chromaPref,
+          },
+          hostPlatform: cachedHostPlatform || 'win32',
+          routeIsRelay: activeSignalingChannel === 'relay',
+          relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+        });
+        if (
+          decision.accepted &&
+          activeSessionEngine &&
+          activeSessionEngine.mode === ENGINE_MODES.MACH &&
+          window.airdeskAPI &&
+          typeof window.airdeskAPI.machNativeStart === 'function'
+        ) {
+          const activeDisp =
+            Array.isArray(screenSources) && displaySelect
+              ? screenSources.find((s) => String(s.displayId || s.id) === String(displaySelect.value)) ||
+                screenSources[0] ||
+                null
+              : null;
+          const dispScale =
+            activeDisp && Number.isFinite(Number(activeDisp.scaleFactor)) && Number(activeDisp.scaleFactor) > 0
+              ? Number(activeDisp.scaleFactor)
+              : 1;
+          const srcW = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.width) || 0) * dispScale) : 0;
+          const srcH = activeDisp && activeDisp.bounds ? Math.round((Number(activeDisp.bounds.height) || 0) * dispScale) : 0;
+          if (data.scalePolicy === 'auto' || data.scalePolicy === 'native') {
+            lastMachScalePolicy = data.scalePolicy;
+          }
+          const isWanMachPath = Boolean(activePeerIsOverlay || activeSignalingChannel === 'relay');
+          const initScale = resolveInitialScaleTier({
+            isWanPath: isWanMachPath,
+            scalePolicy: lastMachScalePolicy,
+            sourceWidth: srcW,
+            sourceHeight: srcH,
+          });
+          const hostDisplayHz = getActiveDisplayRefreshRateHz();
+          const probedMachMaxFps = Number(cachedHostMachNative && cachedHostMachNative.maxFps) || 120;
+          const effectiveMachFps = isWanMachPath
+            ? Math.min(activeSessionTargetFps || 60, 60)
+            : Math.max(30, Math.min(activeSessionTargetFps || hostDisplayHz, probedMachMaxFps, hostDisplayHz));
+          const rawMachBitrateKbps = activeTargetBitrateKbps || 40000;
+          const fullMachBitrateKbps = isWanMachPath
+            ? Math.min(rawMachBitrateKbps, 12000)
+            : rawMachBitrateKbps;
+          // Soft-start WAN/Overlay/Relay at 1.8 Mbps so constrained uplinks/DERP avoid first-second bufferbloat,
+          // while clean links ramp quickly via +18% steps and true LAN links start crisp at up to 12 Mbps.
+          const initialMachBitrateKbps = isWanMachPath
+            ? Math.min(fullMachBitrateKbps, 1800)
+            : Math.min(fullMachBitrateKbps, 12000);
+          const minMachBitrateKbps = Math.max(
+            500,
+            Math.min(800, Number(cachedHostMachNative && cachedHostMachNative.minBitrateKbps) || 800)
+          );
+          const startRes = await window.airdeskAPI.machNativeStart({
+            codec: decision.codec,
+            chroma: decision.chroma,
+            bitDepth: decision.bitDepth,
+            captureApi: decision.captureApi,
+            fps: effectiveMachFps,
+            bitrateKbps: initialMachBitrateKbps,
+            cursorComposite: lastMachCursorComposite,
+            wanMode: isWanMachPath,
+            ...(initScale.width >= 64 && initScale.height >= 64
+              ? { targetWidth: initScale.width, targetHeight: initScale.height }
+              : {}),
+            ...(activeDisp && activeDisp.bounds
+              ? {
+                  displayId: String(activeDisp.displayId || activeDisp.id || ''),
+                  displayBounds: {
+                    x: Math.round((Number(activeDisp.bounds.x) || 0) * dispScale),
+                    y: Math.round((Number(activeDisp.bounds.y) || 0) * dispScale),
+                    width: srcW,
+                    height: srcH,
+                  },
+                }
+              : {}),
+          });
+          if (pc !== currentPc || !reliableDc || reliableDc.readyState !== 'open') {
+            if (startRes && startRes.ok && window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
+              window.airdeskAPI
+                .machNativeStop({ reason: 'stale_offer_abort', expectedGen: startRes.sessionGen })
+                .catch(() => {});
+            }
+            return;
+          }
+          if (startRes && startRes.ok) {
+            activeMachNativeNegotiation = {
+              ...decision,
+              isWanMachPath,
+              fullBitrateKbps: fullMachBitrateKbps,
+              initialBitrateKbps: initialMachBitrateKbps,
+              // Always let RTT/backpressure ABR ramp bitrate instead of a blind 500ms jump.
+              rampedUp: true,
+            };
+            machHostPipeline.configure({
+              bitrateKbps: fullMachBitrateKbps,
+              initialBitrateKbps: initialMachBitrateKbps,
+              minKbps: minMachBitrateKbps,
+              isWanPath: isWanMachPath,
+              scalePolicy: lastMachScalePolicy,
+              sourceWidth: srcW,
+              sourceHeight: srcH,
+              initialScaleTier: initScale.tier,
+            });
+            reliableDc.send(
+              JSON.stringify({
+                t: 'mach:config',
+                accepted: true,
+                pipeline: decision.pipeline,
+                codec: decision.codec,
+                chroma: decision.chroma,
+                bitDepth: decision.bitDepth,
+                captureApi: decision.captureApi,
+                fps: effectiveMachFps,
+                bitrateKbps: activeTargetBitrateKbps || 40000,
+                fallbackReason: '',
+              })
+            );
+          } else {
+            stopMachNativeSession((startRes && startRes.reason) || 'sidecar_start_failed', false);
+            reliableDc.send(
+              JSON.stringify({
+                t: 'mach:config',
+                accepted: false,
+                pipeline: 'mach_webrtc',
+                codec: 'h264',
+                chroma: '420',
+                bitDepth: 8,
+                captureApi: '',
+                fallbackReason: (startRes && startRes.reason) || 'sidecar_start_failed',
+              })
+            );
+          }
+        } else {
+          stopMachNativeSession(decision.fallbackReason || 'not_eligible', false);
+          reliableDc.send(
+            JSON.stringify({
+              t: 'mach:config',
+              accepted: false,
+              pipeline: 'mach_webrtc',
+              codec: 'h264',
+              chroma: '420',
+              bitDepth: 8,
+              captureApi: '',
+              fallbackReason: decision.fallbackReason || 'not_eligible',
+            })
+          );
+        }
+          })
+          .catch(() => {}));
+      } else if (data.t === 'mach:fallback') {
+        stopMachNativeSession(data.reason || 'client_fallback', false);
       } else if (data.t === 'video:pli') {
         lastPliHandledAt = Date.now();
+        machHostPipeline.handlePli(data.reason || 'video_pli');
       } else {
         await window.airdeskAPI.injectInput(data);
       }
@@ -3585,6 +4405,7 @@ async function approveRequest(mode) {
     hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
     ...(cachedHostVideoEncoders ? { hostVideoEncoders: cachedHostVideoEncoders } : {}),
       ...(cachedHostPlatform ? { hostPlatform: cachedHostPlatform } : {}),
+      ...(cachedHostMachNative ? { hostMachNative: cachedHostMachNative } : {}),
   };
   if (activeRelayMaxBitrateKbps) {
     decisionPayload.relayMaxBitrateKbps = activeRelayMaxBitrateKbps;
@@ -3620,6 +4441,20 @@ async function init() {
   probeHostHardwareVideoEncoders()
     .then((caps) => {
       cachedHostVideoEncoders = caps;
+      const hasHwEnc = Boolean(caps && (caps.h264Hw || caps.hevcHw || caps.av1Hw));
+      if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc && framerateSelect.value !== '60') {
+        framerateSelect.value = '60';
+        mediaCapture.clearWarmDisplayTracks();
+        if (mediaCapture.getLocalStream() && displaySelect) {
+          mediaCapture
+            .switchActiveDisplay(displaySelect.value, true)
+            .then(() => {
+              resetAdaptiveBitrate(defaultBitrateKbps());
+              return applyVideoParameters(abr.state.currentTargetKbps, captureMaxFps());
+            })
+            .catch(() => {});
+        }
+      }
       for (const ch of ['lan', 'relay']) {
         const sock = getChannelWs(ch);
         if (sock && sock.readyState === WebSocket.OPEN) {
@@ -3661,6 +4496,77 @@ async function init() {
       : null;
   if (cachedHostPlatform && document.body) {
     document.body.dataset.platform = cachedHostPlatform;
+  }
+  // B5-9: Disable and annotate Windows-only host controls on macOS (darwin).
+  if (cachedHostPlatform === 'darwin') {
+    for (const id of ['allowRemotePrivacyCurtain', 'allowRemoteLock', 'allowRemotePower']) {
+      const cb = document.getElementById(id);
+      if (cb) {
+        cb.disabled = true;
+        cb.title = '仅 Windows 支持';
+        const row = cb.closest('label') || cb.parentElement;
+        if (row && !row.title) row.title = '仅 Windows 支持';
+      }
+    }
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.machNativeProbe === 'function') {
+    machNativeProbePromise = window.airdeskAPI
+      .machNativeProbe()
+      .then((caps) => {
+        cachedHostMachNative = caps || null;
+        if (cachedHostMachNative && typeof sendOnAllOpenSignaling === 'function') {
+          sendOnAllOpenSignaling({
+            type: 'host:update_config',
+            hostMachNative: cachedHostMachNative,
+          });
+        }
+        return cachedHostMachNative;
+      })
+      .catch(() => null);
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onMachVideoFrame === 'function') {
+    window.airdeskAPI.onMachVideoFrame((buf) => {
+      const res = machHostPipeline.handleSidecarFrame(buf);
+      if (res && res.sent) {
+        if (!machNativeWebRtcPaused) {
+          pauseWebRtcVideoForMachNative();
+        }
+        if (
+          activeMachNativeNegotiation &&
+          !activeMachNativeNegotiation.rampedUp &&
+          activeMachNativeNegotiation.fullBitrateKbps > activeMachNativeNegotiation.initialBitrateKbps &&
+          typeof window.airdeskAPI.machNativeReconfigure === 'function'
+        ) {
+          const negRef = activeMachNativeNegotiation;
+          negRef.rampedUp = true;
+          setTimeout(() => {
+            if (activeMachNativeNegotiation === negRef) {
+              window.airdeskAPI
+                .machNativeReconfigure({ bitrateKbps: negRef.fullBitrateKbps })
+                .catch(() => {});
+            }
+          }, 500);
+        }
+      }
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onMachNativeEvent === 'function') {
+    window.airdeskAPI.onMachNativeEvent((evt) => {
+      if (!evt || typeof evt !== 'object') return;
+      if (evt.event === 'stats') {
+        lastMachNativeStats = evt;
+      } else if (evt.event === 'error') {
+        stopMachNativeSession(evt.reason || 'sidecar_error', true);
+      } else if (evt.event === 'paused_secure_desktop' && reliableDc && reliableDc.readyState === 'open') {
+        try {
+          reliableDc.send(JSON.stringify({ t: 'mach:state', active: false, pausedReason: 'secure_desktop' }));
+        } catch {}
+      } else if (evt.event === 'resumed_secure_desktop' && reliableDc && reliableDc.readyState === 'open') {
+        try {
+          reliableDc.send(JSON.stringify({ t: 'mach:state', active: true, pausedReason: '' }));
+        } catch {}
+      }
+    });
   }
   const macPermCard = document.getElementById('macPermissionCard');
   const macPermScreenBadge = document.getElementById('macPermScreenBadge');
@@ -4092,6 +4998,7 @@ async function init() {
         displaySelect.value = nextId;
         if (mediaCapture.getLocalStream()) {
           await mediaCapture.switchActiveDisplay(nextId);
+          await restartMachNativeForDisplay(nextId);
         }
         showNotice('快捷键切屏：已切换至 ' + next.name);
       }
@@ -4152,9 +5059,12 @@ async function init() {
 
   displaySelect.onchange = () => {
     if (mediaCapture.getLocalStream()) {
-      mediaCapture.switchActiveDisplay(displaySelect.value).catch((err) => {
-        showNotice('切换显示器失败：' + err.message);
-      });
+      mediaCapture
+        .switchActiveDisplay(displaySelect.value)
+        .then(() => restartMachNativeForDisplay(displaySelect.value))
+        .catch((err) => {
+          showNotice('切换显示器失败：' + err.message);
+        });
     }
   };
 
@@ -5251,7 +6161,15 @@ async function init() {
 
   if (framerateSelect) {
     const savedFps = localStorage.getItem(STORAGE_FPS_KEY);
-    framerateSelect.value = savedFps === '60' ? '60' : '30';
+    if (savedFps === '60' || savedFps === '30') {
+      framerateSelect.value = savedFps;
+    } else {
+      const hasHwEnc = Boolean(
+        cachedHostVideoEncoders &&
+          (cachedHostVideoEncoders.h264Hw || cachedHostVideoEncoders.hevcHw || cachedHostVideoEncoders.av1Hw)
+      );
+      framerateSelect.value = hasHwEnc ? '60' : '30';
+    }
     framerateSelect.onchange = () => {
       localStorage.setItem(STORAGE_FPS_KEY, framerateSelect.value);
       mediaCapture.clearWarmDisplayTracks();

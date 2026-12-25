@@ -374,6 +374,8 @@ class MachConfig {
   final int startBitrateKbps;
   final int minBitrateKbps;
   final String codecPreference;
+  final String pipelinePreference;
+  final String chromaPreference;
 
   const MachConfig({
     this.targetFps = 60,
@@ -381,6 +383,8 @@ class MachConfig {
     this.startBitrateKbps = 15000,
     this.minBitrateKbps = 8000,
     this.codecPreference = 'auto',
+    this.pipelinePreference = 'auto',
+    this.chromaPreference = 'auto',
   });
 
   factory MachConfig.defaultForDevice({required bool isTablet}) {
@@ -402,23 +406,31 @@ class MachConfig {
     int? startBitrateKbps,
     int? minBitrateKbps,
     String? codecPreference,
+    String? pipelinePreference,
+    String? chromaPreference,
   }) {
-    final nextMax = (maxBitrateKbps ?? this.maxBitrateKbps).clamp(20000, 80000);
+    final nextMax = (maxBitrateKbps ?? this.maxBitrateKbps).clamp(2000, 80000);
     final nextFpsRaw = targetFps ?? this.targetFps;
     final nextFps = (nextFpsRaw == 120 || nextFpsRaw == 90 || nextFpsRaw == 60) ? nextFpsRaw : 60;
-    final nextStart = (startBitrateKbps ?? this.startBitrateKbps).clamp(8000, nextMax);
-    final maxMinAllowed = (nextMax * 0.6).round();
-    final nextMin = (minBitrateKbps ?? this.minBitrateKbps).clamp(4000, maxMinAllowed);
+    final nextStart = (startBitrateKbps ?? this.startBitrateKbps).clamp(500, nextMax);
+    final maxMinAllowed = (nextMax * 0.6).round().clamp(500, nextMax);
+    final nextMin = (minBitrateKbps ?? this.minBitrateKbps).clamp(500, maxMinAllowed);
     final rawCodec = (codecPreference ?? this.codecPreference).trim().toLowerCase();
     final nextCodec = (rawCodec == 'hevc' || rawCodec == 'h264' || rawCodec == 'av1' || rawCodec == 'auto')
         ? rawCodec
         : 'auto';
+    final rawPipe = (pipelinePreference ?? this.pipelinePreference).trim().toLowerCase();
+    final nextPipe = rawPipe == 'webrtc_only' ? 'webrtc_only' : 'auto';
+    final rawChroma = (chromaPreference ?? this.chromaPreference).trim().toLowerCase();
+    final nextChroma = (rawChroma == '444' || rawChroma == '420') ? rawChroma : 'auto';
     return MachConfig(
       targetFps: nextFps,
       maxBitrateKbps: nextMax,
       startBitrateKbps: nextStart,
       minBitrateKbps: nextMin,
       codecPreference: nextCodec,
+      pipelinePreference: nextPipe,
+      chromaPreference: nextChroma,
     );
   }
 
@@ -428,6 +440,8 @@ class MachConfig {
         'startBitrateKbps': startBitrateKbps,
         'minBitrateKbps': minBitrateKbps,
         'codecPreference': codecPreference,
+        'pipelinePreference': pipelinePreference,
+        'chromaPreference': chromaPreference,
       };
 
   factory MachConfig.fromJson(Map<String, dynamic>? json) {
@@ -438,6 +452,8 @@ class MachConfig {
       startBitrateKbps: (json['startBitrateKbps'] as num?)?.toInt(),
       minBitrateKbps: (json['minBitrateKbps'] as num?)?.toInt(),
       codecPreference: json['codecPreference']?.toString(),
+      pipelinePreference: json['pipelinePreference']?.toString(),
+      chromaPreference: json['chromaPreference']?.toString(),
     );
   }
 
@@ -450,7 +466,9 @@ class MachConfig {
           maxBitrateKbps == other.maxBitrateKbps &&
           startBitrateKbps == other.startBitrateKbps &&
           minBitrateKbps == other.minBitrateKbps &&
-          codecPreference == other.codecPreference;
+          codecPreference == other.codecPreference &&
+          pipelinePreference == other.pipelinePreference &&
+          chromaPreference == other.chromaPreference;
 
   @override
   int get hashCode => Object.hash(
@@ -459,6 +477,8 @@ class MachConfig {
         startBitrateKbps,
         minBitrateKbps,
         codecPreference,
+        pipelinePreference,
+        chromaPreference,
       );
 }
 
@@ -466,6 +486,10 @@ class VideoDecoderCapabilities {
   final bool hevcHw;
   final bool av1Hw;
   final bool h264Hw;
+  final bool hevcMain10Hw;
+  final bool av1Main10Hw;
+  final bool lowLatencyHw;
+  final bool hevc444Hw;
   final int maxFps;
   final int maxBitrateKbps;
 
@@ -473,6 +497,10 @@ class VideoDecoderCapabilities {
     this.hevcHw = false,
     this.av1Hw = false,
     this.h264Hw = true,
+    this.hevcMain10Hw = false,
+    this.av1Main10Hw = false,
+    this.lowLatencyHw = false,
+    this.hevc444Hw = false,
     this.maxFps = 60,
     this.maxBitrateKbps = 60000,
   });
@@ -485,10 +513,27 @@ class VideoDecoderCapabilities {
       hevcHw: raw['hevcHw'] == true,
       av1Hw: raw['av1Hw'] == true,
       h264Hw: raw['h264Hw'] != false,
+      hevcMain10Hw: raw['hevcMain10Hw'] == true,
+      av1Main10Hw: raw['av1Main10Hw'] == true,
+      lowLatencyHw: raw['lowLatencyHw'] == true,
+      hevc444Hw: raw['hevc444Hw'] == true,
       maxFps: rawFps > 0 ? rawFps : 60,
       maxBitrateKbps: rawBitrate > 0 ? rawBitrate : 60000,
     );
   }
+
+  Map<String, dynamic> toMachNativeClientCapsMap() => {
+        'supported': hevcHw || av1Hw || h264Hw,
+        'decoderKind': 'android_mediacodec',
+        'hevc444': hevc444Hw,
+        'hevc10': hevcMain10Hw,
+        'hevc420': hevcHw,
+        'av1444': false,
+        'av1420': av1Hw,
+        'h264444': false,
+        'h264420': h264Hw,
+        'lowLatency': lowLatencyHw,
+      };
 
   Map<String, dynamic> toClientCapabilitiesMap() => {
         'dualEngineMach': true,

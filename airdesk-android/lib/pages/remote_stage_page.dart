@@ -88,6 +88,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   MachConfig _lastUiMachConfig = const MachConfig();
   int _lastUiHostRefreshHz = 60;
   String? _lastUiMachFallbackNotice;
+  int? _lastUiMachTextureId;
+  String _lastUiMachPipeline = 'mach_webrtc';
+  int _lastUiMachWidth = 0;
+  int _lastUiMachHeight = 0;
   bool _machGuardDialogOpen = false;
   bool _busyMcpDialogOpen = false;
   final CruiseCasShaderController _casShaderCtrl = CruiseCasShaderController();
@@ -140,6 +144,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     widget.session.remoteCursorNorm.addListener(_onRemoteCursorUpdated);
     widget.session.remoteRenderer.addListener(_onRendererValueChanged);
     _lastUiCruiseCasLevel = widget.session.cruiseCasLevel;
+    _lastUiMachTextureId = widget.session.machNativeTextureId;
+    _lastUiMachPipeline = widget.session.machActivePipeline;
+    _lastUiMachWidth = widget.session.machNativeWidth;
+    _lastUiMachHeight = widget.session.machNativeHeight;
     if (widget.session.engineMode == EngineMode.cruise &&
         widget.session.cruiseCasLevel != CruiseCasLevel.off) {
       _ensureCasShaderLoaded();
@@ -249,6 +257,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         widget.session.sendReliable({'t': 'k:release_all', 'reason': 'android_background'});
       }
       if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+        if (widget.session.machNativeTextureId != null) {
+          unawaited(NativeBridge.machDecoderFlush());
+        }
         NativeBridge.setPointerCapture(false);
         NativeBridge.setCaptureExternalInput(false);
         NativeBridge.setLowLatencyLocks(false);
@@ -264,6 +275,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         unawaited(widget.session.reconnectSaved());
       } else if (widget.session.phase == SessionPhase.connected) {
         unawaited(widget.session.verifyAliveOnResume());
+        if (widget.session.machNativeTextureId != null) {
+          widget.session.requestMachPli('android_resume');
+        }
       }
       if (_autoSyncClipboard && widget.session.controlEnabled) {
         Clipboard.getData(Clipboard.kTextPlain).then((data) {
@@ -422,6 +436,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         s.machConfig != _lastUiMachConfig ||
         s.hostDisplayRefreshHz != _lastUiHostRefreshHz ||
         s.machFallbackNotice != _lastUiMachFallbackNotice ||
+        s.machNativeTextureId != _lastUiMachTextureId ||
+        s.machActivePipeline != _lastUiMachPipeline ||
+        s.machNativeWidth != _lastUiMachWidth ||
+        s.machNativeHeight != _lastUiMachHeight ||
         s.cruiseCasLevel != _lastUiCruiseCasLevel ||
         (s.phase != SessionPhase.connected && s.statusMessage != _lastUiStatusMsg);
     if (!uiChanged) return;
@@ -451,6 +469,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _lastUiMachConfig = s.machConfig;
     _lastUiHostRefreshHz = s.hostDisplayRefreshHz;
     _lastUiMachFallbackNotice = s.machFallbackNotice;
+    _lastUiMachTextureId = s.machNativeTextureId;
+    _lastUiMachPipeline = s.machActivePipeline;
+    _lastUiMachWidth = s.machNativeWidth;
+    _lastUiMachHeight = s.machNativeHeight;
     _lastUiCruiseCasLevel = s.cruiseCasLevel;
     _lastUiStatusMsg = s.statusMessage;
     _syncPointerCaptureWithUi();
@@ -664,14 +686,20 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     if (stageSize.width <= 0 || stageSize.height <= 0) return null;
     final Matrix4 inv = Matrix4.inverted(_zoomCtrl.value);
     final Offset childPos = MatrixUtils.transformPoint(inv, localPos);
+    final useMachNativeDim = widget.session.engineMode == EngineMode.mach &&
+        widget.session.machNativeTextureId != null &&
+        widget.session.machNativeWidth > 0 &&
+        widget.session.machNativeHeight > 0;
     final rect = computeStageVideoRect(
       stageSize: stageSize,
       renderer: widget.session.remoteRenderer,
       scaleMode: _scaleMode,
       fillRatio: _fillRatio,
-      fallbackTxW: widget.session.telemetry.txW,
-      fallbackTxH: widget.session.telemetry.txH,
-      rotation: widget.session.remoteRenderer.value.rotation,
+      fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+      fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+      videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+      videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+      rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
     );
     if (rect.width <= 0 || rect.height <= 0) return null;
 
@@ -686,11 +714,16 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   /// double-click, in which case the first tap's exact position is returned so
   /// both clicks land on the same host pixel.
   Offset _snapDirectTap(Offset norm) {
+    final useMachNativeDim = widget.session.machActivePipeline == 'mach_native' &&
+        widget.session.machNativeWidth > 0 &&
+        widget.session.machNativeHeight > 0;
     final eff = effectiveStageVideoSize(
       renderer: widget.session.remoteRenderer,
-      fallbackTxW: widget.session.telemetry.txW,
-      fallbackTxH: widget.session.telemetry.txH,
-      rotation: widget.session.remoteRenderer.value.rotation,
+      fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+      fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+      videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+      videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+      rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
     );
     return _doubleTapSnap.snap(
       norm,
@@ -787,11 +820,16 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         widget.session.sendPointerFast({'t': 'm:rel', 'dx': relDx, 'dy': relDy});
 
         _isTouchpadSliding = true;
+        final useMachNativeDim = widget.session.machActivePipeline == 'mach_native' &&
+            widget.session.machNativeWidth > 0 &&
+            widget.session.machNativeHeight > 0;
         final eff = effectiveStageVideoSize(
           renderer: widget.session.remoteRenderer,
-          fallbackTxW: widget.session.telemetry.txW,
-          fallbackTxH: widget.session.telemetry.txH,
-          rotation: widget.session.remoteRenderer.value.rotation,
+          fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+          fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+          videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+          videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+          rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
         );
         final nextX = (_virtualCursorPos.dx + relDx / eff.width).clamp(0.0, 1.0);
         final nextY = (_virtualCursorPos.dy + relDy / eff.height).clamp(0.0, 1.0);
@@ -1095,14 +1133,20 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
               _userOverrodeKbPan = false;
               _kbPanOffsetY = 0.0;
             } else if (!_userOverrodeKbPan) {
+              final useMachNativeDim = widget.session.engineMode == EngineMode.mach &&
+                  widget.session.machNativeTextureId != null &&
+                  widget.session.machNativeWidth > 0 &&
+                  widget.session.machNativeHeight > 0;
               final videoRect = computeStageVideoRect(
                 stageSize: stageSize,
                 renderer: widget.session.remoteRenderer,
                 scaleMode: _scaleMode,
                 fillRatio: _fillRatio,
-                fallbackTxW: widget.session.telemetry.txW,
-                fallbackTxH: widget.session.telemetry.txH,
-                rotation: widget.session.remoteRenderer.value.rotation,
+                fallbackTxW: useMachNativeDim ? widget.session.machNativeWidth : widget.session.telemetry.txW,
+                fallbackTxH: useMachNativeDim ? widget.session.machNativeHeight : widget.session.telemetry.txH,
+                videoW: useMachNativeDim ? widget.session.machNativeWidth.toDouble() : null,
+                videoH: useMachNativeDim ? widget.session.machNativeHeight.toDouble() : null,
+                rotation: useMachNativeDim ? 0 : widget.session.remoteRenderer.value.rotation,
               );
               final cursorNormY = _inputMode == InputControlMode.touchpad
                   ? _virtualCursorPos.dy
@@ -1131,6 +1175,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
             final videoWidget = StageVideoLayer(
               stageSize: stageSize,
               renderer: widget.session.remoteRenderer,
+              nativeTextureId: widget.session.machNativeTextureId,
+              nativeVideoWidth: widget.session.machNativeWidth,
+              nativeVideoHeight: widget.session.machNativeHeight,
               scaleMode: _scaleMode,
               fillRatio: _fillRatio,
               fallbackTxW: widget.session.telemetry.txW,

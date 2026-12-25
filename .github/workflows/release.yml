@@ -31,10 +31,21 @@ jobs:
       - name: Install relay server deps for managed-relay fallback tests
         working-directory: airdesk-relay-server
         run: npm ci
+      - name: Protocol contract & UI lint gate
+        working-directory: .
+        run: |
+          node protocol/verify-contracts.mjs
+          node protocol/lint-ui.mjs
+      - name: Relay smoke test gate
+        working-directory: airdesk-relay-server
+        run: node test/smoke.mjs
       - run: npm test
-      - name: Build Windows Installer (runs prebuild:win automatically)
+      - name: Build Windows Installer (runs prebuild:win + prebuild:mach-win)
         if: matrix.os == 'windows-latest'
-        run: npm run build:win
+        run: |
+          npm run prebuild:mach-win
+          .\native\airdesk-mach-encoder.exe --self-test
+          npm run build:win
       - name: Build macOS DMG (runs prebuild:mac automatically)
         if: matrix.os == 'macos-latest'
         env:

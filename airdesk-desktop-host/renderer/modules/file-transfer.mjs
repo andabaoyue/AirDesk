@@ -1,13 +1,33 @@
 export const FILE_CHUNK_BYTES = 16384;
 export const MAX_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
 export const MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
+export const FILE_CREDIT_WINDOW_BYTES = 4 * 1024 * 1024;
+export const FILE_RECV_BATCH_BYTES = 512 * 1024;
+export const FILE_CREDIT_ACK_STEP_BYTES = 1024 * 1024;
+export const FILE_RECV_IDLE_TIMEOUT_MS = 30000;
 const CLIPBOARD_IMAGE_TIMEOUT_MS = 30000;
+
+export function computeSafeFileChunkSize(sctpMaxMessageSize) {
+  const maxMsg = Number(sctpMaxMessageSize);
+  if (!Number.isFinite(maxMsg) || maxMsg <= 0) return FILE_CHUNK_BYTES;
+  if (maxMsg < FILE_CHUNK_BYTES) return Math.max(4096, Math.floor(maxMsg));
+  return Math.min(65536, Math.floor(maxMsg / FILE_CHUNK_BYTES) * FILE_CHUNK_BYTES);
+}
 
 export function formatFileBytes(bytes) {
   const n = Number(bytes) || 0;
   if (n < 1024) return n + ' B';
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
   return (n / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+export function buildFileFingerprint(file) {
+  if (!file || typeof file !== 'object') return '';
+  const name = String(file.name || '').trim();
+  const size = Number(file.size) || 0;
+  const lm = Number(file.lastModified) || 0;
+  // Put fixed-length metadata first so long filenames never truncate size/lastModified.
+  return `${size}|${lm}|${name}`.slice(0, 128);
 }
 
 function concatUint8Arrays(chunks, totalBytes) {
@@ -33,6 +53,7 @@ export function createFileTransferManager({
   let fileDc = null;
   const outgoingFileQueue = [];
   let outgoingFileBusy = false;
+  let activeOutgoingTransfer = null;
   let pendingOutgoingOffer = null;
   let pendingOutgoingAck = null;
   let activeIncomingFile = null;
@@ -64,6 +85,15 @@ export function createFileTransferManager({
   }
 
   function rejectPendingOutgoingFileWaiters(reason) {
+    if (activeOutgoingTransfer) {
+      activeOutgoingTransfer.cancelled = true;
+      activeOutgoingTransfer.cancelReason = reason;
+      if (typeof activeOutgoingTransfer.notifyCredit === 'function') {
+        const fn = activeOutgoingTransfer.notifyCredit;
+        activeOutgoingTransfer.notifyCredit = null;
+        fn();
+      }
+    }
     if (pendingOutgoingOffer) {
       const p = pendingOutgoingOffer;
       pendingOutgoingOffer = null;
@@ -98,26 +128,60 @@ export function createFileTransferManager({
     });
   }
 
+  // Activity-based ACK timeout: each incoming `file:credit` refreshes the 15s deadline.
   function waitForFileAck(id, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        if (pendingOutgoingAck && pendingOutgoingAck.id === id) {
-          pendingOutgoingAck = null;
-          reject(new Error('等待手机落盘确认超时'));
-        }
-      }, timeoutMs);
+      let timer = null;
+      const armTimer = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          if (pendingOutgoingAck && pendingOutgoingAck.id === id) {
+            pendingOutgoingAck = null;
+            reject(new Error('等待手机落盘确认超时'));
+          }
+        }, timeoutMs);
+      };
+      armTimer();
       pendingOutgoingAck = {
         id,
+        refresh: () => {
+          if (pendingOutgoingAck && pendingOutgoingAck.id === id) {
+            armTimer();
+          }
+        },
         resolve: (val) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           resolve(val);
         },
         reject: (err) => {
-          clearTimeout(timer);
+          if (timer) clearTimeout(timer);
           reject(err);
         },
       };
     });
+  }
+
+  async function waitForFileCredit(tx, sentBytes, dc, timeoutMs = 15000) {
+    if (!tx || tx.creditWindowBytes <= 0) return;
+    while (sentBytes - tx.ackedBytes >= tx.creditWindowBytes) {
+      if (tx.cancelled) {
+        throw new Error(tx.cancelReason || '对方取消了文件传输');
+      }
+      if (!dc || dc.readyState !== 'open') {
+        throw new Error('file-transfer 通道已断开');
+      }
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          if (tx.notifyCredit === wake) tx.notifyCredit = null;
+          reject(new Error('等待接收端写入信用超时'));
+        }, timeoutMs);
+        const wake = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        tx.notifyCredit = wake;
+      });
+    }
   }
 
   async function waitFileChannelDrain(dc) {
@@ -150,6 +214,15 @@ export function createFileTransferManager({
         const file = outgoingFileQueue.shift();
         if (!file || !fileDc || fileDc.readyState !== 'open') break;
         const transferId = 'tx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+        const tx = {
+          id: transferId,
+          cancelled: false,
+          cancelReason: '',
+          creditWindowBytes: 0,
+          ackedBytes: 0,
+          notifyCredit: null,
+        };
+        activeOutgoingTransfer = tx;
         try {
           updateFileTransferUi('正在请求手机接收：' + file.name + ' (' + formatFileBytes(file.size) + ')', 0);
           fileDc.send(
@@ -159,19 +232,42 @@ export function createFileTransferManager({
               name: file.name,
               size: file.size,
               mime: file.type || 'application/octet-stream',
+              fingerprint: buildFileFingerprint(file),
+              resumeCapable: true,
             })
           );
-          await waitForFileOfferResponse(transferId);
+          const acceptMsg = await waitForFileOfferResponse(transferId);
+          if (acceptMsg && Number.isFinite(Number(acceptMsg.creditWindowBytes)) && Number(acceptMsg.creditWindowBytes) > 0) {
+            tx.creditWindowBytes = Math.round(Number(acceptMsg.creditWindowBytes));
+          }
 
-          let offset = 0;
+          const rawResume = Number(acceptMsg && acceptMsg.resumeOffset);
+          let offset = Number.isFinite(rawResume) && rawResume > 0 ? Math.min(file.size, Math.floor(rawResume)) : 0;
+          tx.ackedBytes = offset;
           let lastUiAt = 0;
           while (offset < file.size) {
+            if (tx.cancelled) {
+              throw new Error(tx.cancelReason || '对方取消了文件传输');
+            }
             if (!fileDc || fileDc.readyState !== 'open') {
               throw new Error('file-transfer 通道已断开');
             }
             await waitFileChannelDrain(fileDc);
+            await waitForFileCredit(tx, offset, fileDc);
+            if (tx.cancelled) {
+              throw new Error(tx.cancelReason || '对方取消了文件传输');
+            }
+            if (!fileDc || fileDc.readyState !== 'open') {
+              throw new Error('file-transfer 通道已断开');
+            }
             const end = Math.min(file.size, offset + FILE_CHUNK_BYTES);
             const buf = await file.slice(offset, end).arrayBuffer();
+            if (tx.cancelled) {
+              throw new Error(tx.cancelReason || '对方取消了文件传输');
+            }
+            if (!fileDc || fileDc.readyState !== 'open') {
+              throw new Error('file-transfer 通道已断开');
+            }
             fileDc.send(buf);
             offset = end;
             const nowTs = Date.now();
@@ -184,6 +280,12 @@ export function createFileTransferManager({
             }
           }
 
+          if (tx.cancelled) {
+            throw new Error(tx.cancelReason || '对方取消了文件传输');
+          }
+          if (!fileDc || fileDc.readyState !== 'open') {
+            throw new Error('file-transfer 通道已断开');
+          }
           fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
           const ack = await waitForFileAck(transferId);
           const savedLabel = (ack && (ack.savedPath || ack.savedName)) || file.name;
@@ -191,7 +293,7 @@ export function createFileTransferManager({
           appendFileTransferLog('已发送到手机：' + file.name + ' -> ' + savedLabel);
           showNotice('文件已发送到手机：' + file.name);
         } catch (err) {
-          if (fileDc && fileDc.readyState === 'open') {
+          if (!tx.cancelled && fileDc && fileDc.readyState === 'open') {
             try {
               fileDc.send(JSON.stringify({ t: 'file:cancel', id: transferId, reason: err.message }));
             } catch {}
@@ -199,6 +301,10 @@ export function createFileTransferManager({
           updateFileTransferUi('发送失败：' + file.name + ' (' + err.message + ')', -1);
           appendFileTransferLog('发送失败：' + file.name + ' (' + err.message + ')');
           showNotice('发送失败：' + err.message);
+        } finally {
+          if (activeOutgoingTransfer === tx) {
+            activeOutgoingTransfer = null;
+          }
         }
       }
     } finally {
@@ -243,11 +349,77 @@ export function createFileTransferManager({
       }
       if (stale && stale.kind !== 'clipboard_image') {
         incomingFileWriteChain = incomingFileWriteChain
-          .then(() => airdeskAPI.fileRecvEnd(stale.id, false))
+          .then(() => airdeskAPI.fileRecvEnd(stale.id, false, { keepForResume: true }))
           .catch(() => {});
       }
       updateFileTransferUi('文件传输通道已断开', -1);
     };
+
+    function resetIncomingFileIdleTimer(cur) {
+      if (!cur || cur.kind !== 'file') return;
+      if (cur.timer) clearTimeout(cur.timer);
+      cur.timer = setTimeout(() => {
+        if (activeIncomingFile && activeIncomingFile.id === cur.id) {
+          activeIncomingFile = null;
+          cur.pendingChunks = [];
+          cur.pendingBytes = 0;
+          incomingFileWriteChain = incomingFileWriteChain
+            .then(() => airdeskAPI.fileRecvEnd(cur.id, false, { keepForResume: true }))
+            .catch(() => {});
+          updateFileTransferUi('接收超时已中止：' + cur.name, -1);
+          if (dc.readyState === 'open') {
+            try {
+              dc.send(JSON.stringify({ t: 'file:cancel', id: cur.id, reason: 'file_idle_timeout' }));
+            } catch {}
+          }
+        }
+      }, FILE_RECV_IDLE_TIMEOUT_MS);
+    }
+
+    async function flushIncomingFileBatch(cur, forceCredit = false) {
+      if (!cur || cur.kind !== 'file') return true;
+      if (cur.pendingBytes > 0 && cur.pendingChunks.length > 0) {
+        const merged =
+          cur.pendingChunks.length === 1
+            ? cur.pendingChunks[0]
+            : concatUint8Arrays(cur.pendingChunks, cur.pendingBytes);
+        cur.pendingChunks = [];
+        cur.pendingBytes = 0;
+        const res = await airdeskAPI.fileRecvChunk(cur.id, merged);
+        if (!res || !res.ok) {
+          if (cur.timer) clearTimeout(cur.timer);
+          if (activeIncomingFile && activeIncomingFile.id === cur.id) {
+            activeIncomingFile = null;
+          }
+          await airdeskAPI.fileRecvEnd(cur.id, false);
+          updateFileTransferUi('接收失败：' + ((res && res.reason) || '分片写入失败'), -1);
+          if (dc.readyState === 'open') {
+            dc.send(JSON.stringify({ t: 'file:cancel', id: cur.id, reason: (res && res.reason) || 'write_error' }));
+          }
+          return false;
+        }
+        cur.receivedBytes = res.receivedBytes;
+        const nowTs = Date.now();
+        if (nowTs - cur.lastUiAt >= 80 || cur.receivedBytes >= cur.expectedSize) {
+          cur.lastUiAt = nowTs;
+          updateFileTransferUi(
+            '正在接收手机文件：' + cur.name + ' (' + formatFileBytes(cur.receivedBytes) + ' / ' + formatFileBytes(cur.expectedSize) + ')',
+            cur.expectedSize > 0 ? cur.receivedBytes / cur.expectedSize : 1
+          );
+        }
+      }
+      if (
+        dc.readyState === 'open' &&
+        (forceCredit || cur.receivedBytes - cur.ackedCreditBytes >= FILE_CREDIT_ACK_STEP_BYTES) &&
+        cur.receivedBytes > cur.ackedCreditBytes
+      ) {
+        cur.ackedCreditBytes = cur.receivedBytes;
+        try {
+          dc.send(JSON.stringify({ t: 'file:credit', id: cur.id, ackBytes: cur.receivedBytes }));
+        } catch {}
+      }
+      return true;
+    }
 
     dc.onmessage = (ev) => {
       if (typeof ev.data === 'string') {
@@ -269,6 +441,21 @@ export function createFileTransferManager({
             const p = pendingOutgoingOffer;
             pendingOutgoingOffer = null;
             p.reject(new Error(msg.reason || '对方拒绝接收文件'));
+          }
+        } else if (t === 'file:credit') {
+          const ackBytes = Number(msg.ackBytes);
+          if (activeOutgoingTransfer && activeOutgoingTransfer.id === msg.id && Number.isFinite(ackBytes) && ackBytes > 0) {
+            if (ackBytes > activeOutgoingTransfer.ackedBytes) {
+              activeOutgoingTransfer.ackedBytes = ackBytes;
+            }
+            if (typeof activeOutgoingTransfer.notifyCredit === 'function') {
+              const fn = activeOutgoingTransfer.notifyCredit;
+              activeOutgoingTransfer.notifyCredit = null;
+              fn();
+            }
+          }
+          if (pendingOutgoingAck && pendingOutgoingAck.id === msg.id && typeof pendingOutgoingAck.refresh === 'function') {
+            pendingOutgoingAck.refresh();
           }
         } else if (t === 'file:ack') {
           if (pendingOutgoingAck && pendingOutgoingAck.id === msg.id) {
@@ -339,6 +526,10 @@ export function createFileTransferManager({
               name: msg.name,
               size: msg.size,
               mime: msg.mime,
+              ...(typeof msg.fingerprint === 'string' && msg.fingerprint
+                ? { fingerprint: msg.fingerprint.slice(0, 128) }
+                : {}),
+              resumeCapable: msg.resumeCapable === true,
             });
             if (!res || !res.ok) {
               if (dc.readyState === 'open') {
@@ -353,20 +544,36 @@ export function createFileTransferManager({
               showNotice((res && res.reason) || '拒绝接收手机文件');
               return;
             }
+            const resumeOffset =
+              Number.isFinite(Number(res.resumeOffset)) && Number(res.resumeOffset) > 0
+                ? Math.floor(Number(res.resumeOffset))
+                : 0;
             activeIncomingFile = {
               id: msg.id,
               kind: 'file',
               name: res.finalName || msg.name || 'file',
               expectedSize: Number(msg.size) || 0,
-              receivedBytes: 0,
+              receivedBytes: resumeOffset,
+              ackedCreditBytes: resumeOffset,
+              pendingChunks: [],
+              pendingBytes: 0,
               lastUiAt: 0,
+              timer: null,
             };
+            resetIncomingFileIdleTimer(activeIncomingFile);
             updateFileTransferUi(
-              '正在接收手机文件：' + activeIncomingFile.name + ' (0 / ' + formatFileBytes(activeIncomingFile.expectedSize) + ')',
-              0
+              '正在接收手机文件：' + activeIncomingFile.name + ' (' + formatFileBytes(resumeOffset) + ' / ' + formatFileBytes(activeIncomingFile.expectedSize) + ')',
+              activeIncomingFile.expectedSize > 0 ? resumeOffset / activeIncomingFile.expectedSize : 0
             );
             if (dc.readyState === 'open') {
-              dc.send(JSON.stringify({ t: 'file:accept', id: msg.id }));
+              dc.send(
+                JSON.stringify({
+                  t: 'file:accept',
+                  id: msg.id,
+                  creditWindowBytes: FILE_CREDIT_WINDOW_BYTES,
+                  resumeOffset,
+                })
+              );
             }
           }).catch((err) => {
             console.error('[AirDesk FileRecv] file:offer error:', err);
@@ -402,6 +609,8 @@ export function createFileTransferManager({
               }
               return;
             }
+            const flushed = await flushIncomingFileBatch(cur, true);
+            if (!flushed) return;
             const res = await airdeskAPI.fileRecvEnd(cur.id, true);
             if (res && res.ok) {
               updateFileTransferUi('接收完成：' + (res.finalName || cur.name), 1);
@@ -435,11 +644,33 @@ export function createFileTransferManager({
             console.error('[AirDesk FileRecv] file:done error:', err);
           });
         } else if (t === 'file:cancel') {
+          if (activeOutgoingTransfer && (!msg.id || activeOutgoingTransfer.id === msg.id)) {
+            const reason = msg.reason || '对方取消了文件传输';
+            activeOutgoingTransfer.cancelled = true;
+            activeOutgoingTransfer.cancelReason = reason;
+            if (typeof activeOutgoingTransfer.notifyCredit === 'function') {
+              const fn = activeOutgoingTransfer.notifyCredit;
+              activeOutgoingTransfer.notifyCredit = null;
+              fn();
+            }
+            if (pendingOutgoingOffer && (!msg.id || pendingOutgoingOffer.id === msg.id)) {
+              const p = pendingOutgoingOffer;
+              pendingOutgoingOffer = null;
+              p.reject(new Error(reason));
+            }
+            if (pendingOutgoingAck && (!msg.id || pendingOutgoingAck.id === msg.id)) {
+              const p = pendingOutgoingAck;
+              pendingOutgoingAck = null;
+              p.reject(new Error(reason));
+            }
+          }
           incomingFileWriteChain = incomingFileWriteChain.then(async () => {
             const cur = activeIncomingFile;
             if (cur && (!msg.id || cur.id === msg.id)) {
               if (cur.timer) clearTimeout(cur.timer);
               activeIncomingFile = null;
+              cur.pendingChunks = [];
+              cur.pendingBytes = 0;
               if (cur.kind !== 'clipboard_image') {
                 await airdeskAPI.fileRecvEnd(cur.id, false);
                 updateFileTransferUi('对方取消了文件传输：' + cur.name, -1);
@@ -479,24 +710,11 @@ export function createFileTransferManager({
           cur.receivedBytes += u8.byteLength;
           return;
         }
-        const res = await airdeskAPI.fileRecvChunk(cur.id, u8);
-        if (!res || !res.ok) {
-          activeIncomingFile = null;
-          await airdeskAPI.fileRecvEnd(cur.id, false);
-          updateFileTransferUi('接收失败：' + ((res && res.reason) || '分片写入失败'), -1);
-          if (dc.readyState === 'open') {
-            dc.send(JSON.stringify({ t: 'file:cancel', id: cur.id, reason: (res && res.reason) || 'write_error' }));
-          }
-          return;
-        }
-        cur.receivedBytes = res.receivedBytes;
-        const nowTs = Date.now();
-        if (nowTs - cur.lastUiAt >= 80 || cur.receivedBytes >= cur.expectedSize) {
-          cur.lastUiAt = nowTs;
-          updateFileTransferUi(
-            '正在接收手机文件：' + cur.name + ' (' + formatFileBytes(cur.receivedBytes) + ' / ' + formatFileBytes(cur.expectedSize) + ')',
-            cur.expectedSize > 0 ? cur.receivedBytes / cur.expectedSize : 1
-          );
+        resetIncomingFileIdleTimer(cur);
+        cur.pendingChunks.push(new Uint8Array(u8));
+        cur.pendingBytes += u8.byteLength;
+        if (cur.pendingBytes >= FILE_RECV_BATCH_BYTES) {
+          await flushIncomingFileBatch(cur, false);
         }
       }).catch((err) => {
         console.error('[AirDesk FileRecv] chunk write error:', err);
@@ -585,7 +803,7 @@ export function createFileTransferManager({
     }
     if (staleIncoming && staleIncoming.kind !== 'clipboard_image' && airdeskAPI.fileRecvEnd) {
       incomingFileWriteChain = incomingFileWriteChain
-        .then(() => airdeskAPI.fileRecvEnd(staleIncoming.id, false))
+        .then(() => airdeskAPI.fileRecvEnd(staleIncoming.id, false, { keepForResume: true }))
         .catch(() => {});
     }
     updateFileTransferUi('等待建立 WebRTC 连接后可互传文件（单文件上限 500MB）', -1);

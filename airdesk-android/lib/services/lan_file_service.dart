@@ -98,12 +98,12 @@ class LanFileService {
       final res = await req.close().timeout(const Duration(seconds: 6));
       final body = await utf8.decoder.bind(res).join();
       final json = jsonDecode(body) as Map<String, dynamic>;
-      if (res.statusCode == 401) {
+      if (res.statusCode == 401 || res.statusCode == 403) {
         return (
           ok: false,
           authRequired: true,
           files: <LanRemoteFile>[],
-          error: (json['error'] ?? '需要 6 位配对码').toString(),
+          error: (json['error'] ?? '请先建立已审批连接后再传文件').toString(),
         );
       }
       if (res.statusCode != 200 || json['ok'] != true) {
@@ -177,12 +177,12 @@ class LanFileService {
       final res = await req.close().timeout(idleTimeout);
       final body = await utf8.decoder.bind(res).join().timeout(idleTimeout);
       final json = jsonDecode(body) as Map<String, dynamic>;
-      if (res.statusCode == 401) {
+      if (res.statusCode == 401 || res.statusCode == 403) {
         return (
           ok: false,
           authRequired: true,
           savedName: file.name,
-          error: (json['error'] ?? '需要 6 位配对码').toString(),
+          error: (json['error'] ?? '请先建立已审批连接后再传文件').toString(),
         );
       }
       if (res.statusCode != 200 || json['ok'] != true) {
@@ -249,12 +249,12 @@ class LanFileService {
       final req = await client.getUrl(uri);
       _attachAuthHeaders(req.headers, token, pin);
       final res = await req.close().timeout(idleTimeout);
-      if (res.statusCode == 401) {
+      if (res.statusCode == 401 || res.statusCode == 403) {
         return (
           ok: false,
           authRequired: true,
           displayPath: '',
-          error: '需要 6 位配对码',
+          error: '请先建立已审批连接后再传文件',
         );
       }
       if (res.statusCode != 200) {

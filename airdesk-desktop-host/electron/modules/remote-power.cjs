@@ -1,4 +1,10 @@
 const { execFile } = require('child_process');
+const path = require('path');
+
+function resolveWinSystem32Exe(exeName) {
+  const sysRoot = process.env.SystemRoot || 'C:\\Windows';
+  return path.join(sysRoot, 'System32', exeName);
+}
 
 const VALID_POWER_ACTIONS = Object.freeze(['lock', 'sleep', 'restart']);
 const VALID_POWER_ACTION_SET = new Set(VALID_POWER_ACTIONS);
@@ -69,7 +75,7 @@ function createRemotePowerManager({
   }
 
   async function defaultExecLock() {
-    await runExecFile('rundll32.exe', ['user32.dll,LockWorkStation']);
+    await runExecFile(resolveWinSystem32Exe('rundll32.exe'), ['user32.dll,LockWorkStation']);
   }
 
   async function defaultExecSleep() {
@@ -94,7 +100,7 @@ function createRemotePowerManager({
   }
 
   async function defaultExecRestart() {
-    await runExecFile('shutdown.exe', ['/r', '/t', '3']);
+    await runExecFile(resolveWinSystem32Exe('shutdown.exe'), ['/r', '/t', '3']);
   }
 
   async function execute(action, opts = {}) {

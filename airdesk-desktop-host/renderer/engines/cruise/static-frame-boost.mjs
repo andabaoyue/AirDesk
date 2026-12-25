@@ -17,13 +17,13 @@ export const STATIC_BOOST_STATES = Object.freeze({
 });
 
 export function createStaticFrameBoostController({
-  enterDelayMs = 2000,
-  boostFps = 12,
+  enterDelayMs = 4000,
+  boostFps = 15,
   cooldownMs = 1500,
   lowMotionRatio = 0.22,
   wakeMotionRatio = 0.45,
 } = {}) {
-  const clampedBoostFps = Math.max(8, Math.min(12, Math.round(Number(boostFps) || 12)));
+  const clampedBoostFps = Math.max(8, Math.min(15, Math.round(Number(boostFps) || 15)));
   let enabled = true;
 
   const state = {
@@ -58,9 +58,10 @@ export function createStaticFrameBoostController({
   }
 
   function computeBoostTargetKbps(currentTargetKbps, baseMaxKbps) {
-    const cur = Math.max(500, Number(currentTargetKbps) || 3500);
+    const cur = Math.max(500, Number(currentTargetKbps) || 2200);
     const base = Math.max(cur, Number(baseMaxKbps) || cur);
-    return Math.min(base, Math.max(cur, 3500));
+    // B2-8: Dynamic weak-net boost step instead of hardcoded 3500 kbps floor.
+    return Math.min(base, Math.max(Math.round(cur * 1.25), 2200));
   }
 
   function evaluate({

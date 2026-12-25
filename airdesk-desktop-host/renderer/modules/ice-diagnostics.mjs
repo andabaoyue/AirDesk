@@ -49,12 +49,14 @@ export function parseIceCandidate(raw) {
 
 export function isProxyTunIpv4(addr) {
   const s = String(addr || '').trim();
+  if (/^fdfe:dcba:9876:/i.test(s)) return true;
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(s);
   if (!m) return false;
   const a = Number(m[1]);
   const b = Number(m[2]);
-  // 198.18.0.0/15 (RFC 2544 benchmarking range, commonly used by Clash/Mihomo Fake-IP TUN)
-  return a === 198 && (b === 18 || b === 19);
+  // 198.18.0.0/15 (RFC 2544, Clash/Mihomo Fake-IP TUN) or 172.19.0.1/2 (sing-box/Mihomo default TUN)
+  if (a === 198 && (b === 18 || b === 19)) return true;
+  return a === 172 && b === 19 && Number(m[3]) === 0 && (Number(m[4]) === 1 || Number(m[4]) === 2);
 }
 
 export function isPublicIpv6(addr) {

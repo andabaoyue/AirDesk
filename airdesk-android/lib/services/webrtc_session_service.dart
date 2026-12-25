@@ -9,6 +9,7 @@ import 'display_mode_selector.dart';
 import 'engines/cruise_cas_shader.dart';
 import 'engines/cruise_engine.dart';
 import 'engines/mach_engine.dart';
+import 'engines/mach_packet.dart';
 import 'engines/stream_engine.dart';
 import 'file_transfer_manager.dart';
 import 'jitter_buffer_guard.dart';
@@ -17,6 +18,7 @@ import 'scrypt_helper.dart';
 import 'sdp_helper.dart';
 import 'storage_service.dart';
 import 'tablet_layout.dart';
+import 'traffic_meter.dart';
 
 enum SessionPhase {
   idle,
@@ -129,6 +131,177 @@ class WebRtcSessionService extends ChangeNotifier {
 
   HostVideoEncoders? hostVideoEncoders;
   String remoteHostPlatform = '';
+  Map<String, dynamic>? hostMachNative;
+  final TrafficMeter _trafficMeter = TrafficMeter();
+  int get sessionRxBytes => _trafficMeter.rxBytes;
+  int get sessionTxBytes => _trafficMeter.txBytes;
+  int get sessionTotalTrafficBytes => _trafficMeter.totalBytes;
+  double get currentRxBytesPerSec => _trafficMeter.rxBytesPerSec;
+  double get currentTxBytesPerSec => _trafficMeter.txBytesPerSec;
+
+  Future<void> _flushTrafficSession() async {
+    final rec = _trafficMeter.finishSession();
+    if (rec != null) {
+      await storage.recordTrafficSession(rec);
+    }
+  }
+  int? machNativeTextureId;
+  int machNativeWidth = 0;
+  int machNativeHeight = 0;
+  String machActivePipeline = 'mach_webrtc';
+  String machActiveChroma = '420';
+  int machActiveBitDepth = 8;
+  String machActiveFallbackReason = '';
+  RTCDataChannel? _machVideoDc;
+  MachFrameReassembler? _machReassembler;
+  Timer? _machFirstFrameTimer;
+  bool _machFirstFrameReceived = false;
+  Timer? _machFirstFramePliRetryTimer;
+  int _machDiagPrevAtMs = 0;
+  int _machDiagPrevDecodedFrames = 0;
+  int _machDiagPrevBytesRx = 0;
+  StreamSubscription<Map<String, dynamic>>? _machNativeEventSub;
+
+  String get machPipelineBadgeLabel {
+    if (machActivePipeline != 'mach_native') {
+      return 'Mach WebRTC (4:2:0)';
+    }
+    final chroma = machActiveChroma == '444' ? '4:4:4' : '4:2:0';
+    return machActiveBitDepth == 10
+        ? 'Mach Native ($chroma · 10-bit)'
+        : 'Mach Native ($chroma)';
+  }
+
+  void requestMachPli(String reason) {
+    sendReliable({'t': 'video:pli', 'reason': reason});
+  }
+
+  void _ensureMachNativeEventSub() {
+    if (_machNativeEventSub != null) return;
+    try {
+      _machNativeEventSub = NativeBridge.appIntents.listen((evt) {
+        final kind = evt['kind']?.toString() ?? '';
+        if (kind == 'mach_surface_recreated') {
+          if (machActivePipeline == 'mach_native') {
+            requestMachPli('surface_recreated');
+          }
+        } else if (kind == 'mach_request_pli') {
+          if (machActivePipeline == 'mach_native') {
+            requestMachPli(evt['reason']?.toString() ?? 'decoder_pli');
+          }
+        } else if (kind == 'mach_format_changed') {
+          if (machActivePipeline == 'mach_native') {
+            final w = (evt['width'] as num?)?.toInt() ?? 0;
+            final h = (evt['height'] as num?)?.toInt() ?? 0;
+            if (w > 0 && h > 0 && (w != machNativeWidth || h != machNativeHeight)) {
+              machNativeWidth = w;
+              machNativeHeight = h;
+              notifyListeners();
+            }
+          }
+        } else if (kind == 'mach_decoder_error') {
+          if (machActivePipeline == 'mach_native') {
+            _deactivateMachNative('android_decoder_error', notifyHost: true);
+          }
+        }
+      }, onError: (_) {});
+    } catch (_) {}
+  }
+
+  void _deactivateMachNative(String reason, {bool notifyHost = false}) {
+    _machFirstFrameTimer?.cancel();
+    _machFirstFrameTimer = null;
+    _machFirstFramePliRetryTimer?.cancel();
+    _machFirstFramePliRetryTimer = null;
+    _machFirstFrameReceived = false;
+    _machDiagPrevAtMs = 0;
+    _machDiagPrevDecodedFrames = 0;
+    _machDiagPrevBytesRx = 0;
+    final wasActive = machActivePipeline == 'mach_native' || machNativeTextureId != null;
+    _machReassembler?.reset();
+    _machReassembler = null;
+    final dc = _machVideoDc;
+    _machVideoDc = null;
+    if (dc != null) {
+      unawaited(dc.close().catchError((_) {}));
+    }
+    if (wasActive) {
+      unawaited(NativeBridge.machDecoderStop());
+    }
+    machNativeTextureId = null;
+    machNativeWidth = 0;
+    machNativeHeight = 0;
+    machActivePipeline = 'mach_webrtc';
+    machActiveChroma = '420';
+    machActiveBitDepth = 8;
+    machActiveFallbackReason =
+        (reason == 'rtc_cleanup' || reason.isEmpty) ? '' : reason;
+    if (notifyHost && wasActive) {
+      sendReliable({
+        't': 'mach:fallback',
+        'reason': reason.isNotEmpty ? reason : 'android_fallback',
+        'fromPipeline': 'mach_native',
+        'toPipeline': 'mach_webrtc',
+      });
+    }
+    notifyListeners();
+  }
+
+  Future<void> _activateMachNativeFromConfig(Map<String, dynamic> d) async {
+    final myGen = _rtcGen;
+    _ensureMachNativeEventSub();
+    final codec = (d['codec'] ?? 'hevc').toString();
+    final chroma = d['chroma']?.toString() == '444' ? '444' : '420';
+    final bitDepth = (d['bitDepth'] as num?)?.toInt() == 10 ? 10 : 8;
+    final txW = telemetry.txW;
+    final txH = telemetry.txH;
+    final fallbackW = (txW != null && txW > 0) ? txW : 1920;
+    final fallbackH = (txH != null && txH > 0) ? txH : 1080;
+    final width = (d['width'] as num?)?.toInt() ?? fallbackW;
+    final height = (d['height'] as num?)?.toInt() ?? fallbackH;
+    final texId = await NativeBridge.machDecoderStart(
+      codec: codec,
+      width: width,
+      height: height,
+    );
+    if (_manualDisconnect || myGen != _rtcGen || engineMode != EngineMode.mach) {
+      if (texId != null) {
+        unawaited(NativeBridge.machDecoderStop());
+      }
+      return;
+    }
+    if (texId == null) {
+      _deactivateMachNative('android_decoder_start_failed', notifyHost: true);
+      return;
+    }
+    machNativeTextureId = texId;
+    machNativeWidth = width;
+    machNativeHeight = height;
+    machActivePipeline = 'mach_native';
+    machActiveChroma = chroma;
+    machActiveBitDepth = bitDepth;
+    machActiveFallbackReason = '';
+    _machFirstFrameReceived = false;
+    _machFirstFrameTimer?.cancel();
+    _machFirstFramePliRetryTimer?.cancel();
+    _machDiagPrevAtMs = 0;
+    _machDiagPrevDecodedFrames = 0;
+    _machDiagPrevBytesRx = 0;
+    // B5-5: Request initial IDR immediately after decoder activation and retry once at 300ms; relax timeout to 5s.
+    requestMachPli('mach_config_ready');
+    _machFirstFramePliRetryTimer = Timer(const Duration(milliseconds: 300), () {
+      _machFirstFramePliRetryTimer = null;
+      if (machActivePipeline == 'mach_native' && !_machFirstFrameReceived) {
+        requestMachPli('mach_config_retry');
+      }
+    });
+    _machFirstFrameTimer = Timer(const Duration(seconds: 5), () {
+      if (machActivePipeline == 'mach_native' && !_machFirstFrameReceived) {
+        _deactivateMachNative('first_frame_timeout', notifyHost: true);
+      }
+    });
+    notifyListeners();
+  }
   CruiseCasLevel cruiseCasLevel = CruiseCasLevel.off;
   bool cruiseSmartHevcEnabled = true;
   bool cruiseRuntimeHevcBlocked = false;
@@ -249,6 +422,7 @@ class WebRtcSessionService extends ChangeNotifier {
     bool rebuildIfCodecChanged = true,
   }) async {
     final prevCodec = machConfig.codecPreference;
+    final prevPipeline = machConfig.pipelinePreference;
     machConfig = next;
     await storage.setMachConfig(next);
     machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -256,6 +430,14 @@ class WebRtcSessionService extends ChangeNotifier {
     if (engineMode == EngineMode.mach &&
         phase == SessionPhase.connected &&
         wsOpen) {
+      if (prevPipeline != next.pipelinePreference) {
+        if (next.pipelinePreference == 'webrtc_only') {
+          _deactivateMachNative('user_webrtc_only', notifyHost: true);
+          return;
+        }
+        await switchEngineMode(EngineMode.mach, force: false);
+        return;
+      }
       if (rebuildIfCodecChanged && prevCodec != next.codecPreference) {
         await switchEngineMode(EngineMode.mach, force: false);
         return;
@@ -679,6 +861,7 @@ class WebRtcSessionService extends ChangeNotifier {
           wsGen: myWsGen,
         ).catchError((Object err, StackTrace _) async {
           if (_manualDisconnect || _ws != sock || _wsGen != myWsGen) return;
+          await _flushTrafficSession();
           await _cleanupRtc();
           _setPhase(SessionPhase.error, '信令处理异常：$err');
         });
@@ -714,6 +897,7 @@ class WebRtcSessionService extends ChangeNotifier {
           return;
         }
         if (!_manualDisconnect && phase != SessionPhase.error) {
+          unawaited(_flushTrafficSession());
           _cleanupRtc();
           _setPhase(SessionPhase.disconnected, '信令连接已断开');
         }
@@ -753,6 +937,7 @@ class WebRtcSessionService extends ChangeNotifier {
       _pendingIceRestartAfterWs = false;
       _pendingIceRestartTimer?.cancel();
       _pendingIceRestartTimer = null;
+      unawaited(_flushTrafficSession());
       unawaited(_cleanupRtc().then((_) {
         if (!_manualDisconnect) {
           _setPhase(SessionPhase.disconnected, '信令连接已断开');
@@ -1230,6 +1415,9 @@ class WebRtcSessionService extends ChangeNotifier {
           (rawHostPlat == 'win32' || rawHostPlat == 'darwin' || rawHostPlat == 'linux')
               ? rawHostPlat
               : '';
+      hostMachNative = msg['hostMachNative'] is Map
+          ? Map<String, dynamic>.from(msg['hostMachNative'] as Map)
+          : null;
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -1280,6 +1468,9 @@ class WebRtcSessionService extends ChangeNotifier {
       if (readyPlat == 'win32' || readyPlat == 'darwin' || readyPlat == 'linux') {
         remoteHostPlatform = readyPlat;
       }
+      if (msg['hostMachNative'] is Map) {
+        hostMachNative = Map<String, dynamic>.from(msg['hostMachNative'] as Map);
+      }
       cruiseRuntimeHevcBlocked = false;
       _codecFallbackInFlight = false;
       machFallbackNotice = currentMachCaps?.fallbackReason;
@@ -1325,6 +1516,7 @@ class WebRtcSessionService extends ChangeNotifier {
       notifyListeners();
     } else if (type == 'session:closed') {
       final reason = (msg['reason'] ?? '电脑端已关闭共享').toString();
+      await _flushTrafficSession();
       await _cleanupRtc();
       _setPhase(SessionPhase.disconnected, reason);
     }
@@ -1525,6 +1717,78 @@ class WebRtcSessionService extends ChangeNotifier {
     if (isStale()) return;
     _fileTransfer.attachChannel(fileDc, isStale: isStale);
 
+    if (!_trafficMeter.active) {
+      _trafficMeter.startSession(
+        hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
+        hostId: _activeHostId ?? '',
+        engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+        route: telemetry.routeTransport,
+      );
+    } else {
+      _trafficMeter.commitSegment();
+      _trafficMeter.updateMeta(
+        hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
+        hostId: _activeHostId ?? '',
+        engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+      );
+    }
+
+    final wantsMachNative = engineMode == EngineMode.mach &&
+        hostMachNative?['supported'] == true &&
+        machConfig.pipelinePreference != 'webrtc_only';
+    if (wantsMachNative) {
+      final machDc = await pc.createDataChannel(
+        'mach-video',
+        RTCDataChannelInit()
+          ..ordered = false
+          ..maxRetransmits = 1,
+      );
+      if (isStale()) return;
+      _machVideoDc = machDc;
+      _machReassembler = MachFrameReassembler(
+        pliStormThreshold: 10,
+        onFrame: (assembled) {
+          if (isStale() || machActivePipeline != 'mach_native') return;
+          if (!_machFirstFrameReceived) {
+            _machFirstFrameReceived = true;
+            _machFirstFrameTimer?.cancel();
+            _machFirstFrameTimer = null;
+            _machFirstFramePliRetryTimer?.cancel();
+            _machFirstFramePliRetryTimer = null;
+          }
+          if (assembled.width > 0 &&
+              assembled.height > 0 &&
+              (assembled.width != machNativeWidth || assembled.height != machNativeHeight)) {
+            machNativeWidth = assembled.width;
+            machNativeHeight = assembled.height;
+            notifyListeners();
+          }
+          unawaited(NativeBridge.sendMachVideoFrame(assembled.toNativeBinaryEnvelope()));
+        },
+        onRequestPli: (reason, lastFrameId) {
+          sendReliable({
+            't': 'video:pli',
+            'reason': reason,
+            'lastFrameId': lastFrameId,
+          });
+        },
+        onPliStorm: (_, reason) {
+          _deactivateMachNative('pli_storm_$reason', notifyHost: true);
+        },
+      );
+      machDc.onMessage = (RTCDataChannelMessage message) {
+        if (isStale() || !message.isBinary || machActivePipeline != 'mach_native') return;
+        _machReassembler?.pushPacket(message.binary);
+      };
+      machDc.onDataChannelState = (state) {
+        if (isStale()) return;
+        if (state == RTCDataChannelState.RTCDataChannelClosed &&
+            machActivePipeline == 'mach_native') {
+          _deactivateMachNative('mach_dc_closed', notifyHost: false);
+        }
+      };
+    }
+
     reliableDc.onDataChannelState = (state) async {
       if (isStale()) return;
       if (state == RTCDataChannelState.RTCDataChannelOpen) {
@@ -1534,6 +1798,14 @@ class WebRtcSessionService extends ChangeNotifier {
         final isOverlay = _activeHostIp != null && isOverlayHost(_activeHostIp!);
         if (engineMode == EngineMode.mach) {
           unawaited(_evaluateMachTrafficGuard(routeIsRelay: _forceTurnRelay));
+          if (wantsMachNative && _machVideoDc != null) {
+            sendReliable(
+              const MachStreamEngine().buildMachHelloPayload(
+                decoderCaps: decoderCaps,
+                machConfig: machConfig,
+              ),
+            );
+          }
         } else {
           final preset = await storage.getScenePreset();
           if (isStale()) return;
@@ -1795,6 +2067,25 @@ class WebRtcSessionService extends ChangeNotifier {
     } else if (t == 'privacy:state') {
       privacyCurtain = PrivacyCurtainState.fromJson(d);
       notifyListeners();
+    } else if (t == 'mach:config') {
+      final accepted = d['accepted'] == true && d['pipeline']?.toString() == 'mach_native';
+      if (accepted) {
+        unawaited(_activateMachNativeFromConfig(d));
+      } else {
+        _deactivateMachNative(
+          (d['fallbackReason'] ?? 'host_declined').toString(),
+          notifyHost: false,
+        );
+      }
+    } else if (t == 'mach:state') {
+      if (d['pausedReason']?.toString() == 'secure_desktop') {
+        _emitToast('远端进入安全桌面，等待恢复画面...');
+      }
+    } else if (t == 'mach:fallback') {
+      _deactivateMachNative(
+        (d['reason'] ?? 'host_fallback').toString(),
+        notifyHost: false,
+      );
     }
   }
 
@@ -1803,14 +2094,128 @@ class WebRtcSessionService extends ChangeNotifier {
     try {
       final stats = await _pc!.getStats();
       StatsReport? inStat;
+      String? selectedPairId;
+      StatsReport? activePair;
+      final localCands = <String, Map<dynamic, dynamic>>{};
+      final remoteCands = <String, Map<dynamic, dynamic>>{};
+      final candidatePairs = <String, StatsReport>{};
       for (final s in stats) {
         if (s.type == 'inbound-rtp') {
           final kind = (s.values['kind'] ?? s.values['mediaType'] ?? '').toString();
           if (kind == 'video') {
             inStat = s;
-            break;
+          }
+        } else if (s.type == 'transport') {
+          final spid = (s.values['selectedCandidatePairId'] ?? '').toString();
+          if (spid.isNotEmpty) selectedPairId = spid;
+        } else if (s.type == 'local-candidate') {
+          localCands[s.id] = s.values;
+        } else if (s.type == 'remote-candidate') {
+          remoteCands[s.id] = s.values;
+        } else if (s.type == 'candidate-pair') {
+          candidatePairs[s.id] = s;
+          final state = (s.values['state'] ?? '').toString();
+          final nominated = s.values['nominated'] == true || s.values['selected'] == true;
+          if (state == 'succeeded' && (nominated || activePair == null)) {
+            activePair = s;
           }
         }
+      }
+
+      final chosenPair =
+          (selectedPairId != null ? candidatePairs[selectedPairId] : null) ?? activePair;
+
+      final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+      String routeTransport = telemetry.routeTransport;
+      if (chosenPair != null) {
+        try {
+          final lc = localCands[(chosenPair.values['localCandidateId'] ?? '').toString()];
+          final rc = remoteCands[(chosenPair.values['remoteCandidateId'] ?? '').toString()];
+          final lType = (lc?['candidateType'] ?? '').toString().toLowerCase();
+          final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
+          final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
+          final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
+          if (lType == 'relay' || rType == 'relay') {
+            routeTransport = 'TURN 中继';
+          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
+            routeTransport = 'Tailscale';
+          } else if (!isRelayConn) {
+            routeTransport = 'LAN 直连';
+          } else {
+            routeTransport = 'P2P 直连';
+          }
+        } catch (_) {}
+
+        final pairRx = (chosenPair.values['bytesReceived'] as num?)?.toInt() ?? 0;
+        final pairTx = (chosenPair.values['bytesSent'] as num?)?.toInt() ?? 0;
+        if (pairRx > 0 || pairTx > 0) {
+          _trafficMeter.updateMeta(
+            engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+            route: routeTransport,
+          );
+          _trafficMeter.updateCounters(pairRx, pairTx, pairId: chosenPair.id);
+          if (inStat == null) {
+            if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
+              unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
+            }
+            if (routeTransport != telemetry.routeTransport) {
+              telemetry = telemetry.copyWithRx(routeTransport: routeTransport);
+            }
+            notifyListeners();
+          }
+        }
+      }
+      // B5-6: Report Mach Native 1Hz App-RTT & decoder/reassembler telemetry BEFORE the inStat == null guard,
+      // because WebRTC still keeps a frozen inbound-rtp transceiver while Mach Native owns the video stream.
+      if (machActivePipeline == 'mach_native') {
+        final rttSec = (chosenPair?.values['currentRoundTripTime'] as num?)?.toDouble();
+        final rttMs = rttSec != null && rttSec.isFinite && rttSec >= 0 ? (rttSec * 1000).round() : null;
+        Map<String, dynamic> decStats = const {};
+        try {
+          decStats = await NativeBridge.machDecoderGetStats();
+        } catch (_) {}
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        final decTotal = (decStats['decodedFrames'] as num?)?.toInt() ?? 0;
+        final pairRxBytes = (chosenPair?.values['bytesReceived'] as num?)?.toInt() ?? 0;
+        double rxFps = 0;
+        int rxKbps = 0;
+        if (_machDiagPrevAtMs > 0 && nowMs > _machDiagPrevAtMs) {
+          final dtSec = (nowMs - _machDiagPrevAtMs) / 1000.0;
+          if (dtSec > 0) {
+            rxFps = ((decTotal - _machDiagPrevDecodedFrames).clamp(0, 100000) / dtSec);
+            rxKbps = (((pairRxBytes - _machDiagPrevBytesRx).clamp(0, 1 << 30) * 8) / dtSec / 1000.0).round();
+          }
+        }
+        _machDiagPrevAtMs = nowMs;
+        _machDiagPrevDecodedFrames = decTotal;
+        _machDiagPrevBytesRx = pairRxBytes;
+        final roundedRxFps = (rxFps * 10).round() / 10;
+        final outW = (decStats['width'] as num?)?.toInt() ?? machNativeWidth;
+        final outH = (decStats['height'] as num?)?.toInt() ?? machNativeHeight;
+        final reasm = _machReassembler;
+        telemetry = telemetry.copyWithRx(
+          rxFps: roundedRxFps,
+          rttMs: rttMs,
+          rxW: outW,
+          rxH: outH,
+          routeTransport: routeTransport,
+        );
+        notifyListeners();
+        sendReliable({
+          't': 'diag:rx',
+          'pipeline': 'mach_native',
+          'rttMs': rttMs,
+          'rxFps': roundedRxFps,
+          'rxKbps': rxKbps,
+          'decQueueDrops': (decStats['droppedFrames'] as num?)?.toInt() ?? 0,
+          'reasmDrops': reasm?.droppedFrames ?? 0,
+          'reasmPlis': reasm?.recentPliCount ?? 0,
+          'reorderGraceTriggers': reasm?.reorderGraceTriggers ?? 0,
+          'reorderGraceMaxWaitMs': reasm?.reorderGraceMaxWaitMs ?? 0,
+          'w': outW,
+          'h': outH,
+        });
+        return;
       }
       if (inStat == null) return;
 
@@ -1885,7 +2290,6 @@ class WebRtcSessionService extends ChangeNotifier {
       final roundedRxFps = rxFps != null ? double.parse(rxFps.toStringAsFixed(1)) : null;
       final roundedDecodeMs = decodeMs != null ? double.parse(decodeMs.toStringAsFixed(2)) : null;
 
-      final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
       final isOverlayConn = !isRelayConn && _activeHostIp != null && isOverlayHost(_activeHostIp!);
       final isWanPath = isRelayConn || isOverlayConn;
       final jbDecision = _jbGuard.evaluate(
@@ -1921,42 +2325,6 @@ class WebRtcSessionService extends ChangeNotifier {
           }
         }
       }
-
-      String routeTransport = telemetry.routeTransport;
-      try {
-        StatsReport? activePair;
-        final localCands = <String, Map<dynamic, dynamic>>{};
-        final remoteCands = <String, Map<dynamic, dynamic>>{};
-        for (final s in stats) {
-          if (s.type == 'local-candidate') {
-            localCands[s.id] = s.values;
-          } else if (s.type == 'remote-candidate') {
-            remoteCands[s.id] = s.values;
-          } else if (s.type == 'candidate-pair') {
-            if (s.values['nominated'] == true || s.values['state'] == 'succeeded') {
-              activePair ??= s;
-              if (s.values['nominated'] == true) activePair = s;
-            }
-          }
-        }
-        if (activePair != null) {
-          final lc = localCands[(activePair.values['localCandidateId'] ?? '').toString()];
-          final rc = remoteCands[(activePair.values['remoteCandidateId'] ?? '').toString()];
-          final lType = (lc?['candidateType'] ?? '').toString().toLowerCase();
-          final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
-          final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
-          final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
-          if (lType == 'relay' || rType == 'relay') {
-            routeTransport = 'TURN 中继';
-          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
-            routeTransport = 'Tailscale';
-          } else if (!isRelayConn) {
-            routeTransport = 'LAN 直连';
-          } else {
-            routeTransport = 'P2P 直连';
-          }
-        }
-      } catch (_) {}
 
       if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
         unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
@@ -2260,6 +2628,7 @@ class WebRtcSessionService extends ChangeNotifier {
   Future<void> sendLocalFile(PickedLocalFile file) => _fileTransfer.sendLocalFile(file);
 
   Future<void> _cleanupRtc() async {
+    _deactivateMachNative('rtc_cleanup', notifyHost: false);
     _iceRestartTimer?.cancel();
     _iceRestartTimer = null;
     _iceRestartWatchdogTimer?.cancel();
@@ -2355,6 +2724,7 @@ class WebRtcSessionService extends ChangeNotifier {
       _ws = null;
     }
     await _cleanupRtc();
+    await _flushTrafficSession();
     unawaited(NativeBridge.setNetworkFilterMode(dropTailscaleTunForTurn: false));
     unawaited(NativeBridge.clearClipboardImageCache());
     if (!silent) {
@@ -2414,6 +2784,8 @@ class WebRtcSessionService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _machNativeEventSub?.cancel();
+    _machNativeEventSub = null;
     final wasInit = _rendererInitialized;
     _rendererInitialized = false;
     disconnect(silent: true);

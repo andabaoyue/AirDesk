@@ -53,6 +53,14 @@ jobs:
         run: npm ci
       - run: npm test
       - run: npm run prebuild:win
+      - run: npm run prebuild:mach-win
+      - run: native\airdesk-mach-encoder.exe --self-test
+      - run: native\airdesk-mach-encoder.exe --probe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airdesk-mach-encoder-win-x64
+          path: airdesk-desktop-host/native/airdesk-mach-encoder.exe
+          retention-days: 7
 
   desktop-mac-check:
     name: Desktop macOS Tests & Apple Silicon Helper Build
@@ -94,3 +102,5 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
+      - name: Verify Android Kotlin compilation
+        run: flutter build apk --debug --target-platform android-arm64

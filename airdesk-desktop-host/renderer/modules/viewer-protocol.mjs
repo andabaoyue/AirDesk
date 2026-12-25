@@ -55,12 +55,12 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
   office: {
     id: 'office',
     group: 'wan',
-    label: '异地办公 (1080p 60fps · 8M · 20ms)',
+    label: '异地办公 (1080p 60fps · 8M · 10ms)',
     resolution: '1080p',
     fps: 60,
     maxBitrateKbps: 8000,
     contentHint: 'detail',
-    latencyMode: 'balanced',
+    latencyMode: 'wan_low',
   },
   wan_eco: {
     id: 'wan_eco',
@@ -203,6 +203,27 @@ export function parseViewerDisplaySwitchHotkey(input) {
   return null;
 }
 
+/**
+ * Matches the local Pointer Lock toggle hotkey: Ctrl+Alt+Shift+L (keydown).
+ * Works with both Electron before-input-event objects and DOM KeyboardEvent objects.
+ */
+export function isViewerPointerLockHotkey(input) {
+  if (!input || typeof input !== 'object') return false;
+  if (input.repeat === true || input.isAutoRepeat === true) return false;
+  const isKeyDown =
+    input.type === undefined || input.type === 'keyDown' || input.type === 'keydown';
+  if (!isKeyDown) return false;
+  const ctrl = !!(input.control || input.ctrlKey);
+  const alt = !!(input.alt || input.altKey);
+  const shift = !!(input.shift || input.shiftKey);
+  const meta = !!(input.meta || input.metaKey);
+  if (!ctrl || !alt || !shift || meta) return false;
+  const code = typeof input.code === 'string' ? input.code : '';
+  if (code === 'KeyL') return true;
+  const key = typeof input.key === 'string' ? input.key : '';
+  return key.toLowerCase() === 'l';
+}
+
 export function computeNormalizedPoint({
   clientX,
   clientY,
@@ -293,6 +314,7 @@ export const VIEWER_DC_LABELS = Object.freeze({
   unreliable: 'input-unreliable',
   file: 'file-transfer',
   agent: 'agent-rpc',
+  machVideo: 'mach-video',
 });
 
 export const VIEWER_LATENCY_MODES = Object.freeze({

@@ -475,25 +475,35 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
   function ensureSecurityLoaded() {
     if (cachedSecurity) return cachedSecurity;
     const raw = readJsonSafe(securityPath);
-    const hasHash =
-      raw &&
-      typeof raw.salt === 'string' &&
-      /^[0-9a-f]{32}$/i.test(raw.salt) &&
-      typeof raw.hash === 'string' &&
-      /^[0-9a-f]{64}$/i.test(raw.hash);
+    const hasSalt = raw && typeof raw.salt === 'string' && /^[0-9a-f]{32}$/i.test(raw.salt);
+    const rawHash = raw && typeof raw.hash === 'string' ? raw.hash : '';
+    const wasPlaintext = /^[0-9a-f]{64}$/i.test(rawHash);
+    const decryptedHash = rawHash ? codec.decrypt(rawHash) : null;
+    const hasValidHash =
+      hasSalt && typeof decryptedHash === 'string' && /^[0-9a-f]{64}$/i.test(decryptedHash);
     cachedSecurity = {
-      salt: hasHash ? raw.salt : null,
-      hash: hasHash ? raw.hash : null,
+      salt: hasValidHash ? raw.salt : null,
+      hash: hasValidHash ? decryptedHash : null,
       failedAttempts: raw && Number.isFinite(raw.failedAttempts) ? Math.max(0, raw.failedAttempts) : 0,
       lockedUntilMs: raw && Number.isFinite(raw.lockedUntilMs) ? Math.max(0, raw.lockedUntilMs) : 0,
       updatedAt: raw && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
     };
+    // B6-8: Auto-upgrade legacy plaintext host-security.json hash to safeStorage ciphertext on first load.
+    if (hasValidHash && wasPlaintext && codec.isAvailable()) {
+      try {
+        persistSecurity();
+      } catch {}
+    }
     return cachedSecurity;
   }
 
   function persistSecurity() {
     const sec = ensureSecurityLoaded();
-    atomicWriteJson(securityPath, sec);
+    const diskSec = {
+      ...sec,
+      hash: sec.hash ? codec.encrypt(sec.hash) : null,
+    };
+    atomicWriteJson(securityPath, diskSec);
   }
 
   function formatRemainingLock(remainingSec) {

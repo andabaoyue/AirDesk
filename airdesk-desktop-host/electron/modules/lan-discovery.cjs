@@ -118,5 +118,6 @@ function discoverLanHosts({
 
 module.exports = {
   computeSubnetBroadcast,
+  collectDefaultBroadcastTargets,
   discoverLanHosts,
 };

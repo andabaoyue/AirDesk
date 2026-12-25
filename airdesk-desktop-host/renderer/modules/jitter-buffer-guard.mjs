@@ -9,21 +9,27 @@ export const JITTER_BUFFER_PROFILES = Object.freeze({
   }),
   ultra_low: Object.freeze({
     baseTargetMs: 0,
-    softMs: 150,
-    hardMs: 290,
-    healthyMs: 90,
+    softMs: 85,
+    hardMs: 160,
+    healthyMs: 45,
+    softCooldownMs: 3000,
+    hardCooldownMs: 8000,
   }),
   wan_low: Object.freeze({
     baseTargetMs: 10,
-    softMs: 165,
-    hardMs: 310,
-    healthyMs: 100,
+    softMs: 105,
+    hardMs: 195,
+    healthyMs: 55,
+    softCooldownMs: 3500,
+    hardCooldownMs: 10000,
   }),
   balanced: Object.freeze({
-    baseTargetMs: 20,
-    softMs: 210,
-    hardMs: 380,
-    healthyMs: 130,
+    baseTargetMs: 15,
+    softMs: 130,
+    hardMs: 240,
+    healthyMs: 70,
+    softCooldownMs: 4000,
+    hardCooldownMs: 12000,
   }),
   sharp_text: Object.freeze({
     baseTargetMs: 35,
@@ -164,10 +170,8 @@ export function createJitterBufferGuard() {
     ) {
       state.lastSoftHealAtMs = nowMs;
       state.softStreak = 0;
-      const targetMs = profile.baseTargetMs <= 15 ? 0 : profile.baseTargetMs;
-      if (targetMs === 0) {
-        state.clampedToZero = true;
-      }
+      const targetMs = 0;
+      state.clampedToZero = true;
       state.healCount += 1;
       return {
         action: 'soft_reclamp',

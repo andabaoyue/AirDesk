@@ -67,10 +67,11 @@ const airdeskAPI = Object.freeze({
   fileRecvBegin: (meta) => ipcRenderer.invoke('airdesk:file-recv-begin', meta),
   fileRecvChunk: (transferId, chunk) =>
     ipcRenderer.invoke('airdesk:file-recv-chunk', { transferId: String(transferId || ''), chunk }),
-  fileRecvEnd: (transferId, commit) =>
+  fileRecvEnd: (transferId, commit, opts) =>
     ipcRenderer.invoke('airdesk:file-recv-end', {
       transferId: String(transferId || ''),
       commit: Boolean(commit),
+      ...(opts && opts.keepForResume === true ? { keepForResume: true } : {}),
     }),
   openDownloadsFolder: () => ipcRenderer.invoke('airdesk:open-downloads-folder'),
   onLanFileReceived: (cb) => {
@@ -369,7 +370,12 @@ const airdeskAPI = Object.freeze({
   viewerComputePasswordProof: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-compute-password-proof', opts && typeof opts === 'object' ? opts : {}),
   viewerSetHotkeyCapture: (active) =>
-    ipcRenderer.invoke('airdesk:viewer-set-hotkey-capture', Boolean(active)),
+    ipcRenderer.invoke(
+      'airdesk:viewer-set-hotkey-capture',
+      active && typeof active === 'object'
+        ? { active: Boolean(active.active), pointerLockGameMode: Boolean(active.pointerLockGameMode) }
+        : Boolean(active)
+    ),
   viewerDiscoverLan: (opts) =>
     ipcRenderer.invoke('airdesk:viewer-discover-lan', opts && typeof opts === 'object' ? opts : {}),
   viewerSendWol: (opts) =>
@@ -435,6 +441,75 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:mac-permission-status', listener);
     return () => ipcRenderer.removeListener('airdesk:mac-permission-status', listener);
   },
+  machNativeProbe: (opts) =>
+    ipcRenderer.invoke('airdesk:mach-native-probe', opts && typeof opts === 'object' ? opts : {}),
+  machNativeStart: (opts) =>
+    ipcRenderer.invoke('airdesk:mach-native-start', opts && typeof opts === 'object' ? opts : {}),
+  machNativeStop: (reasonOrOpts) =>
+    ipcRenderer.invoke(
+      'airdesk:mach-native-stop',
+      reasonOrOpts && typeof reasonOrOpts === 'object'
+        ? {
+            reason: typeof reasonOrOpts.reason === 'string' ? reasonOrOpts.reason : 'stopped',
+            ...(Number.isSafeInteger(Number(reasonOrOpts.expectedGen))
+              ? { expectedGen: Number(reasonOrOpts.expectedGen) }
+              : {}),
+          }
+        : typeof reasonOrOpts === 'string'
+          ? reasonOrOpts
+          : 'stopped'
+    ),
+  machNativeReconfigure: (opts) =>
+    ipcRenderer.invoke(
+      'airdesk:mach-native-reconfigure',
+      opts && typeof opts === 'object' ? opts : {}
+    ),
+  machNativeRequestIdr: (reason) =>
+    ipcRenderer.invoke('airdesk:mach-native-idr', typeof reason === 'string' ? reason : 'pli'),
+  viewerGetTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-get-traffic-stats'),
+  viewerRecordTrafficSession: (entry) =>
+    ipcRenderer.invoke(
+      'airdesk:viewer-record-traffic-session',
+      entry && typeof entry === 'object' ? entry : {}
+    ),
+  viewerClearTrafficStats: () => ipcRenderer.invoke('airdesk:viewer-clear-traffic-stats'),
+  onTrafficStatsUpdated: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:traffic-stats-updated', listener);
+    return () => ipcRenderer.removeListener('airdesk:traffic-stats-updated', listener);
+  },
+  onMachNativeEvent: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:mach-native-event', listener);
+    return () => ipcRenderer.removeListener('airdesk:mach-native-event', listener);
+  },
+  onMachVideoFrame: (cb) => {
+    machVideoFrameListeners.add(cb);
+    return () => machVideoFrameListeners.delete(cb);
+  },
+});
+
+const machVideoFrameListeners = new Set();
+let activeMachVideoPort = null;
+ipcRenderer.on('airdesk:mach-video-port', (event) => {
+  const port = event.ports && event.ports[0];
+  if (!port) return;
+  if (activeMachVideoPort) {
+    try {
+      activeMachVideoPort.close();
+    } catch {}
+  }
+  activeMachVideoPort = port;
+  port.onmessage = (msgEvt) => {
+    const data = msgEvt && msgEvt.data;
+    if (!data) return;
+    for (const fn of machVideoFrameListeners) {
+      try {
+        fn(data);
+      } catch {}
+    }
+  };
+  port.start();
 });
 
 contextBridge.exposeInMainWorld('airdeskAPI', airdeskAPI);

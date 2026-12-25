@@ -41,7 +41,7 @@ AirDesk 是一款面向个人自控与 AI 远程工作流的开源远控工具�
 - **本机内置托管中继 / 自建 Docker 中继**：桌面端主进程内置托管中继（`127.0.0.1:47821`，零外部 Node 依赖），配合内置 Tailscale Funnel（`8443`/`10000` 隔离端口，不碰 `443`）或反代即可对外暴露；支持图形化配置 Cloudflare Realtime TURN（凭据经 Electron `safeStorage` 加密落盘）与双端 `airdesk-relay://v1/` 一键导入分享口令，也可在公网服务器用 Docker Compose 部署独立 `airdesk-relay-server`。
 
 ### 2. 电脑控电脑 & 手机控电脑
-- **巡航（Cruise）/ 音爆（Mach）双模式引擎**：在设置页「斜线分割大圆」一键切换两套物理隔离架构——**巡航**专注省流抗弱网与长续航，内置客户端轻量 GPU CAS 锐化（桌面 WebGL2 / Android Impeller）、主机 2s 静帧清晰度增强（`<50ms` 键鼠唤醒）与双端真硬编/真硬解智能 HEVC 省流优先；**音爆**锁定 1:1 原生分辨率、按宿主机刷新率开放 60/90/120fps 与 20–80 Mbps 满码率、支持硬解探测显式回退提示与蜂窝/TURN 高流量警卫，串流中亦可免重鉴权约 1 秒切换引擎。
+- **巡航（Cruise）/ 音爆（Mach）双模式引擎**：在设置页「斜线分割大圆」一键切换两套物理隔离架构——**巡航**专注省流抗弱网与长续航，内置客户端轻量 GPU CAS 锐化（桌面 WebGL2 / Android Impeller）、主机 2s 静帧清晰度增强（`<50ms` 键鼠唤醒）与双端真硬编/真硬解智能 HEVC 省流优先；**音爆**锁定 1:1 原生分辨率、按宿主机刷新率开放 60/90/120fps 与 20–100 Mbps 码率档位、蜂窝/TURN 高流量警卫，并集成 **音爆二期原生管线**（Windows C++20 DXGI + D3D11 VideoProcessor + MF 硬件 MFT 4:2:0 零驱动 Sidecar + `mach-video` AMF1 非可靠分片通道 + 桌面 WebCodecs `<canvas>` / Android `MediaCodec` + `SurfaceProducer` 硬解插槽，预留 4:4:4 协商能力、支持 HUD 实时管线徽章与异常 `<1s` 无感回退 WebRTC），串流中亦可免重鉴权约 1 秒切换引擎。
 - **低延迟硬编与弱网自愈**：优先协商 H.264 / H.265 硬件编码，注入零缓冲 `playout-delay` 提示，弱网下支持 ABR 动态分辨率降采样与 JitterBuffer 膨胀两阶段自愈，串流期间自动抑制 Windows 窗口过渡动画（断开即恢复）。
 - **无驱动动态分辨率匹配**：桌面端和 Android 端都能一键把被控端物理分辨率切到与自己屏幕匹配，内置 15 秒倒计时自动回滚防黑屏，不装任何虚拟显示器驱动。
 - **桌面级快捷键与外设**：全屏系统键锁定（支持 `Alt+Tab`、`Win+D`、`Ctrl+Shift+Esc`、`Ctrl+Alt+Del`）、`Ctrl+Alt+Shift+1~9` 多屏秒切、鼠标侧键 `x1`/`x2` 完整透传。*（注：`Ctrl+Alt+Del` 与 UAC 弹窗操作需启用可选的 Windows `SYSTEM` 输入服务。）*

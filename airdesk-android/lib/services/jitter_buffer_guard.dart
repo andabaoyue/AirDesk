@@ -18,8 +18,20 @@ class JitterBufferProfile {
     this.hardCooldownMs = 20000,
   });
 
-  static const lan = JitterBufferProfile(softMs: 150, hardMs: 290, healthyMs: 90);
-  static const wan = JitterBufferProfile(softMs: 175, hardMs: 330, healthyMs: 105);
+  static const lan = JitterBufferProfile(
+    softMs: 85,
+    hardMs: 160,
+    healthyMs: 45,
+    softCooldownMs: 3000,
+    hardCooldownMs: 8000,
+  );
+  static const wan = JitterBufferProfile(
+    softMs: 105,
+    hardMs: 195,
+    healthyMs: 55,
+    softCooldownMs: 3500,
+    hardCooldownMs: 10000,
+  );
   static const mach = JitterBufferProfile(
     softMs: 90,
     hardMs: 190,

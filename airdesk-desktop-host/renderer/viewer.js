@@ -16,6 +16,7 @@ import {
 } from './engines/engine-contract.mjs';
 import {
   CAS_LEVELS,
+  computeCasCanvasBackingSize,
   createCasRenderPipeline,
   normalizeCasLevel,
 } from './engines/cruise/cas-render-pipeline.mjs';
@@ -37,6 +38,16 @@ import {
   remapKeyCode,
   shouldSwapCmdCtrl,
 } from './modules/key-remap.mjs';
+import { createMachFrameReassembler } from './engines/mach/mach-packet.mjs';
+import { formatMachPipelineBadge } from './engines/mach/mach-negotiator.mjs';
+import { probeClientMachWebCodecsCaps } from './engines/mach/mach-capability-probe.mjs';
+import { createMachWebCodecsDecoder } from './engines/mach/mach-webcodecs-decoder.mjs';
+import {
+  createTrafficMeter,
+  formatTrafficBytes,
+  formatTrafficRate,
+  formatTrafficDuration,
+} from './modules/traffic-meter.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
 import {
   VIEWER_DC_LABELS,
@@ -57,8 +68,16 @@ import {
   normalizeResolution,
   normalizeSignalingWsUrl,
   normalizeWheelDelta,
+  isViewerPointerLockHotkey,
   parseViewerDisplaySwitchHotkey,
 } from './modules/viewer-protocol.mjs';
+import {
+  createCursorStallDetector,
+  createEscapeHoldExitController,
+  createHiddenCursorHintController,
+  resolveViewerCursorStyle,
+  shouldCompositeRemoteCursor,
+} from './modules/input-guard.mjs';
 import {
   canRenegotiateInPlace,
   createAgentRpcTransport,
@@ -111,6 +130,434 @@ let cruiseSmartHevcEnabled =
 let localClientVideoDecoders = { hevcHw: false, av1Hw: false, h264Hw: true };
 let remoteHostVideoEncoders = null;
 let remoteHostPlatform = '';
+let remoteHostMachNative = null;
+let clientMachWebCodecsCaps = null;
+let clientMachWebCodecsCapsPromise = null;
+const STORAGE_MACH_LOCAL_CURSOR_KEY = 'airdesk.viewer.machLocalCursorMode';
+let machVideoDc = null;
+let machNativeActive = false;
+let machFirstFrameRendered = false;
+let showLocalCursorMode = (() => {
+  try {
+    const raw = localStorage.getItem(STORAGE_MACH_LOCAL_CURSOR_KEY);
+    return raw === 'show' || raw === 'hide' ? raw : 'auto';
+  } catch {
+    return 'auto';
+  }
+})();
+let lastSentCursorComposite = null;
+let lastAutoShowLocalCursor = null;
+let lastRemoteCursorShape = 'default';
+let remoteSecureDesktopActive = false;
+let machNativeMeta = {
+  pipeline: 'mach_webrtc',
+  chroma: '420',
+  bitDepth: 8,
+  fallbackReason: '',
+};
+let machFirstFrameTimer = null;
+const viewerMachCanvas = document.getElementById('viewerMachCanvas');
+let machWebCodecsDecoder = null;
+const machFrameReassembler = createMachFrameReassembler({
+  pliStormThreshold: 10,
+  onFrame: (assembled) => {
+    if (machWebCodecsDecoder) machWebCodecsDecoder.decodeFrame(assembled);
+  },
+  onRequestPli: ({ reason, lastFrameId }) => {
+    sendReliable({ t: 'video:pli', reason: reason || 'mach_loss', lastFrameId });
+  },
+  onPliStorm: ({ reason }) => {
+    deactivateMachNativePipeline('pli_storm_' + (reason || 'loss'), true);
+  },
+});
+
+clientMachWebCodecsCapsPromise = probeClientMachWebCodecsCaps()
+  .then((caps) => {
+    clientMachWebCodecsCaps = caps;
+    return caps;
+  })
+  .catch(() => null);
+
+function updateMachPipelineBadgeUi() {
+  const badgeEl = document.getElementById('vMachHudPipelineBadge');
+  if (!badgeEl) return;
+  const label = formatMachPipelineBadge(machNativeMeta);
+  const zhFallback = machNativeMeta.fallbackReason
+    ? formatFallbackReasonZh(machNativeMeta.fallbackReason)
+    : '';
+  badgeEl.textContent = zhFallback ? `${label} · ${zhFallback}` : label;
+}
+
+const cursorStallDetector = createCursorStallDetector({
+  onStateChange: () => {
+    syncViewerCursorStyle();
+    renderCursorHintBar();
+  },
+});
+
+const hiddenCursorHint = createHiddenCursorHintController({
+  onStateChange: () => {
+    renderCursorHintBar();
+  },
+});
+
+function getCursorGuardContext() {
+  return {
+    rttMs: latestRttMs,
+    controlEnabled: Boolean(controlEnabled),
+    pointerLocked: Boolean(viewerVideo && document.pointerLockElement === viewerVideo),
+    secureDesktop: Boolean(remoteSecureDesktopActive),
+  };
+}
+
+function syncViewerCursorStyle() {
+  if (!viewerVideo) return;
+  const pointerLocked = Boolean(document.pointerLockElement === viewerVideo);
+  const next = resolveViewerCursorStyle({
+    connected: Boolean(pc),
+    controlEnabled: Boolean(controlEnabled),
+    pointerLocked,
+    inputStalled: cursorStallDetector.getState().stalled,
+    machNativeActive: Boolean(machNativeActive),
+    machFirstFrameRendered: Boolean(machFirstFrameRendered),
+    showLocalCursorMode,
+    rttMs: latestRttMs,
+    lastRemoteCursorShape,
+    prevShowLocal: lastAutoShowLocalCursor,
+    normalizeShape: normalizeCursorShape,
+  });
+  if (next !== null) {
+    viewerVideo.style.cursor = next;
+  }
+  if (pc && machNativeActive && reliableDc && reliableDc.readyState === 'open') {
+    const wantComposite = shouldCompositeRemoteCursor({
+      machNativeActive: Boolean(machNativeActive),
+      pointerLocked,
+      rttMs: latestRttMs,
+      showLocalCursorMode,
+      lastRemoteCursorShape,
+      prevShowLocal: lastAutoShowLocalCursor,
+    });
+    if (!pointerLocked && lastRemoteCursorShape !== 'none') {
+      lastAutoShowLocalCursor = !wantComposite;
+    }
+    if (wantComposite !== lastSentCursorComposite) {
+      lastSentCursorComposite = wantComposite;
+      sendReliable({ t: 'policy', cursorComposite: wantComposite, cursorOnly: true });
+    }
+  }
+}
+
+function renderCursorHintBar() {
+  if (!vHudCursorHintBar || !vHudCursorHintText) return;
+  const stallState = cursorStallDetector.getState();
+  const hiddenState = hiddenCursorHint.getState();
+  if (!pc || !controlEnabled || (viewerVideo && document.pointerLockElement === viewerVideo)) {
+    vHudCursorHintBar.style.display = 'none';
+    vHudCursorHintBar.classList.remove('is-warn');
+    return;
+  }
+  if (stallState.stalled) {
+    vHudCursorHintText.textContent =
+      '远程鼠标未响应：当前前台窗口可能启用了内核反作弊/输入保护（如 Vanguard/ACE），或游戏要求「锁定鼠标」相对输入';
+    if (vHudCursorHintLockBtn) vHudCursorHintLockBtn.textContent = '尝试锁定鼠标';
+    if (vHudCursorHintDismissBtn) vHudCursorHintDismissBtn.textContent = '忽略';
+    vHudCursorHintBar.classList.add('is-warn');
+    vHudCursorHintBar.style.display = 'flex';
+    return;
+  }
+  if (hiddenState.visible) {
+    vHudCursorHintText.textContent =
+      '远端应用已隐藏系统光标（游戏/自绘光标模式），建议开启「锁定鼠标」使用相对移动（Ctrl+Alt+Shift+L）';
+    if (vHudCursorHintLockBtn) vHudCursorHintLockBtn.textContent = '开启锁定鼠标';
+    if (vHudCursorHintDismissBtn) vHudCursorHintDismissBtn.textContent = '暂不提示';
+    vHudCursorHintBar.classList.remove('is-warn');
+    vHudCursorHintBar.style.display = 'flex';
+    return;
+  }
+  vHudCursorHintBar.style.display = 'none';
+  vHudCursorHintBar.classList.remove('is-warn');
+}
+
+let exclusiveModeActive = false;
+
+function requestViewerPointerLock() {
+  if (!viewerVideo || typeof viewerVideo.requestPointerLock !== 'function') return;
+  try {
+    const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
+    if (maybePromise && typeof maybePromise.catch === 'function') {
+      maybePromise.catch(() => {
+        try {
+          viewerVideo.requestPointerLock();
+        } catch {}
+      });
+    }
+  } catch {
+    try {
+      viewerVideo.requestPointerLock();
+    } catch {}
+  }
+}
+
+function forceRefreshVisibleLocalCursor() {
+  if (!viewerVideo) return;
+  viewerVideo.style.cursor = 'auto';
+  requestAnimationFrame(() => {
+    syncViewerCursorStyle();
+  });
+}
+
+function enterExclusiveMode({ requestLock = true } = {}) {
+  if (!viewerVideo || !pc || !controlEnabled) return;
+  if (qualityPopoverOpen) setQualityPopoverOpen(false);
+  if (keysPopoverOpen) setKeysPopoverOpen(false);
+  if (audioPopoverOpen) setAudioPopoverOpen(false);
+  if (morePopoverOpen) setMorePopoverOpen(false);
+  if (powerConfirmOpen) closePowerConfirmModal(true);
+  if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
+    try {
+      document.activeElement.blur();
+    } catch {}
+  }
+  if (viewerStage && typeof viewerStage.focus === 'function') {
+    try {
+      viewerStage.focus({ preventScroll: true });
+    } catch {}
+  }
+  exclusiveModeActive = true;
+  pendingClickToCompleteExclusive = false;
+  syncHotkeyCaptureState();
+  if (requestLock && document.pointerLockElement !== viewerVideo) {
+    requestViewerPointerLock();
+  }
+  setTransferBanner(
+    '已进入独占模式：所有系统键转发远端（短按 Esc 进菜单，长按 Esc 3.33 秒或按 Ctrl+Alt+Shift+L 退出）'
+  );
+  if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+  sysKeyBannerTimer = setTimeout(() => {
+    sysKeyBannerTimer = null;
+    if (vHudTransferBar && vHudTransferBar.textContent.includes('独占模式')) {
+      setTransferBanner('');
+    }
+  }, 3500);
+  updateHudUi();
+}
+
+function exitExclusiveMode(reason = 'manual', { statusText = '' } = {}) {
+  const wasExclusive = exclusiveModeActive;
+  const wasLocked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
+  cancelEscapeHoldExit();
+  exclusiveModeActive = false;
+  if (reason !== 'pointerlock_error') {
+    pendingClickToCompleteExclusive = false;
+  }
+  if (pc) releaseAllRemoteKeys(reason);
+  unlockBrowserKeyboard();
+  syncHotkeyCaptureState();
+  if (wasLocked) {
+    try {
+      document.exitPointerLock();
+    } catch {}
+  }
+  forceRefreshVisibleLocalCursor();
+  if (reason !== 'stage_blur' && reason !== 'window_blur' && reason !== 'cleanup') {
+    if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
+      try {
+        document.activeElement.blur();
+      } catch {}
+    }
+    if (viewerStage && typeof viewerStage.focus === 'function') {
+      try {
+        viewerStage.focus({ preventScroll: true });
+      } catch {}
+    }
+  }
+  hiddenCursorHint.evaluate(getCursorGuardContext());
+  renderCursorHintBar();
+  updateHudUi();
+  if (statusText && (wasExclusive || wasLocked)) {
+    setViewerStatus(statusText);
+  }
+}
+
+function toggleExclusiveMode() {
+  if (!viewerVideo || !pc || !controlEnabled) return;
+  if (exclusiveModeActive || document.pointerLockElement === viewerVideo) {
+    exitExclusiveMode('toggle_hotkey', { statusText: '已退出远控独占模式' });
+    return;
+  }
+  enterExclusiveMode({ requestLock: true });
+}
+
+function toggleViewerPointerLock() {
+  toggleExclusiveMode();
+}
+
+function deactivateMachNativePipeline(reason = '', notifyHost = false) {
+  if (machFirstFrameTimer) {
+    clearTimeout(machFirstFrameTimer);
+    machFirstFrameTimer = null;
+  }
+  const wasActive = machNativeActive;
+  machNativeActive = false;
+  machFirstFrameRendered = false;
+  lastSentCursorComposite = null;
+  machFrameReassembler.reset();
+  if (machWebCodecsDecoder) {
+    machWebCodecsDecoder.close();
+    machWebCodecsDecoder = null;
+  }
+  if (viewerMachCanvas) viewerMachCanvas.classList.remove('is-active');
+  if (viewerVideo) viewerVideo.classList.remove('is-mach-backing');
+  const clearFallbackReason = reason === 'rtc_cleanup' || reason === 'downgrade_data_only' || reason === '';
+  machNativeMeta = {
+    pipeline: 'mach_webrtc',
+    chroma: '420',
+    bitDepth: 8,
+    fallbackReason: clearFallbackReason ? '' : reason || machNativeMeta.fallbackReason || '',
+  };
+  updateMachPipelineBadgeUi();
+  if (wasActive && !clearFallbackReason && typeof setViewerStatus === 'function') {
+    const zhReason = formatFallbackReasonZh(reason);
+    if (zhReason) setViewerStatus(zhReason, false);
+  }
+  if (typeof syncViewerCursorStyle === 'function') syncViewerCursorStyle();
+  if (wasActive && pc && reason !== 'downgrade_data_only') {
+    // Drain any stale WebRTC jitterBufferMinimumDelay (e.g. 226ms) built up while
+    // the WebRTC video track was muted during Mach Native streaming.
+    jbGuard.reset();
+    applyReceiverLatencyHint({ videoOnly: true, targetMsOverride: 0, resetNullFirst: true });
+    setTimeout(() => {
+      if (pc && !machNativeActive) {
+        applyReceiverLatencyHint({ videoOnly: true, targetMsOverride: 0, resetNullFirst: true });
+      }
+    }, 1500);
+  }
+  if (notifyHost && wasActive) {
+    sendReliable({
+      t: 'mach:fallback',
+      reason: reason || 'viewer_fallback',
+      fromPipeline: 'mach_native',
+      toPipeline: 'mach_webrtc',
+    });
+  }
+}
+
+function getActiveVideoDimensions() {
+  if (machNativeActive && machWebCodecsDecoder) {
+    const st = machWebCodecsDecoder.getStats();
+    if (st.videoWidth > 0 && st.videoHeight > 0) {
+      return { width: st.videoWidth, height: st.videoHeight };
+    }
+  }
+  return {
+    width: viewerVideo ? viewerVideo.videoWidth || 0 : 0,
+    height: viewerVideo ? viewerVideo.videoHeight || 0 : 0,
+  };
+}
+
+function hasActiveVideoFrame() {
+  const dim = getActiveVideoDimensions();
+  return dim.width > 0 && dim.height > 0;
+}
+
+const viewerTrafficMeter = createTrafficMeter();
+let cachedTrafficStats = { lifetimeRxBytes: 0, lifetimeTxBytes: 0, sessions: [] };
+
+function updateLiveTrafficUi() {
+  const snap = viewerTrafficMeter.getSnapshot();
+  const hudEl = document.getElementById('vHudTraffic');
+  const rateEl = document.getElementById('vSideTrafficRate');
+  const totalEl = document.getElementById('vSideTrafficTotal');
+  if (hudEl) {
+    hudEl.textContent = snap.active
+      ? `↓ ${formatTrafficRate(snap.rxBytesPerSec)} · 本次 ${formatTrafficBytes(snap.totalBytes)}`
+      : '↓ -- · 本次 0 B';
+  }
+  if (rateEl) {
+    rateEl.textContent = snap.active
+      ? `↓ ${formatTrafficRate(snap.rxBytesPerSec)} · ↑ ${formatTrafficRate(snap.txBytesPerSec)}`
+      : '↓ 0 B/s · ↑ 0 B/s';
+  }
+  if (totalEl) {
+    totalEl.textContent = snap.active
+      ? `${formatTrafficBytes(snap.totalBytes)} (↓${formatTrafficBytes(snap.rxBytes)} / ↑${formatTrafficBytes(snap.txBytes)})`
+      : '0 B';
+  }
+}
+
+function renderTrafficStatsUi(stats) {
+  if (stats && typeof stats === 'object') {
+    cachedTrafficStats = {
+      lifetimeRxBytes: Number(stats.lifetimeRxBytes) || 0,
+      lifetimeTxBytes: Number(stats.lifetimeTxBytes) || 0,
+      sessions: Array.isArray(stats.sessions) ? stats.sessions : [],
+    };
+  }
+  const total = cachedTrafficStats.lifetimeRxBytes + cachedTrafficStats.lifetimeTxBytes;
+  const sideVal = document.getElementById('sidebarTotalTrafficVal');
+  if (sideVal) sideVal.textContent = formatTrafficBytes(total);
+  const summaryEl = document.getElementById('trafficModalSummary');
+  if (summaryEl) {
+    summaryEl.textContent = `累计总计 ${formatTrafficBytes(total)}（下行 ${formatTrafficBytes(cachedTrafficStats.lifetimeRxBytes)} · 上行 ${formatTrafficBytes(cachedTrafficStats.lifetimeTxBytes)}）`;
+  }
+  const listEl = document.getElementById('trafficModalList');
+  if (!listEl) return;
+  listEl.textContent = '';
+  if (!cachedTrafficStats.sessions.length) {
+    const empty = document.createElement('div');
+    empty.className = 'traffic-empty';
+    empty.textContent = '暂无连接流量记录';
+    listEl.appendChild(empty);
+    return;
+  }
+  for (const s of cachedTrafficStats.sessions) {
+    const row = document.createElement('div');
+    row.className = 'traffic-session-row';
+    const main = document.createElement('div');
+    main.className = 'traffic-session-main';
+    const host = document.createElement('div');
+    host.className = 'traffic-session-host';
+    host.textContent = s.hostLabel || '远程电脑';
+    const meta = document.createElement('div');
+    meta.className = 'traffic-session-meta';
+    const dt = s.startedAtMs ? new Date(s.startedAtMs).toLocaleString() : '';
+    const dur = formatTrafficDuration((s.endedAtMs || s.startedAtMs || 0) - (s.startedAtMs || 0));
+    const modeLabel = s.engineMode === 'mach' ? '音爆' : '巡航';
+    const routePart = s.route ? ` · ${s.route}` : '';
+    meta.textContent = `${dt} · ${dur} · ${modeLabel}${routePart}`;
+    main.appendChild(host);
+    main.appendChild(meta);
+
+    const bytesBox = document.createElement('div');
+    bytesBox.className = 'traffic-session-bytes mono';
+    const totEl = document.createElement('div');
+    totEl.className = 'traffic-session-total';
+    totEl.textContent = formatTrafficBytes((s.rxBytes || 0) + (s.txBytes || 0));
+    const splitEl = document.createElement('div');
+    splitEl.className = 'traffic-session-split';
+    splitEl.textContent = `↓ ${formatTrafficBytes(s.rxBytes || 0)} · ↑ ${formatTrafficBytes(s.txBytes || 0)}`;
+    bytesBox.appendChild(totEl);
+    bytesBox.appendChild(splitEl);
+
+    row.appendChild(main);
+    row.appendChild(bytesBox);
+    listEl.appendChild(row);
+  }
+}
+
+function flushTrafficSessionToStore() {
+  const entry = viewerTrafficMeter.finishSession();
+  updateLiveTrafficUi();
+  // Respect ephemeral assist zero-disk-trace contract: never persist temporary session metadata/history.
+  if (activeSessionEphemeral) return;
+  if (entry && window.airdeskAPI && typeof window.airdeskAPI.viewerRecordTrafficSession === 'function') {
+    window.airdeskAPI
+      .viewerRecordTrafficSession(entry)
+      .then((next) => renderTrafficStatsUi(next))
+      .catch(() => {});
+  }
+}
 const STORAGE_KEY_REMAP_MODE = 'airdesk_viewer_key_remap_mode_v1';
 const localClientPlatform =
   typeof navigator !== 'undefined' && /mac/i.test(String(navigator.platform || navigator.userAgent || ''))
@@ -257,6 +704,12 @@ const vPinInput = el('vPinInput');
 const vPasswordInput = el('vPasswordInput');
 const vBtnConnect = el('vBtnConnect');
 const vBtnUpgradeAv = el('vBtnUpgradeAv');
+const vBtnDowngradeData = el('vBtnDowngradeData');
+const vHudDowngradeDataBtn = el('vHudDowngradeDataBtn');
+const vHudDowngradeMoreBtn = el('vHudDowngradeMoreBtn');
+const vDataOnlyOverlay = el('vDataOnlyOverlay');
+const vStageUpgradeAvBtn = el('vStageUpgradeAvBtn');
+const vStageDisconnectBtn = el('vStageDisconnectBtn');
 const vBtnDisconnect = el('vBtnDisconnect');
 const vBtnScanLan = el('vBtnScanLan');
 const vDataOnlyCheck = el('vDataOnlyCheck');
@@ -279,6 +732,11 @@ const viewerAudio = el('viewerAudio');
 const vHudModeBadge = el('vHudModeBadge');
 const vHudHealthDot = el('vHudHealthDot');
 const vHudStats = el('vHudStats');
+const vLatNetVal = el('vLatNetVal');
+const vLatEncVal = el('vLatEncVal');
+const vLatJbVal = el('vLatJbVal');
+const vLatDecVal = el('vLatDecVal');
+const vLatTotalVal = el('vLatTotalVal');
 const vHudDisplaySelect = el('vHudDisplaySelect');
 const vHudPresetSelect = el('vHudPresetSelect');
 const vHudScaleModeSelect = el('vHudScaleModeSelect');
@@ -319,6 +777,12 @@ const vHudClipPushBtn = el('vHudClipPushBtn');
 const vHudClipPullBtn = el('vHudClipPullBtn');
 const vHudTransferBar = el('vHudTransferBar');
 const vHudPointerLockBtn = el('vHudPointerLockBtn');
+const vHudPointerModeBadge = el('vHudPointerModeBadge');
+const vMachShowLocalCursorCheck = el('vMachShowLocalCursorCheck');
+const vHudCursorHintBar = el('vHudCursorHintBar');
+const vHudCursorHintText = el('vHudCursorHintText');
+const vHudCursorHintLockBtn = el('vHudCursorHintLockBtn');
+const vHudCursorHintDismissBtn = el('vHudCursorHintDismissBtn');
 const vHudAudioBtn = el('vHudAudioBtn');
 const vHudAudioPopover = el('vHudAudioPopover');
 const vHudAudioVolSlider = el('vHudAudioVolSlider');
@@ -339,7 +803,31 @@ const vHudDisconnectBtn = el('vHudDisconnectBtn');
 
 // Dual-mode Mach UI elements
 const vMachTrafficGuardBanner = el('vMachTrafficGuardBanner');
-const vMachGuardEstimateText = el('vMachGuardEstimateText');
+const vMachGuardEstimateText = el('vMachTrafficGuardDesc');
+const vHudToast = el('vHudToast');
+let vHudToastTimer = null;
+
+const FALLBACK_REASON_ZH = Object.freeze({
+  first_frame_timeout: '音爆首帧超时，已自动切回 WebRTC 兼容通路',
+  slow_decode_fallback: '本机硬解偏慢，已自动切回 WebRTC 兼容通路',
+  no_common_hw_codec: '双端无共同硬件编码器，已自动回退 WebRTC',
+  no_444_hw_codec: '硬件不支持 4:4:4 色度，已自动回退 4:2:0 / WebRTC',
+  relay_cap_too_low: '当前中继带宽上限较低，已自动回退 WebRTC',
+  runtime_encode_failed: '被控端硬件编码异常，已无痕切回 WebRTC',
+  user_webrtc_compat: '已按设置为 WebRTC 兼容模式',
+  user_webrtc_only: '已按设置为 WebRTC 兼容模式',
+  host_native_unavailable: '被控端未启用音爆原生编码器，已使用 WebRTC',
+  client_native_unavailable: '本机暂不支持 WebCodecs 硬解，已使用 WebRTC',
+});
+
+function formatFallbackReasonZh(reason) {
+  const key = String(reason || '').trim();
+  if (!key) return '';
+  if (FALLBACK_REASON_ZH[key]) return FALLBACK_REASON_ZH[key];
+  if (key.startsWith('pli_storm')) return '网络丢包波动触发高频关键帧请求，已切回 WebRTC 稳态通路';
+  if (key.startsWith('runtime_encode_failed')) return FALLBACK_REASON_ZH.runtime_encode_failed;
+  return key;
+}
 const vMachGuardContinueBtn = el('vMachGuardContinueBtn');
 const vMachGuardCap20Btn = el('vMachGuardCap20Btn');
 const vMachGuardCruiseBtn = el('vMachGuardCruiseBtn');
@@ -351,6 +839,11 @@ const vMachHudDrops = el('vMachHudDrops');
 const vMachFpsSelect = el('vMachFpsSelect');
 const vMachBitrateSelect = el('vMachBitrateSelect');
 const vMachCodecSelect = el('vMachCodecSelect');
+const vMachPipelineSelect = el('vMachPipelineSelect');
+const vMachChromaSelect = el('vMachChromaSelect');
+const vMachScalePolicySelect = el('vMachScalePolicySelect');
+const vMachCasLevelSelect = el('vMachCasLevelSelect');
+const vMachScaleModeBadge = el('vMachScaleModeBadge');
 const vMachCapBadge = el('vMachCapBadge');
 
 const STORAGE_MACH_PREFS_KEY = 'airdesk.machPrefs';
@@ -365,7 +858,15 @@ let pendingEngineSwitchTarget = null;
 let engineModeSwitcherCtrl = null;
 
 function loadMachPrefs() {
-  const defaults = { fps: 60, maxBitrateKbps: 60000, codecPreference: 'hevc' };
+  const defaults = {
+    fps: 60,
+    maxBitrateKbps: 60000,
+    codecPreference: 'auto',
+    pipelinePreference: 'auto',
+    chromaPreference: 'auto',
+    scalePolicy: 'auto',
+    casLevel: 'auto',
+  };
   try {
     const raw = localStorage.getItem(STORAGE_MACH_PREFS_KEY);
     if (!raw) return defaults;
@@ -374,10 +875,22 @@ function loadMachPrefs() {
     const maxBitrateKbps = [20000, 40000, 60000, 80000, 100000].includes(Number(parsed.maxBitrateKbps))
       ? Number(parsed.maxBitrateKbps)
       : 60000;
-    const codecPreference = ['hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
+    const codecPreference = ['auto', 'hevc', 'h264', 'av1'].includes(String(parsed.codecPreference))
       ? String(parsed.codecPreference)
-      : 'hevc';
-    return { fps, maxBitrateKbps, codecPreference };
+      : 'auto';
+    const pipelinePreference = ['auto', 'webrtc_only'].includes(String(parsed.pipelinePreference))
+      ? String(parsed.pipelinePreference)
+      : 'auto';
+    const chromaPreference = ['auto', '444', '420'].includes(String(parsed.chromaPreference))
+      ? String(parsed.chromaPreference)
+      : 'auto';
+    const scalePolicy = ['auto', 'native'].includes(String(parsed.scalePolicy))
+      ? String(parsed.scalePolicy)
+      : 'auto';
+    const casLevel = ['auto', 'text', 'standard', 'off'].includes(String(parsed.casLevel))
+      ? String(parsed.casLevel)
+      : 'auto';
+    return { fps, maxBitrateKbps, codecPreference, pipelinePreference, chromaPreference, scalePolicy, casLevel };
   } catch {
     return defaults;
   }
@@ -409,9 +922,14 @@ function detectSupportedVideoDecoders() {
 
 function resolveViewerCodecPreference() {
   if (activeEngineMode === ENGINE_MODES.MACH) {
-    const pref = machPrefs.codecPreference || 'hevc';
+    const pref = machPrefs.codecPreference || 'auto';
+    const supported = detectSupportedVideoDecoders();
+    if (pref === 'auto') {
+      if (supported.includes('hevc')) return 'hevc';
+      if (supported.includes('av1')) return 'av1';
+      return 'h264';
+    }
     if (pref === 'hevc' || pref === 'av1') {
-      const supported = detectSupportedVideoDecoders();
       if (!supported.includes(pref)) {
         updateMachCapBadge('codec_fallback', 'H.264');
         return 'h264';
@@ -476,9 +994,71 @@ function syncMachControlsUi() {
   if (vMachCodecSelect) {
     vMachCodecSelect.value = machPrefs.codecPreference;
   }
+  if (vMachPipelineSelect) {
+    vMachPipelineSelect.value = machPrefs.pipelinePreference || 'auto';
+  }
+  if (vMachChromaSelect) {
+    vMachChromaSelect.value = machPrefs.chromaPreference || 'auto';
+  }
+  if (vMachScalePolicySelect) {
+    vMachScalePolicySelect.value = machPrefs.scalePolicy || 'auto';
+  }
+  if (vMachCasLevelSelect) {
+    vMachCasLevelSelect.value = machPrefs.casLevel || 'auto';
+  }
+  if (vMachScaleModeBadge) {
+    vMachScaleModeBadge.textContent =
+      machPrefs.scalePolicy === 'native' ? '1:1 原生锁' : 'LAN 原画 / WAN 自适应';
+  }
   const env = resolveMachBitrateEnvelopeForViewer();
   const fpsClamp = clampRefreshFps(machPrefs.fps, hz);
   updateMachCapBadge(env.capReason || (fpsClamp.capped ? 'display_hz_cap' : null));
+}
+
+function syncMachCasSharpness(encodedW, encodedH) {
+  if (!machWebCodecsDecoder || typeof machWebCodecsDecoder.setCasSharpness !== 'function') return;
+  const w = Number(encodedW) || 0;
+  const h = Number(encodedH) || 0;
+  if (w <= 0 || h <= 0) {
+    machWebCodecsDecoder.setCasSharpness(0.0);
+    return;
+  }
+  const level = machPrefs.casLevel || 'auto';
+  if (level === 'off') {
+    machWebCodecsDecoder.setCasSharpness(0.0);
+    return;
+  }
+  if (level === 'standard') {
+    machWebCodecsDecoder.setCasSharpness(0.45);
+    return;
+  }
+  if (level === 'text') {
+    machWebCodecsDecoder.setCasSharpness(0.8);
+    return;
+  }
+  const activeId = vHudDisplaySelect ? String(vHudDisplaySelect.value || '') : '';
+  const disp =
+    (Array.isArray(remoteDisplays) && remoteDisplays.find((d) => String(d.id) === activeId)) ||
+    (Array.isArray(remoteDisplays) && remoteDisplays.find((d) => d.isPrimary)) ||
+    (Array.isArray(remoteDisplays) && remoteDisplays[0]) ||
+    null;
+  const scaleFactor =
+    disp && Number.isFinite(Number(disp.scaleFactor)) && Number(disp.scaleFactor) > 0
+      ? Number(disp.scaleFactor)
+      : 1;
+  // displays:list flattens width/height at top-level (disp.width); keep disp.bounds.width fallback too.
+  const rawLogicalW =
+    disp && disp.bounds && Number.isFinite(Number(disp.bounds.width))
+      ? Number(disp.bounds.width)
+      : disp && Number.isFinite(Number(disp.width))
+        ? Number(disp.width)
+        : 0;
+  const hostPhysicalW = rawLogicalW > 0 ? Math.round(rawLogicalW * scaleFactor) : 0;
+  const viewerPhysicalW = viewerMachCanvas && viewerMachCanvas.width > 0 ? viewerMachCanvas.width : 0;
+  // Auto-enable 0.65 CAS whenever EITHER the host GPU-downscaled OR the viewer display resamples to a different physical width.
+  const isHostScaled = hostPhysicalW > 0 && w < hostPhysicalW - 32;
+  const isClientResampled = viewerPhysicalW > 0 && Math.abs(w - viewerPhysicalW) > 32;
+  machWebCodecsDecoder.setCasSharpness(isHostScaled || isClientResampled ? 0.65 : 0.0);
 }
 
 function updateMachHudTelemetry(diag) {
@@ -539,7 +1119,66 @@ function maybeShowMachTrafficGuard(pathLabel) {
   vMachTrafficGuardBanner.style.display = 'flex';
 }
 
-function requestSessionEngineSwitch(nextMode, force = false) {
+let pendingEngineSwitchTimer = null;
+const ENGINE_SWITCH_TIMEOUT_MS = 10000;
+
+function clearPendingEngineSwitch() {
+  if (pendingEngineSwitchTimer) {
+    clearTimeout(pendingEngineSwitchTimer);
+    pendingEngineSwitchTimer = null;
+  }
+  pendingEngineSwitchTarget = null;
+}
+
+// B7-11: Non-blocking modal confirm dialog (never freezes WebCodecs frame pump or WS heartbeats like window.confirm).
+let activeConfirmResolver = null;
+function showViewerConfirm(message) {
+  const modal = document.getElementById('vConfirmModal');
+  const msgEl = document.getElementById('vConfirmModalMsg');
+  const okBtn = document.getElementById('vConfirmModalOkBtn');
+  const cancelBtn = document.getElementById('vConfirmModalCancelBtn');
+  if (!modal || !msgEl || !okBtn || !cancelBtn) {
+    return Promise.resolve(true);
+  }
+  if (activeConfirmResolver) {
+    activeConfirmResolver(false);
+    activeConfirmResolver = null;
+  }
+  const prevFocus = document.activeElement;
+  msgEl.textContent = String(message || '');
+  modal.style.display = 'flex';
+  okBtn.focus();
+  return new Promise((resolve) => {
+    const finish = (val) => {
+      modal.style.display = 'none';
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      modal.onclick = null;
+      document.removeEventListener('keydown', onKey, true);
+      if (activeConfirmResolver === finish) activeConfirmResolver = null;
+      if (prevFocus && typeof prevFocus.focus === 'function') {
+        try { prevFocus.focus(); } catch {}
+      }
+      resolve(Boolean(val));
+    };
+    const onKey = (ev) => {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        finish(false);
+      }
+    };
+    activeConfirmResolver = finish;
+    okBtn.onclick = () => finish(true);
+    cancelBtn.onclick = () => finish(false);
+    modal.onclick = (ev) => {
+      if (ev.target === modal) finish(false);
+    };
+    document.addEventListener('keydown', onKey, true);
+  });
+}
+
+async function requestSessionEngineSwitch(nextMode, force = false) {
   const normalized = normalizeEngineMode(nextMode);
   if (!ws || ws.readyState !== WebSocket.OPEN || !pc) {
     activeEngineMode = normalized;
@@ -549,14 +1188,34 @@ function requestSessionEngineSwitch(nextMode, force = false) {
     hideMachTrafficGuard();
     return true;
   }
+  // B2-11: Guard against duplicate same-mode switch requests and concurrent in-flight switches.
+  if (!force && normalized === activeEngineMode) {
+    return false;
+  }
+  if (pendingEngineSwitchTarget) {
+    return false;
+  }
   if (!force) {
     const label = normalized === ENGINE_MODES.MACH ? '音爆 · Mach' : '巡航 · Cruise';
-    const ok = window.confirm(
+    const ok = await showViewerConfirm(
       `切换至「${label}」将短暂重启媒体通道（约 1 秒），键鼠与认证会话保持不断开。是否继续？`
     );
-    if (!ok) return false;
+    if (!ok) {
+      if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+      return false;
+    }
+    if (!ws || ws.readyState !== WebSocket.OPEN || !pc || pendingEngineSwitchTarget) return false;
   }
   pendingEngineSwitchTarget = normalized;
+  if (pendingEngineSwitchTimer) clearTimeout(pendingEngineSwitchTimer);
+  pendingEngineSwitchTimer = setTimeout(() => {
+    pendingEngineSwitchTimer = null;
+    if (pendingEngineSwitchTarget) {
+      pendingEngineSwitchTarget = null;
+      if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+      setViewerStatus('引擎模式切换超时，请重试', true);
+    }
+  }, ENGINE_SWITCH_TIMEOUT_MS);
   sendWs({
     type: 'session:engine_switch',
     engineMode: normalized,
@@ -578,13 +1237,21 @@ let viewerPrefs = {
   preset: 'office',
   preferHevc: false,
   resolution: '1080p',
-  fps: 30,
+  fps: 60,
   maxBitrateKbps: 8000,
   latencyMode: 'ultra_low',
   scaleMode: 'contain',
   relSensitivity: 1,
   captureSystemKeys: true,
 };
+
+let latestTxEncodeMs = null;
+let latestTxHw = null;
+let latestTxEncoderName = '';
+let cruiseSwEncodeWarnSinceMs = 0;
+let cruiseSwEncodeToastShown = false;
+let ultraLowJbStickySinceMs = 0;
+let lastUltraLowNudgeAtMs = 0;
 
 let ws = null;
 let wsGen = 0;
@@ -604,11 +1271,44 @@ let remotePrivacyState = {
 };
 let pendingFileOffer = null;
 let pendingFileAck = null;
+let activeOutgoingViewerFileTx = null;
+const viewerOutgoingFileQueue = [];
 let fileSending = false;
+let pendingClickToCompleteExclusive = false;
 let activeIncomingClipboardImage = null; // { id, expectedSize, receivedBytes, chunks, timer }
 let viewerIncomingClipChain = Promise.resolve();
+const MAX_VIEWER_FILE_TRANSFER_BYTES = 500 * 1024 * 1024;
 const MAX_VIEWER_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024;
 const VIEWER_CLIPBOARD_IMAGE_CHUNK_BYTES = 16384;
+
+function computeSafeViewerFileChunkSize(sctpMaxMessageSize) {
+  const maxMsg = Number(sctpMaxMessageSize);
+  if (!Number.isFinite(maxMsg) || maxMsg <= 0) return 16384;
+  if (maxMsg < 16384) return Math.max(4096, Math.floor(maxMsg));
+  return Math.min(65536, Math.floor(maxMsg / 16384) * 16384);
+}
+
+function rejectViewerFileTransferWaiters(reason) {
+  if (activeOutgoingViewerFileTx) {
+    activeOutgoingViewerFileTx.cancelled = true;
+    activeOutgoingViewerFileTx.cancelReason = reason;
+    if (typeof activeOutgoingViewerFileTx.notifyCredit === 'function') {
+      const fn = activeOutgoingViewerFileTx.notifyCredit;
+      activeOutgoingViewerFileTx.notifyCredit = null;
+      fn();
+    }
+  }
+  if (pendingFileOffer) {
+    const p = pendingFileOffer;
+    pendingFileOffer = null;
+    p.reject(new Error(reason));
+  }
+  if (pendingFileAck) {
+    const p = pendingFileAck;
+    pendingFileAck = null;
+    p.reject(new Error(reason));
+  }
+}
 let latestDecodeMs = null;
 let latestJbMs = null;
 let latestJbTargetMs = null;
@@ -659,7 +1359,15 @@ let agentDc = null;
 let activeMediaMode = 'av'; // 'av' | 'data_only'
 let activeAgentBridgeMode = 'off';
 let mediaUpgradeInFlight = false;
-let pendingMediaUpgrade = false;
+let pendingMediaTransition = null;
+let pendingMediaTransitionTimer = null;
+
+function clearPendingMediaTransitionTimer() {
+  if (pendingMediaTransitionTimer) {
+    clearTimeout(pendingMediaTransitionTimer);
+    pendingMediaTransitionTimer = null;
+  }
+}
 let latestMcpInfo = null;
 
 function isViewerAgentTransportOpen() {
@@ -753,6 +1461,18 @@ function setViewerStatus(text, isError = false) {
     vHudModeBadge.textContent = String(text).slice(0, 42);
     vHudModeBadge.className = 'pill ' + (isError ? 'err' : 'waiting');
   }
+  // B7-3: Surface status/error notices via non-intrusive stage HUD toast when connected, popout, or fullscreen.
+  const stageVisible = Boolean(viewerStageCard && viewerStageCard.style.display !== 'none');
+  if (vHudToast && text && (stageVisible || IS_POPOUT_WINDOW || Boolean(document.fullscreenElement))) {
+    vHudToast.textContent = String(text);
+    vHudToast.classList.toggle('err', Boolean(isError));
+    vHudToast.classList.add('visible');
+    if (vHudToastTimer) clearTimeout(vHudToastTimer);
+    vHudToastTimer = setTimeout(() => {
+      vHudToastTimer = null;
+      if (vHudToast) vHudToast.classList.remove('visible');
+    }, 3500);
+  }
 }
 
 function updateModeUi() {
@@ -775,6 +1495,26 @@ function updateHudUi() {
   if (vBtnUpgradeAv) {
     vBtnUpgradeAv.style.display = pc && activeMediaMode === 'data_only' ? 'inline-flex' : 'none';
     vBtnUpgradeAv.disabled = mediaUpgradeInFlight;
+  }
+  const canDowngradeData = Boolean(pc && activeMediaMode === 'av');
+  if (vBtnDowngradeData) {
+    vBtnDowngradeData.style.display = canDowngradeData ? 'inline-flex' : 'none';
+    vBtnDowngradeData.disabled = mediaUpgradeInFlight;
+  }
+  if (vHudDowngradeDataBtn) {
+    vHudDowngradeDataBtn.style.display = canDowngradeData ? 'inline-flex' : 'none';
+    vHudDowngradeDataBtn.disabled = mediaUpgradeInFlight;
+  }
+  if (vHudDowngradeMoreBtn) {
+    vHudDowngradeMoreBtn.style.display = canDowngradeData ? '' : 'none';
+    vHudDowngradeMoreBtn.disabled = mediaUpgradeInFlight;
+  }
+  if (vDataOnlyOverlay) {
+    vDataOnlyOverlay.style.display =
+      IS_POPOUT_WINDOW && pc && activeMediaMode === 'data_only' ? 'flex' : 'none';
+  }
+  if (vStageUpgradeAvBtn) {
+    vStageUpgradeAvBtn.disabled = mediaUpgradeInFlight;
   }
   if (viewerStageCard) {
     viewerStageCard.style.display =
@@ -827,13 +1567,33 @@ function updateHudUi() {
       }
     }
   }
-  if (vHudPointerLockBtn) {
+  if (vHudPointerLockBtn || vHudPointerModeBadge) {
     const locked = Boolean(viewerVideo && document.pointerLockElement === viewerVideo);
-    vHudPointerLockBtn.textContent = locked ? '已锁定鼠标 (ESC)' : '锁定鼠标';
-    vHudPointerLockBtn.classList.toggle('hud-btn-active', locked);
+    const inExclusive = Boolean(exclusiveModeActive || locked);
+    if (vHudPointerLockBtn) {
+      vHudPointerLockBtn.textContent = inExclusive ? '退出独占 (长按 Esc)' : '独占模式';
+      vHudPointerLockBtn.title = inExclusive
+        ? '点击或按 Ctrl+Alt+Shift+L / 长按 Esc 3.33 秒退出独占模式'
+        : '独占模式 (Ctrl+Alt+Shift+L / 长按 Esc 3.33 秒)';
+      vHudPointerLockBtn.classList.toggle('hud-btn-active', inExclusive);
+    }
+    if (vHudPointerModeBadge) {
+      vHudPointerModeBadge.textContent = inExclusive
+        ? locked
+          ? '独占锁鼠 (长按 Esc)'
+          : '独占模式 (点击补锁)'
+        : '普通协同';
+      vHudPointerModeBadge.classList.toggle('is-locked', inExclusive);
+      vHudPointerModeBadge.disabled = !pc || !controlEnabled;
+    }
   }
   if (vHudStats) {
     const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
+    const netMs = latestRttMs !== null ? Math.round((latestRttMs / 2) * 10) / 10 : null;
+    const netText = netMs !== null ? `${netMs}ms` : '--';
+    const encMs = latestTxEncodeMs !== null ? Math.round(latestTxEncodeMs * 10) / 10 : null;
+    const encHwTag = latestTxHw === true ? '硬编' : latestTxHw === false ? '软编' : '';
+    const encText = encMs !== null ? `${encMs}ms${encHwTag ? ` (${encHwTag})` : ''}` : '--';
     const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
     const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
     const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
@@ -841,8 +1601,22 @@ function updateHudUi() {
     const healTag = jbGuard.state.healCount > 0 ? ` · 自愈 ${jbGuard.state.healCount} 次` : '';
     const pathTag = latestIcePathLabel ? ` · 链路 ${latestIcePathLabel}` : '';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
+    const parts = [netMs, encMs, latestJbMs, latestDecodeMs].filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const totalMs = parts.length > 0 ? Math.round(parts.reduce((a, b) => a + b, 0) * 10) / 10 : null;
+    const totalText = totalMs !== null ? `${totalMs}ms` : '--';
+    const encNameText = latestTxEncoderName || '--';
     vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
-    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText}(标:${jbTargetText})${healTag}${pathTag} · ${kbpsText}`;
+    vHudStats.title = `网络 ${netText} + 编码 ${encText} + 缓冲 ${jbText}(标:${jbTargetText}) + 解码 ${decText} ≈ 估 ${totalText}${healTag}${pathTag} | 编码器: ${encNameText}`;
+    if (vLatNetVal) vLatNetVal.textContent = netText;
+    if (vLatEncVal) {
+      vLatEncVal.textContent = encText;
+      const encWarn = latestTxHw === false || (encMs !== null && encMs > 18);
+      vLatEncVal.classList.toggle('is-warn', encWarn);
+      vLatEncVal.title = latestTxEncoderName ? `编码器: ${latestTxEncoderName}` : '';
+    }
+    if (vLatJbVal) vLatJbVal.textContent = `${jbText} / 标 ${jbTargetText}`;
+    if (vLatDecVal) vLatDecVal.textContent = decText;
+    if (vLatTotalVal) vLatTotalVal.textContent = totalText;
   }
   if (vHudHealthDot || vHudPeekDot) {
     let tier = '';
@@ -1262,14 +2036,63 @@ function applyViewerScaleMode() {
   if (viewerVideoWrap) {
     viewerVideoWrap.dataset.scaleMode = mode;
   }
+  const activeDim = getActiveVideoDimensions();
   if (viewerVideo) {
-    if (mode === 'native' && viewerVideo.videoWidth > 0 && viewerVideo.videoHeight > 0) {
+    if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
       const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
-      viewerVideo.style.width = `${Math.max(1, Math.round(viewerVideo.videoWidth / dpr))}px`;
-      viewerVideo.style.height = `${Math.max(1, Math.round(viewerVideo.videoHeight / dpr))}px`;
+      viewerVideo.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
+      viewerVideo.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
     } else {
       viewerVideo.style.width = '';
       viewerVideo.style.height = '';
+    }
+  }
+  if (viewerMachCanvas) {
+    const dpr = Math.max(1, Number(window.devicePixelRatio) || 1);
+    if (mode === 'native' && activeDim.width > 0 && activeDim.height > 0) {
+      viewerMachCanvas.style.left = '';
+      viewerMachCanvas.style.top = '';
+      viewerMachCanvas.style.width = `${Math.max(1, Math.round(activeDim.width / dpr))}px`;
+      viewerMachCanvas.style.height = `${Math.max(1, Math.round(activeDim.height / dpr))}px`;
+      viewerMachCanvas.style.objectFit = 'none';
+      if (machWebCodecsDecoder && typeof machWebCodecsDecoder.setRenderBackingSize === 'function') {
+        machWebCodecsDecoder.setRenderBackingSize(activeDim.width, activeDim.height);
+      }
+    } else if (viewerVideoWrap && activeDim.width > 0 && activeDim.height > 0) {
+      const rect = viewerVideoWrap.getBoundingClientRect();
+      const geo = computeCasCanvasBackingSize({
+        cssWidth: rect.width,
+        cssHeight: rect.height,
+        videoWidth: activeDim.width,
+        videoHeight: activeDim.height,
+        scaleMode: mode,
+        dpr,
+      });
+      if (geo.backingWidth > 0 && geo.backingHeight > 0) {
+        viewerMachCanvas.style.left = `${Math.round(geo.cssLeft * 100) / 100}px`;
+        viewerMachCanvas.style.top = `${Math.round(geo.cssTop * 100) / 100}px`;
+        viewerMachCanvas.style.width = `${Math.round(geo.cssWidth * 100) / 100}px`;
+        viewerMachCanvas.style.height = `${Math.round(geo.cssHeight * 100) / 100}px`;
+        viewerMachCanvas.style.objectFit = 'fill';
+        if (machWebCodecsDecoder && typeof machWebCodecsDecoder.setRenderBackingSize === 'function') {
+          machWebCodecsDecoder.setRenderBackingSize(geo.backingWidth, geo.backingHeight);
+        }
+      } else {
+        viewerMachCanvas.style.left = '';
+        viewerMachCanvas.style.top = '';
+        viewerMachCanvas.style.width = '';
+        viewerMachCanvas.style.height = '';
+        viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+      }
+    } else {
+      viewerMachCanvas.style.left = '';
+      viewerMachCanvas.style.top = '';
+      viewerMachCanvas.style.width = '';
+      viewerMachCanvas.style.height = '';
+      viewerMachCanvas.style.objectFit = mode === 'cover' ? 'cover' : 'contain';
+    }
+    if (activeDim.width > 0 && activeDim.height > 0) {
+      syncMachCasSharpness(activeDim.width, activeDim.height);
     }
   }
   if (vHudScaleModeSelect) {
@@ -1306,7 +2129,8 @@ function applyReceiverLatencyHint(opts = {}) {
   const lat = VIEWER_LATENCY_MODES[viewerPrefs.latencyMode] || VIEWER_LATENCY_MODES.balanced;
   const hasOverride =
     typeof cfg.targetMsOverride === 'number' && Number.isFinite(cfg.targetMsOverride) && cfg.targetMsOverride >= 0;
-  const targetMs = hasOverride ? Math.round(cfg.targetMsOverride) : Math.round(lat.playoutDelayHintSec * 1000);
+  const baseMs = activeEngineMode === ENGINE_MODES.MACH ? 0 : Math.round(lat.playoutDelayHintSec * 1000);
+  const targetMs = hasOverride ? Math.round(cfg.targetMsOverride) : baseMs;
   const hintSec = targetMs / 1000;
   const receivers = cfg.videoOnly ? [videoReceiver] : [videoReceiver, audioReceiver];
   if (videoReceiver) {
@@ -1345,9 +2169,10 @@ function sendCurrentPolicy() {
       maxBitrateKbps: env.maxKbps,
       startBitrateKbps: env.startKbps,
       minBitrateKbps: env.minKbps,
-      lockNativeResolution: true,
+      lockNativeResolution: machPrefs.scalePolicy === 'native',
       codecPreference: machPrefs.codecPreference,
     });
+    payload.machScalePolicy = machPrefs.scalePolicy || 'auto';
     sendReliable(payload);
     return;
   }
@@ -1572,31 +2397,150 @@ function unlockBrowserKeyboard() {
   }
 }
 
-function syncHotkeyCaptureState() {
-  const wantCapture = Boolean(
+function isPointerLockGameModeActive() {
+  return Boolean(
+    pc &&
+      controlEnabled &&
+      (exclusiveModeActive || (viewerVideo && document.pointerLockElement === viewerVideo))
+  );
+}
+
+function isSystemHotkeyCaptureActive() {
+  const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+  if (isPointerLockGameModeActive()) return true;
+  return Boolean(
     pc &&
       controlEnabled &&
       viewerPrefs.captureSystemKeys !== false &&
-      viewerStage &&
-      document.fullscreenElement === viewerStage
+      inFullscreen
   );
-  if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
-    window.airdeskAPI.viewerSetHotkeyCapture(wantCapture).catch(() => {});
+}
+
+const vHudEscHoldBar = el('vHudEscHoldBar');
+const vHudEscHoldText = el('vHudEscHoldText');
+const vHudEscHoldFill = el('vHudEscHoldFill');
+let escHoldRafId = null;
+
+function renderEscHoldProgressUi() {
+  if (!vHudEscHoldBar) return;
+  const st = escapeHoldController.sampleProgress();
+  if (!st.visible) {
+    vHudEscHoldBar.style.display = 'none';
+    if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    return;
   }
-  if (wantCapture) {
+  vHudEscHoldBar.style.display = 'flex';
+  const pct = Math.max(0, Math.min(100, Math.round(st.progress * 1000) / 10));
+  const remSec = Math.max(0, st.remainingMs / 1000).toFixed(1);
+  if (vHudEscHoldText) {
+    const label = st.mode === 'enter' ? '长按 Esc 开启独占模式' : '长按 Esc 退出独占模式';
+    vHudEscHoldText.textContent = `${label} · 剩余 ${remSec}s`;
+  }
+  if (vHudEscHoldFill) {
+    vHudEscHoldFill.style.width = `${pct}%`;
+  }
+  if (st.holding) {
+    escHoldRafId = requestAnimationFrame(renderEscHoldProgressUi);
+  } else if (escHoldRafId !== null) {
+    cancelAnimationFrame(escHoldRafId);
+    escHoldRafId = null;
+  }
+}
+
+let shortTapEscUpTimer = null;
+
+function clearShortTapEscTimer() {
+  if (shortTapEscUpTimer !== null) {
+    clearTimeout(shortTapEscUpTimer);
+    shortTapEscUpTimer = null;
+  }
+}
+
+const escapeHoldController = createEscapeHoldExitController({
+  holdDurationMs: 3333,
+  showProgressDelayMs: 300,
+  shortTapMaxMs: 500,
+  onProgressStateChange: (st) => {
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    if (st && st.visible) {
+      renderEscHoldProgressUi();
+    } else if (vHudEscHoldBar) {
+      vHudEscHoldBar.style.display = 'none';
+      if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    }
+  },
+  onShortTapEscape: () => {
+    if (!pc || !controlEnabled) return;
+    const wireCode = mapViewerKeyCode('Escape');
+    pressedCodes.add(wireCode);
+    sendReliable({ t: 'k:down', code: wireCode });
+    clearShortTapEscTimer();
+    shortTapEscUpTimer = setTimeout(() => {
+      shortTapEscUpTimer = null;
+      pressedCodes.delete(wireCode);
+      if (pc && controlEnabled) {
+        sendReliable({ t: 'k:up', code: wireCode });
+      }
+    }, 45);
+  },
+  onHoldComplete: (mode) => {
+    if (escHoldRafId !== null) {
+      cancelAnimationFrame(escHoldRafId);
+      escHoldRafId = null;
+    }
+    if (vHudEscHoldBar) vHudEscHoldBar.style.display = 'none';
+    if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+    if (mode === 'enter') {
+      enterExclusiveMode({ requestLock: true });
+      setViewerStatus('已长按 Esc 3.33 秒开启远控独占模式');
+    } else {
+      exitExclusiveMode('esc_hold_exit', { statusText: '已长按 Esc 3.33 秒退出远控独占模式' });
+    }
+  },
+});
+
+function cancelEscapeHoldExit() {
+  escapeHoldController.cancel();
+  if (escHoldRafId !== null) {
+    cancelAnimationFrame(escHoldRafId);
+    escHoldRafId = null;
+  }
+  if (vHudEscHoldBar) vHudEscHoldBar.style.display = 'none';
+  if (vHudEscHoldFill) vHudEscHoldFill.style.width = '0%';
+}
+
+function syncHotkeyCaptureState() {
+  const inFullscreen = Boolean(viewerStage && document.fullscreenElement === viewerStage);
+  const wantCapture = isSystemHotkeyCaptureActive();
+  const wantGameMode = isPointerLockGameModeActive();
+  if (window.airdeskAPI && window.airdeskAPI.viewerSetHotkeyCapture) {
+    window.airdeskAPI
+      .viewerSetHotkeyCapture({ active: wantCapture, pointerLockGameMode: wantGameMode })
+      .catch(() => {});
+  }
+  if ((wantCapture && inFullscreen) || wantGameMode) {
     if (!keyboardLockActive && typeof navigator !== 'undefined' && navigator.keyboard && typeof navigator.keyboard.lock === 'function') {
       navigator.keyboard
         .lock(['AltLeft', 'AltRight', 'Tab', 'MetaLeft', 'MetaRight', 'Escape', 'F11'])
         .then(() => {
           keyboardLockActive = true;
-          setTransferBanner('已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出');
-          if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
-          sysKeyBannerTimer = setTimeout(() => {
-            sysKeyBannerTimer = null;
-            if (vHudTransferBar && vHudTransferBar.textContent.includes('系统键透传')) {
-              setTransferBanner('');
-            }
-          }, 3000);
+          if (!wantGameMode) {
+            setTransferBanner('已开启系统键透传（Alt+Tab / Win），按 Ctrl+Alt+Shift+F 强制退出');
+            if (sysKeyBannerTimer) clearTimeout(sysKeyBannerTimer);
+            sysKeyBannerTimer = setTimeout(() => {
+              sysKeyBannerTimer = null;
+              if (vHudTransferBar && vHudTransferBar.textContent.includes('系统键透传')) {
+                setTransferBanner('');
+              }
+            }, 3000);
+          }
         })
         .catch(() => {});
     }
@@ -1632,6 +2576,7 @@ function releasePressedMouseButtons(sendRemoteUp = true) {
 }
 
 function releaseAllRemoteKeys(reason = 'viewer_blur') {
+  clearShortTapEscTimer();
   if (pressedCodes.size > 0) {
     for (const code of Array.from(pressedCodes)) {
       sendReliable({ t: 'k:up', code });
@@ -1861,7 +2806,7 @@ let snapshotRequestInFlight = false;
 let snapshotPreviewActive = false;
 
 function canUseFallbackSnapshot() {
-  const hasVideo = Boolean(viewerVideo && viewerVideo.videoWidth > 0);
+  const hasVideo = hasActiveVideoFrame();
   return Boolean(
     !hasVideo &&
     !manualDisconnect &&
@@ -1908,7 +2853,7 @@ async function grabFallbackSnapshot({ fromAuto = false } = {}) {
     return false;
   }
   if (!canUseFallbackSnapshot()) {
-    stopFallbackSnapshotPreview({ clearImage: Boolean(viewerVideo && viewerVideo.videoWidth > 0) });
+    stopFallbackSnapshotPreview({ clearImage: hasActiveVideoFrame() });
     return false;
   }
   if (snapshotRequestInFlight) return false;
@@ -2051,6 +2996,8 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
   const e2ee = createAgentWssE2eeChannel({
     role: 'viewer',
     hostId: activeEndpoint.hostId || '',
+    sessionToken: activeEndpoint.sessionToken || '',
+    requireAuth: true,
     sendSignaling: (payload) => sendWs(payload),
     onError: (err) => console.warn('[AirDesk Agent E2EE Viewer]:', err && err.message ? err.message : err),
   });
@@ -2068,7 +3015,19 @@ async function activateAgentWssFallback(triggerReason = 'auto') {
 }
 
 async function cleanupRtc() {
+  cancelEscapeHoldExit();
+  clearShortTapEscTimer();
+  clearPendingEngineSwitch();
+  exclusiveModeActive = false;
+  pendingClickToCompleteExclusive = false;
   releaseAllRemoteKeys('cleanup');
+  deactivateMachNativePipeline('rtc_cleanup', false);
+  if (machVideoDc) {
+    try {
+      machVideoDc.close();
+    } catch {}
+    machVideoDc = null;
+  }
   if (pingTimer) {
     clearInterval(pingTimer);
     pingTimer = null;
@@ -2109,7 +3068,8 @@ async function cleanupRtc() {
   activeMediaMode = 'av';
   activeAgentBridgeMode = 'off';
   mediaUpgradeInFlight = false;
-  pendingMediaUpgrade = false;
+  pendingMediaTransition = null;
+  clearPendingMediaTransitionTimer();
   syncViewerMcpBridge();
   videoReceiver = null;
   audioReceiver = null;
@@ -2119,6 +3079,13 @@ async function cleanupRtc() {
   setTransferBanner('');
   latestDecodeMs = null;
   latestJbMs = null;
+  latestTxEncodeMs = null;
+  latestTxHw = null;
+  latestTxEncoderName = '';
+  cruiseSwEncodeWarnSinceMs = 0;
+  cruiseSwEncodeToastShown = false;
+  ultraLowJbStickySinceMs = 0;
+  lastUltraLowNudgeAtMs = 0;
   if (pendingFileOffer) {
     pendingFileOffer.reject(new Error('会话已断开'));
     pendingFileOffer = null;
@@ -2141,6 +3108,14 @@ async function cleanupRtc() {
     viewerVideo.srcObject = null;
     viewerVideo.style.cursor = 'default';
   }
+  machFirstFrameRendered = false;
+  lastSentCursorComposite = null;
+  lastAutoShowLocalCursor = null;
+  lastRemoteCursorShape = 'default';
+  remoteSecureDesktopActive = false;
+  cursorStallDetector.reset();
+  hiddenCursorHint.reset();
+  renderCursorHintBar();
   if (viewerAudio) {
     try {
       viewerAudio.pause();
@@ -2211,6 +3186,7 @@ async function cleanupRtc() {
 
 async function disconnectViewer(reasonText = '已断开远程连接') {
   manualDisconnect = true;
+  flushTrafficSessionToStore();
   if (wsReconnectTimer) {
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
@@ -2280,12 +3256,114 @@ function prioritizeOfferSdp(sdp) {
   return (ext && typeof ext.sdp === 'string') ? ext.sdp : out;
 }
 
+function schedulePendingMediaTransitionTimeout(targetMode) {
+  clearPendingMediaTransitionTimer();
+  const targetPc = pc;
+  pendingMediaTransitionTimer = setTimeout(async () => {
+    pendingMediaTransitionTimer = null;
+    if (pendingMediaTransition !== targetMode) return;
+    pendingMediaTransition = null;
+    mediaUpgradeInFlight = false;
+    if (pc && pc === targetPc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    setViewerStatus(
+      targetMode === 'av'
+        ? '开启画面超时（远端可能处于锁屏/UAC，数据通道保持活跃）'
+        : '关闭画面超时，请重试（数据通道保持活跃）',
+      true
+    );
+    updateHudUi();
+  }, 10000);
+}
+
+function buildPopoutSpecFromEndpoint(ep, { mediaMode = 'av' } = {}) {
+  if (!ep || typeof ep !== 'object') return null;
+  return {
+    mode: ep.mode,
+    ip: ep.ip,
+    port: ep.port,
+    relayUrl: ep.relayUrl,
+    hostId: ep.hostId,
+    authChoice: ep.authMode === 'password' ? 'password' : 'auto',
+    pinCode: '',
+    password: ep.password || '',
+    label: ep.ip || ep.hostId || '',
+    mediaMode: mediaMode === 'data_only' ? 'data_only' : 'av',
+  };
+}
+
+function ensureMachVideoDataChannel(targetPeer, isStaleFn) {
+  if (!targetPeer) return null;
+  if (machVideoDc && machVideoDc.readyState !== 'closed') {
+    return machVideoDc;
+  }
+  machVideoDc = targetPeer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
+    ordered: false,
+    maxRetransmits: 0,
+  });
+  machVideoDc.binaryType = 'arraybuffer';
+  machVideoDc.onmessage = (ev) => {
+    if ((typeof isStaleFn === 'function' && isStaleFn()) || !machNativeActive) return;
+    if (ev.data instanceof ArrayBuffer) {
+      machFrameReassembler.pushPacket(new Uint8Array(ev.data));
+    } else if (ArrayBuffer.isView(ev.data)) {
+      machFrameReassembler.pushPacket(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
+    }
+  };
+  machVideoDc.onclose = () => {
+    if (!(typeof isStaleFn === 'function' && isStaleFn()) && machNativeActive) {
+      deactivateMachNativePipeline('mach_dc_closed', false);
+    }
+  };
+  return machVideoDc;
+}
+
+async function sendMachHelloIfEligible(isStaleFn = null) {
+  if (activeEngineMode !== ENGINE_MODES.MACH || activeMediaMode === 'data_only') return;
+  if (!reliableDc || reliableDc.readyState !== 'open') return;
+  if (!clientMachWebCodecsCaps && clientMachWebCodecsCapsPromise) {
+    await Promise.race([
+      clientMachWebCodecsCapsPromise,
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]).catch(() => {});
+    if (typeof isStaleFn === 'function' && isStaleFn()) return;
+  }
+  if (activeEngineMode !== ENGINE_MODES.MACH || activeMediaMode === 'data_only') return;
+  if (clientMachWebCodecsCaps && clientMachWebCodecsCaps.supported) {
+    const pipeSel = document.getElementById('vMachPipelineSelect');
+    const chromaSel = document.getElementById('vMachChromaSelect');
+    sendReliable({
+      t: 'mach:hello',
+      clientCaps: clientMachWebCodecsCaps,
+      pipelinePref: pipeSel ? pipeSel.value : 'auto',
+      chromaPref: chromaSel ? chromaSel.value : 'auto',
+      scalePolicy: machPrefs.scalePolicy || 'auto',
+    });
+  }
+}
+
 async function upgradeDataOnlyToAv() {
   if (!pc || activeMediaMode !== 'data_only' || mediaUpgradeInFlight) return false;
   if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
   mediaUpgradeInFlight = true;
+  updateHudUi();
   try {
-    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    const targetPc = pc;
+    if (activeEngineMode === ENGINE_MODES.MACH) {
+      ensureMachVideoDataChannel(targetPc, () => manualDisconnect || pc !== targetPc);
+    }
+    const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+    let videoTransceiver = transceivers.find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'video') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'video')
+    );
+    if (videoTransceiver) {
+      videoTransceiver.direction = 'recvonly';
+    } else {
+      videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    }
     try {
       if (
         typeof RTCRtpReceiver !== 'undefined' &&
@@ -2299,16 +3377,27 @@ async function upgradeDataOnlyToAv() {
         }
       }
     } catch {}
-    pc.addTransceiver('audio', { direction: 'recvonly' });
+    const audioTransceiver = transceivers.find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'audio')
+    );
+    if (audioTransceiver) {
+      audioTransceiver.direction = 'recvonly';
+    } else {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    }
     const rawOffer = await pc.createOffer();
     const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
     await pc.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
-    pendingMediaUpgrade = true;
-    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true });
+    pendingMediaTransition = 'av';
+    schedulePendingMediaTransitionTimeout('av');
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true, mediaMode: 'av' });
     setViewerStatus('正在原地升轨至画面串流（AI 通道保持不中断）...');
     return true;
   } catch (err) {
-    pendingMediaUpgrade = false;
+    pendingMediaTransition = null;
+    clearPendingMediaTransitionTimer();
     if (pc && pc.signalingState === 'have-local-offer') {
       await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
     }
@@ -2316,6 +3405,49 @@ async function upgradeDataOnlyToAv() {
     return false;
   } finally {
     mediaUpgradeInFlight = false;
+    updateHudUi();
+  }
+}
+
+async function downgradeAvToDataOnly() {
+  if (!pc || activeMediaMode !== 'av' || mediaUpgradeInFlight) return false;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
+  mediaUpgradeInFlight = true;
+  updateHudUi();
+  try {
+    if (machNativeActive) {
+      deactivateMachNativePipeline('downgrade_data_only', false);
+    }
+    const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+    for (const t of transceivers) {
+      const kind =
+        (t.receiver && t.receiver.track && t.receiver.track.kind) ||
+        (t.sender && t.sender.track && t.sender.track.kind) ||
+        '';
+      if (kind === 'video' || kind === 'audio') {
+        try {
+          t.direction = 'inactive';
+        } catch {}
+      }
+    }
+    const rawOffer = await pc.createOffer();
+    await pc.setLocalDescription({ type: rawOffer.type, sdp: rawOffer.sdp });
+    pendingMediaTransition = 'data_only';
+    schedulePendingMediaTransitionTimeout('data_only');
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true, mediaMode: 'data_only' });
+    setViewerStatus('正在关闭远程画面并退回「仅传数据 (AI)」省流模式...');
+    return true;
+  } catch (err) {
+    pendingMediaTransition = null;
+    clearPendingMediaTransitionTimer();
+    if (pc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    setViewerStatus('关闭画面失败（连接保持活跃）：' + (err && err.message ? err.message : err), true);
+    return false;
+  } finally {
+    mediaUpgradeInFlight = false;
+    updateHudUi();
   }
 }
 
@@ -2346,11 +3478,30 @@ async function startRtc(
   });
   pc = peer;
   const isStale = () => manualDisconnect || rtcGen !== myRtcGen || pc !== peer;
+  const hostLabelForTraffic =
+    (activeEndpoint && (activeEndpoint.hostLabel || activeEndpoint.ip || activeEndpoint.hostId)) || '远程电脑';
+  const hostIdForTraffic = (activeEndpoint && activeEndpoint.hostId) || '';
+  if (!viewerTrafficMeter.getSnapshot().active) {
+    viewerTrafficMeter.startSession({
+      hostLabel: hostLabelForTraffic,
+      hostId: hostIdForTraffic,
+      engineMode: activeEngineMode,
+      route: latestIcePathLabel || (activeEndpoint && activeEndpoint.mode === 'relay' ? '中继' : '直连'),
+    });
+  } else {
+    viewerTrafficMeter.commitSegment();
+    viewerTrafficMeter.updateMeta({
+      hostLabel: hostLabelForTraffic,
+      hostId: hostIdForTraffic,
+      engineMode: activeEngineMode,
+    });
+  }
+  updateLiveTrafficUi();
 
   iceDiagTimer = setTimeout(() => {
     iceDiagTimer = null;
     if (isStale()) return;
-    const noVideo = activeMediaMode !== 'data_only' && (!viewerVideo || viewerVideo.videoWidth === 0);
+    const noVideo = activeMediaMode !== 'data_only' && !hasActiveVideoFrame();
     if (peer.iceConnectionState === 'checking' && (noVideo || activeMediaMode === 'data_only')) {
       renderIceDiagUi('checking');
     }
@@ -2483,6 +3634,11 @@ async function startRtc(
     ordered: false,
     maxRetransmits: 0,
   });
+  if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
+    ensureMachVideoDataChannel(peer, isStale);
+  } else {
+    machVideoDc = null;
+  }
   if (activeMediaMode === 'data_only' || activeAgentBridgeMode !== 'off') {
     agentDc = peer.createDataChannel(VIEWER_DC_LABELS.agent, { ordered: true });
     const createdAgentDc = agentDc;
@@ -2504,13 +3660,29 @@ async function startRtc(
     if (isStale() || typeof evt.data !== 'string') return;
     try {
       const msg = JSON.parse(evt.data);
-      if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
-        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
+      if (msg.t === 'cursor:pos') {
+        cursorStallDetector.recordRemoteCursorPos(msg.x, msg.y);
+      } else if (msg.t === 'cursor:shape') {
+        lastRemoteCursorShape = normalizeCursorShape(msg.shape);
+        hiddenCursorHint.setRemoteShape(lastRemoteCursorShape, getCursorGuardContext());
+        syncViewerCursorStyle();
       }
     } catch {}
   };
   fileDc = peer.createDataChannel(VIEWER_DC_LABELS.file, { ordered: true });
   fileDc.binaryType = 'arraybuffer';
+  try {
+    fileDc.bufferedAmountLowThreshold = 256 * 1024;
+  } catch {}
+  fileDc.onclose = () => {
+    if (isStale()) return;
+    viewerOutgoingFileQueue.length = 0;
+    rejectViewerFileTransferWaiters('文件通道已关闭');
+  };
+  fileDc.onerror = () => {
+    if (isStale()) return;
+    rejectViewerFileTransferWaiters('文件通道传输异常');
+  };
   fileDc.onmessage = (evt) => {
     if (isStale()) return;
     if (typeof evt.data === 'string') {
@@ -2532,12 +3704,32 @@ async function startRtc(
         p.reject(new Error(msg.reason || '远端拒绝接收文件'));
         return;
       }
+      if (msg.t === 'file:credit') {
+        const ackBytes = Number(msg.ackBytes);
+        if (activeOutgoingViewerFileTx && activeOutgoingViewerFileTx.id === msg.id && Number.isFinite(ackBytes) && ackBytes > 0) {
+          if (ackBytes > activeOutgoingViewerFileTx.ackedBytes) {
+            activeOutgoingViewerFileTx.ackedBytes = ackBytes;
+          }
+          if (typeof activeOutgoingViewerFileTx.notifyCredit === 'function') {
+            const fn = activeOutgoingViewerFileTx.notifyCredit;
+            activeOutgoingViewerFileTx.notifyCredit = null;
+            fn();
+          }
+        }
+        if (pendingFileAck && pendingFileAck.id === msg.id && typeof pendingFileAck.refresh === 'function') {
+          pendingFileAck.refresh();
+        }
+        return;
+      }
       if (msg.t === 'file:ack' && pendingFileAck && pendingFileAck.id === msg.id) {
         const p = pendingFileAck;
         pendingFileAck = null;
         if (msg.ok === false) p.reject(new Error(msg.message || '远端处理失败'));
         else p.resolve(msg);
         return;
+      }
+      if (msg.t === 'file:cancel' && activeOutgoingViewerFileTx && (!msg.id || activeOutgoingViewerFileTx.id === msg.id)) {
+        rejectViewerFileTransferWaiters(msg.reason || '远端取消了文件传输');
       }
       viewerIncomingClipChain = viewerIncomingClipChain
         .then(async () => {
@@ -2636,9 +3828,10 @@ async function startRtc(
       .catch(() => {});
   };
 
-  reliableDc.onopen = () => {
+  reliableDc.onopen = async () => {
     if (isStale()) return;
     sendCurrentPolicy();
+    await sendMachHelloIfEligible(isStale);
     updateHudUi();
   };
   reliableDc.onmessage = async (evt) => {
@@ -2647,11 +3840,99 @@ async function startRtc(
       const msg = JSON.parse(evt.data);
       if (msg.t === 'perm') {
         controlEnabled = Boolean(msg.controlEnabled);
+        if (!controlEnabled) {
+          cursorStallDetector.reset();
+        }
+        hiddenCursorHint.evaluate(getCursorGuardContext());
+        syncViewerCursorStyle();
+        renderCursorHintBar();
         if (vHudHostModeApplyBtn) {
           vHudHostModeApplyBtn.disabled = !controlEnabled || !vHudHostModeSelect || !vHudHostModeSelect.value;
         }
         syncHotkeyCaptureState();
         updateHudUi();
+      } else if (msg.t === 'mach:config') {
+        if (msg.accepted === true && msg.pipeline === 'mach_native' && viewerMachCanvas) {
+          deactivateMachNativePipeline('', false);
+          machNativeMeta = {
+            pipeline: 'mach_native',
+            chroma: msg.chroma === '444' ? '444' : '420',
+            bitDepth: msg.bitDepth === 10 ? 10 : 8,
+            fallbackReason: '',
+          };
+          machWebCodecsDecoder = createMachWebCodecsDecoder({
+            canvas: viewerMachCanvas,
+            onDimensions: ({ width, height }) => {
+              applyViewerScaleMode();
+              syncMachCasSharpness(width, height);
+            },
+            onFirstFrame: () => {
+              if (machFirstFrameTimer) {
+                clearTimeout(machFirstFrameTimer);
+                machFirstFrameTimer = null;
+              }
+              machFirstFrameRendered = true;
+              // B2-5: Swap canvas visibility atomically on first decoded frame so WebRTC stays visible with zero flash-black.
+              if (viewerMachCanvas) viewerMachCanvas.classList.add('is-active');
+              if (viewerVideo) viewerVideo.classList.add('is-mach-backing');
+              syncViewerCursorStyle();
+              stopFallbackSnapshotPreview({ clearImage: true });
+              if (typeof clearIceDiagUi === 'function') clearIceDiagUi();
+            },
+            onRequestPli: (reason) => sendReliable({ t: 'video:pli', reason }),
+            onSlowDecode: () => deactivateMachNativePipeline('slow_decode_fallback', true),
+            onError: () => deactivateMachNativePipeline('decoder_error', true),
+          });
+          const okCfg = machWebCodecsDecoder.configure({
+            codec: msg.codec || 'hevc',
+            chroma: machNativeMeta.chroma,
+            bitDepth: machNativeMeta.bitDepth,
+            width: Number(msg.width) || 0,
+            height: Number(msg.height) || 0,
+          });
+          if (okCfg) {
+            machNativeActive = true;
+            updateMachPipelineBadgeUi();
+            // Request an immediate IDR after decoder is active, with a 300ms retry
+            // in case an earlier mach_dc_open PLI hit the host's 200ms PLI throttle.
+            sendReliable({ t: 'video:pli', reason: 'mach_config_ready' });
+            setTimeout(() => {
+              if (!isStale() && machNativeActive && (!machWebCodecsDecoder || machWebCodecsDecoder.getStats().decodedFrames === 0)) {
+                sendReliable({ t: 'video:pli', reason: 'mach_config_retry' });
+              }
+            }, 300);
+            machFirstFrameTimer = setTimeout(() => {
+              if (machNativeActive && (!machWebCodecsDecoder || machWebCodecsDecoder.getStats().decodedFrames === 0)) {
+                deactivateMachNativePipeline('first_frame_timeout', true);
+              }
+            }, 5000);
+          } else {
+            deactivateMachNativePipeline('decoder_configure_failed', true);
+          }
+        } else {
+          deactivateMachNativePipeline(msg.fallbackReason || 'host_declined', false);
+        }
+      } else if (msg.t === 'host:secure_desktop') {
+        remoteSecureDesktopActive = Boolean(msg.active);
+        if (remoteSecureDesktopActive) {
+          cursorStallDetector.reset();
+        }
+        hiddenCursorHint.evaluate(getCursorGuardContext());
+        syncViewerCursorStyle();
+        renderCursorHintBar();
+      } else if (msg.t === 'mach:state') {
+        remoteSecureDesktopActive = msg.pausedReason === 'secure_desktop';
+        if (remoteSecureDesktopActive) {
+          cursorStallDetector.reset();
+          hiddenCursorHint.evaluate(getCursorGuardContext());
+          renderCursorHintBar();
+          setViewerStatus('远端进入安全桌面，等待恢复画面...');
+        } else {
+          hiddenCursorHint.evaluate(getCursorGuardContext());
+          renderCursorHintBar();
+        }
+      } else if (msg.t === 'mach:fallback') {
+        deactivateMachNativePipeline(msg.reason || 'host_fallback', false);
       } else if (msg.t === 'privacy:state') {
         remotePrivacyState = {
           supported: Boolean(msg.supported),
@@ -2671,6 +3952,7 @@ async function startRtc(
         }
       } else if (msg.t === 'pong' && typeof msg.ts === 'number') {
         latestRttMs = Math.max(0, Date.now() - msg.ts);
+        syncViewerCursorStyle();
         updateHudUi();
       } else if (msg.t === 'displays:list' && Array.isArray(msg.displays)) {
         remoteDisplays = msg.displays;
@@ -2683,8 +3965,23 @@ async function startRtc(
           syncMachControlsUi();
         }
         renderRemoteDisplays();
+        if (machWebCodecsDecoder && typeof machWebCodecsDecoder.getStats === 'function') {
+          const st = machWebCodecsDecoder.getStats();
+          if (st.videoWidth > 0 && st.videoHeight > 0) {
+            syncMachCasSharpness(st.videoWidth, st.videoHeight);
+          }
+        }
       } else if (msg.t === 'diag:tx') {
         updateMachHudTelemetry(msg);
+        if (typeof msg.encodeMs === 'number' && Number.isFinite(msg.encodeMs)) {
+          latestTxEncodeMs = msg.encodeMs;
+        }
+        if (typeof msg.hw === 'boolean') {
+          latestTxHw = msg.hw;
+        }
+        if (typeof msg.encoder === 'string' && msg.encoder) {
+          latestTxEncoderName = msg.encoder;
+        }
         if (activeEngineMode !== ENGINE_MODES.MACH) {
           if (typeof msg.codec === 'string' && msg.codec) {
             lastCruiseActiveCodecLabel = msg.codec.replace(/^video\//i, '').toUpperCase();
@@ -2692,6 +3989,21 @@ async function startRtc(
           }
           if (msg.codecFallbackReason === 'hevc_sw_or_overload') {
             renegotiateCruiseCodecFallback(msg.codecFallbackReason).catch(() => {});
+          }
+          const encDegraded =
+            msg.swEncodeWarn === true ||
+            msg.hw === false ||
+            (typeof msg.encodeMs === 'number' && Number.isFinite(msg.encodeMs) && msg.encodeMs > 18);
+          const nowDiag = Date.now();
+          if (encDegraded) {
+            if (!cruiseSwEncodeWarnSinceMs) cruiseSwEncodeWarnSinceMs = nowDiag;
+            if (!cruiseSwEncodeToastShown && nowDiag - cruiseSwEncodeWarnSinceMs >= 5000) {
+              cruiseSwEncodeToastShown = true;
+              const encLabel = latestTxEncoderName || '软件编码';
+              setViewerStatus(`检测到被控端编码耗时偏高/软编退化（${encLabel}），已开启保护降载`, true);
+            }
+          } else {
+            cruiseSwEncodeWarnSinceMs = 0;
           }
         }
       } else if (msg.t === 'display:modes') {
@@ -2715,8 +4027,12 @@ async function startRtc(
             setViewerStatus(`远程电源操作被拒绝：${msg.error}`, true);
           }
         }
-      } else if (msg.t === 'cursor:shape' && viewerVideo && document.pointerLockElement !== viewerVideo) {
-        viewerVideo.style.cursor = normalizeCursorShape(msg.shape);
+      } else if (msg.t === 'cursor:pos') {
+        cursorStallDetector.recordRemoteCursorPos(msg.x, msg.y);
+      } else if (msg.t === 'cursor:shape') {
+        lastRemoteCursorShape = normalizeCursorShape(msg.shape);
+        hiddenCursorHint.setRemoteShape(lastRemoteCursorShape, getCursorGuardContext());
+        syncViewerCursorStyle();
       } else if (msg.t === 'clip:data' && typeof msg.text === 'string') {
         lastAutoSyncedClip = msg.text;
         await window.airdeskAPI.viewerWriteClipboard(msg.text);
@@ -2739,6 +4055,9 @@ async function startRtc(
   lastRxBytes = 0;
   lastRxStatsAt = Date.now();
   prevInSnap = null;
+  let postConnectJbDrained = false;
+  let lastMachDecodedFrames = 0;
+  let lastMachStatsAt = 0;
   statsTimer = setInterval(async () => {
     if (isStale()) return;
     try {
@@ -2774,8 +4093,66 @@ async function startRtc(
         );
         if (pathLabel) {
           latestIcePathLabel = pathLabel;
+          viewerTrafficMeter.updateMeta({ route: pathLabel, engineMode: activeEngineMode });
           maybeShowMachTrafficGuard(pathLabel);
         }
+        const pairRx = Number(chosenPair.bytesReceived || 0);
+        const pairTx = Number(chosenPair.bytesSent || 0);
+        if (pairRx > 0 || pairTx > 0) {
+          viewerTrafficMeter.updateCounters(pairRx, pairTx, chosenPair.id || '');
+          updateLiveTrafficUi();
+        }
+      }
+      if (machNativeActive && machWebCodecsDecoder) {
+        const nowMach = Date.now();
+        const mStats = machWebCodecsDecoder.getStats();
+        let mFps = latestFps || 0;
+        if (lastMachStatsAt > 0 && nowMach > lastMachStatsAt) {
+          const dFrames = Math.max(0, mStats.decodedFrames - lastMachDecodedFrames);
+          mFps = Math.round((dFrames / ((nowMach - lastMachStatsAt) / 1000)) * 10) / 10;
+        }
+        lastMachDecodedFrames = mStats.decodedFrames;
+        lastMachStatsAt = nowMach;
+        const tSnap = viewerTrafficMeter.getSnapshot();
+        latestFps = mFps;
+        latestDecodeMs = mStats.lastDecodeMs;
+        latestDrops = mStats.droppedQueueFrames;
+        latestJbMs = 0;
+        latestJbTargetMs = 0;
+        latestKbps = Math.round((tSnap.rxBytesPerSec * 8) / 1000);
+        if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
+        updateHudUi();
+        const rStats = machFrameReassembler.getStats();
+        sendReliable({
+          t: 'diag:rx',
+          rxFps: mFps,
+          decodeMs: mStats.lastDecodeMs,
+          decoder: 'WebCodecs',
+          hw: true,
+          jbMs: 0,
+          jbTargetMs: 0,
+          jbMinMs: 0,
+          jbSettingMs: 0,
+          jbBloated: false,
+          jbHealCount: 0,
+          dropped: mStats.droppedQueueFrames,
+          freezes: 0,
+          w: mStats.videoWidth || 0,
+          h: mStats.videoHeight || 0,
+          rendererMode: mStats.rendererMode || null,
+          casSharpness: typeof mStats.casSharpness === 'number' ? mStats.casSharpness : 0,
+          reasmDrops: rStats.droppedFrames,
+          reasmPlis: rStats.recentPliCount,
+          decQueueDrops: mStats.droppedQueueFrames,
+          reorderGraceTriggers: rStats.reorderGraceTriggers || 0,
+          reorderGraceMaxWaitMs: rStats.reorderGraceMaxWaitMs || 0,
+          coalescedFrames: mStats.coalescedFrames || 0,
+          canvasW: viewerMachCanvas ? viewerMachCanvas.width : 0,
+          canvasH: viewerMachCanvas ? viewerMachCanvas.height : 0,
+          rttMs: latestRttMs,
+          rxKbps: latestKbps,
+        });
+        return;
       }
       if (!inStat) return;
 
@@ -2843,6 +4220,24 @@ async function startRtc(
         if (vMachHudDrops) vMachHudDrops.textContent = `掉帧 ${latestDrops}`;
       }
 
+      // One-shot post-connect drain: if an initial ICE RTT spike pinned Chromium's
+      // jitterBufferMinimumDelay at 200-250ms, flush it as soon as RTT settles.
+      if (
+        !postConnectJbDrained &&
+        rtcStartedAtMs > 0 &&
+        now - rtcStartedAtMs >= 2500 &&
+        now - rtcStartedAtMs <= 18000 &&
+        latestRttMs !== null &&
+        latestRttMs <= 120 &&
+        ((jbTargetMs !== null && jbTargetMs > 40) || (jbMinMs !== null && jbMinMs > 40))
+      ) {
+        postConnectJbDrained = true;
+        applyReceiverLatencyHint({
+          videoOnly: true,
+          resetNullFirst: true,
+        });
+      }
+
       const jbAction = jbGuard.evaluate({
         latencyMode: activeEngineMode === ENGINE_MODES.MACH ? 'mach' : viewerPrefs.latencyMode,
         jbMs,
@@ -2852,6 +4247,7 @@ async function startRtc(
         nowMs: now,
       });
       if (jbAction) {
+        ultraLowJbStickySinceMs = 0;
         applyReceiverLatencyHint({
           videoOnly: true,
           targetMsOverride: jbAction.applyTargetMs,
@@ -2865,6 +4261,23 @@ async function startRtc(
             viewerVideo.play().catch(() => {});
           } catch {}
         }
+      } else if (activeEngineMode !== ENGINE_MODES.MACH && viewerPrefs.latencyMode === 'ultra_low') {
+        if (typeof jbMs === 'number' && Number.isFinite(jbMs) && jbMs > 60) {
+          if (!ultraLowJbStickySinceMs) ultraLowJbStickySinceMs = now;
+          if (now - ultraLowJbStickySinceMs >= 1800 && now - lastUltraLowNudgeAtMs >= 3800) {
+            lastUltraLowNudgeAtMs = now;
+            ultraLowJbStickySinceMs = now;
+            applyReceiverLatencyHint({
+              videoOnly: true,
+              targetMsOverride: 0,
+              resetNullFirst: true,
+            });
+          }
+        } else {
+          ultraLowJbStickySinceMs = 0;
+        }
+      } else {
+        ultraLowJbStickySinceMs = 0;
       }
 
       updateHudUi();
@@ -2899,7 +4312,15 @@ async function startRtc(
 
 function scheduleSilentWsReconnect() {
   if (manualDisconnect || !pc || !activeEndpoint || !activeEndpoint.sessionToken) return;
-  if (wsReconnectTimer || wsReconnectAttempt >= 4) return;
+  if (wsReconnectTimer) return;
+  if (wsReconnectAttempt >= 4) {
+    // B3-5: clean up zombie RTCPeerConnection/timers when all reconnect attempts are exhausted.
+    flushTrafficSessionToStore();
+    cleanupRtc().catch(() => {});
+    setViewerStatus('信令重连已耗尽，连接已中断，请点击重连', true);
+    updateHudUi();
+    return;
+  }
   const delays = [1000, 2000, 4000, 8000];
   const delayMs = delays[Math.min(wsReconnectAttempt, delays.length - 1)];
   wsReconnectAttempt += 1;
@@ -2909,6 +4330,47 @@ function scheduleSilentWsReconnect() {
       openSignalingSocket({ attachExisting: true }).catch(() => {});
     }
   }, delayMs);
+}
+
+let viewerWsPingTimer = null;
+let viewerWsPongTimeoutTimer = null;
+const VIEWER_WS_PING_INTERVAL_MS = 25000;
+const VIEWER_WS_PONG_TIMEOUT_MS = 10000;
+
+function clearViewerWsHeartbeat() {
+  if (viewerWsPingTimer) {
+    clearInterval(viewerWsPingTimer);
+    viewerWsPingTimer = null;
+  }
+  if (viewerWsPongTimeoutTimer) {
+    clearTimeout(viewerWsPongTimeoutTimer);
+    viewerWsPongTimeoutTimer = null;
+  }
+}
+
+function startViewerWsHeartbeat(sock, myWsGen) {
+  clearViewerWsHeartbeat();
+  viewerWsPingTimer = setInterval(() => {
+    if (manualDisconnect || wsGen !== myWsGen || ws !== sock || sock.readyState !== WebSocket.OPEN) {
+      clearViewerWsHeartbeat();
+      return;
+    }
+    try {
+      sock.send(JSON.stringify({ type: 'ws:ping', ts: Date.now() }));
+    } catch {
+      return;
+    }
+    if (!viewerWsPongTimeoutTimer) {
+      viewerWsPongTimeoutTimer = setTimeout(() => {
+        viewerWsPongTimeoutTimer = null;
+        if (!manualDisconnect && wsGen === myWsGen && ws === sock && sock.readyState === WebSocket.OPEN) {
+          try {
+            sock.close(4008, 'pong timeout');
+          } catch {}
+        }
+      }, VIEWER_WS_PONG_TIMEOUT_MS);
+    }
+  }, VIEWER_WS_PING_INTERVAL_MS);
 }
 
 async function openSignalingSocket({ attachExisting = false } = {}) {
@@ -2921,6 +4383,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   }
 
   const myWsGen = ++wsGen;
+  clearViewerWsHeartbeat();
   if (ws) {
     try {
       ws.close();
@@ -2935,6 +4398,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   sock.onopen = () => {
     if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
     wsReconnectAttempt = 0;
+    startViewerWsHeartbeat(sock, myWsGen);
     const joinPayload = buildViewerJoinPayload({
       deviceLabel: localDeviceLabel,
       platformHint: 'Desktop Viewer',
@@ -2960,6 +4424,14 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
     try {
       msg = JSON.parse(String(evt.data));
     } catch {
+      return;
+    }
+
+    if (msg.type === 'ws:pong') {
+      if (viewerWsPongTimeoutTimer) {
+        clearTimeout(viewerWsPongTimeoutTimer);
+        viewerWsPongTimeoutTimer = null;
+      }
       return;
     }
 
@@ -3050,7 +4522,12 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
 
       if (msg.reattached === true && pc) {
-        setViewerStatus('信令已静默重连，画面保持中');
+        if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+          setViewerStatus('信令已静默重连，正在恢复媒体链路 (ICE restart)...');
+          tryIceRestart(pc, rtcGen).catch(() => {});
+        } else {
+          setViewerStatus('信令已静默重连，画面保持中');
+        }
         updateHudUi();
         return;
       }
@@ -3071,6 +4548,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux'
           ? msg.hostPlatform
           : '';
+      remoteHostMachNative = msg.hostMachNative && typeof msg.hostMachNative === 'object' ? msg.hostMachNative : null;
       cruiseRuntimeHevcBlocked = false;
       lastCruiseActiveCodecLabel = '';
       updateCruiseCodecStatusUi();
@@ -3094,25 +4572,49 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         agentBridge: resolvedAgentBridge,
         agentWssFallback: resolvedAgentWssFallback,
       };
-      await startRtc(iceServers, {
-        initialControlEnabled: msg.mode === 'full_control',
-        mediaMode: resolvedMediaMode,
-        agentBridge: resolvedAgentBridge,
-        agentWssFallback: resolvedAgentWssFallback,
-      });
+      try {
+        await startRtc(iceServers, {
+          initialControlEnabled: msg.mode === 'full_control',
+          mediaMode: resolvedMediaMode,
+          agentBridge: resolvedAgentBridge,
+          agentWssFallback: resolvedAgentWssFallback,
+        });
+      } catch (err) {
+        console.error('[AirDesk Viewer] startRtc failed:', err);
+        setViewerStatus('建立媒体通道异常：' + (err && err.message ? err.message : String(err)), true);
+      }
+    } else if (msg.type === 'session:signaling_resumed') {
+      if (pc && (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed')) {
+        setViewerStatus('对端信令已恢复，正在恢复媒体链路 (ICE restart)...');
+        tryIceRestart(pc, rtcGen).catch(() => {});
+      }
+      updateHudUi();
     } else if (msg.type === 'session:engine_ready') {
       if (msg.ok === false && msg.busyMcp === true) {
-        const forceOk = window.confirm(
+        // Pause switch timeout while waiting for non-blocking user confirmation so reading >10s doesn't clear pendingEngineSwitchTarget.
+        if (pendingEngineSwitchTimer) {
+          clearTimeout(pendingEngineSwitchTimer);
+          pendingEngineSwitchTimer = null;
+        }
+        const forceOk = await showViewerConfirm(
           '被控端当前有正在执行的 AI / MCP 任务。是否中断在途任务并强制切换引擎模式？'
         );
         if (forceOk && pendingEngineSwitchTarget) {
+          pendingEngineSwitchTimer = setTimeout(() => {
+            pendingEngineSwitchTimer = null;
+            if (pendingEngineSwitchTarget) {
+              pendingEngineSwitchTarget = null;
+              if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+              setViewerStatus('引擎模式切换超时，请重试', true);
+            }
+          }, ENGINE_SWITCH_TIMEOUT_MS);
           sendWs({
             type: 'session:engine_switch',
             engineMode: pendingEngineSwitchTarget,
             force: true,
           });
         } else {
-          pendingEngineSwitchTarget = null;
+          clearPendingEngineSwitch();
           if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
           setViewerStatus('已取消引擎模式切换');
         }
@@ -3120,7 +4622,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
       if (msg.ok) {
         const nextMode = normalizeEngineMode(msg.engineMode || pendingEngineSwitchTarget);
-        pendingEngineSwitchTarget = null;
+        clearPendingEngineSwitch();
         activeEngineMode = nextMode;
         writeStoredEngineMode(nextMode);
         applyEngineModeToDocument(nextMode);
@@ -3137,6 +4639,9 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         if (msg.hostPlatform === 'win32' || msg.hostPlatform === 'darwin' || msg.hostPlatform === 'linux') {
           remoteHostPlatform = msg.hostPlatform;
         }
+        if (msg.hostMachNative && typeof msg.hostMachNative === 'object') {
+          remoteHostMachNative = msg.hostMachNative;
+        }
         cruiseRuntimeHevcBlocked = false;
         lastCruiseActiveCodecLabel = '';
         updateCruiseCodecStatusUi();
@@ -3146,19 +4651,108 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
         syncMachControlsUi();
         await cleanupRtc();
         if (lastApprovedStartRtcOpts) {
-          await startRtc(lastApprovedIceServers, lastApprovedStartRtcOpts);
+          try {
+            await startRtc(lastApprovedIceServers, lastApprovedStartRtcOpts);
+          } catch (err) {
+            console.error('[AirDesk Viewer] startRtc failed on engine switch:', err);
+            setViewerStatus('切换引擎重建通道异常：' + (err && err.message ? err.message : String(err)), true);
+            return;
+          }
         }
         setViewerStatus(
           nextMode === ENGINE_MODES.MACH
             ? '已切换至 音爆 · Mach 模式，媒体通道已重建'
             : '已切换至 巡航 · Cruise 模式，媒体通道已重建'
         );
+      } else {
+        clearPendingEngineSwitch();
+        if (engineModeSwitcherCtrl) engineModeSwitcherCtrl.setMode(activeEngineMode);
+        setViewerStatus(
+          '引擎模式切换失败：' + (msg.reason || '被控端未就绪'),
+          true
+        );
       }
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-      if (msg.renegotiate === true || pendingMediaUpgrade) {
-        pendingMediaUpgrade = false;
-        activeMediaMode = 'av';
+      if (msg.renegotiate === true || pendingMediaTransition) {
+        const targetMode =
+          msg.mediaMode === 'data_only' || msg.mediaMode === 'av'
+            ? msg.mediaMode
+            : pendingMediaTransition || 'av';
+        pendingMediaTransition = null;
+        clearPendingMediaTransitionTimer();
+        activeMediaMode = targetMode;
+        if (lastApprovedStartRtcOpts) {
+          lastApprovedStartRtcOpts.mediaMode = targetMode;
+        }
+        if (activeEndpoint) {
+          activeEndpoint.mediaMode = targetMode;
+        }
+        if (targetMode === 'data_only') {
+          if (machNativeActive) {
+            deactivateMachNativePipeline('downgrade_data_only', false);
+          }
+          if (viewerVideo) viewerVideo.srcObject = null;
+          if (viewerAudio) viewerAudio.srcObject = null;
+          videoReceiver = null;
+          audioReceiver = null;
+          latestTxEncodeMs = null;
+          latestTxHw = null;
+          latestTxEncoderName = '';
+          latestFps = null;
+          latestJbMs = null;
+          latestJbTargetMs = null;
+          latestDecodeMs = null;
+          latestKbps = null;
+          cruiseSwEncodeWarnSinceMs = 0;
+          cruiseSwEncodeToastShown = false;
+          ultraLowJbStickySinceMs = 0;
+          syncCruiseCasPipeline();
+          exitExclusiveMode('downgrade_data_only', { statusText: '' });
+          if (document.fullscreenElement === viewerStage) {
+            document.exitFullscreen().catch(() => {});
+          }
+          setViewerStatus('已关闭远程画面，退回「仅传数据 (AI)」省流模式（AI 通道保持活跃）');
+        } else {
+          // Rebind receivers & MediaStreams from transceivers in case Unified Plan
+          // reused inactive -> recvonly transceivers without re-firing ontrack.
+          const curTransceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+          for (const t of curTransceivers) {
+            const track = t && t.receiver && t.receiver.track;
+            if (!track) continue;
+            if (track.kind === 'video') {
+              videoReceiver = t.receiver;
+              if (viewerVideo && (!viewerVideo.srcObject || !viewerVideo.srcObject.getVideoTracks().includes(track))) {
+                viewerVideo.srcObject = new MediaStream([track]);
+                viewerVideo.play().catch(() => {});
+              }
+            } else if (track.kind === 'audio') {
+              audioReceiver = t.receiver;
+              if (viewerAudio && (!viewerAudio.srcObject || !viewerAudio.srcObject.getAudioTracks().includes(track))) {
+                viewerAudio.srcObject = new MediaStream([track]);
+                viewerAudio.play().catch(() => {});
+              }
+            }
+          }
+          applyReceiverLatencyHint();
+          sendCurrentPolicy();
+          syncCruiseCasPipeline();
+          if (activeEngineMode === ENGINE_MODES.MACH) {
+            const targetPc = pc;
+            if (machVideoDc && machVideoDc.readyState === 'connecting' && typeof machVideoDc.addEventListener === 'function') {
+              machVideoDc.addEventListener(
+                'open',
+                () => {
+                  sendMachHelloIfEligible(() => manualDisconnect || pc !== targetPc).catch(() => {});
+                },
+                { once: true }
+              );
+            } else {
+              sendMachHelloIfEligible(() => manualDisconnect || pc !== targetPc).catch(() => {});
+            }
+          }
+          setViewerStatus('已原地开启远程画面（AI 通道保持不中断）');
+        }
         syncViewerMcpBridge();
         updateHudUi();
       }
@@ -3205,7 +4799,7 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
               .catch(() => {});
             setViewerStatus('AI 通道已通过 E2EE WSS 降级联通（画面待 TURN/直连，可抓取单帧截图预览）');
             if (vBtnSwitchAgentWss) vBtnSwitchAgentWss.style.display = 'none';
-            if (vIceDiagBanner && (!viewerVideo || viewerVideo.videoWidth === 0)) {
+            if (vIceDiagBanner && !hasActiveVideoFrame()) {
               if (vIceDiagTitle && !vIceDiagTitle.textContent) {
                 vIceDiagTitle.textContent = 'E2EE WSS 降级通道已就绪';
               }
@@ -3286,11 +4880,16 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
   };
 
   sock.onclose = () => {
+    if (ws === sock) {
+      clearViewerWsHeartbeat();
+      clearPendingEngineSwitch();
+    }
     if (manualDisconnect || wsGen !== myWsGen || ws !== sock) return;
     ws = null;
     if (pc && ep.sessionToken) {
       scheduleSilentWsReconnect();
     } else {
+      flushTrafficSessionToStore();
       cleanupRtc().catch(() => {});
       updateHudUi();
     }
@@ -3602,6 +5201,24 @@ async function startViewerConnect(options = {}) {
     return;
   }
 
+  // Flush any prior session (e.g. direct host switch A -> B or post involuntary drop)
+  // before activeEndpoint is overwritten so bytes/reconnect timers from Host A never bleed into Host B.
+  wsGen += 1;
+  if (ws) {
+    try {
+      ws.close();
+    } catch {}
+    ws = null;
+  }
+  if (wsReconnectTimer) {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+  }
+  wsReconnectAttempt = 0;
+  flushTrafficSessionToStore();
+  if (pc) {
+    await cleanupRtc();
+  }
   manualDisconnect = false;
   activeEndpoint = {
     mode,
@@ -3644,7 +5261,19 @@ function wireStageInputHandlers() {
   invalidateCachedVideoRect = invalidateVideoRect;
   if (typeof ResizeObserver !== 'undefined') {
     try {
-      new ResizeObserver(invalidateVideoRect).observe(viewerVideo);
+      let resizeRafId = null;
+      const onStageContainerResize = () => {
+        invalidateVideoRect();
+        if (resizeRafId !== null) return;
+        resizeRafId = requestAnimationFrame(() => {
+          resizeRafId = null;
+          invalidateVideoRect();
+          applyViewerScaleMode();
+        });
+      };
+      const ro = new ResizeObserver(onStageContainerResize);
+      if (viewerVideo) ro.observe(viewerVideo);
+      if (viewerVideoWrap && viewerVideoWrap !== viewerVideo) ro.observe(viewerVideoWrap);
     } catch {}
   }
   window.addEventListener('resize', () => {
@@ -3719,17 +5348,21 @@ function wireStageInputHandlers() {
     if (pendingAbsClient) {
       const { clientX, clientY } = pendingAbsClient;
       pendingAbsClient = null;
+      const activeDims = getActiveVideoDimensions();
       const pt = computeNormalizedPoint({
         clientX,
         clientY,
         rect: getCachedVideoRect(reliable),
-        videoWidth: viewerVideo.videoWidth,
-        videoHeight: viewerVideo.videoHeight,
+        videoWidth: activeDims.width,
+        videoHeight: activeDims.height,
         scaleMode: normalizeViewerScaleMode(viewerPrefs.scaleMode),
       });
       if (pt) {
         if (reliable) sendReliable({ t: 'm:abs', x: pt.x, y: pt.y });
         else sendUnreliable({ t: 'm:abs', x: pt.x, y: pt.y });
+        const guardCtx = getCursorGuardContext();
+        cursorStallDetector.recordAbsSent(pt.x, pt.y, guardCtx);
+        hiddenCursorHint.recordUserPointerActivity(guardCtx);
         sent = true;
       }
     }
@@ -3780,8 +5413,12 @@ function wireStageInputHandlers() {
     }
     if (!controlEnabled || !pc) return;
     viewerStage.focus();
+    if (exclusiveModeActive && document.pointerLockElement !== viewerVideo) {
+      requestViewerPointerLock();
+    }
     const button = mapMouseButton(e.button);
     if (!button) return;
+    hiddenCursorHint.recordUserPointerActivity(getCursorGuardContext());
     pressedMouseButtons.add(button);
     if (document.pointerLockElement !== viewerVideo) {
       if (typeof viewerVideo.setPointerCapture === 'function') {
@@ -3855,17 +5492,66 @@ function wireStageInputHandlers() {
     { passive: false }
   );
 
+  window.addEventListener('keydown', (e) => {
+    if (!pc || !controlEnabled) return;
+    if (isViewerPointerLockHotkey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelEscapeHoldExit();
+      releaseAllRemoteKeys('local_pointer_lock_hotkey');
+      toggleViewerPointerLock();
+    }
+  });
+
   viewerStage.addEventListener('keydown', (e) => {
     const dispHotkey = parseViewerDisplaySwitchHotkey(e);
     if (dispHotkey) {
       e.preventDefault();
       e.stopPropagation();
+      releaseAllRemoteKeys('local_display_switch_hotkey');
       switchRemoteDisplayByIndex(dispHotkey.targetIndex);
       return;
     }
-    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    if (isViewerPointerLockHotkey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      cancelEscapeHoldExit();
+      releaseAllRemoteKeys('local_pointer_lock_hotkey');
+      toggleViewerPointerLock();
+      return;
+    }
+    const inGameLock = isPointerLockGameModeActive();
+    if (!inGameLock) {
+      if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+      if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    }
     if (!controlEnabled || !pc || !e.code) return;
+    if (
+      e.code === 'Escape' &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      e.preventDefault();
+      escapeHoldController.handleKeyDown({
+        repeat: Boolean(e.repeat),
+        mode: inGameLock ? 'exit' : 'enter',
+      });
+      return;
+    }
+    const captureActive = isSystemHotkeyCaptureActive();
+    // In windowed / non-captured mode on non-macOS clients, never leak OS Meta/Win or Alt+Tab combos
+    // to the remote host (keep macOS Cmd->Ctrl mapping working in windowed mode).
+    if (!captureActive) {
+      if (localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight' || e.metaKey)) {
+        return;
+      }
+      if (e.altKey && (e.code === 'Tab' || e.code === 'F4' || e.code === 'Space')) {
+        releaseAllRemoteKeys('local_os_hotkey');
+        return;
+      }
+    }
     e.preventDefault();
     const wireCode = mapViewerKeyCode(e.code);
     if (!pressedCodes.has(wireCode) || (e.repeat && !isModifierKeyCode(e.code))) {
@@ -3875,9 +5561,22 @@ function wireStageInputHandlers() {
   });
 
   viewerStage.addEventListener('keyup', (e) => {
-    if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
-    if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    const inGameLock = isPointerLockGameModeActive();
+    if (!inGameLock) {
+      if (qualityPopoverOpen || (e.target && e.target.closest && e.target.closest('.viewer-hud'))) return;
+      if (keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) return;
+    }
     if (!controlEnabled || !pc || !e.code) return;
+    if (e.code === 'Escape' && (inGameLock || escapeHoldController.isHolding())) {
+      escapeHoldController.handleKeyUp();
+      if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+        e.preventDefault();
+        return;
+      }
+    }
+    if (!isSystemHotkeyCaptureActive() && localClientPlatform !== 'darwin' && (e.code === 'MetaLeft' || e.code === 'MetaRight')) {
+      return;
+    }
     e.preventDefault();
     const wireCode = mapViewerKeyCode(e.code);
     pressedCodes.delete(wireCode);
@@ -3886,22 +5585,73 @@ function wireStageInputHandlers() {
 
   viewerStage.addEventListener('blur', () => {
     clearPendingPointerFlush();
+    if (exclusiveModeActive) {
+      exitExclusiveMode('stage_blur');
+      return;
+    }
+    cancelEscapeHoldExit();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('stage_blur');
   });
   window.addEventListener('blur', () => {
     clearPendingPointerFlush();
+    if (exclusiveModeActive) {
+      exitExclusiveMode('window_blur');
+      return;
+    }
+    cancelEscapeHoldExit();
     unlockBrowserKeyboard();
     if (pc) releaseAllRemoteKeys('window_blur');
   });
   document.addEventListener('pointerlockchange', () => {
     if (document.pointerLockElement === viewerVideo) {
       pointerLockEnteredAt = performance.now();
+      cursorStallDetector.reset();
+      if (qualityPopoverOpen) setQualityPopoverOpen(false);
+      if (keysPopoverOpen) setKeysPopoverOpen(false);
+      if (audioPopoverOpen) setAudioPopoverOpen(false);
+      if (morePopoverOpen) setMorePopoverOpen(false);
+      if (powerConfirmOpen) closePowerConfirmModal(true);
+      // Move focus off any HUD button back to viewerStage so Space/Enter never clicks the HUD lock button
+      if (document.activeElement && document.activeElement !== viewerStage && typeof document.activeElement.blur === 'function') {
+        try {
+          document.activeElement.blur();
+        } catch {}
+      }
+      if (viewerStage && typeof viewerStage.focus === 'function') {
+        try {
+          viewerStage.focus({ preventScroll: true });
+        } catch {}
+      }
     } else {
       pointerLockEnteredAt = 0;
       clearPendingPointerFlush();
+      forceRefreshVisibleLocalCursor();
+      if (!exclusiveModeActive) {
+        cancelEscapeHoldExit();
+      }
     }
+    hiddenCursorHint.evaluate(getCursorGuardContext());
+    syncHotkeyCaptureState();
+    syncViewerCursorStyle();
+    renderCursorHintBar();
     updateHudUi();
+  });
+  document.addEventListener('pointerlockerror', () => {
+    if (exclusiveModeActive && document.pointerLockElement !== viewerVideo) {
+      exitExclusiveMode('pointerlock_error', { statusText: '' });
+      pendingClickToCompleteExclusive = true;
+      setTransferBanner('点击远程画面以完成进入独占模式');
+      return;
+    }
+    setViewerStatus('锁定鼠标失败：请先点击远程画面获取焦点后重试', true);
+  });
+  viewerStage.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (pendingClickToCompleteExclusive && pc && controlEnabled) {
+      pendingClickToCompleteExclusive = false;
+      enterExclusiveMode({ requestLock: true });
+    }
   });
   window.addEventListener('resize', clampPeekHandlePosition);
   document.addEventListener('fullscreenchange', () => {
@@ -3933,7 +5683,7 @@ function wireStageInputHandlers() {
 }
 
 async function waitFileChannelDrain(dc) {
-  if (!dc || dc.bufferedAmount <= 524288) return;
+  if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 1048576) return;
   await new Promise((resolve) => {
     let settled = false;
     const finish = () => {
@@ -3944,12 +5694,35 @@ async function waitFileChannelDrain(dc) {
       resolve();
     };
     dc.onbufferedamountlow = () => {
-      if (dc.bufferedAmount <= 524288) finish();
+      if (dc.bufferedAmount <= 262144) finish();
     };
     const poll = setInterval(() => {
-      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 524288) finish();
+      if (!dc || dc.readyState !== 'open' || dc.bufferedAmount <= 262144) finish();
     }, 30);
   });
+}
+
+async function waitForViewerFileCredit(tx, sentBytes, dc, timeoutMs = 15000) {
+  if (!tx || tx.creditWindowBytes <= 0) return;
+  while (sentBytes - tx.ackedBytes >= tx.creditWindowBytes) {
+    if (tx.cancelled) {
+      throw new Error(tx.cancelReason || '远端取消了文件传输');
+    }
+    if (!dc || dc.readyState !== 'open') {
+      throw new Error('文件通道已断开');
+    }
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (tx.notifyCredit === wake) tx.notifyCredit = null;
+        reject(new Error('等待远端写入信用超时'));
+      }, timeoutMs);
+      const wake = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      tx.notifyCredit = wake;
+    });
+  }
 }
 
 async function sendClipboardImageToHost(rawBytes) {
@@ -4052,65 +5825,146 @@ async function sendClipboardImageToHost(rawBytes) {
 }
 
 async function sendFilesToHost(files) {
-  if (fileSending || !fileDc || fileDc.readyState !== 'open') return;
+  if (!fileDc || fileDc.readyState !== 'open') return;
+  for (const f of Array.from(files || [])) {
+    if (!f) continue;
+    if (f.size > MAX_VIEWER_FILE_TRANSFER_BYTES) {
+      setTransferBanner(`文件过大（超过 500MB 上限）：${f.name}`);
+      continue;
+    }
+    viewerOutgoingFileQueue.push(f);
+  }
+  if (fileSending || viewerOutgoingFileQueue.length === 0) return;
   fileSending = true;
-  const CHUNK_SIZE = 64 * 1024;
+  const CHUNK_SIZE = computeSafeViewerFileChunkSize(pc && pc.sctp && pc.sctp.maxMessageSize);
   try {
-    for (const file of files) {
-      if (!fileDc || fileDc.readyState !== 'open') break;
-      const transferId = 'vtx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-      setTransferBanner(`正在发送文件到远端：${file.name} (0%)`);
-      const offerPromise = new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-          pendingFileOffer = null;
-          reject(new Error('远端响应文件传输超时'));
-        }, 15000);
-        pendingFileOffer = {
-          id: transferId,
-          resolve: (v) => { clearTimeout(t); resolve(v); },
-          reject: (e) => { clearTimeout(t); reject(e); },
-        };
-      });
-      fileDc.send(
-        JSON.stringify({
-          t: 'file:offer',
-          id: transferId,
-          name: file.name,
-          size: file.size,
-          mime: file.type || 'application/octet-stream',
-        })
-      );
-      await offerPromise;
-
-      let offset = 0;
-      while (offset < file.size) {
-        if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
-        await waitFileChannelDrain(fileDc);
-        const end = Math.min(file.size, offset + CHUNK_SIZE);
-        const buf = await file.slice(offset, end).arrayBuffer();
-        fileDc.send(buf);
-        offset = end;
-        const pct = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
-        setTransferBanner(`正在发送文件到远端：${file.name} (${pct}%)`);
+    while (viewerOutgoingFileQueue.length > 0) {
+      const file = viewerOutgoingFileQueue.shift();
+      if (!file) continue;
+      if (!fileDc || fileDc.readyState !== 'open') {
+        viewerOutgoingFileQueue.length = 0;
+        break;
       }
+      const transferId = 'vtx_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+      const tx = {
+        id: transferId,
+        cancelled: false,
+        cancelReason: '',
+        creditWindowBytes: 0,
+        ackedBytes: 0,
+        notifyCredit: null,
+      };
+      activeOutgoingViewerFileTx = tx;
+      let accepted = false;
+      try {
+        setTransferBanner(`正在发送文件到远端：${file.name} (0%)`);
+        const offerPromise = new Promise((resolve, reject) => {
+          const t = setTimeout(() => {
+            if (pendingFileOffer && pendingFileOffer.id === transferId) {
+              pendingFileOffer = null;
+            }
+            reject(new Error('远端响应文件传输超时'));
+          }, 15000);
+          pendingFileOffer = {
+            id: transferId,
+            resolve: (v) => { clearTimeout(t); resolve(v); },
+            reject: (e) => { clearTimeout(t); reject(e); },
+          };
+        });
+        fileDc.send(
+          JSON.stringify({
+            t: 'file:offer',
+            id: transferId,
+            name: file.name,
+            size: file.size,
+            mime: file.type || 'application/octet-stream',
+            fingerprint: `${Number(file.size) || 0}|${Number(file.lastModified) || 0}|${String(file.name || '').trim()}`.slice(0, 128),
+            resumeCapable: true,
+          })
+        );
+        const acceptMsg = await offerPromise;
+        accepted = true;
+        if (acceptMsg && Number.isFinite(Number(acceptMsg.creditWindowBytes)) && Number(acceptMsg.creditWindowBytes) > 0) {
+          tx.creditWindowBytes = Math.round(Number(acceptMsg.creditWindowBytes));
+        }
 
-      const ackPromise = new Promise((resolve, reject) => {
-        const t = setTimeout(() => {
-          pendingFileAck = null;
-          reject(new Error('等待远端保存确认超时'));
-        }, 15000);
-        pendingFileAck = {
-          id: transferId,
-          resolve: (v) => { clearTimeout(t); resolve(v); },
-          reject: (e) => { clearTimeout(t); reject(e); },
-        };
-      });
-      fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
-      await ackPromise;
-      setTransferBanner(`文件已发送到远端下载目录：${file.name}`);
-      setTimeout(() => {
-        if (!fileSending) setTransferBanner('');
-      }, 4000);
+        const rawResume = Number(acceptMsg && acceptMsg.resumeOffset);
+        let offset = Number.isFinite(rawResume) && rawResume > 0 ? Math.min(file.size, Math.floor(rawResume)) : 0;
+        tx.ackedBytes = offset;
+        let lastUiAt = 0;
+        while (offset < file.size) {
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          await waitFileChannelDrain(fileDc);
+          await waitForViewerFileCredit(tx, offset, fileDc);
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          const end = Math.min(file.size, offset + CHUNK_SIZE);
+          const buf = await file.slice(offset, end).arrayBuffer();
+          if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+          if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+          fileDc.send(buf);
+          offset = end;
+          const nowTs = Date.now();
+          if (nowTs - lastUiAt >= 80 || offset >= file.size) {
+            lastUiAt = nowTs;
+            const pct = file.size > 0 ? Math.round((offset / file.size) * 100) : 100;
+            setTransferBanner(`正在发送文件到远端：${file.name} (${pct}%)`);
+          }
+        }
+
+        if (tx.cancelled) throw new Error(tx.cancelReason || '远端取消了文件传输');
+        if (!fileDc || fileDc.readyState !== 'open') throw new Error('文件通道已断开');
+
+        const ackPromise = new Promise((resolve, reject) => {
+          let t = null;
+          const arm = () => {
+            if (t) clearTimeout(t);
+            t = setTimeout(() => {
+              if (pendingFileAck && pendingFileAck.id === transferId) {
+                pendingFileAck = null;
+              }
+              reject(new Error('等待远端保存确认超时'));
+            }, 15000);
+          };
+          arm();
+          pendingFileAck = {
+            id: transferId,
+            refresh: () => {
+              if (pendingFileAck && pendingFileAck.id === transferId) arm();
+            },
+            resolve: (v) => { if (t) clearTimeout(t); resolve(v); },
+            reject: (e) => { if (t) clearTimeout(t); reject(e); },
+          };
+        });
+        fileDc.send(JSON.stringify({ t: 'file:done', id: transferId, bytes: file.size }));
+        await ackPromise;
+        setTransferBanner(`文件已发送到远端下载目录：${file.name}`);
+        setTimeout(() => {
+          if (!fileSending) setTransferBanner('');
+        }, 4000);
+      } catch (err) {
+        if (accepted && !tx.cancelled && fileDc && fileDc.readyState === 'open') {
+          try {
+            fileDc.send(
+              JSON.stringify({
+                t: 'file:cancel',
+                id: transferId,
+                reason: (err && err.message) || 'sender_error',
+              })
+            );
+          } catch {}
+        }
+        setTransferBanner(`发送失败：${file.name} (${(err && err.message) || '传输错误'})`);
+        if (!fileDc || fileDc.readyState !== 'open') {
+          viewerOutgoingFileQueue.length = 0;
+          break;
+        }
+      } finally {
+        if (activeOutgoingViewerFileTx === tx) {
+          activeOutgoingViewerFileTx = null;
+        }
+      }
     }
   } finally {
     fileSending = false;
@@ -4134,11 +5988,68 @@ async function initViewer() {
       state.prefs || {}
     );
     if (state.localHostname) localDeviceLabel = state.localHostname;
+    if (state.trafficStats) renderTrafficStatsUi(state.trafficStats);
     lastEndpoint = Object.assign(
       { mode: 'direct', ip: '', port: 47820, relayUrl: '', hostId: '', authMode: 'auto' },
       state.lastEndpoint || {}
     );
   } catch {}
+
+  const btnTrafficStats = document.getElementById('btnTrafficStats');
+  const trafficModal = document.getElementById('trafficStatsModal');
+  const btnCloseTrafficModal = document.getElementById('btnCloseTrafficModal');
+  const btnClearTrafficStats = document.getElementById('btnClearTrafficStats');
+  let trafficModalPrevFocus = null;
+  const closeTrafficModal = () => {
+    if (!trafficModal || trafficModal.style.display === 'none') return;
+    trafficModal.style.display = 'none';
+    if (trafficModalPrevFocus && typeof trafficModalPrevFocus.focus === 'function') {
+      try { trafficModalPrevFocus.focus(); } catch {}
+    }
+    trafficModalPrevFocus = null;
+  };
+  if (btnTrafficStats && trafficModal) {
+    btnTrafficStats.onclick = async () => {
+      trafficModalPrevFocus = document.activeElement;
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerGetTrafficStats === 'function') {
+        try {
+          const latest = await window.airdeskAPI.viewerGetTrafficStats();
+          renderTrafficStatsUi(latest);
+        } catch {}
+      }
+      trafficModal.style.display = 'flex';
+      if (btnCloseTrafficModal) btnCloseTrafficModal.focus();
+    };
+  }
+  if (btnCloseTrafficModal && trafficModal) {
+    btnCloseTrafficModal.onclick = closeTrafficModal;
+  }
+  if (trafficModal) {
+    trafficModal.onclick = (ev) => {
+      if (ev.target === trafficModal) closeTrafficModal();
+    };
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape' && trafficModal.style.display !== 'none') {
+        ev.preventDefault();
+        closeTrafficModal();
+      }
+    });
+  }
+  if (btnClearTrafficStats) {
+    btnClearTrafficStats.onclick = async () => {
+      const ok = await showViewerConfirm('确定清空全部累计流量和历史连接记录吗？此操作不可撤销。');
+      if (!ok) return;
+      if (window.airdeskAPI && typeof window.airdeskAPI.viewerClearTrafficStats === 'function') {
+        try {
+          const cleared = await window.airdeskAPI.viewerClearTrafficStats();
+          renderTrafficStatsUi(cleared);
+        } catch {}
+      }
+    };
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onTrafficStatsUpdated === 'function') {
+    window.airdeskAPI.onTrafficStatsUpdated((next) => renderTrafficStatsUi(next));
+  }
 
   populatePresetSelect();
   syncTuningSelectsFromPrefs();
@@ -4148,6 +6059,7 @@ async function initViewer() {
   }
   applyLastEndpointToForm();
   window.addEventListener('beforeunload', () => {
+    flushTrafficSessionToStore();
     clearWolPollTimer();
   });
   window.addEventListener('focus', async () => {
@@ -4183,13 +6095,38 @@ async function initViewer() {
         switchRemoteDisplayByIndex(Number(evt.targetIndex));
         return;
       }
+      if (evt.type === 'toggle_exclusive_hotkey') {
+        toggleExclusiveMode();
+        return;
+      }
       if (evt.type === 'escape') {
-        unlockBrowserKeyboard();
-        releaseAllRemoteKeys('escape_hotkey');
+        exitExclusiveMode('escape_hotkey');
         if (document.fullscreenElement === viewerStage) {
           document.exitFullscreen().catch(() => {});
         }
-        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出全屏与快捷键透传');
+        setViewerStatus('已按 Ctrl+Alt+Shift+F 退出独占模式、锁鼠与全屏');
+        return;
+      }
+      if (evt.type === 'game_escape_down') {
+        if (isPointerLockGameModeActive()) {
+          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat), mode: 'exit' });
+        } else if (isSystemHotkeyCaptureActive()) {
+          if (qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) {
+            if (!evt.isAutoRepeat) {
+              if (qualityPopoverOpen) setQualityPopoverOpen(false);
+              if (keysPopoverOpen) setKeysPopoverOpen(false);
+              if (audioPopoverOpen) setAudioPopoverOpen(false);
+              if (morePopoverOpen) setMorePopoverOpen(false);
+              if (powerConfirmOpen) closePowerConfirmModal(true);
+            }
+            return;
+          }
+          escapeHoldController.handleKeyDown({ repeat: Boolean(evt.isAutoRepeat), mode: 'enter' });
+        }
+        return;
+      }
+      if (evt.type === 'game_escape_up') {
+        escapeHoldController.handleKeyUp();
         return;
       }
       if (!controlEnabled || !evt.code) return;
@@ -4468,7 +6405,7 @@ async function initViewer() {
         resolution: p.resolution,
         fps: p.fps,
         maxBitrateKbps: p.maxBitrateKbps,
-        latencyMode: p.latencyMode || (p.id === 'office' ? 'sharp_text' : 'ultra_low'),
+        latencyMode: p.latencyMode || (p.id === 'office' ? 'wan_low' : 'ultra_low'),
       });
       syncTuningSelectsFromPrefs();
       sendCurrentPolicy();
@@ -4573,6 +6510,7 @@ async function initViewer() {
     document.addEventListener(
       'keydown',
       (e) => {
+        if (isPointerLockGameModeActive()) return;
         if ((qualityPopoverOpen || keysPopoverOpen || audioPopoverOpen || morePopoverOpen || powerConfirmOpen) && e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
@@ -4874,6 +6812,7 @@ async function initViewer() {
         setViewerStatus('本机剪贴板为空');
         return;
       }
+      lastAutoSyncedClip = text;
       sendReliable({ t: 'clip:push', text });
       setViewerStatus(`已推送本机剪贴板到远端 (${text.length} 字符)`);
     };
@@ -4947,25 +6886,38 @@ async function initViewer() {
   }
   if (vHudPointerLockBtn) {
     vHudPointerLockBtn.onclick = () => {
-      if (!viewerVideo) return;
-      if (document.pointerLockElement === viewerVideo) {
-        document.exitPointerLock();
-      } else if (typeof viewerVideo.requestPointerLock === 'function') {
-        try {
-          const maybePromise = viewerVideo.requestPointerLock({ unadjustedMovement: true });
-          if (maybePromise && typeof maybePromise.catch === 'function') {
-            maybePromise.catch(() => {
-              try {
-                viewerVideo.requestPointerLock();
-              } catch {}
-            });
-          }
-        } catch {
-          try {
-            viewerVideo.requestPointerLock();
-          } catch {}
-        }
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudPointerModeBadge) {
+    vHudPointerModeBadge.onclick = () => {
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudCursorHintLockBtn) {
+    vHudCursorHintLockBtn.onclick = () => {
+      toggleViewerPointerLock();
+    };
+  }
+  if (vHudCursorHintDismissBtn) {
+    vHudCursorHintDismissBtn.onclick = () => {
+      if (cursorStallDetector.getState().stalled) {
+        cursorStallDetector.dismiss();
+      } else {
+        hiddenCursorHint.dismiss();
       }
+      syncViewerCursorStyle();
+      renderCursorHintBar();
+    };
+  }
+  if (vMachShowLocalCursorCheck) {
+    vMachShowLocalCursorCheck.checked = showLocalCursorMode === 'show';
+    vMachShowLocalCursorCheck.onchange = () => {
+      showLocalCursorMode = vMachShowLocalCursorCheck.checked ? 'show' : 'auto';
+      try {
+        localStorage.setItem(STORAGE_MACH_LOCAL_CURSOR_KEY, showLocalCursorMode);
+      } catch {}
+      syncViewerCursorStyle();
     };
   }
   if (vHudPopoutBtn && window.airdeskAPI && window.airdeskAPI.viewerOpenWindow) {
@@ -4976,17 +6928,8 @@ async function initViewer() {
         setViewerStatus('一次性临时协助不支持热切独立窗口（请在连接前勾选「独立窗口打开」）', true);
         return;
       }
-      const spec = {
-        mode: ep.mode,
-        ip: ep.ip,
-        port: ep.port,
-        relayUrl: ep.relayUrl,
-        hostId: ep.hostId,
-        authChoice: ep.authMode === 'password' ? 'password' : ep.pinCode ? 'pin' : 'auto',
-        pinCode: ep.pinCode || '',
-        password: ep.password || '',
-        label: ep.ip || ep.hostId || '',
-      };
+      const spec = buildPopoutSpecFromEndpoint(ep, { mediaMode: 'av' });
+      if (!spec) return;
       disconnectViewer('已切换至独立远程窗口');
       await window.airdeskAPI.viewerOpenWindow(spec);
     };
@@ -5002,9 +6945,54 @@ async function initViewer() {
     };
   }
 
+  const handleUpgradeAvAction = async () => {
+    const ep = activeEndpoint;
+    const wantPopout =
+      !IS_POPOUT_WINDOW &&
+      Boolean(vPopoutModeCheck && vPopoutModeCheck.checked) &&
+      Boolean(window.airdeskAPI && window.airdeskAPI.viewerOpenWindow);
+    if (wantPopout && ep) {
+      if (ep.ephemeral || ep.sessionKind === 'ephemeral') {
+        setViewerStatus('一次性临时协助不支持跨窗重连，已在主窗口原地开启画面');
+      } else {
+        const spec = buildPopoutSpecFromEndpoint(ep, { mediaMode: 'av' });
+        if (spec) {
+          disconnectViewer('已迁出至独立远程窗口开启画面');
+          await window.airdeskAPI.viewerOpenWindow(spec);
+          return;
+        }
+      }
+    }
+    await upgradeDataOnlyToAv();
+  };
+
+  const handleDowngradeDataAction = () => {
+    if (typeof closeAllHudPopovers === 'function') closeAllHudPopovers();
+    downgradeAvToDataOnly().catch(() => {});
+  };
+
   if (vBtnUpgradeAv) {
     vBtnUpgradeAv.onclick = () => {
+      handleUpgradeAvAction().catch(() => {});
+    };
+  }
+  if (vBtnDowngradeData) {
+    vBtnDowngradeData.onclick = handleDowngradeDataAction;
+  }
+  if (vHudDowngradeDataBtn) {
+    vHudDowngradeDataBtn.onclick = handleDowngradeDataAction;
+  }
+  if (vHudDowngradeMoreBtn) {
+    vHudDowngradeMoreBtn.onclick = handleDowngradeDataAction;
+  }
+  if (vStageUpgradeAvBtn) {
+    vStageUpgradeAvBtn.onclick = () => {
       upgradeDataOnlyToAv().catch(() => {});
+    };
+  }
+  if (vStageDisconnectBtn) {
+    vStageDisconnectBtn.onclick = () => {
+      disconnectViewer('已手动断开连接');
     };
   }
   if (window.airdeskAPI && typeof window.airdeskAPI.onViewerMcpRpcCall === 'function') {
@@ -5124,14 +7112,69 @@ async function initViewer() {
   }
   if (vMachCodecSelect) {
     vMachCodecSelect.onchange = () => {
-      const nextCodec = String(vMachCodecSelect.value || 'hevc');
-      if (['hevc', 'h264', 'av1'].includes(nextCodec)) {
+      const nextCodec = String(vMachCodecSelect.value || 'auto');
+      if (['auto', 'hevc', 'h264', 'av1'].includes(nextCodec)) {
         machPrefs.codecPreference = nextCodec;
         saveMachPrefs();
         syncMachControlsUi();
         resolveViewerCodecPreference();
         if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
           requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachPipelineSelect) {
+    vMachPipelineSelect.onchange = () => {
+      const nextPipe = String(vMachPipelineSelect.value || 'auto');
+      if (['auto', 'webrtc_only'].includes(nextPipe)) {
+        machPrefs.pipelinePreference = nextPipe;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (nextPipe === 'webrtc_only' && machNativeActive) {
+          deactivateMachNativePipeline('user_webrtc_only', true);
+        } else if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
+          requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachChromaSelect) {
+    vMachChromaSelect.onchange = () => {
+      const nextChroma = String(vMachChromaSelect.value || 'auto');
+      if (['auto', '444', '420'].includes(nextChroma)) {
+        machPrefs.chromaPreference = nextChroma;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (activeEngineMode === ENGINE_MODES.MACH && ws && ws.readyState === WebSocket.OPEN && pc) {
+          requestSessionEngineSwitch(ENGINE_MODES.MACH, true);
+        }
+      }
+    };
+  }
+  if (vMachScalePolicySelect) {
+    vMachScalePolicySelect.onchange = () => {
+      const nextPolicy = String(vMachScalePolicySelect.value || 'auto');
+      if (['auto', 'native'].includes(nextPolicy)) {
+        machPrefs.scalePolicy = nextPolicy;
+        saveMachPrefs();
+        syncMachControlsUi();
+        if (activeEngineMode === ENGINE_MODES.MACH && reliableDc && reliableDc.readyState === 'open') {
+          sendCurrentPolicy();
+        }
+      }
+    };
+  }
+  if (vMachCasLevelSelect) {
+    vMachCasLevelSelect.onchange = () => {
+      const nextLevel = String(vMachCasLevelSelect.value || 'auto');
+      if (['auto', 'text', 'standard', 'off'].includes(nextLevel)) {
+        machPrefs.casLevel = nextLevel;
+        saveMachPrefs();
+        syncMachControlsUi();
+        const dim = getActiveVideoDimensions();
+        if (dim.width > 0 && dim.height > 0) {
+          syncMachCasSharpness(dim.width, dim.height);
         }
       }
     };
@@ -5178,6 +7221,9 @@ async function initViewer() {
       updateAuthUi();
       if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
       if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
+      if (vDataOnlyCheck) {
+        vDataOnlyCheck.checked = spec.mediaMode === 'data_only';
+      }
       showFloatingHud();
       startViewerConnect({ inlineOnly: true })
         .then(() => scheduleFloatingHudHide())

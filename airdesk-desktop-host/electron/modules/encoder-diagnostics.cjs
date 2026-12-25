@@ -23,10 +23,19 @@ const EMPTY = {
   abrState: null,
   qualityLimitationReason: null,
   contentHint: null,
+  pipeline: null, // 'mach_native' | 'mach_webrtc' | 'cruise_webrtc'
+  chroma: null, // '444' | '420'
+  bitDepth: null, // 8 | 10
+  captureApi: null, // 'dxgi' | 'wgc' | 'chromium'
+  fallbackReason: null,
+  isWanPath: null,
+  droppedDeltaFrames: null,
+  congestionCeilingKbps: null,
   rx: null, // 接收端回传的解码/缓冲遥测（rxFps/decodeMs/decoder/hw/jbMs/jbTargetMs/jbMinMs/dropped/freezes/rxKbps/rttMs）
 };
 
 let snapshot = Object.assign({}, EMPTY);
+let machTimeline = [];
 let telemetryLogPath = null;
 let telemetryMaxBytes = 512 * 1024; // 默认上限 512KB（约 1.5 小时 2s 采样）
 let writeCount = 0;
@@ -56,6 +65,16 @@ function sanitizeRxDiag(rx) {
     freezes: isNum(rx.freezes) ? Math.round(rx.freezes) : null,
     rxKbps: isNum(rx.rxKbps) ? Math.round(rx.rxKbps) : null,
     rttMs: isNum(rx.rttMs) ? Math.round(rx.rttMs) : null,
+    rendererMode: strOrNull(rx.rendererMode, 16),
+    casSharpness: isNum(rx.casSharpness) ? Math.round(rx.casSharpness * 100) / 100 : null,
+    reasmDrops: isNum(rx.reasmDrops) ? Math.round(rx.reasmDrops) : null,
+    reasmPlis: isNum(rx.reasmPlis) ? Math.round(rx.reasmPlis) : null,
+    decQueueDrops: isNum(rx.decQueueDrops) ? Math.round(rx.decQueueDrops) : null,
+    reorderGraceTriggers: isNum(rx.reorderGraceTriggers) ? Math.round(rx.reorderGraceTriggers) : null,
+    reorderGraceMaxWaitMs: isNum(rx.reorderGraceMaxWaitMs) ? Math.round(rx.reorderGraceMaxWaitMs) : null,
+    coalescedFrames: isNum(rx.coalescedFrames) ? Math.round(rx.coalescedFrames) : null,
+    canvasW: isNum(rx.canvasW) ? Math.round(rx.canvasW) : null,
+    canvasH: isNum(rx.canvasH) ? Math.round(rx.canvasH) : null,
   };
 }
 
@@ -66,16 +85,18 @@ function configureTelemetryLog(filePath, { maxBytes = 512 * 1024 } = {}) {
   return telemetryLogPath;
 }
 
-function trimTelemetryLogIfNeeded() {
-  if (!telemetryLogPath) return;
+let telemetryWriteChain = Promise.resolve();
+
+async function trimTelemetryLogIfNeededAsync(targetPath, maxBytes) {
+  if (!targetPath) return;
   try {
-    const stat = fs.statSync(telemetryLogPath);
-    if (stat.size <= telemetryMaxBytes) return;
-    const raw = fs.readFileSync(telemetryLogPath, 'utf8');
-    const keepFrom = Math.max(0, raw.length - Math.floor(telemetryMaxBytes * 0.6));
-    const nlIdx = raw.indexOf('\n', keepFrom);
-    const trimmed = nlIdx >= 0 ? raw.slice(nlIdx + 1) : raw.slice(keepFrom);
-    fs.writeFileSync(telemetryLogPath, trimmed, 'utf8');
+    const stat = await fs.promises.stat(targetPath);
+    if (stat.size <= maxBytes) return;
+    const rawBuf = await fs.promises.readFile(targetPath);
+    const keepFrom = Math.max(0, rawBuf.length - Math.floor(maxBytes * 0.6));
+    const nlIdx = rawBuf.indexOf(0x0a, keepFrom);
+    const trimmed = nlIdx >= 0 ? rawBuf.subarray(nlIdx + 1) : rawBuf.subarray(keepFrom);
+    await fs.promises.writeFile(targetPath, trimmed);
   } catch {
     // Non-fatal: logging must never disturb streaming
   }
@@ -83,30 +104,50 @@ function trimTelemetryLogIfNeeded() {
 
 function appendTelemetryRecord(snap) {
   if (!telemetryLogPath) return;
-  try {
-    const dir = path.dirname(telemetryLogPath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const entry = {
-      ts: new Date(snap.at).toISOString(),
-      w: snap.frameWidth,
-      h: snap.frameHeight,
-      txFps: snap.fps,
-      encMs: snap.encodeMs,
-      txKbps: snap.txKbps,
-      rttMs: snap.rttMs,
-      abrKbps: snap.abrKbps,
-      abr: snap.abrState,
-      limit: snap.qualityLimitationReason,
-      rx: snap.rx,
-    };
-    fs.appendFileSync(telemetryLogPath, JSON.stringify(entry) + '\n', 'utf8');
-    writeCount += 1;
-    if (writeCount % 20 === 0 || telemetryMaxBytes <= 16384) {
-      trimTelemetryLogIfNeeded();
-    }
-  } catch {
-    // Non-fatal: logging must never disturb streaming
-  }
+  const targetPath = telemetryLogPath;
+  const maxBytes = telemetryMaxBytes;
+  const entry = {
+    ts: new Date(snap.at).toISOString(),
+    w: snap.frameWidth,
+    h: snap.frameHeight,
+    sourceW: snap.sourceW,
+    sourceH: snap.sourceH,
+    scaleDownBy: snap.scaleDownBy,
+    txFps: snap.fps,
+    encMs: snap.encodeMs,
+    txKbps: snap.txKbps,
+    rttMs: snap.rttMs,
+    abrKbps: snap.abrKbps,
+    abr: snap.abrState,
+    limit: snap.qualityLimitationReason,
+    pipeline: snap.pipeline,
+    chroma: snap.chroma,
+    bitDepth: snap.bitDepth,
+    captureApi: snap.captureApi,
+    fallbackReason: snap.fallbackReason,
+    isWanPath: snap.isWanPath,
+    droppedDeltaFrames: snap.droppedDeltaFrames,
+    congestionCeilingKbps: snap.congestionCeilingKbps,
+    rx: snap.rx,
+  };
+  const line = JSON.stringify(entry) + '\n';
+  writeCount += 1;
+  const shouldTrim = writeCount % 20 === 0 || maxBytes <= 16384;
+  // B7-9: Serialize async telemetry writes so disk I/O never blocks the Electron main event loop.
+  telemetryWriteChain = telemetryWriteChain
+    .then(async () => {
+      const dir = path.dirname(targetPath);
+      await fs.promises.mkdir(dir, { recursive: true });
+      await fs.promises.appendFile(targetPath, line, 'utf8');
+      if (shouldTrim) {
+        await trimTelemetryLogIfNeededAsync(targetPath, maxBytes);
+      }
+    })
+    .catch(() => {});
+}
+
+function flushTelemetryWrites() {
+  return telemetryWriteChain;
 }
 
 /**
@@ -129,6 +170,9 @@ function updateEncoderDiagnostics(payload) {
     profile: strOrNull(payload.profile),
     frameWidth: isNum(payload.w) ? Math.round(payload.w) : null,
     frameHeight: isNum(payload.h) ? Math.round(payload.h) : null,
+    sourceW: isNum(payload.sourceW) ? Math.round(payload.sourceW) : null,
+    sourceH: isNum(payload.sourceH) ? Math.round(payload.sourceH) : null,
+    scaleDownBy: isNum(payload.scaleDownBy) ? Math.round(payload.scaleDownBy * 100) / 100 : null,
     fps: isNum(payload.txFps) ? Math.round(payload.txFps) : null,
     encodeMs: isNum(payload.encodeMs) ? payload.encodeMs : null,
     txKbps: isNum(payload.txKbps) ? Math.round(payload.txKbps) : null,
@@ -137,8 +181,21 @@ function updateEncoderDiagnostics(payload) {
     abrState: strOrNull(payload.abrState, 32),
     qualityLimitationReason: strOrNull(payload.limit),
     contentHint: strOrNull(payload.contentHint),
+    pipeline: strOrNull(payload.pipeline, 32),
+    chroma: strOrNull(payload.chroma, 16),
+    bitDepth: isNum(payload.bitDepth) ? Math.round(payload.bitDepth) : null,
+    captureApi: strOrNull(payload.captureApi, 32),
+    fallbackReason: strOrNull(payload.fallbackReason, 64),
+    isWanPath: typeof payload.isWanPath === 'boolean' ? payload.isWanPath : null,
+    droppedDeltaFrames: isNum(payload.droppedDeltaFrames) ? Math.round(payload.droppedDeltaFrames) : null,
+    congestionCeilingKbps: isNum(payload.congestionCeilingKbps) ? Math.round(payload.congestionCeilingKbps) : null,
     rx: sanitizeRxDiag(payload.rx),
   };
+  if (Array.isArray(payload.machTimeline)) {
+    machTimeline = payload.machTimeline.slice(-120);
+  } else if (payload.pipeline !== 'mach_native') {
+    machTimeline = [];
+  }
   appendTelemetryRecord(snapshot);
   return getEncoderDiagnostics();
 }
@@ -147,8 +204,13 @@ function getEncoderDiagnostics() {
   return Object.assign({}, snapshot, { logPath: telemetryLogPath });
 }
 
+function getMachTimeline() {
+  return machTimeline.slice();
+}
+
 function clearEncoderDiagnostics() {
   snapshot = Object.assign({}, EMPTY);
+  machTimeline = [];
   return getEncoderDiagnostics();
 }
 
@@ -156,5 +218,7 @@ module.exports = {
   configureTelemetryLog,
   updateEncoderDiagnostics,
   getEncoderDiagnostics,
+  getMachTimeline,
   clearEncoderDiagnostics,
+  flushTelemetryWrites,
 };

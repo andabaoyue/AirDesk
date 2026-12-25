@@ -70,10 +70,14 @@ function validateManagedRelayPort(rawPort, { allowEphemeralPort = false } = {}) 
 
 function createManagedRelay({
   relayServerPath = '',
+  cloudflareTurnEndpoint = '',
   allowEphemeralPort = false,
   userDataDir = '',
   secretCodec = null,
 } = {}) {
+  const fixedRelayServerPath = typeof relayServerPath === 'string' ? relayServerPath.trim() : '';
+  const fixedCloudflareTurnEndpoint =
+    typeof cloudflareTurnEndpoint === 'string' ? cloudflareTurnEndpoint.trim() : '';
   const codec = secretCodec || createSecretCodec();
   const keyFilePath = userDataDir ? path.join(userDataDir, MANAGED_RELAY_KEY_FILE) : '';
   let instance = null;
@@ -247,7 +251,8 @@ function createManagedRelay({
           : DEFAULT_MANAGED_RELAY_PORT;
       const targetPort = validateManagedRelayPort(requestedPort, { allowEphemeralPort });
 
-      const resolvedPath = resolveRelayServerPath(options.relayServerPath || relayServerPath);
+      // Security (B6-7): never allow start(options) from renderer IPC to override relayServerPath
+      const resolvedPath = resolveRelayServerPath(fixedRelayServerPath);
       if (!resolvedPath) {
         throw new Error('Bundled relay server.mjs not found');
       }
@@ -290,8 +295,9 @@ function createManagedRelay({
         relayOpts.cloudflareTurnApiToken = effectiveCfApiToken;
         relayOpts.cloudflareTurnTtlSec = effectiveCfTtl;
       }
-      if (typeof options.cloudflareTurnEndpoint === 'string' && options.cloudflareTurnEndpoint.trim()) {
-        relayOpts.cloudflareTurnEndpoint = options.cloudflareTurnEndpoint.trim();
+      // Security (B6-7): only constructor-injected test endpoint is allowed; ignore start(options.cloudflareTurnEndpoint)
+      if (fixedCloudflareTurnEndpoint) {
+        relayOpts.cloudflareTurnEndpoint = fixedCloudflareTurnEndpoint;
       }
       if (options.relayMaxBitrateKbps !== undefined && options.relayMaxBitrateKbps !== null && options.relayMaxBitrateKbps !== '') {
         const cap = Number(options.relayMaxBitrateKbps);
@@ -341,6 +347,12 @@ function createManagedRelay({
   }
 
   async function stop() {
+    // B3-12: Wait for any in-flight start() before closing so rapid start->stop never leaves a running instance.
+    if (startPromise) {
+      try {
+        await startPromise;
+      } catch {}
+    }
     if (!instance) {
       return getStatus();
     }
