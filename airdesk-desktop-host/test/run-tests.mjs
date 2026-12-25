@@ -13280,11 +13280,17 @@ async function runV0282Phase2Tests() {
   assert.ok(hostSrc.includes('staticBoostPrevTs = ts;\n    } catch {}\n  }, 200);') || hostSrc.includes('staticBoostPrevTs = ts;\r\n    } catch {}\r\n  }, 200);'), 'host.js SFB motion poll must run at 200ms');
 
   // 3. Capability-aware 60fps, swEncodeWarn floor, 4-stage latency HUD & detail-only invariant
-  assert.ok(hostSrc.includes("if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc)"), 'host.js must auto-default 60fps on hardware-encoder hosts');
+  assert.ok(hostSrc.includes("if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc && framerateSelect.value !== '60')"), 'host.js must auto-default 60fps on hardware-encoder hosts');
   assert.ok(hostSrc.includes('const swEncodeScaleFloor = !isMach && cruiseSwEncodeWarnActive && !sfbActiveNow ? 1.5 : 1.0;'), 'host.js must integrate swEncodeScaleFloor into applyVideoParameters');
   assert.ok(viewerSrc.includes('fps: 60,'), 'viewer.js viewerPrefs initial fps must be 60');
   assert.ok(!viewerSrc.includes("p.id === 'office' ? 'sharp_text'"), 'viewer.js must not fall back office preset to sharp_text');
   assert.ok(htmlSrc.includes('id="vLatencyBreakdownBox"') && htmlSrc.includes('id="vLatNetVal"') && htmlSrc.includes('id="vLatTotalVal"'), 'index.html must include 4-stage latency breakdown HUD');
+
+  // 4. Red-team review fixes (3 P1 + 2 P2)
+  assert.ok(viewerSrc.includes('viewerVideo.srcObject = new MediaStream([track]);') && viewerSrc.includes('applyReceiverLatencyHint();') && viewerSrc.includes('sendCurrentPolicy();'), 'P1-1: secondary upgrade must rebind receivers/srcObject and re-apply latency/policy');
+  assert.ok(viewerSrc.includes('function ensureMachVideoDataChannel(') && viewerSrc.includes('async function sendMachHelloIfEligible('), 'P1-2: Mach upgrade must ensure machVideoDc and resend mach:hello');
+  assert.ok(hostSrc.includes('mediaCapture.clearWarmDisplayTracks();') && hostSrc.includes('mediaCapture.getLocalStream() && displaySelect'), 'P1-3: HW encoder probe switching 30->60fps must refresh active capture tracks');
+  assert.ok(viewerSrc.includes('latestTxEncodeMs = null;') && viewerSrc.includes('now - ultraLowJbStickySinceMs >= 1800 && now - lastUltraLowNudgeAtMs >= 3800'), 'P2-4/5: downgrade must clear stale telemetry and ultra_low nudge must tolerate 2s timer jitter');
 }
 
 await runV0282Phase2Tests();

@@ -3293,12 +3293,66 @@ function buildPopoutSpecFromEndpoint(ep, { mediaMode = 'av' } = {}) {
   };
 }
 
+function ensureMachVideoDataChannel(targetPeer, isStaleFn) {
+  if (!targetPeer) return null;
+  if (machVideoDc && machVideoDc.readyState !== 'closed') {
+    return machVideoDc;
+  }
+  machVideoDc = targetPeer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
+    ordered: false,
+    maxRetransmits: 0,
+  });
+  machVideoDc.binaryType = 'arraybuffer';
+  machVideoDc.onmessage = (ev) => {
+    if ((typeof isStaleFn === 'function' && isStaleFn()) || !machNativeActive) return;
+    if (ev.data instanceof ArrayBuffer) {
+      machFrameReassembler.pushPacket(new Uint8Array(ev.data));
+    } else if (ArrayBuffer.isView(ev.data)) {
+      machFrameReassembler.pushPacket(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
+    }
+  };
+  machVideoDc.onclose = () => {
+    if (!(typeof isStaleFn === 'function' && isStaleFn()) && machNativeActive) {
+      deactivateMachNativePipeline('mach_dc_closed', false);
+    }
+  };
+  return machVideoDc;
+}
+
+async function sendMachHelloIfEligible(isStaleFn = null) {
+  if (activeEngineMode !== ENGINE_MODES.MACH || activeMediaMode === 'data_only') return;
+  if (!reliableDc || reliableDc.readyState !== 'open') return;
+  if (!clientMachWebCodecsCaps && clientMachWebCodecsCapsPromise) {
+    await Promise.race([
+      clientMachWebCodecsCapsPromise,
+      new Promise((resolve) => setTimeout(resolve, 1500)),
+    ]).catch(() => {});
+    if (typeof isStaleFn === 'function' && isStaleFn()) return;
+  }
+  if (activeEngineMode !== ENGINE_MODES.MACH || activeMediaMode === 'data_only') return;
+  if (clientMachWebCodecsCaps && clientMachWebCodecsCaps.supported) {
+    const pipeSel = document.getElementById('vMachPipelineSelect');
+    const chromaSel = document.getElementById('vMachChromaSelect');
+    sendReliable({
+      t: 'mach:hello',
+      clientCaps: clientMachWebCodecsCaps,
+      pipelinePref: pipeSel ? pipeSel.value : 'auto',
+      chromaPref: chromaSel ? chromaSel.value : 'auto',
+      scalePolicy: machPrefs.scalePolicy || 'auto',
+    });
+  }
+}
+
 async function upgradeDataOnlyToAv() {
   if (!pc || activeMediaMode !== 'data_only' || mediaUpgradeInFlight) return false;
   if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
   mediaUpgradeInFlight = true;
   updateHudUi();
   try {
+    const targetPc = pc;
+    if (activeEngineMode === ENGINE_MODES.MACH) {
+      ensureMachVideoDataChannel(targetPc, () => manualDisconnect || pc !== targetPc);
+    }
     const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
     let videoTransceiver = transceivers.find(
       (t) =>
@@ -3581,24 +3635,7 @@ async function startRtc(
     maxRetransmits: 0,
   });
   if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
-    machVideoDc = peer.createDataChannel(VIEWER_DC_LABELS.machVideo, {
-      ordered: false,
-      maxRetransmits: 0,
-    });
-    machVideoDc.binaryType = 'arraybuffer';
-    machVideoDc.onmessage = (ev) => {
-      if (isStale() || !machNativeActive) return;
-      if (ev.data instanceof ArrayBuffer) {
-        machFrameReassembler.pushPacket(new Uint8Array(ev.data));
-      } else if (ArrayBuffer.isView(ev.data)) {
-        machFrameReassembler.pushPacket(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
-      }
-    };
-    machVideoDc.onclose = () => {
-      if (!isStale() && machNativeActive) {
-        deactivateMachNativePipeline('mach_dc_closed', false);
-      }
-    };
+    ensureMachVideoDataChannel(peer, isStale);
   } else {
     machVideoDc = null;
   }
@@ -3794,26 +3831,7 @@ async function startRtc(
   reliableDc.onopen = async () => {
     if (isStale()) return;
     sendCurrentPolicy();
-    if (activeEngineMode === ENGINE_MODES.MACH && activeMediaMode !== 'data_only') {
-      if (!clientMachWebCodecsCaps && clientMachWebCodecsCapsPromise) {
-        await Promise.race([
-          clientMachWebCodecsCapsPromise,
-          new Promise((resolve) => setTimeout(resolve, 1500)),
-        ]).catch(() => {});
-        if (isStale()) return;
-      }
-      if (clientMachWebCodecsCaps && clientMachWebCodecsCaps.supported) {
-        const pipeSel = document.getElementById('vMachPipelineSelect');
-        const chromaSel = document.getElementById('vMachChromaSelect');
-        sendReliable({
-          t: 'mach:hello',
-          clientCaps: clientMachWebCodecsCaps,
-          pipelinePref: pipeSel ? pipeSel.value : 'auto',
-          chromaPref: chromaSel ? chromaSel.value : 'auto',
-          scalePolicy: machPrefs.scalePolicy || 'auto',
-        });
-      }
-    }
+    await sendMachHelloIfEligible(isStale);
     updateHudUi();
   };
   reliableDc.onmessage = async (evt) => {
@@ -4246,7 +4264,7 @@ async function startRtc(
       } else if (activeEngineMode !== ENGINE_MODES.MACH && viewerPrefs.latencyMode === 'ultra_low') {
         if (typeof jbMs === 'number' && Number.isFinite(jbMs) && jbMs > 60) {
           if (!ultraLowJbStickySinceMs) ultraLowJbStickySinceMs = now;
-          if (now - ultraLowJbStickySinceMs >= 2000 && now - lastUltraLowNudgeAtMs >= 4000) {
+          if (now - ultraLowJbStickySinceMs >= 1800 && now - lastUltraLowNudgeAtMs >= 3800) {
             lastUltraLowNudgeAtMs = now;
             ultraLowJbStickySinceMs = now;
             applyReceiverLatencyHint({
@@ -4678,6 +4696,17 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           if (viewerAudio) viewerAudio.srcObject = null;
           videoReceiver = null;
           audioReceiver = null;
+          latestTxEncodeMs = null;
+          latestTxHw = null;
+          latestTxEncoderName = '';
+          latestFps = null;
+          latestJbMs = null;
+          latestJbTargetMs = null;
+          latestDecodeMs = null;
+          latestKbps = null;
+          cruiseSwEncodeWarnSinceMs = 0;
+          cruiseSwEncodeToastShown = false;
+          ultraLowJbStickySinceMs = 0;
           syncCruiseCasPipeline();
           exitExclusiveMode('downgrade_data_only', { statusText: '' });
           if (document.fullscreenElement === viewerStage) {
@@ -4685,7 +4714,43 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
           }
           setViewerStatus('已关闭远程画面，退回「仅传数据 (AI)」省流模式（AI 通道保持活跃）');
         } else {
+          // Rebind receivers & MediaStreams from transceivers in case Unified Plan
+          // reused inactive -> recvonly transceivers without re-firing ontrack.
+          const curTransceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+          for (const t of curTransceivers) {
+            const track = t && t.receiver && t.receiver.track;
+            if (!track) continue;
+            if (track.kind === 'video') {
+              videoReceiver = t.receiver;
+              if (viewerVideo && (!viewerVideo.srcObject || !viewerVideo.srcObject.getVideoTracks().includes(track))) {
+                viewerVideo.srcObject = new MediaStream([track]);
+                viewerVideo.play().catch(() => {});
+              }
+            } else if (track.kind === 'audio') {
+              audioReceiver = t.receiver;
+              if (viewerAudio && (!viewerAudio.srcObject || !viewerAudio.srcObject.getAudioTracks().includes(track))) {
+                viewerAudio.srcObject = new MediaStream([track]);
+                viewerAudio.play().catch(() => {});
+              }
+            }
+          }
+          applyReceiverLatencyHint();
+          sendCurrentPolicy();
           syncCruiseCasPipeline();
+          if (activeEngineMode === ENGINE_MODES.MACH) {
+            const targetPc = pc;
+            if (machVideoDc && machVideoDc.readyState === 'connecting' && typeof machVideoDc.addEventListener === 'function') {
+              machVideoDc.addEventListener(
+                'open',
+                () => {
+                  sendMachHelloIfEligible(() => manualDisconnect || pc !== targetPc).catch(() => {});
+                },
+                { once: true }
+              );
+            } else {
+              sendMachHelloIfEligible(() => manualDisconnect || pc !== targetPc).catch(() => {});
+            }
+          }
           setViewerStatus('已原地开启远程画面（AI 通道保持不中断）');
         }
         syncViewerMcpBridge();

@@ -3394,6 +3394,9 @@ async function handleMediaUpgradeOffer(remoteSdp, { mediaMode } = {}) {
       videoSender = null;
       audioSender = null;
       lastAppliedVideoParams = null;
+      cruiseSwEncodeBadSinceMs = 0;
+      cruiseSwEncodeGoodSinceMs = 0;
+      cruiseSwEncodeWarnActive = false;
       mediaCapture.releaseLocalCaptureMedia();
     } else if (wantsVideo && !hasLiveVideoSender && localStream) {
       await attachMediaTracksToPc(currentPc, remoteSdp, localStream);
@@ -4439,8 +4442,18 @@ async function init() {
     .then((caps) => {
       cachedHostVideoEncoders = caps;
       const hasHwEnc = Boolean(caps && (caps.h264Hw || caps.hevcHw || caps.av1Hw));
-      if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc) {
+      if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc && framerateSelect.value !== '60') {
         framerateSelect.value = '60';
+        mediaCapture.clearWarmDisplayTracks();
+        if (mediaCapture.getLocalStream() && displaySelect) {
+          mediaCapture
+            .switchActiveDisplay(displaySelect.value, true)
+            .then(() => {
+              resetAdaptiveBitrate(defaultBitrateKbps());
+              return applyVideoParameters(abr.state.currentTargetKbps, captureMaxFps());
+            })
+            .catch(() => {});
+        }
       }
       for (const ch of ['lan', 'relay']) {
         const sock = getChannelWs(ch);
