@@ -47,6 +47,7 @@ import {
   canRenegotiateInPlace,
   createAgentRpcTransport,
   hasVideoMediaInSdp,
+  hasActiveVideoMediaInSdp,
   normalizeAgentBridgeMode,
 } from './modules/agent-rpc.mjs';
 import {
@@ -690,18 +691,20 @@ function stopMachNativeSession(reason = 'stopped', notifyClient = false) {
   if (window.airdeskAPI && typeof window.airdeskAPI.machNativeStop === 'function') {
     window.airdeskAPI.machNativeStop(reason).catch(() => {});
   }
-  if (reason === 'pc_cleanup') {
+  if (reason === 'pc_cleanup' || reason === 'downgrade_data_only') {
     lastMachCursorComposite = true;
     lastMachScalePolicy = 'auto';
     machRttTracker.reset();
     machNativeWebRtcPaused = false;
-    const stream = mediaCapture.getLocalStream();
-    if (stream && typeof stream.getVideoTracks === 'function') {
-      for (const track of stream.getVideoTracks()) {
-        if (track && track.readyState === 'live') {
-          try {
-            track.enabled = true;
-          } catch {}
+    if (reason === 'pc_cleanup') {
+      const stream = mediaCapture.getLocalStream();
+      if (stream && typeof stream.getVideoTracks === 'function') {
+        for (const track of stream.getVideoTracks()) {
+          if (track && track.readyState === 'live') {
+            try {
+              track.enabled = true;
+            } catch {}
+          }
         }
       }
     }
@@ -2960,7 +2963,7 @@ async function handleSignalingMessage(channel, msg, sock) {
     if (msg.iceRestart === true && pc && pc.signalingState !== 'closed') {
       await handleIceRestartOffer(msg.sdp);
     } else if (msg.renegotiate === true && canRenegotiateInPlace(pc)) {
-      await handleMediaUpgradeOffer(msg.sdp);
+      await handleMediaUpgradeOffer(msg.sdp, { mediaMode: msg.mediaMode });
     } else {
       await handleOffer(msg.sdp);
     }
@@ -3171,7 +3174,25 @@ async function attachMediaTracksToPc(targetPc, remoteSdp, localStream) {
   // Decouple video and audio into separate MediaStreams (distinct SDP msid) so
   // Chromium RtpStreamsSynchronizer never lets audio NetEQ spikes drag video jbMinMs.
   const videoStream = new MediaStream([vTrack]);
-  videoSender = targetPc.addTrack(vTrack, videoStream);
+  const existingVideoTransceiver = targetPc
+    .getTransceivers()
+    .find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'video') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'video')
+    );
+  if (existingVideoTransceiver) {
+    existingVideoTransceiver.direction = 'sendonly';
+    videoSender = existingVideoTransceiver.sender;
+    if (videoSender) {
+      if (typeof videoSender.setStreams === 'function') {
+        videoSender.setStreams(videoStream);
+      }
+      await videoSender.replaceTrack(vTrack);
+    }
+  } else {
+    videoSender = targetPc.addTrack(vTrack, videoStream);
+  }
 
   const audioTransceiver = targetPc
     .getTransceivers()
@@ -3247,16 +3268,19 @@ async function attachMediaTracksToPc(targetPc, remoteSdp, localStream) {
   }
 }
 
-async function handleMediaUpgradeOffer(remoteSdp) {
+async function handleMediaUpgradeOffer(remoteSdp, { mediaMode } = {}) {
   if (!canRenegotiateInPlace(pc) || !activeSignalingWs || activeSignalingWs.readyState !== WebSocket.OPEN) {
     return handleOffer(remoteSdp);
   }
   const currentPc = pc;
-  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  const wantsVideo = mediaMode === 'data_only' ? false : hasActiveVideoMediaInSdp(remoteSdp);
+  const hasLiveVideoSender = Boolean(
+    videoSender && videoSender.track && videoSender.track.readyState === 'live'
+  );
   mediaCapture.cancelIdleCaptureRelease();
 
   let localStream = null;
-  if (wantsVideo && !videoSender) {
+  if (wantsVideo && !hasLiveVideoSender) {
     // Acquire screen capture BEFORE touching signalingState so lock-screen / UAC
     // capture failures leave currentPc cleanly in 'stable' (never wedged in have-remote-offer).
     try {
@@ -3296,8 +3320,35 @@ async function handleMediaUpgradeOffer(remoteSdp) {
     }
     if (pc !== currentPc) return;
 
-    const wasAlreadyStreamingVideo = Boolean(wantsVideo && videoSender);
-    if (wantsVideo && !videoSender && localStream) {
+    const wasAlreadyStreamingVideo = Boolean(wantsVideo && hasLiveVideoSender);
+    if (!wantsVideo) {
+      stopMachNativeSession('downgrade_data_only', false);
+      if (statsTimer) {
+        clearInterval(statsTimer);
+        statsTimer = null;
+      }
+      stopStaticBoostMotionPoll();
+      const sfbReset = getCruiseStaticBoost();
+      if (sfbReset && typeof sfbReset.reset === 'function') sfbReset.reset();
+      for (const t of currentPc.getTransceivers()) {
+        const kind =
+          (t.sender && t.sender.track && t.sender.track.kind) ||
+          (t.receiver && t.receiver.track && t.receiver.track.kind) ||
+          '';
+        if (kind === 'video' || kind === 'audio') {
+          if (t.sender && typeof t.sender.replaceTrack === 'function') {
+            await t.sender.replaceTrack(null).catch(() => {});
+          }
+          try {
+            t.direction = 'inactive';
+          } catch {}
+        }
+      }
+      videoSender = null;
+      audioSender = null;
+      lastAppliedVideoParams = null;
+      mediaCapture.releaseLocalCaptureMedia();
+    } else if (wantsVideo && !hasLiveVideoSender && localStream) {
       await attachMediaTracksToPc(currentPc, remoteSdp, localStream);
       if (pc !== currentPc) return;
     } else if (wasAlreadyStreamingVideo) {
@@ -3339,7 +3390,8 @@ async function handleMediaUpgradeOffer(remoteSdp) {
       await currentPc.setLocalDescription(answer);
     }
     if (pc !== currentPc) return;
-    if (!sendOnActiveSignaling({ type: 'rtc:answer', sdp: sentAnswer.sdp, renegotiate: true })) {
+    const nextMediaMode = wantsVideo ? 'av' : 'data_only';
+    if (!sendOnActiveSignaling({ type: 'rtc:answer', sdp: sentAnswer.sdp, renegotiate: true, mediaMode: nextMediaMode })) {
       return;
     }
 
@@ -3353,12 +3405,21 @@ async function handleMediaUpgradeOffer(remoteSdp) {
       statusEl.textContent = wasAlreadyStreamingVideo
         ? '已完成原地编码重协商，画面持续串流中'
         : '已从纯数据通道原地升轨至画面串流（AI 通道保持不中断）';
+    } else {
+      activeSessionMediaMode = 'data_only';
+      await window.airdeskAPI.setSessionActive({ active: true, mediaMode: 'data_only' });
+      setLivePill('live', '纯数据通道');
+      statusEl.textContent = '已原地关闭画面，退回纯数据通道（AI 通道保持不中断，零视频流量）';
     }
   } catch (err) {
     if (pc === currentPc && currentPc.signalingState === 'have-remote-offer') {
       await currentPc.setLocalDescription({ type: 'rollback' }).catch(() => {});
     }
-    showNotice('原地升轨画面失败（数据通道保持活跃）：' + (err && err.message ? err.message : err));
+    showNotice(
+      (wantsVideo ? '原地升轨画面失败' : '原地关闭画面失败') +
+        '（数据通道保持活跃）：' +
+        (err && err.message ? err.message : err)
+    );
   }
 }
 
@@ -3366,7 +3427,7 @@ async function handleOffer(remoteSdp) {
   mediaCapture.cancelIdleCaptureRelease();
   cleanupPeerConnection(false, { preserveSessionPolicy: true });
 
-  const wantsVideo = hasVideoMediaInSdp(remoteSdp);
+  const wantsVideo = hasActiveVideoMediaInSdp(remoteSdp);
   activeSessionMediaMode = wantsVideo ? 'av' : 'data_only';
 
   const resolvedIceServers = buildIceServers();

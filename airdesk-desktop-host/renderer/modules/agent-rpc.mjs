@@ -35,6 +35,25 @@ export function hasVideoMediaInSdp(sdp) {
 }
 
 /**
+ * Returns true if an SDP string declares at least one active video media section
+ * (port > 0 and not marked `a=inactive`). Unlike `hasVideoMediaInSdp`, this correctly
+ * returns false after Unified Plan downgrades an existing video transceiver to `inactive`.
+ */
+export function hasActiveVideoMediaInSdp(sdp) {
+  if (typeof sdp !== 'string' || !sdp) return false;
+  const sections = sdp.split(/(?=^m=)/m);
+  for (const sec of sections) {
+    const match = /^m=video\s+(\d+)/m.exec(sec);
+    if (!match) continue;
+    const port = Number(match[1]);
+    if (!Number.isFinite(port) || port <= 0) continue;
+    if (/^a=inactive(?:\r?$|\s)/m.test(sec)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
  * Returns true when an existing RTCPeerConnection can accept an in-place
  * renegotiation offer (e.g. `data_only -> av` upgrade) without tearing down
  * active DataChannels such as `agent-rpc`.

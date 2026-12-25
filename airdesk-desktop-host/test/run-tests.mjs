@@ -4269,7 +4269,7 @@ async function runV013Phase1AgentRpcAndHeadlessTests() {
   const vUpgBody = viewerSrcNow.slice(vUpgStart, vUpgEnd);
   assert.ok(
     !vUpgBody.includes("activeMediaMode = 'av'") &&
-      vUpgBody.includes('pendingMediaUpgrade = true') &&
+      vUpgBody.includes("pendingMediaTransition = 'av'") &&
       vUpgBody.includes("setLocalDescription({ type: 'rollback' })"),
     'upgradeDataOnlyToAv must wait for rtc:answer before flipping activeMediaMode and rollback on local error'
   );
@@ -13179,6 +13179,59 @@ async function runBatch12Tests() {
 }
 
 await runBatch12Tests();
+
+// v0.28.2 Phase 1 Regressions (data_only <-> av bidirectional renegotiation, popout upgrade, embedded HUD overlap)
+async function runV0282Phase1Tests() {
+  const { hasActiveVideoMediaInSdp } = await import('../renderer/modules/agent-rpc.mjs');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const cssSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'theme.css'), 'utf8');
+
+  // 1. hasActiveVideoMediaInSdp handles active video, a=inactive, port 0, and data-only SDPs
+  assert.equal(
+    hasActiveVideoMediaInSdp('v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'),
+    false,
+    'pure data-only SDP must return false'
+  );
+  assert.equal(
+    hasActiveVideoMediaInSdp('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'),
+    true,
+    'active recvonly m=video SDP must return true'
+  );
+  assert.equal(
+    hasActiveVideoMediaInSdp('v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n'),
+    false,
+    'Unified Plan a=inactive m=video SDP must return false'
+  );
+  assert.equal(
+    hasActiveVideoMediaInSdp('v=0\r\nm=video 0 UDP/TLS/RTP/SAVPF 96\r\na=recvonly\r\n'),
+    false,
+    'rejected port-0 m=video SDP must return false'
+  );
+
+  // 2. Viewer bidirectional media transition, timeout rollback & popout upgrade routing
+  assert.ok(viewerSrc.includes('async function downgradeAvToDataOnly()'), 'viewer.js must implement downgradeAvToDataOnly');
+  assert.ok(viewerSrc.includes('function schedulePendingMediaTransitionTimeout('), 'viewer.js must guard renegotiation with timeout rollback');
+  assert.ok(viewerSrc.includes('lastApprovedStartRtcOpts.mediaMode = targetMode'), 'viewer.js must sync lastApprovedStartRtcOpts.mediaMode on renegotiation');
+  assert.ok(viewerSrc.includes('function buildPopoutSpecFromEndpoint('), 'viewer.js must build popout spec cleanly');
+  assert.ok(viewerSrc.includes("vDataOnlyCheck.checked = spec.mediaMode === 'data_only'"), 'popoutConnectRunner must sync vDataOnlyCheck from spec.mediaMode');
+  assert.ok(viewerSrc.includes('一次性临时协助不支持跨窗重连，已在主窗口原地开启画面'), 'ephemeral popout upgrade must fall back in-place with notice');
+
+  // 3. Host downgrade cleanup, transceiver reuse & Mach guard
+  assert.ok(hostSrc.includes("reason === 'pc_cleanup' || reason === 'downgrade_data_only'"), 'stopMachNativeSession must not resume WebRTC video on downgrade_data_only');
+  assert.ok(hostSrc.includes('const hasLiveVideoSender = Boolean('), 'host.js must verify live videoSender track before skipping capture on re-upgrade');
+  assert.ok(hostSrc.includes('const existingVideoTransceiver = targetPc'), 'attachMediaTracksToPc must reuse existing video transceiver on re-upgrade');
+  assert.ok(hostSrc.includes("mediaMode: nextMediaMode"), 'host.js rtc:answer must echo negotiated mediaMode');
+
+  // 4. Embedded HUD overlap & data-only overlay DOM/CSS
+  assert.ok(htmlSrc.includes('id="vBtnDowngradeData"') && htmlSrc.includes('id="vHudDowngradeDataBtn"') && htmlSrc.includes('id="vDataOnlyOverlay"'), 'index.html must include downgrade buttons and data-only overlay');
+  assert.ok(htmlSrc.includes('class="hud-group hud-group-left"') && htmlSrc.includes('class="hud-group hud-group-right"'), 'viewer HUD must separate left and right flex groups');
+  assert.ok(cssSrc.includes('body[data-engine-mode="mach"] .viewer-hud #vHudStats'), 'theme.css must hide duplicate Cruise stats text in Mach HUD');
+  assert.ok(cssSrc.includes('.hud-group-left') && cssSrc.includes('overflow: hidden;') && cssSrc.includes('.hud-group-right'), 'theme.css must isolate left/right HUD groups to prevent overlap');
+}
+
+await runV0282Phase1Tests();
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B.`

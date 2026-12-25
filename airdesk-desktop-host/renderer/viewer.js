@@ -409,7 +409,7 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
   }
   if (viewerMachCanvas) viewerMachCanvas.classList.remove('is-active');
   if (viewerVideo) viewerVideo.classList.remove('is-mach-backing');
-  const clearFallbackReason = reason === 'rtc_cleanup' || reason === '';
+  const clearFallbackReason = reason === 'rtc_cleanup' || reason === 'downgrade_data_only' || reason === '';
   machNativeMeta = {
     pipeline: 'mach_webrtc',
     chroma: '420',
@@ -422,7 +422,7 @@ function deactivateMachNativePipeline(reason = '', notifyHost = false) {
     if (zhReason) setViewerStatus(zhReason, false);
   }
   if (typeof syncViewerCursorStyle === 'function') syncViewerCursorStyle();
-  if (wasActive && pc) {
+  if (wasActive && pc && reason !== 'downgrade_data_only') {
     // Drain any stale WebRTC jitterBufferMinimumDelay (e.g. 226ms) built up while
     // the WebRTC video track was muted during Mach Native streaming.
     jbGuard.reset();
@@ -704,6 +704,12 @@ const vPinInput = el('vPinInput');
 const vPasswordInput = el('vPasswordInput');
 const vBtnConnect = el('vBtnConnect');
 const vBtnUpgradeAv = el('vBtnUpgradeAv');
+const vBtnDowngradeData = el('vBtnDowngradeData');
+const vHudDowngradeDataBtn = el('vHudDowngradeDataBtn');
+const vHudDowngradeMoreBtn = el('vHudDowngradeMoreBtn');
+const vDataOnlyOverlay = el('vDataOnlyOverlay');
+const vStageUpgradeAvBtn = el('vStageUpgradeAvBtn');
+const vStageDisconnectBtn = el('vStageDisconnectBtn');
 const vBtnDisconnect = el('vBtnDisconnect');
 const vBtnScanLan = el('vBtnScanLan');
 const vDataOnlyCheck = el('vDataOnlyCheck');
@@ -1340,7 +1346,15 @@ let agentDc = null;
 let activeMediaMode = 'av'; // 'av' | 'data_only'
 let activeAgentBridgeMode = 'off';
 let mediaUpgradeInFlight = false;
-let pendingMediaUpgrade = false;
+let pendingMediaTransition = null;
+let pendingMediaTransitionTimer = null;
+
+function clearPendingMediaTransitionTimer() {
+  if (pendingMediaTransitionTimer) {
+    clearTimeout(pendingMediaTransitionTimer);
+    pendingMediaTransitionTimer = null;
+  }
+}
 let latestMcpInfo = null;
 
 function isViewerAgentTransportOpen() {
@@ -1468,6 +1482,26 @@ function updateHudUi() {
   if (vBtnUpgradeAv) {
     vBtnUpgradeAv.style.display = pc && activeMediaMode === 'data_only' ? 'inline-flex' : 'none';
     vBtnUpgradeAv.disabled = mediaUpgradeInFlight;
+  }
+  const canDowngradeData = Boolean(pc && activeMediaMode === 'av');
+  if (vBtnDowngradeData) {
+    vBtnDowngradeData.style.display = canDowngradeData ? 'inline-flex' : 'none';
+    vBtnDowngradeData.disabled = mediaUpgradeInFlight;
+  }
+  if (vHudDowngradeDataBtn) {
+    vHudDowngradeDataBtn.style.display = canDowngradeData ? 'inline-flex' : 'none';
+    vHudDowngradeDataBtn.disabled = mediaUpgradeInFlight;
+  }
+  if (vHudDowngradeMoreBtn) {
+    vHudDowngradeMoreBtn.style.display = canDowngradeData ? '' : 'none';
+    vHudDowngradeMoreBtn.disabled = mediaUpgradeInFlight;
+  }
+  if (vDataOnlyOverlay) {
+    vDataOnlyOverlay.style.display =
+      IS_POPOUT_WINDOW && pc && activeMediaMode === 'data_only' ? 'flex' : 'none';
+  }
+  if (vStageUpgradeAvBtn) {
+    vStageUpgradeAvBtn.disabled = mediaUpgradeInFlight;
   }
   if (viewerStageCard) {
     viewerStageCard.style.display =
@@ -3002,7 +3036,8 @@ async function cleanupRtc() {
   activeMediaMode = 'av';
   activeAgentBridgeMode = 'off';
   mediaUpgradeInFlight = false;
-  pendingMediaUpgrade = false;
+  pendingMediaTransition = null;
+  clearPendingMediaTransitionTimer();
   syncViewerMcpBridge();
   videoReceiver = null;
   audioReceiver = null;
@@ -3182,12 +3217,60 @@ function prioritizeOfferSdp(sdp) {
   return (ext && typeof ext.sdp === 'string') ? ext.sdp : out;
 }
 
+function schedulePendingMediaTransitionTimeout(targetMode) {
+  clearPendingMediaTransitionTimer();
+  const targetPc = pc;
+  pendingMediaTransitionTimer = setTimeout(async () => {
+    pendingMediaTransitionTimer = null;
+    if (pendingMediaTransition !== targetMode) return;
+    pendingMediaTransition = null;
+    mediaUpgradeInFlight = false;
+    if (pc && pc === targetPc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    setViewerStatus(
+      targetMode === 'av'
+        ? '开启画面超时（远端可能处于锁屏/UAC，数据通道保持活跃）'
+        : '关闭画面超时，请重试（数据通道保持活跃）',
+      true
+    );
+    updateHudUi();
+  }, 10000);
+}
+
+function buildPopoutSpecFromEndpoint(ep, { mediaMode = 'av' } = {}) {
+  if (!ep || typeof ep !== 'object') return null;
+  return {
+    mode: ep.mode,
+    ip: ep.ip,
+    port: ep.port,
+    relayUrl: ep.relayUrl,
+    hostId: ep.hostId,
+    authChoice: ep.authMode === 'password' ? 'password' : 'auto',
+    pinCode: '',
+    password: ep.password || '',
+    label: ep.ip || ep.hostId || '',
+    mediaMode: mediaMode === 'data_only' ? 'data_only' : 'av',
+  };
+}
+
 async function upgradeDataOnlyToAv() {
   if (!pc || activeMediaMode !== 'data_only' || mediaUpgradeInFlight) return false;
   if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
   mediaUpgradeInFlight = true;
+  updateHudUi();
   try {
-    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+    let videoTransceiver = transceivers.find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'video') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'video')
+    );
+    if (videoTransceiver) {
+      videoTransceiver.direction = 'recvonly';
+    } else {
+      videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    }
     try {
       if (
         typeof RTCRtpReceiver !== 'undefined' &&
@@ -3201,16 +3284,27 @@ async function upgradeDataOnlyToAv() {
         }
       }
     } catch {}
-    pc.addTransceiver('audio', { direction: 'recvonly' });
+    const audioTransceiver = transceivers.find(
+      (t) =>
+        (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio') ||
+        (t.sender && t.sender.track && t.sender.track.kind === 'audio')
+    );
+    if (audioTransceiver) {
+      audioTransceiver.direction = 'recvonly';
+    } else {
+      pc.addTransceiver('audio', { direction: 'recvonly' });
+    }
     const rawOffer = await pc.createOffer();
     const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
     await pc.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
-    pendingMediaUpgrade = true;
-    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true });
+    pendingMediaTransition = 'av';
+    schedulePendingMediaTransitionTimeout('av');
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true, mediaMode: 'av' });
     setViewerStatus('正在原地升轨至画面串流（AI 通道保持不中断）...');
     return true;
   } catch (err) {
-    pendingMediaUpgrade = false;
+    pendingMediaTransition = null;
+    clearPendingMediaTransitionTimer();
     if (pc && pc.signalingState === 'have-local-offer') {
       await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
     }
@@ -3218,6 +3312,49 @@ async function upgradeDataOnlyToAv() {
     return false;
   } finally {
     mediaUpgradeInFlight = false;
+    updateHudUi();
+  }
+}
+
+async function downgradeAvToDataOnly() {
+  if (!pc || activeMediaMode !== 'av' || mediaUpgradeInFlight) return false;
+  if (!ws || ws.readyState !== WebSocket.OPEN || !canRenegotiateInPlace(pc)) return false;
+  mediaUpgradeInFlight = true;
+  updateHudUi();
+  try {
+    if (machNativeActive) {
+      deactivateMachNativePipeline('downgrade_data_only', false);
+    }
+    const transceivers = typeof pc.getTransceivers === 'function' ? pc.getTransceivers() : [];
+    for (const t of transceivers) {
+      const kind =
+        (t.receiver && t.receiver.track && t.receiver.track.kind) ||
+        (t.sender && t.sender.track && t.sender.track.kind) ||
+        '';
+      if (kind === 'video' || kind === 'audio') {
+        try {
+          t.direction = 'inactive';
+        } catch {}
+      }
+    }
+    const rawOffer = await pc.createOffer();
+    await pc.setLocalDescription({ type: rawOffer.type, sdp: rawOffer.sdp });
+    pendingMediaTransition = 'data_only';
+    schedulePendingMediaTransitionTimeout('data_only');
+    sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true, mediaMode: 'data_only' });
+    setViewerStatus('正在关闭远程画面并退回「仅传数据 (AI)」省流模式...');
+    return true;
+  } catch (err) {
+    pendingMediaTransition = null;
+    clearPendingMediaTransitionTimer();
+    if (pc && pc.signalingState === 'have-local-offer') {
+      await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
+    }
+    setViewerStatus('关闭画面失败（连接保持活跃）：' + (err && err.message ? err.message : err), true);
+    return false;
+  } finally {
+    mediaUpgradeInFlight = false;
+    updateHudUi();
   }
 }
 
@@ -4438,9 +4575,38 @@ async function openSignalingSocket({ attachExisting = false } = {}) {
       }
     } else if (msg.type === 'rtc:answer' && pc) {
       await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-      if (msg.renegotiate === true || pendingMediaUpgrade) {
-        pendingMediaUpgrade = false;
-        activeMediaMode = 'av';
+      if (msg.renegotiate === true || pendingMediaTransition) {
+        const targetMode =
+          msg.mediaMode === 'data_only' || msg.mediaMode === 'av'
+            ? msg.mediaMode
+            : pendingMediaTransition || 'av';
+        pendingMediaTransition = null;
+        clearPendingMediaTransitionTimer();
+        activeMediaMode = targetMode;
+        if (lastApprovedStartRtcOpts) {
+          lastApprovedStartRtcOpts.mediaMode = targetMode;
+        }
+        if (activeEndpoint) {
+          activeEndpoint.mediaMode = targetMode;
+        }
+        if (targetMode === 'data_only') {
+          if (machNativeActive) {
+            deactivateMachNativePipeline('downgrade_data_only', false);
+          }
+          if (viewerVideo) viewerVideo.srcObject = null;
+          if (viewerAudio) viewerAudio.srcObject = null;
+          videoReceiver = null;
+          audioReceiver = null;
+          syncCruiseCasPipeline();
+          exitExclusiveMode('downgrade_data_only', { statusText: '' });
+          if (document.fullscreenElement === viewerStage) {
+            document.exitFullscreen().catch(() => {});
+          }
+          setViewerStatus('已关闭远程画面，退回「仅传数据 (AI)」省流模式（AI 通道保持活跃）');
+        } else {
+          syncCruiseCasPipeline();
+          setViewerStatus('已原地开启远程画面（AI 通道保持不中断）');
+        }
         syncViewerMcpBridge();
         updateHudUi();
       }
@@ -6616,17 +6782,8 @@ async function initViewer() {
         setViewerStatus('一次性临时协助不支持热切独立窗口（请在连接前勾选「独立窗口打开」）', true);
         return;
       }
-      const spec = {
-        mode: ep.mode,
-        ip: ep.ip,
-        port: ep.port,
-        relayUrl: ep.relayUrl,
-        hostId: ep.hostId,
-        authChoice: ep.authMode === 'password' ? 'password' : ep.pinCode ? 'pin' : 'auto',
-        pinCode: ep.pinCode || '',
-        password: ep.password || '',
-        label: ep.ip || ep.hostId || '',
-      };
+      const spec = buildPopoutSpecFromEndpoint(ep, { mediaMode: 'av' });
+      if (!spec) return;
       disconnectViewer('已切换至独立远程窗口');
       await window.airdeskAPI.viewerOpenWindow(spec);
     };
@@ -6642,9 +6799,54 @@ async function initViewer() {
     };
   }
 
+  const handleUpgradeAvAction = async () => {
+    const ep = activeEndpoint;
+    const wantPopout =
+      !IS_POPOUT_WINDOW &&
+      Boolean(vPopoutModeCheck && vPopoutModeCheck.checked) &&
+      Boolean(window.airdeskAPI && window.airdeskAPI.viewerOpenWindow);
+    if (wantPopout && ep) {
+      if (ep.ephemeral || ep.sessionKind === 'ephemeral') {
+        setViewerStatus('一次性临时协助不支持跨窗重连，已在主窗口原地开启画面');
+      } else {
+        const spec = buildPopoutSpecFromEndpoint(ep, { mediaMode: 'av' });
+        if (spec) {
+          disconnectViewer('已迁出至独立远程窗口开启画面');
+          await window.airdeskAPI.viewerOpenWindow(spec);
+          return;
+        }
+      }
+    }
+    await upgradeDataOnlyToAv();
+  };
+
+  const handleDowngradeDataAction = () => {
+    if (typeof closeAllHudPopovers === 'function') closeAllHudPopovers();
+    downgradeAvToDataOnly().catch(() => {});
+  };
+
   if (vBtnUpgradeAv) {
     vBtnUpgradeAv.onclick = () => {
+      handleUpgradeAvAction().catch(() => {});
+    };
+  }
+  if (vBtnDowngradeData) {
+    vBtnDowngradeData.onclick = handleDowngradeDataAction;
+  }
+  if (vHudDowngradeDataBtn) {
+    vHudDowngradeDataBtn.onclick = handleDowngradeDataAction;
+  }
+  if (vHudDowngradeMoreBtn) {
+    vHudDowngradeMoreBtn.onclick = handleDowngradeDataAction;
+  }
+  if (vStageUpgradeAvBtn) {
+    vStageUpgradeAvBtn.onclick = () => {
       upgradeDataOnlyToAv().catch(() => {});
+    };
+  }
+  if (vStageDisconnectBtn) {
+    vStageDisconnectBtn.onclick = () => {
+      disconnectViewer('已手动断开连接');
     };
   }
   if (window.airdeskAPI && typeof window.airdeskAPI.onViewerMcpRpcCall === 'function') {
@@ -6873,6 +7075,9 @@ async function initViewer() {
       updateAuthUi();
       if (vPinInput && spec.pinCode) vPinInput.value = String(spec.pinCode);
       if (vPasswordInput && spec.password) vPasswordInput.value = String(spec.password);
+      if (vDataOnlyCheck) {
+        vDataOnlyCheck.checked = spec.mediaMode === 'data_only';
+      }
       showFloatingHud();
       startViewerConnect({ inlineOnly: true })
         .then(() => scheduleFloatingHudHide())
