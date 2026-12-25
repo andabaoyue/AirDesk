@@ -53,13 +53,25 @@ const MCP_TOOLS = Object.freeze([
   },
   {
     name: 'remote_screenshot',
-    description: 'Capture a single on-demand JPEG screenshot of the remote desktop without starting a video stream.',
+    description: 'Capture a single on-demand JPEG screenshot (full or cropped region) of the remote desktop without starting a video stream.',
     inputSchema: {
       type: 'object',
       properties: {
         displayId: { type: 'string', description: 'Optional display ID' },
         maxWidth: { type: 'integer', minimum: 320, maximum: 1920, description: 'Max width in pixels (default 1280)' },
         quality: { type: 'integer', minimum: 30, maximum: 95, description: 'JPEG quality (default 75)' },
+        crop: {
+          type: 'object',
+          description: 'Optional crop region (normalized 0..1 ratios by default, or pixel coordinates when normalized=false)',
+          properties: {
+            x: { type: 'number', minimum: 0 },
+            y: { type: 'number', minimum: 0 },
+            width: { type: 'number', exclusiveMinimum: 0 },
+            height: { type: 'number', exclusiveMinimum: 0 },
+            normalized: { type: 'boolean' },
+          },
+          required: ['x', 'y', 'width', 'height'],
+        },
       },
     },
   },

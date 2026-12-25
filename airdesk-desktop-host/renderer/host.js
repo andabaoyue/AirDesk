@@ -96,10 +96,20 @@ const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
 const trustTtlSelect = document.getElementById('trustTtlSelect');
 const agentBridgeModeSelect = document.getElementById('agentBridgeModeSelect');
+const agentPresetSelect = document.getElementById('agentPresetSelect');
+const btnApplyAgentPreset = document.getElementById('btnApplyAgentPreset');
 const agentAllowedRootsInput = document.getElementById('agentAllowedRootsInput');
 const btnSaveAgentRoots = document.getElementById('btnSaveAgentRoots');
+const agentCmdAllowlistInput = document.getElementById('agentCmdAllowlistInput');
+const btnSaveAgentCmdAllowlist = document.getElementById('btnSaveAgentCmdAllowlist');
+const agentAutoPauseOnOverrideCheck = document.getElementById('agentAutoPauseOnOverrideCheck');
 const btnKillAgentJobs = document.getElementById('btnKillAgentJobs');
 const agentStatusBadge = document.getElementById('agentStatusBadge');
+const agentProgressBar = document.getElementById('agentProgressBar');
+const agentProgressDot = document.getElementById('agentProgressDot');
+const agentProgressText = document.getElementById('agentProgressText');
+const btnAgentPauseToggle = document.getElementById('btnAgentPauseToggle');
+const btnAgentProgressStop = document.getElementById('btnAgentProgressStop');
 const agentAuditCountBadge = document.getElementById('agentAuditCountBadge');
 const agentAuditList = document.getElementById('agentAuditList');
 const btnKillAgentBridge = document.getElementById('btnKillAgentBridge');
@@ -160,7 +170,9 @@ const approvalDesc = document.getElementById('approvalDesc');
 const agentConfirmCard = document.getElementById('agentConfirmCard');
 const agentConfirmCountdown = document.getElementById('agentConfirmCountdown');
 const agentConfirmMeta = document.getElementById('agentConfirmMeta');
+const agentConfirmRiskBanner = document.getElementById('agentConfirmRiskBanner');
 const agentConfirmTarget = document.getElementById('agentConfirmTarget');
+const agentConfirmDiff = document.getElementById('agentConfirmDiff');
 const btnAgentConfirmAllow = document.getElementById('btnAgentConfirmAllow');
 const btnAgentConfirmDeny = document.getElementById('btnAgentConfirmDeny');
 const btnAgentConfirmKill = document.getElementById('btnAgentConfirmKill');
@@ -288,26 +300,59 @@ let agentDc = null;
 let hostAgentWssE2ee = null;
 let relayFatalErrorMsg = '';
 let lastAgentActiveExecs = 0;
+let lastAgentPausedState = false;
 
 function renderAgentStatusBadge(st) {
-  if (!agentStatusBadge) return;
   const mode = (st && st.mode) || currentHostAgentBridgeMode || 'off';
   const running = (st && st.runningJobs) || 0;
   const active = (st && st.activeExecs) || 0;
+  const paused = Boolean(st && st.paused);
   lastAgentActiveExecs = active;
-  const label =
-    running > 0 || active > 0
-      ? `执行中 (${running} 后台 / ${active} 命令)`
-      : mode === 'full'
-        ? '完整执行已开'
-        : mode === 'confirm'
-          ? '交互审批已开'
-          : mode === 'readonly'
-          ? '只读模式已开'
-          : '已关闭';
-  agentStatusBadge.className =
-    'pill ' + (running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
-  agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+  lastAgentPausedState = paused;
+  if (agentStatusBadge) {
+    const label = paused
+      ? 'AI 已暂停（键鼠接管）'
+      : running > 0 || active > 0
+        ? `执行中 (${running} 后台 / ${active} 命令)`
+        : mode === 'full'
+          ? '完整执行已开'
+          : mode === 'confirm'
+            ? '交互审批已开'
+            : mode === 'readonly'
+              ? '只读模式已开'
+              : '已关闭';
+    agentStatusBadge.className =
+      'pill ' + (paused ? 'warn' : running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
+    agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+  }
+  if (agentProgressBar) {
+    const activeTools = Array.isArray(st && st.activeTools) ? st.activeTools : [];
+    const jobSummaries = Array.isArray(st && st.runningJobSummaries) ? st.runningJobSummaries : [];
+    const visible = paused || running > 0 || active > 0 || activeTools.length > 0;
+    agentProgressBar.style.display = visible ? 'flex' : 'none';
+    agentProgressBar.classList.toggle('is-paused', paused);
+    if (agentProgressDot) {
+      agentProgressDot.style.background = paused ? 'var(--warn)' : 'var(--emerald)';
+    }
+    if (agentProgressText) {
+      if (paused) {
+        agentProgressText.textContent =
+          st && st.pauseReason === 'physical_mouse_override'
+            ? '检测到本机实体鼠标操作，已自动暂停 AI 写入与新命令（点击右侧恢复）'
+            : 'AI 执行已暂停（新写入与 Shell 命令已拦截，点击右侧恢复）';
+      } else {
+        const curTool = activeTools[0]
+          ? `${activeTools[0].tool}${activeTools[0].target ? ': ' + activeTools[0].target : ''}`
+          : jobSummaries[0]
+            ? `后台任务: ${jobSummaries[0].command}`
+            : '';
+        agentProgressText.textContent = `AI 正在执行（${active} 实时 / ${running} 后台）${curTool ? ' · ' + curTool : ''}`;
+      }
+    }
+    if (btnAgentPauseToggle) {
+      btnAgentPauseToggle.textContent = paused ? '恢复 AI 执行' : '暂停 AI / 接管';
+    }
+  }
   syncCapabilityStrip({ agentState: { mode, running, active } });
 }
 
@@ -5636,6 +5681,87 @@ async function init() {
       ? hostSettings.agentAllowedRoots.join(', ')
       : '';
   }
+  if (agentCmdAllowlistInput) {
+    agentCmdAllowlistInput.value = Array.isArray(hostSettings.agentCommandAllowlist)
+      ? hostSettings.agentCommandAllowlist.join(', ')
+      : '';
+  }
+  if (agentAutoPauseOnOverrideCheck) {
+    agentAutoPauseOnOverrideCheck.checked = hostSettings.agentAutoPauseOnOverride !== false;
+    agentAutoPauseOnOverrideCheck.onchange = async () => {
+      await window.airdeskAPI.updateHostSettings({
+        agentAutoPauseOnOverride: Boolean(agentAutoPauseOnOverrideCheck.checked),
+      });
+    };
+  }
+  if (btnApplyAgentPreset && agentPresetSelect) {
+    btnApplyAgentPreset.onclick = async () => {
+      const presetId = agentPresetSelect.value;
+      const presetMap = {
+        readonly_inspect: { mode: 'readonly', cmdList: [] },
+        project_confirm: { mode: 'confirm', cmdList: [] },
+        project_build: {
+          mode: 'full',
+          cmdList: ['npm', 'npx', 'node', 'pnpm', 'yarn', 'git', 'flutter', 'dart', 'dotnet', 'cmake', 'pytest', 'python', 'cargo', 'go'],
+        },
+        full_dev: { mode: 'full', cmdList: [] },
+      };
+      const picked = presetMap[presetId] || presetMap.project_confirm;
+      const roots = agentAllowedRootsInput
+        ? agentAllowedRootsInput.value.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const res = await window.airdeskAPI.updateHostSettings({
+        agentBridgeMode: picked.mode,
+        agentAllowedRoots: roots,
+        agentCommandAllowlist: picked.cmdList,
+      });
+      if (res && res.settings) {
+        if (agentBridgeModeSelect) {
+          agentBridgeModeSelect.value = res.settings.agentBridgeMode;
+          if (typeof agentBridgeModeSelect.onchange === 'function') {
+            await agentBridgeModeSelect.onchange();
+          }
+        }
+        if (agentCmdAllowlistInput && Array.isArray(res.settings.agentCommandAllowlist)) {
+          agentCmdAllowlistInput.value = res.settings.agentCommandAllowlist.join(', ');
+        }
+      }
+      showNotice('已应用 AI 工作区安全模板：' + presetId);
+    };
+  }
+  if (btnSaveAgentCmdAllowlist && agentCmdAllowlistInput) {
+    btnSaveAgentCmdAllowlist.onclick = async () => {
+      const cmdList = agentCmdAllowlistInput.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await window.airdeskAPI.updateHostSettings({ agentCommandAllowlist: cmdList });
+      if (res && res.settings && Array.isArray(res.settings.agentCommandAllowlist)) {
+        agentCmdAllowlistInput.value = res.settings.agentCommandAllowlist.join(', ');
+      }
+      showNotice(
+        cmdList.length === 0
+          ? '已清空命令白名单（恢复为按通道模式控制）'
+          : '已保存 AI 命令前缀白名单（' + cmdList.length + ' 项，已禁用 Shell 串联符绕过）'
+      );
+    };
+  }
+  if (btnAgentPauseToggle) {
+    btnAgentPauseToggle.onclick = async () => {
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentSetPaused === 'function') {
+        const nextPaused = !lastAgentPausedState;
+        await window.airdeskAPI.agentSetPaused(nextPaused, nextPaused ? 'manual_ui_pause' : 'manual_ui_resume');
+        showNotice(nextPaused ? '已暂停 AI 写入与新命令执行' : '已恢复 AI 执行通道');
+      }
+    };
+  }
+  if (btnAgentProgressStop) {
+    btnAgentProgressStop.onclick = async () => {
+      if (btnKillAgentJobs && typeof btnKillAgentJobs.onclick === 'function') {
+        await btnKillAgentJobs.onclick();
+      }
+    };
+  }
   if (btnSaveAgentRoots && agentAllowedRootsInput) {
     btnSaveAgentRoots.onclick = async () => {
       const roots = agentAllowedRootsInput.value
@@ -5798,8 +5924,45 @@ async function init() {
         const detailText = req.detail ? ` ｜ ${req.detail}` : '';
         agentConfirmMeta.textContent = `工具：${req.tool || 'unknown'} ｜ 来源：${req.caller || 'remote'}${detailText}`;
       }
+      if (agentConfirmRiskBanner) {
+        const flags = req.risk && Array.isArray(req.risk.flags) ? req.risk.flags : [];
+        if (flags.length > 0) {
+          agentConfirmRiskBanner.className =
+            'confirm-risk-banner' + (req.risk.level === 'high' ? '' : ' is-warn');
+          agentConfirmRiskBanner.textContent =
+            (req.risk.level === 'high' ? '高风险提示：' : '注意：') +
+            flags.map((f) => f.label).join(' · ');
+          agentConfirmRiskBanner.style.display = 'block';
+        } else {
+          agentConfirmRiskBanner.style.display = 'none';
+          agentConfirmRiskBanner.textContent = '';
+        }
+      }
       if (agentConfirmTarget) {
-        agentConfirmTarget.textContent = String(req.target || '(无目标摘要)');
+        const suffix = req.targetTruncated ? '\n... [命令超过 16KB 已截断展示]' : '';
+        agentConfirmTarget.textContent = String(req.target || '(无目标摘要)') + suffix;
+      }
+      if (agentConfirmDiff) {
+        agentConfirmDiff.textContent = '';
+        const diffLines = req.diffPreview && Array.isArray(req.diffPreview.lines) ? req.diffPreview.lines : [];
+        if (diffLines.length > 0) {
+          for (const dl of diffLines) {
+            const lineEl = document.createElement('div');
+            lineEl.className =
+              'confirm-diff-line ' + (dl.kind === 'add' ? 'is-add' : dl.kind === 'del' ? 'is-del' : 'is-meta');
+            lineEl.textContent = String(dl.text || '');
+            agentConfirmDiff.appendChild(lineEl);
+          }
+          if (req.diffPreview.truncated) {
+            const moreEl = document.createElement('div');
+            moreEl.className = 'confirm-diff-line is-meta';
+            moreEl.textContent = `... 变更较多已折叠预览（共 -${req.diffPreview.removedLines} / +${req.diffPreview.addedLines} 行）`;
+            agentConfirmDiff.appendChild(moreEl);
+          }
+          agentConfirmDiff.style.display = 'block';
+        } else {
+          agentConfirmDiff.style.display = 'none';
+        }
       }
       const updateCountdown = () => {
         const leftSec = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));

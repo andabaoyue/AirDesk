@@ -496,6 +496,8 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       enableLocalLanAlongsideRelay: true,
       agentBridgeMode: 'off',
       agentAllowedRoots: [],
+      agentCommandAllowlist: [],
+      agentAutoPauseOnOverride: true,
       allowRemotePrivacyCurtain: false,
       allowRemoteLock: true,
       allowRemotePower: false,
@@ -13295,6 +13297,140 @@ async function runV0282Phase2Tests() {
 
 await runV0282Phase2Tests();
 
+// v0.30.0 AI Agent / MCP Workbench Upgrades (full approval + diff preview B6-6, crop screenshot, pause/yield, workspace presets & command allowlist)
+async function runV0300Tests() {
+  const {
+    AGENT_WORKSPACE_PRESETS,
+    resolveAgentWorkspacePreset,
+    analyzeCommandRisk,
+    validateCommandAgainstAllowlist,
+    buildLineDiffPreview,
+    normalizeScreenshotCrop,
+    createAgentExecutor,
+  } = require('../electron/modules/agent-executor.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const mcpSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'mcp-server.cjs'), 'utf8');
+
+  // 1. B6-6: Full-command approval (>320 chars NOT truncated) + risk analyzer + line diff preview
+  const longCmd = 'npm test ' + '--arg=value '.repeat(40) + '&& rm -rf /tmp/build';
+  assert.ok(longCmd.length > 400);
+  const risk = analyzeCommandRisk(longCmd);
+  assert.equal(risk.level, 'high', 'v0.30.0: recursive delete + long command must trigger high risk');
+  assert.ok(risk.flags.some((f) => f.id === 'recursive_delete'), 'v0.30.0: must detect recursive_delete flag');
+  assert.ok(risk.flags.some((f) => f.id === 'long_command'), 'v0.30.0: must detect long_command flag');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v0300-'));
+  try {
+    const sampleFile = path.join(tmpDir, 'demo.txt');
+    fs.writeFileSync(sampleFile, 'line1\nline2\nline3\n', 'utf8');
+
+    const editDiff = buildLineDiffPreview({
+      tool: 'edit_file',
+      filePath: sampleFile,
+      oldText: 'line2',
+      newText: 'line2_updated\nline2b',
+    });
+    assert.equal(editDiff.removedLines, 1);
+    assert.equal(editDiff.addedLines, 2);
+    assert.ok(editDiff.lines.some((l) => l.kind === 'del' && l.text === '-line2'));
+    assert.ok(editDiff.lines.some((l) => l.kind === 'add' && l.text === '+line2_updated'));
+
+    const writeDiff = buildLineDiffPreview({
+      tool: 'write_file',
+      filePath: sampleFile,
+      content: 'line1\nline2_changed\nline3\n',
+    });
+    assert.equal(writeDiff.isNewFile, false);
+    assert.equal(writeDiff.removedLines, 1);
+    assert.equal(writeDiff.addedLines, 1);
+
+    // Confirm mode sends full command (>320 chars) + risk + diffPreview
+    const capturedApprovals = [];
+    const execInstance = createAgentExecutor({
+      getPolicy: () => ({ mode: 'confirm', allowedRoots: [tmpDir], allowedCommandPrefixes: [] }),
+      homeDir: tmpDir,
+      requestToolApproval: async (req) => {
+        capturedApprovals.push(req);
+        return { approved: false, reason: 'test_inspect' };
+      },
+      captureScreenshot: async (opts) => ({ ...opts, ok: true }),
+    });
+    await assert.rejects(
+      () => execInstance.execute({ reqId: 'r1', tool: 'exec', args: { command: longCmd, cwd: tmpDir } }),
+      (e) => e && e.code === 'CONFIRM_DENIED'
+    );
+    assert.equal(capturedApprovals.length, 1);
+    assert.ok(capturedApprovals[0].target.length > 400, 'B6-6: confirm target must NOT be truncated at 320 chars');
+    assert.equal(capturedApprovals[0].risk.level, 'high');
+
+    await assert.rejects(
+      () =>
+        execInstance.execute({
+          reqId: 'r2',
+          tool: 'edit_file',
+          args: { path: sampleFile, oldText: 'line2', newText: 'line2_v2' },
+        }),
+      (e) => e && e.code === 'CONFIRM_DENIED'
+    );
+    assert.equal(capturedApprovals.length, 2);
+    assert.ok(capturedApprovals[1].diffPreview && capturedApprovals[1].diffPreview.addedLines === 1);
+
+    // 2. Pause / physical-override yield blocks mutating tools while keeping readonly tools working
+    execInstance.setPaused(true, 'physical_mouse_override');
+    assert.equal(execInstance.getStatus().paused, true);
+    await assert.rejects(
+      () => execInstance.execute({ reqId: 'r3', tool: 'write_file', args: { path: sampleFile, content: 'x' } }),
+      (e) => e && e.code === 'AGENT_PAUSED'
+    );
+    const shotRes = await execInstance.execute({
+      reqId: 'r4',
+      tool: 'remote_screenshot',
+      args: { maxWidth: 1280, crop: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 } },
+    });
+    assert.ok(shotRes && shotRes.crop && shotRes.crop.width === 0.5, 'v0.30.0: remote_screenshot must forward crop');
+    execInstance.setPaused(false);
+    assert.equal(execInstance.getStatus().paused, false);
+
+    // 3. Screenshot crop normalization (normalized & pixel modes)
+    const normCrop = normalizeScreenshotCrop({ x: 0.25, y: 0.5, width: 0.5, height: 0.5 }, 1280, 720);
+    assert.deepEqual(normCrop, { x: 320, y: 360, width: 640, height: 360 });
+    const pxCrop = normalizeScreenshotCrop({ x: 100, y: 50, width: 400, height: 300, normalized: false }, 1280, 720);
+    assert.deepEqual(pxCrop, { x: 100, y: 50, width: 400, height: 300 });
+
+    // 4. Workspace presets & command allowlist (including shell-chaining rejection)
+    assert.ok(AGENT_WORKSPACE_PRESETS.project_build && AGENT_WORKSPACE_PRESETS.project_confirm);
+    const resolved = resolveAgentWorkspacePreset('project_build', { projectDir: tmpDir });
+    assert.equal(resolved.mode, 'full');
+    assert.deepEqual(resolved.allowedRoots, [tmpDir]);
+    assert.ok(resolved.allowedCommandPrefixes.includes('npm'));
+    assert.equal(validateCommandAgainstAllowlist('npm test', resolved.allowedCommandPrefixes).ok, true);
+    assert.equal(validateCommandAgainstAllowlist('npm test && del /s /q C:\\', resolved.allowedCommandPrefixes).ok, false);
+    assert.equal(validateCommandAgainstAllowlist('powershell -c whoami', resolved.allowedCommandPrefixes).ok, false);
+
+    // 5. TrustStore persists agentCommandAllowlist & agentAutoPauseOnOverride
+    const ts = createTrustStore({ userDataDir: tmpDir });
+    const updated = ts.updateHostSettings({
+      agentCommandAllowlist: ['npm.cmd', 'git', 'bad;cmd'],
+      agentAutoPauseOnOverride: false,
+    });
+    assert.deepEqual(updated.agentCommandAllowlist, ['npm', 'git']);
+    assert.equal(updated.agentAutoPauseOnOverride, false);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  // 6. UI & MCP schema presence checks
+  assert.ok(mcpSrc.includes('crop: {') && mcpSrc.includes('normalized:'), 'v0.30.0: MCP remote_screenshot schema must expose crop');
+  for (const id of ['agentConfirmRiskBanner', 'agentConfirmDiff', 'agentProgressBar', 'btnAgentPauseToggle', 'agentPresetSelect', 'agentCmdAllowlistInput']) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `v0.30.0: index.html missing #${id}`);
+  }
+  assert.ok(hostSrc.includes('agentSetPaused'), 'v0.30.0: host.js must wire agentSetPaused');
+}
+
+await runV0300Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B + v0.30.0 AI/MCP Workbench.`
 );

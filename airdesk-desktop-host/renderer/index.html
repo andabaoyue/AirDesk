@@ -248,11 +248,25 @@
           <span id="agentConfirmCountdown" class="pill warn">25s</span>
         </div>
         <div id="agentConfirmMeta" class="helper-text" style="margin:4px 0 6px;"></div>
-        <div id="agentConfirmTarget" class="confirm-target-box"></div>
+        <div id="agentConfirmRiskBanner" class="confirm-risk-banner" style="display:none;"></div>
+        <pre id="agentConfirmTarget" class="confirm-target-box"></pre>
+        <div id="agentConfirmDiff" class="confirm-diff-box" style="display:none;"></div>
         <div class="row" style="margin-top:0; flex-wrap:wrap;">
           <button id="btnAgentConfirmAllow" type="button" class="emerald">允许本次</button>
           <button id="btnAgentConfirmDeny" type="button" class="secondary">拒绝</button>
           <button id="btnAgentConfirmKill" type="button" class="danger">立即切断 AI 通道</button>
+        </div>
+      </div>
+
+      <!-- AI Live Task Progress & Physical Override Yield Bar -->
+      <div id="agentProgressBar" class="agent-progress-bar" style="display:none;" role="status" aria-live="polite">
+        <div class="agent-progress-info">
+          <span id="agentProgressDot" class="pill-dot"></span>
+          <span id="agentProgressText" class="mono">AI 任务执行中</span>
+        </div>
+        <div class="row" style="margin-top:0; gap:6px;">
+          <button id="btnAgentPauseToggle" type="button" class="secondary sm">暂停 AI / 接管</button>
+          <button id="btnAgentProgressStop" type="button" class="danger sm">急停</button>
         </div>
       </div>
 
@@ -705,9 +719,28 @@
               <button id="btnKillAgentJobs" type="button" class="danger sm">急停 AI 任务</button>
             </div>
           </div>
+          <div class="row" style="margin-top:6px; flex-wrap:wrap; gap:6px;">
+            <select id="agentPresetSelect" style="flex:1; min-width:220px; height:28px; padding:0 8px; font-size:12px;" title="一键应用安全工作区预设模板">
+              <option value="project_confirm" selected>预设：项目协作审批（限定目录 + 逐条 Diff 审批 · 推荐）</option>
+              <option value="project_build">预设：项目白名单构建（限定目录 + 常用构建命令白名单）</option>
+              <option value="readonly_inspect">预设：只读巡检（仅读代码与截图，零写入）</option>
+              <option value="full_dev">预设：极客全权开发（完整读写 + 完整 Shell）</option>
+            </select>
+            <button id="btnApplyAgentPreset" type="button" class="secondary sm">应用模板</button>
+          </div>
           <div class="row" style="margin-top:6px;">
             <input id="agentAllowedRootsInput" type="text" placeholder="允许目录白名单（逗号分隔；留空严格仅放行用户主目录，填 * 放开全盘）" style="flex:1;" />
             <button id="btnSaveAgentRoots" type="button" class="secondary sm">保存目录</button>
+          </div>
+          <div class="row" style="margin-top:6px;">
+            <input id="agentCmdAllowlistInput" type="text" placeholder="命令前缀白名单（逗号分隔，例如 npm, node, git, flutter；留空不限）" style="flex:1;" />
+            <button id="btnSaveAgentCmdAllowlist" type="button" class="secondary sm">保存命令白名单</button>
+          </div>
+          <div class="quick-toggles" style="margin-top:6px;">
+            <label class="toggle-chip" title="本机移动实体鼠标接管时自动暂停 AI 写入与新命令执行，点击恢复后继续">
+              <input id="agentAutoPauseOnOverrideCheck" type="checkbox" checked />
+              <span>动本机鼠标自动暂停 AI 写入（防抢权）</span>
+            </label>
           </div>
           <div class="helper-text" style="margin-top:6px;">
             安全边界说明：目录白名单仅约束文件原语（read/write/edit/list_dir）与命令初始 cwd；<strong>完整执行模式（full）下的 exec / start_job 等价于当前系统用户的 Shell 权限</strong>，并非操作系统沙箱。临时协助（ephemeral）访客强制关闭 AI 通道；任何模式下均强制屏蔽 .ssh / .aws / .gnupg 及 AirDesk 凭证目录，所有调用写入脱敏审计日志。

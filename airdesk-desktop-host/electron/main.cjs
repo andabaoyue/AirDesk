@@ -42,7 +42,7 @@ const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
 const { sendWakeOnLan, isAllowedWolBroadcast, pickPrimaryPhysicalMac } = require('./modules/wol.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
-const { createAgentExecutor } = require('./modules/agent-executor.cjs');
+const { createAgentExecutor, normalizeScreenshotCrop } = require('./modules/agent-executor.cjs');
 const { createMcpServer } = require('./modules/mcp-server.cjs');
 const {
   readClipboardImagePng,
@@ -323,6 +323,15 @@ const helperManager = createNativeHelperManager({
     if (typeof privacyCurtain !== 'undefined' && privacyCurtain) {
       privacyCurtain.disable('physical_mouse_override');
     }
+    if (typeof agentExecutor !== 'undefined' && agentExecutor && typeof agentExecutor.getStatus === 'function') {
+      try {
+        const hs = trustStore.getHostSettings();
+        const st = agentExecutor.getStatus();
+        if (hs && hs.agentAutoPauseOnOverride !== false && !st.paused && (st.activeExecs > 0 || st.runningJobs > 0)) {
+          agentExecutor.setPaused(true, 'physical_mouse_override');
+        }
+      } catch {}
+    }
   },
   onSecureDesktop: (active) => {
     if (active && typeof privacyCurtain !== 'undefined' && privacyCurtain) {
@@ -429,13 +438,21 @@ function getEffectiveAgentPolicy() {
   const settings = trustStore.getHostSettings();
   const sess = sessionCapabilities.get();
   if (!hasActiveSession || sess.ephemeral) {
-    return { mode: 'off', allowedRoots: settings.agentAllowedRoots };
+    return {
+      mode: 'off',
+      allowedRoots: settings.agentAllowedRoots,
+      allowedCommandPrefixes: settings.agentCommandAllowlist || [],
+    };
   }
   const hostMode = settings.agentBridgeMode || 'off';
   const sessMode = (sess.capabilities && sess.capabilities.agentBridge) || 'off';
   const minRank = Math.min(AGENT_MODE_RANK[hostMode] || 0, AGENT_MODE_RANK[sessMode] || 0);
   const mode = minRank === 3 ? 'full' : minRank === 2 ? 'confirm' : minRank === 1 ? 'readonly' : 'off';
-  return { mode, allowedRoots: settings.agentAllowedRoots };
+  return {
+    mode,
+    allowedRoots: settings.agentAllowedRoots,
+    allowedCommandPrefixes: settings.agentCommandAllowlist || [],
+  };
 }
 
 const agentAuditLogger = createAgentAuditLogger({
@@ -516,7 +533,7 @@ const agentExecutor = createAgentExecutor({
   getPolicy: getEffectiveAgentPolicy,
   userDataDir: app.getPath('userData'),
   auditLogger: agentAuditLogger,
-  requestToolApproval: ({ confirmId, reqId, tool, target, detail, caller, timeoutMs, signal }) =>
+  requestToolApproval: ({ confirmId, reqId, tool, target, targetTruncated, detail, risk, diffPreview, caller, timeoutMs, signal }) =>
     new Promise((resolve) => {
       if (!mainWindow || mainWindow.isDestroyed()) {
         resolve({ approved: false, code: 'CONFIRM_DENIED', reason: 'Host window unavailable' });
@@ -558,12 +575,15 @@ const agentExecutor = createAgentExecutor({
         reqId,
         tool,
         target,
+        targetTruncated: Boolean(targetTruncated),
         detail,
+        risk: risk || null,
+        diffPreview: diffPreview || null,
         caller,
         timeoutMs,
       });
     }),
-  captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75 } = {}) => {
+  captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75, crop = null } = {}) => {
     try {
       const targetHeight = Math.round((maxWidth * 9) / 16);
       const sources = await desktopCapturer.getSources({
@@ -578,12 +598,19 @@ const agentExecutor = createAgentExecutor({
       const picked =
         (displayId && sources.find((s) => s.id === displayId || String(s.display_id) === String(displayId))) ||
         sources[0];
-      const jpegBuf = picked.thumbnail.toJPEG(quality);
-      const size = picked.thumbnail.getSize();
+      const fullSize = picked.thumbnail.getSize();
+      const cropRect = crop ? normalizeScreenshotCrop(crop, fullSize.width, fullSize.height) : null;
+      const outImg = cropRect && typeof picked.thumbnail.crop === 'function' ? picked.thumbnail.crop(cropRect) : picked.thumbnail;
+      const jpegBuf = outImg.toJPEG(quality);
+      const size = outImg.getSize();
       return {
         mimeType: 'image/jpeg',
         width: size.width,
         height: size.height,
+        fullWidth: fullSize.width,
+        fullHeight: fullSize.height,
+        cropped: Boolean(cropRect),
+        cropRect: cropRect || null,
         displayId: picked.id,
         bytes: jpegBuf.length,
         dataBase64: jpegBuf.toString('base64'),
@@ -1954,6 +1981,12 @@ ipcMain.handle('airdesk:agent-kill-all', (event, reason) => {
 ipcMain.handle('airdesk:agent-get-status', (event) => {
   validateIpcSender(event, 'host');
   return agentExecutor.getStatus();
+});
+
+ipcMain.handle('airdesk:agent-set-paused', (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  return agentExecutor.setPaused(Boolean(p.paused), typeof p.reason === 'string' ? p.reason : 'manual_ui');
 });
 
 ipcMain.handle('airdesk:agent-audit-recent', (event, limit) => {

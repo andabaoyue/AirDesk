@@ -174,6 +174,21 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     return out;
   }
 
+  function normalizeAgentCommandAllowlist(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
+      if (!clean || !/^[a-z0-9._-]{1,48}$/.test(clean) || seen.has(clean)) continue;
+      seen.add(clean);
+      out.push(clean);
+      if (out.length >= 32) break;
+    }
+    return out;
+  }
+
   function normalizeSettings(raw) {
     const ttlOpt =
       raw && Object.prototype.hasOwnProperty.call(TRUST_TTL_OPTIONS, raw.trustTtlOption)
@@ -189,6 +204,11 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
           : true,
       agentBridgeMode: normalizeAgentBridgeSetting(raw && raw.agentBridgeMode),
       agentAllowedRoots: normalizeAgentAllowedRoots(raw && raw.agentAllowedRoots),
+      agentCommandAllowlist: normalizeAgentCommandAllowlist(raw && raw.agentCommandAllowlist),
+      agentAutoPauseOnOverride:
+        raw && typeof raw.agentAutoPauseOnOverride === 'boolean'
+          ? raw.agentAutoPauseOnOverride
+          : true,
       allowRemotePrivacyCurtain: Boolean(raw && raw.allowRemotePrivacyCurtain),
       allowRemoteLock:
         raw && typeof raw.allowRemoteLock === 'boolean' ? raw.allowRemoteLock : true,
@@ -201,12 +221,14 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
       return {
         ...cachedSettings,
         agentAllowedRoots: [...cachedSettings.agentAllowedRoots],
+        agentCommandAllowlist: [...cachedSettings.agentCommandAllowlist],
       };
     }
     cachedSettings = normalizeSettings(readJsonSafe(settingsPath));
     return {
       ...cachedSettings,
       agentAllowedRoots: [...cachedSettings.agentAllowedRoots],
+      agentCommandAllowlist: [...cachedSettings.agentCommandAllowlist],
     };
   }
 
@@ -227,6 +249,14 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         patch.agentBridgeMode !== undefined ? patch.agentBridgeMode : cur.agentBridgeMode,
       agentAllowedRoots:
         patch.agentAllowedRoots !== undefined ? patch.agentAllowedRoots : cur.agentAllowedRoots,
+      agentCommandAllowlist:
+        patch.agentCommandAllowlist !== undefined
+          ? patch.agentCommandAllowlist
+          : cur.agentCommandAllowlist,
+      agentAutoPauseOnOverride:
+        patch.agentAutoPauseOnOverride !== undefined
+          ? patch.agentAutoPauseOnOverride
+          : cur.agentAutoPauseOnOverride,
       allowRemotePrivacyCurtain:
         patch.allowRemotePrivacyCurtain !== undefined
           ? patch.allowRemotePrivacyCurtain
@@ -241,6 +271,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     return {
       ...next,
       agentAllowedRoots: [...next.agentAllowedRoots],
+      agentCommandAllowlist: [...next.agentCommandAllowlist],
     };
   }
 

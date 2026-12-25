@@ -33,6 +33,241 @@ const FULL_ONLY_TOOLS = new Set([
 
 const DEFAULT_CONFIRM_TIMEOUT_MS = 25 * 1000;
 const MAX_CONFIRM_QUEUE_SIZE = 4;
+const MAX_APPROVAL_TARGET_CHARS = 16384;
+const MAX_DIFF_PREVIEW_LINES = 80;
+
+const AGENT_WORKSPACE_PRESETS = Object.freeze({
+  readonly_inspect: Object.freeze({
+    id: 'readonly_inspect',
+    label: '只读巡检（仅查代码与截图，零写入风险）',
+    mode: 'readonly',
+    allowedCommandPrefixes: [],
+  }),
+  project_confirm: Object.freeze({
+    id: 'project_confirm',
+    label: '项目协作审批（限定目录 + 写/执行逐条 Diff 审批 · 推荐）',
+    mode: 'confirm',
+    allowedCommandPrefixes: [],
+  }),
+  project_build: Object.freeze({
+    id: 'project_build',
+    label: '项目白名单构建（限定目录 + 仅放行常用构建/测试命令）',
+    mode: 'full',
+    allowedCommandPrefixes: ['npm', 'npx', 'node', 'pnpm', 'yarn', 'git', 'flutter', 'dart', 'dotnet', 'cmake', 'pytest', 'python', 'cargo', 'go'],
+  }),
+  full_dev: Object.freeze({
+    id: 'full_dev',
+    label: '极客全权开发（完整文件读写 + 完整 Shell）',
+    mode: 'full',
+    allowedCommandPrefixes: [],
+  }),
+});
+
+function resolveAgentWorkspacePreset(presetId, { projectDir = '', homeDir = os.homedir() } = {}) {
+  const preset = AGENT_WORKSPACE_PRESETS[presetId] || AGENT_WORKSPACE_PRESETS.project_confirm;
+  const cleanDir = typeof projectDir === 'string' ? projectDir.trim() : '';
+  const allowedRoots = cleanDir ? [cleanDir] : [];
+  return {
+    presetId: preset.id,
+    mode: preset.mode,
+    allowedRoots,
+    allowedCommandPrefixes: [...preset.allowedCommandPrefixes],
+    effectiveRootHint: cleanDir || homeDir,
+  };
+}
+
+const HIGH_RISK_COMMAND_RULES = [
+  { id: 'recursive_delete', label: '递归强制删除', re: /\b(?:rm\s+-[^\n]*r[^\n]*f|rm\s+-[^\n]*f[^\n]*r|remove-item\b[^\n]*-recurse|del\s+\/s|rmdir\s+\/s|rd\s+\/s)\b/i },
+  { id: 'pipe_to_shell', label: '远程下载并管道执行', re: /\b(?:curl|wget|iwr|invoke-webrequest|invoke-restmethod)\b[^\n|]*\|\s*(?:sh|bash|zsh|pwsh|powershell|iex|invoke-expression)\b/i },
+  { id: 'encoded_ps', label: 'Base64 混淆命令', re: /\b(?:powershell|pwsh)\b[^\n]*\s-(?:e|enc|encodedcommand)\b/i },
+  { id: 'registry_or_disk', label: '系统注册表/磁盘操作', re: /\b(?:reg\s+delete|bcdedit|diskpart|format\s+[a-z]:|mkfs\b|dd\s+if=)\b/i },
+  { id: 'privilege_or_account', label: '权限/账户/防火墙改动', re: /\b(?:net\s+user|net\s+localgroup|icacls\b|takeown\b|chmod\s+777|chown\s+-R|netsh\s+advfirewall|sudo\s+)\b/i },
+  { id: 'power_or_kill', label: '关机/重启/强杀进程', re: /\b(?:shutdown\b|restart-computer|stop-computer|taskkill\s+\/f)\b/i },
+];
+
+function analyzeCommandRisk(command) {
+  const raw = typeof command === 'string' ? command : '';
+  const flags = [];
+  for (const rule of HIGH_RISK_COMMAND_RULES) {
+    if (rule.re.test(raw)) {
+      flags.push({ id: rule.id, label: rule.label });
+    }
+  }
+  if (raw.length > 320) {
+    flags.push({ id: 'long_command', label: `超长命令 (${raw.length} 字符)` });
+  }
+  if (/(?:&&|\|\||;|\|)/.test(raw)) {
+    const chainCount = (raw.match(/(?:&&|\|\||;|\|)/g) || []).length;
+    if (chainCount >= 2) {
+      flags.push({ id: 'chained_shell', label: `多段串联命令 (${chainCount + 1} 段)` });
+    }
+  }
+  const hasSevere = flags.some((f) => f.id !== 'long_command' && f.id !== 'chained_shell');
+  return {
+    level: hasSevere || flags.length >= 2 ? 'high' : flags.length > 0 ? 'warn' : 'normal',
+    flags,
+  };
+}
+
+function validateCommandAgainstAllowlist(command, allowedPrefixes) {
+  if (!Array.isArray(allowedPrefixes) || allowedPrefixes.length === 0) {
+    return { ok: true };
+  }
+  const trimmed = typeof command === 'string' ? command.trim() : '';
+  if (!trimmed) {
+    return { ok: false, reason: 'Empty command' };
+  }
+  // Reject shell chaining / subshell / redirection metacharacters when command allowlist is active
+  if (/[;&|`\r\n]|\$\(|>\s*|<\s*/.test(trimmed)) {
+    return {
+      ok: false,
+      reason: 'Command allowlist mode disallows shell chaining, pipes, subshells, or redirection',
+    };
+  }
+  const firstTokenRaw = trimmed.split(/\s+/)[0] || '';
+  const firstToken = path.basename(firstTokenRaw.replace(/^["']|["']$/g, '')).replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase();
+  const normalizedSet = new Set(
+    allowedPrefixes
+      .filter((p) => typeof p === 'string' && p.trim())
+      .map((p) => p.trim().replace(/\.(?:exe|cmd|bat|ps1)$/i, '').toLowerCase())
+  );
+  if (!normalizedSet.has(firstToken)) {
+    return {
+      ok: false,
+      reason: `Command "${firstToken || firstTokenRaw}" is not in allowed command whitelist (${Array.from(normalizedSet).join(', ')})`,
+    };
+  }
+  return { ok: true, matchedPrefix: firstToken };
+}
+
+function buildLineDiffPreview({ tool, filePath = '', oldText = '', newText = '', content = '', maxLines = MAX_DIFF_PREVIEW_LINES } = {}) {
+  const cap = Math.max(10, Math.min(200, Number(maxLines) || MAX_DIFF_PREVIEW_LINES));
+  const lines = [];
+  let addedLines = 0;
+  let removedLines = 0;
+  let truncated = false;
+  let isNewFile = false;
+
+  const pushLine = (prefix, text) => {
+    const safeText = redactSensitiveText(String(text || ''), 400);
+    if (lines.length < cap) {
+      lines.push({ kind: prefix === '+' ? 'add' : prefix === '-' ? 'del' : 'meta', text: `${prefix}${safeText}` });
+    } else {
+      truncated = true;
+    }
+  };
+
+  if (tool === 'edit_file') {
+    let startLine = 1;
+    let matches = 0;
+    try {
+      if (filePath && fs.existsSync(filePath)) {
+        const original = fs.readFileSync(filePath, 'utf8');
+        const idx = original.indexOf(oldText);
+        if (idx >= 0) {
+          startLine = original.slice(0, idx).split(/\r?\n/).length;
+          let pos = 0;
+          while ((pos = original.indexOf(oldText, pos)) !== -1) {
+            matches += 1;
+            pos += Math.max(1, oldText.length);
+          }
+        }
+      }
+    } catch {}
+    const oldArr = String(oldText || '').split(/\r?\n/);
+    const newArr = String(newText || '').split(/\r?\n/);
+    pushLine('@@ ', `L${startLine} (-${oldArr.length} / +${newArr.length}${matches > 1 ? `, ${matches} 处匹配` : ''}) @@`);
+    for (const l of oldArr) {
+      removedLines += 1;
+      pushLine('-', l);
+    }
+    for (const l of newArr) {
+      addedLines += 1;
+      pushLine('+', l);
+    }
+    return { filePath, isNewFile: false, addedLines, removedLines, truncated, lines };
+  }
+
+  if (tool === 'write_file') {
+    const nextArr = String(content || '').split(/\r?\n/);
+    let prevArr = null;
+    try {
+      if (filePath && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        prevArr = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      }
+    } catch {}
+
+    if (!prevArr) {
+      isNewFile = true;
+      pushLine('@@ ', `新文件 (+${nextArr.length} 行) @@`);
+      for (const l of nextArr) {
+        addedLines += 1;
+        pushLine('+', l);
+      }
+      return { filePath, isNewFile, addedLines, removedLines, truncated, lines };
+    }
+
+    let prefixLen = 0;
+    const minLen = Math.min(prevArr.length, nextArr.length);
+    while (prefixLen < minLen && prevArr[prefixLen] === nextArr[prefixLen]) {
+      prefixLen += 1;
+    }
+    let suffixLen = 0;
+    while (
+      suffixLen < minLen - prefixLen &&
+      prevArr[prevArr.length - 1 - suffixLen] === nextArr[nextArr.length - 1 - suffixLen]
+    ) {
+      suffixLen += 1;
+    }
+    const delSlice = prevArr.slice(prefixLen, prevArr.length - suffixLen);
+    const addSlice = nextArr.slice(prefixLen, nextArr.length - suffixLen);
+    pushLine('@@ ', `L${prefixLen + 1} (-${delSlice.length} / +${addSlice.length}) @@`);
+    if (delSlice.length === 0 && addSlice.length === 0) {
+      pushLine(' ', '(内容无变化)');
+    } else {
+      for (const l of delSlice) {
+        removedLines += 1;
+        pushLine('-', l);
+      }
+      for (const l of addSlice) {
+        addedLines += 1;
+        pushLine('+', l);
+      }
+    }
+    return { filePath, isNewFile: false, addedLines, removedLines, truncated, lines };
+  }
+
+  return null;
+}
+
+function normalizeScreenshotCrop(crop, imgWidth, imgHeight) {
+  if (!crop || typeof crop !== 'object') return null;
+  const w = Math.floor(Number(imgWidth) || 0);
+  const h = Math.floor(Number(imgHeight) || 0);
+  if (w < 16 || h < 16) return null;
+  const rawX = Number(crop.x);
+  const rawY = Number(crop.y);
+  const rawW = Number(crop.width);
+  const rawH = Number(crop.height);
+  if (![rawX, rawY, rawW, rawH].every((n) => Number.isFinite(n))) return null;
+  if (rawW <= 0 || rawH <= 0) return null;
+
+  const isNorm =
+    typeof crop.normalized === 'boolean'
+      ? crop.normalized
+      : rawX >= 0 && rawY >= 0 && rawX <= 1 && rawY <= 1 && rawW <= 1 && rawH <= 1;
+
+  let x = isNorm ? Math.round(rawX * w) : Math.round(rawX);
+  let y = isNorm ? Math.round(rawY * h) : Math.round(rawY);
+  let cw = isNorm ? Math.round(rawW * w) : Math.round(rawW);
+  let ch = isNorm ? Math.round(rawH * h) : Math.round(rawH);
+
+  x = Math.max(0, Math.min(w - 16, x));
+  y = Math.max(0, Math.min(h - 16, y));
+  cw = Math.max(16, Math.min(w - x, cw));
+  ch = Math.max(16, Math.min(h - y, ch));
+  return { x, y, width: cw, height: ch };
+}
 
 const DEFAULT_READ_BYTES = 32 * 1024;
 const MAX_READ_BYTES = 64 * 1024;
@@ -339,11 +574,14 @@ function createAgentExecutor({
   platform = process.platform,
 } = {}) {
   const activeExecChildren = new Set(); // Set<{ child, pid }>
+  const activeTools = new Map(); // reqId -> { reqId, tool, target, startedAt }
   const jobs = new Map(); // jobId -> { id, command, cwd, pid, child, status, exitCode, startedAt, finishedAt, chunks, totalBytes, baseOffset, timer }
   const effectiveConfirmTimeoutMs = Math.max(100, Math.min(120 * 1000, Number(confirmTimeoutMs) || DEFAULT_CONFIRM_TIMEOUT_MS));
   const effectiveMaxConfirmQueue = Math.max(1, Math.min(16, Number(maxConfirmQueue) || MAX_CONFIRM_QUEUE_SIZE));
   const approvalQueue = [];
   let activeApproval = null;
+  let paused = false;
+  let pauseReason = '';
 
   function readPolicy() {
     const raw = typeof getPolicy === 'function' ? getPolicy() : {};
@@ -352,7 +590,21 @@ function createAgentExecutor({
         ? raw.mode
         : 'off';
     const allowedRoots = Array.isArray(raw && raw.allowedRoots) ? raw.allowedRoots : [];
-    return { mode, allowedRoots };
+    const allowedCommandPrefixes = Array.isArray(raw && raw.allowedCommandPrefixes)
+      ? raw.allowedCommandPrefixes
+      : [];
+    return { mode, allowedRoots, allowedCommandPrefixes };
+  }
+
+  function setPaused(nextPaused, reason = '') {
+    paused = Boolean(nextPaused);
+    pauseReason = paused ? String(reason || 'manual_pause') : '';
+    emitStatus();
+    return { paused, pauseReason };
+  }
+
+  function isPaused() {
+    return paused;
   }
 
   function cancelPendingApprovals(reason = 'cancelled') {
@@ -417,7 +669,10 @@ function createAgentExecutor({
           reqId: item.reqId,
           tool: item.tool,
           target: item.target,
+          targetTruncated: item.targetTruncated,
           detail: item.detail,
+          risk: item.risk,
+          diffPreview: item.diffPreview,
           caller: item.caller,
           timeoutMs: effectiveConfirmTimeoutMs,
           signal: item.itemAbort.signal,
@@ -455,7 +710,7 @@ function createAgentExecutor({
       .finally(finishItem);
   }
 
-  function enqueueToolApproval({ reqId, tool, target, detail, caller, signal }) {
+  function enqueueToolApproval({ reqId, tool, target, detail, risk = null, diffPreview = null, caller, signal }) {
     if (typeof requestToolApproval !== 'function') {
       return Promise.reject(
         makeErr('CONFIRM_UNAVAILABLE', 'Host interactive approval handler is unavailable')
@@ -477,12 +732,17 @@ function createAgentExecutor({
     return new Promise((resolve, reject) => {
       const confirmId = 'cfm_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex');
       const itemAbort = new AbortController();
+      const rawTargetStr = String(target || '');
+      const fullTarget = redactSensitiveText(rawTargetStr, MAX_APPROVAL_TARGET_CHARS);
       const item = {
         confirmId,
         reqId: String(reqId || ''),
         tool: String(tool || ''),
-        target: redactSensitiveText(target || '', 320),
-        detail: redactSensitiveText(detail || '', 320),
+        target: fullTarget,
+        targetTruncated: rawTargetStr.length > MAX_APPROVAL_TARGET_CHARS,
+        detail: redactSensitiveText(detail || '', 1024),
+        risk,
+        diffPreview,
         caller: redactSensitiveText(caller || 'remote', 96),
         itemAbort,
         settled: false,
@@ -532,16 +792,28 @@ function createAgentExecutor({
 
   function getStatus() {
     let runningJobs = 0;
+    const runningJobSummaries = [];
     for (const j of jobs.values()) {
-      if (j.status === 'running') runningJobs += 1;
+      if (j.status === 'running') {
+        runningJobs += 1;
+        runningJobSummaries.push({
+          jobId: j.id,
+          command: redactSensitiveText(j.command || '', 120),
+          startedAt: j.startedAt,
+        });
+      }
     }
     const { mode } = readPolicy();
     return {
       mode,
+      paused,
+      pauseReason,
       activeExecs: activeExecChildren.size,
       runningJobs,
       totalJobs: jobs.size,
       pendingApprovals: (activeApproval ? 1 : 0) + approvalQueue.length,
+      activeTools: Array.from(activeTools.values()).slice(0, 8),
+      runningJobSummaries: runningJobSummaries.slice(0, 4),
     };
   }
 
@@ -735,7 +1007,8 @@ function createAgentExecutor({
     const maxWidth = Math.max(320, Math.min(1920, Number(args.maxWidth) || 1280));
     const quality = Math.max(30, Math.min(95, Number(args.quality) || 75));
     const displayId = typeof args.displayId === 'string' ? args.displayId : '';
-    return captureScreenshot({ displayId, maxWidth, quality });
+    const crop = args.crop && typeof args.crop === 'object' ? args.crop : null;
+    return captureScreenshot({ displayId, maxWidth, quality, crop });
   }
 
   async function handleEditFile(args, policy) {
@@ -812,6 +1085,10 @@ function createAgentExecutor({
     const command = typeof args.command === 'string' ? args.command.trim() : '';
     if (!command) {
       throw makeErr('INVALID_ARGS', 'exec requires a non-empty command');
+    }
+    const cmdCheck = validateCommandAgainstAllowlist(command, policy.allowedCommandPrefixes);
+    if (!cmdCheck.ok) {
+      throw makeErr('COMMAND_NOT_ALLOWED', cmdCheck.reason);
     }
     const cwd = resolveAndValidatePath(args.cwd || homeDir, {
       allowedRoots: policy.allowedRoots,
@@ -921,6 +1198,10 @@ function createAgentExecutor({
     const command = typeof args.command === 'string' ? args.command.trim() : '';
     if (!command) {
       throw makeErr('INVALID_ARGS', 'start_job requires a non-empty command');
+    }
+    const cmdCheck = validateCommandAgainstAllowlist(command, policy.allowedCommandPrefixes);
+    if (!cmdCheck.ok) {
+      throw makeErr('COMMAND_NOT_ALLOWED', cmdCheck.reason);
     }
     let runningCount = 0;
     for (const j of jobs.values()) {
@@ -1091,11 +1372,19 @@ function createAgentExecutor({
           `Tool "${tool}" requires full or confirm mode (current mode: ${policy.mode})`
         );
       }
+      if (paused && FULL_ONLY_TOOLS.has(tool) && tool !== 'stop_job' && tool !== 'get_job_output') {
+        throw makeErr(
+          'AGENT_PAUSED',
+          `AI execution is paused by host user (${pauseReason || 'manual_pause'})`
+        );
+      }
 
       if (policy.mode === 'confirm' && CONFIRM_REQUIRED_TOOLS.has(tool)) {
         // Red Line 1: ALWAYS validate path / sensitive-directory denylist BEFORE prompting user!
         let approvalTarget = targetHint;
         let approvalDetail = '';
+        let approvalRisk = null;
+        let approvalDiff = null;
         if (tool === 'write_file' || tool === 'edit_file') {
           const validatedPath = resolveAndValidatePath(safeArgs.path, {
             allowedRoots: policy.allowedRoots,
@@ -1108,10 +1397,21 @@ function createAgentExecutor({
             tool === 'write_file'
               ? `写入文件 (${Buffer.byteLength(String(safeArgs.content || ''), 'utf8')} bytes)`
               : `局部修改文件`;
+          approvalDiff = buildLineDiffPreview({
+            tool,
+            filePath: validatedPath,
+            oldText: safeArgs.oldText,
+            newText: safeArgs.newText,
+            content: safeArgs.content,
+          });
         } else if (tool === 'exec' || tool === 'start_job') {
           const cmd = typeof safeArgs.command === 'string' ? safeArgs.command.trim() : '';
           if (!cmd) {
             throw makeErr('INVALID_ARGS', `${tool} requires a non-empty command`);
+          }
+          const cmdCheck = validateCommandAgainstAllowlist(cmd, policy.allowedCommandPrefixes);
+          if (!cmdCheck.ok) {
+            throw makeErr('COMMAND_NOT_ALLOWED', cmdCheck.reason);
           }
           const validatedCwd = resolveAndValidatePath(safeArgs.cwd || homeDir, {
             allowedRoots: policy.allowedRoots,
@@ -1121,6 +1421,7 @@ function createAgentExecutor({
           });
           approvalTarget = cmd;
           approvalDetail = `工作目录：${validatedCwd}`;
+          approvalRisk = analyzeCommandRisk(cmd);
         }
 
         await enqueueToolApproval({
@@ -1128,6 +1429,8 @@ function createAgentExecutor({
           tool,
           target: approvalTarget,
           detail: approvalDetail,
+          risk: approvalRisk,
+          diffPreview: approvalDiff,
           caller,
           signal,
         });
@@ -1137,20 +1440,36 @@ function createAgentExecutor({
         if (postPolicy.mode !== 'confirm' && postPolicy.mode !== 'full') {
           throw makeErr('CONFIRM_CANCELLED', 'AI Agent Bridge mode changed during approval');
         }
+        if (paused) {
+          throw makeErr('AGENT_PAUSED', 'AI execution was paused during approval');
+        }
         effectivePolicy = postPolicy;
       }
 
+      const trackKey = reqId || `tool_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      activeTools.set(trackKey, {
+        reqId: trackKey,
+        tool,
+        target: redactSensitiveText(targetHint || '', 120),
+        startedAt,
+      });
+      emitStatus();
       let result;
-      if (tool === 'sys_info') result = await handleSysInfo(effectivePolicy);
-      else if (tool === 'list_dir') result = await handleListDir(safeArgs, effectivePolicy);
-      else if (tool === 'read_file') result = await handleReadFile(safeArgs, effectivePolicy);
-      else if (tool === 'remote_screenshot') result = await handleRemoteScreenshot(safeArgs);
-      else if (tool === 'edit_file') result = await handleEditFile(safeArgs, effectivePolicy);
-      else if (tool === 'write_file') result = await handleWriteFile(safeArgs, effectivePolicy);
-      else if (tool === 'exec') result = await handleExec(safeArgs, effectivePolicy, signal);
-      else if (tool === 'start_job') result = await handleStartJob(safeArgs, effectivePolicy);
-      else if (tool === 'get_job_output') result = await handleGetJobOutput(safeArgs);
-      else if (tool === 'stop_job') result = await handleStopJob(safeArgs);
+      try {
+        if (tool === 'sys_info') result = await handleSysInfo(effectivePolicy);
+        else if (tool === 'list_dir') result = await handleListDir(safeArgs, effectivePolicy);
+        else if (tool === 'read_file') result = await handleReadFile(safeArgs, effectivePolicy);
+        else if (tool === 'remote_screenshot') result = await handleRemoteScreenshot(safeArgs);
+        else if (tool === 'edit_file') result = await handleEditFile(safeArgs, effectivePolicy);
+        else if (tool === 'write_file') result = await handleWriteFile(safeArgs, effectivePolicy);
+        else if (tool === 'exec') result = await handleExec(safeArgs, effectivePolicy, signal);
+        else if (tool === 'start_job') result = await handleStartJob(safeArgs, effectivePolicy);
+        else if (tool === 'get_job_output') result = await handleGetJobOutput(safeArgs);
+        else if (tool === 'stop_job') result = await handleStopJob(safeArgs);
+      } finally {
+        activeTools.delete(trackKey);
+        emitStatus();
+      }
 
       recordAudit(true, result);
       return result;
@@ -1164,6 +1483,8 @@ function createAgentExecutor({
     execute,
     killAll,
     cancelPendingApprovals,
+    setPaused,
+    isPaused,
     getStatus,
   };
 }
@@ -1174,6 +1495,12 @@ module.exports = {
   FULL_ONLY_TOOLS,
   DEFAULT_CONFIRM_TIMEOUT_MS,
   MAX_CONFIRM_QUEUE_SIZE,
+  AGENT_WORKSPACE_PRESETS,
+  resolveAgentWorkspacePreset,
+  analyzeCommandRisk,
+  validateCommandAgainstAllowlist,
+  buildLineDiffPreview,
+  normalizeScreenshotCrop,
   resolvePathWithAncestorRealpath,
   resolveAndValidatePath,
   buildSensitiveDenyPaths,

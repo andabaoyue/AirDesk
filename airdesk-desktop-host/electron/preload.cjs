@@ -129,6 +129,11 @@ const airdeskAPI = Object.freeze({
   agentCancel: (reqId) => ipcRenderer.invoke('airdesk:agent-cancel', String(reqId || '')),
   agentKillAll: (reason) => ipcRenderer.invoke('airdesk:agent-kill-all', String(reason || 'manual_stop')),
   agentGetStatus: () => ipcRenderer.invoke('airdesk:agent-get-status'),
+  agentSetPaused: (paused, reason = 'manual_ui') =>
+    ipcRenderer.invoke('airdesk:agent-set-paused', {
+      paused: Boolean(paused),
+      reason: String(reason || 'manual_ui'),
+    }),
   onAgentStatus: (cb) => {
     const listener = (_e, st) => cb(st);
     ipcRenderer.on('airdesk:agent-status', listener);
