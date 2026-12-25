@@ -112,15 +112,15 @@ void main() {
   group('A1.2 JitterBufferGuard state machine', () {
     test('soft_reclamp after 2 ticks, hard_escalate + jbBloated after 3 ticks, recovers after 3 healthy ticks', () {
       final guard = JitterBufferGuard();
-      // LAN: soft=150, hard=290, healthy=90
-      expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 250, nowMs: 1000), isNull);
-      final dSoft = guard.evaluate(isWan: false, rxFps: 30, jbMs: 260, nowMs: 3000);
+      // LAN: soft=85, hard=160, healthy=45
+      expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 110, nowMs: 1000), isNull);
+      final dSoft = guard.evaluate(isWan: false, rxFps: 30, jbMs: 120, nowMs: 3000);
       expect(dSoft, isNotNull);
       expect(dSoft!.action, JitterBufferAction.softReclamp);
       expect(dSoft.sendPli, isTrue);
       expect(guard.jbBloated, isFalse);
 
-      // Escalate to hard (>290ms for 3 ticks, >600ms triggers track rebind)
+      // Escalate to hard (>160ms for 3 ticks, >600ms triggers track rebind)
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 5000), isNull);
       expect(guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 7000), isNull);
       final dHard = guard.evaluate(isWan: false, rxFps: 30, jbMs: 650, nowMs: 9000);
@@ -130,11 +130,11 @@ void main() {
       expect(dHard.requestTrackRebind, isTrue);
       expect(guard.jbBloated, isTrue);
 
-      // 3 healthy ticks clear jbBloated
-      guard.evaluate(isWan: false, rxFps: 30, jbMs: 90, nowMs: 11000);
-      guard.evaluate(isWan: false, rxFps: 30, jbMs: 90, nowMs: 13000);
+      // 3 healthy ticks clear jbBloated (<=45ms)
+      guard.evaluate(isWan: false, rxFps: 30, jbMs: 45, nowMs: 11000);
+      guard.evaluate(isWan: false, rxFps: 30, jbMs: 45, nowMs: 13000);
       expect(guard.jbBloated, isTrue);
-      guard.evaluate(isWan: false, rxFps: 30, jbMs: 90, nowMs: 15000);
+      guard.evaluate(isWan: false, rxFps: 30, jbMs: 45, nowMs: 15000);
       expect(guard.jbBloated, isFalse);
     });
 

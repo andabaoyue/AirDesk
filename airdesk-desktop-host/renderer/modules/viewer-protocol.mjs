@@ -55,12 +55,12 @@ export const VIEWER_SCENE_PRESETS = Object.freeze({
   office: {
     id: 'office',
     group: 'wan',
-    label: '异地办公 (1080p 60fps · 8M · 20ms)',
+    label: '异地办公 (1080p 60fps · 8M · 10ms)',
     resolution: '1080p',
     fps: 60,
     maxBitrateKbps: 8000,
     contentHint: 'detail',
-    latencyMode: 'balanced',
+    latencyMode: 'wan_low',
   },
   wan_eco: {
     id: 'wan_eco',

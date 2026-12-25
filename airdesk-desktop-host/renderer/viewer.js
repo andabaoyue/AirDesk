@@ -732,6 +732,11 @@ const viewerAudio = el('viewerAudio');
 const vHudModeBadge = el('vHudModeBadge');
 const vHudHealthDot = el('vHudHealthDot');
 const vHudStats = el('vHudStats');
+const vLatNetVal = el('vLatNetVal');
+const vLatEncVal = el('vLatEncVal');
+const vLatJbVal = el('vLatJbVal');
+const vLatDecVal = el('vLatDecVal');
+const vLatTotalVal = el('vLatTotalVal');
 const vHudDisplaySelect = el('vHudDisplaySelect');
 const vHudPresetSelect = el('vHudPresetSelect');
 const vHudScaleModeSelect = el('vHudScaleModeSelect');
@@ -1232,13 +1237,21 @@ let viewerPrefs = {
   preset: 'office',
   preferHevc: false,
   resolution: '1080p',
-  fps: 30,
+  fps: 60,
   maxBitrateKbps: 8000,
   latencyMode: 'ultra_low',
   scaleMode: 'contain',
   relSensitivity: 1,
   captureSystemKeys: true,
 };
+
+let latestTxEncodeMs = null;
+let latestTxHw = null;
+let latestTxEncoderName = '';
+let cruiseSwEncodeWarnSinceMs = 0;
+let cruiseSwEncodeToastShown = false;
+let ultraLowJbStickySinceMs = 0;
+let lastUltraLowNudgeAtMs = 0;
 
 let ws = null;
 let wsGen = 0;
@@ -1576,6 +1589,11 @@ function updateHudUi() {
   }
   if (vHudStats) {
     const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
+    const netMs = latestRttMs !== null ? Math.round((latestRttMs / 2) * 10) / 10 : null;
+    const netText = netMs !== null ? `${netMs}ms` : '--';
+    const encMs = latestTxEncodeMs !== null ? Math.round(latestTxEncodeMs * 10) / 10 : null;
+    const encHwTag = latestTxHw === true ? '硬编' : latestTxHw === false ? '软编' : '';
+    const encText = encMs !== null ? `${encMs}ms${encHwTag ? ` (${encHwTag})` : ''}` : '--';
     const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
     const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
     const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
@@ -1583,8 +1601,22 @@ function updateHudUi() {
     const healTag = jbGuard.state.healCount > 0 ? ` · 自愈 ${jbGuard.state.healCount} 次` : '';
     const pathTag = latestIcePathLabel ? ` · 链路 ${latestIcePathLabel}` : '';
     const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
+    const parts = [netMs, encMs, latestJbMs, latestDecodeMs].filter((v) => typeof v === 'number' && Number.isFinite(v));
+    const totalMs = parts.length > 0 ? Math.round(parts.reduce((a, b) => a + b, 0) * 10) / 10 : null;
+    const totalText = totalMs !== null ? `${totalMs}ms` : '--';
+    const encNameText = latestTxEncoderName || '--';
     vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
-    vHudStats.title = `RTT ${rttText} · ${fpsText} · 解码 ${decText} · 缓冲 ${jbText}(标:${jbTargetText})${healTag}${pathTag} · ${kbpsText}`;
+    vHudStats.title = `网络 ${netText} + 编码 ${encText} + 缓冲 ${jbText}(标:${jbTargetText}) + 解码 ${decText} ≈ 估 ${totalText}${healTag}${pathTag} | 编码器: ${encNameText}`;
+    if (vLatNetVal) vLatNetVal.textContent = netText;
+    if (vLatEncVal) {
+      vLatEncVal.textContent = encText;
+      const encWarn = latestTxHw === false || (encMs !== null && encMs > 18);
+      vLatEncVal.classList.toggle('is-warn', encWarn);
+      vLatEncVal.title = latestTxEncoderName ? `编码器: ${latestTxEncoderName}` : '';
+    }
+    if (vLatJbVal) vLatJbVal.textContent = `${jbText} / 标 ${jbTargetText}`;
+    if (vLatDecVal) vLatDecVal.textContent = decText;
+    if (vLatTotalVal) vLatTotalVal.textContent = totalText;
   }
   if (vHudHealthDot || vHudPeekDot) {
     let tier = '';
@@ -3047,6 +3079,13 @@ async function cleanupRtc() {
   setTransferBanner('');
   latestDecodeMs = null;
   latestJbMs = null;
+  latestTxEncodeMs = null;
+  latestTxHw = null;
+  latestTxEncoderName = '';
+  cruiseSwEncodeWarnSinceMs = 0;
+  cruiseSwEncodeToastShown = false;
+  ultraLowJbStickySinceMs = 0;
+  lastUltraLowNudgeAtMs = 0;
   if (pendingFileOffer) {
     pendingFileOffer.reject(new Error('会话已断开'));
     pendingFileOffer = null;
@@ -3916,6 +3955,15 @@ async function startRtc(
         }
       } else if (msg.t === 'diag:tx') {
         updateMachHudTelemetry(msg);
+        if (typeof msg.encodeMs === 'number' && Number.isFinite(msg.encodeMs)) {
+          latestTxEncodeMs = msg.encodeMs;
+        }
+        if (typeof msg.hw === 'boolean') {
+          latestTxHw = msg.hw;
+        }
+        if (typeof msg.encoder === 'string' && msg.encoder) {
+          latestTxEncoderName = msg.encoder;
+        }
         if (activeEngineMode !== ENGINE_MODES.MACH) {
           if (typeof msg.codec === 'string' && msg.codec) {
             lastCruiseActiveCodecLabel = msg.codec.replace(/^video\//i, '').toUpperCase();
@@ -3923,6 +3971,21 @@ async function startRtc(
           }
           if (msg.codecFallbackReason === 'hevc_sw_or_overload') {
             renegotiateCruiseCodecFallback(msg.codecFallbackReason).catch(() => {});
+          }
+          const encDegraded =
+            msg.swEncodeWarn === true ||
+            msg.hw === false ||
+            (typeof msg.encodeMs === 'number' && Number.isFinite(msg.encodeMs) && msg.encodeMs > 18);
+          const nowDiag = Date.now();
+          if (encDegraded) {
+            if (!cruiseSwEncodeWarnSinceMs) cruiseSwEncodeWarnSinceMs = nowDiag;
+            if (!cruiseSwEncodeToastShown && nowDiag - cruiseSwEncodeWarnSinceMs >= 5000) {
+              cruiseSwEncodeToastShown = true;
+              const encLabel = latestTxEncoderName || '软件编码';
+              setViewerStatus(`检测到被控端编码耗时偏高/软编退化（${encLabel}），已开启保护降载`, true);
+            }
+          } else {
+            cruiseSwEncodeWarnSinceMs = 0;
           }
         }
       } else if (msg.t === 'display:modes') {
@@ -4166,6 +4229,7 @@ async function startRtc(
         nowMs: now,
       });
       if (jbAction) {
+        ultraLowJbStickySinceMs = 0;
         applyReceiverLatencyHint({
           videoOnly: true,
           targetMsOverride: jbAction.applyTargetMs,
@@ -4179,6 +4243,23 @@ async function startRtc(
             viewerVideo.play().catch(() => {});
           } catch {}
         }
+      } else if (activeEngineMode !== ENGINE_MODES.MACH && viewerPrefs.latencyMode === 'ultra_low') {
+        if (typeof jbMs === 'number' && Number.isFinite(jbMs) && jbMs > 60) {
+          if (!ultraLowJbStickySinceMs) ultraLowJbStickySinceMs = now;
+          if (now - ultraLowJbStickySinceMs >= 2000 && now - lastUltraLowNudgeAtMs >= 4000) {
+            lastUltraLowNudgeAtMs = now;
+            ultraLowJbStickySinceMs = now;
+            applyReceiverLatencyHint({
+              videoOnly: true,
+              targetMsOverride: 0,
+              resetNullFirst: true,
+            });
+          }
+        } else {
+          ultraLowJbStickySinceMs = 0;
+        }
+      } else {
+        ultraLowJbStickySinceMs = 0;
       }
 
       updateHudUi();
@@ -6259,7 +6340,7 @@ async function initViewer() {
         resolution: p.resolution,
         fps: p.fps,
         maxBitrateKbps: p.maxBitrateKbps,
-        latencyMode: p.latencyMode || (p.id === 'office' ? 'sharp_text' : 'ultra_low'),
+        latencyMode: p.latencyMode || (p.id === 'office' ? 'wan_low' : 'ultra_low'),
       });
       syncTuningSelectsFromPrefs();
       sendCurrentPolicy();

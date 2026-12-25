@@ -150,13 +150,13 @@ void main() {
       expect(JitterBufferProfile.mach.softCooldownMs, 4000);
       expect(JitterBufferProfile.mach.hardCooldownMs, 10000);
 
-      expect(JitterBufferProfile.lan.softMs, 150);
-      expect(JitterBufferProfile.wan.softMs, 175);
+      expect(JitterBufferProfile.lan.softMs, 85);
+      expect(JitterBufferProfile.wan.softMs, 105);
 
       final guard = JitterBufferGuard();
-      // 110ms exceeds Mach bloat (90ms) but is below LAN bloat (150ms)
-      final lanDec = guard.evaluate(isWan: false, rxFps: 60, jbMs: 110, jbTargetMs: 110, jbMinMs: 20, nowMs: 1000);
-      expect(lanDec, isNull);
+      // 100ms exceeds Mach bloat (90ms) but is below WAN bloat (105ms)
+      final wanDec = guard.evaluate(isWan: true, rxFps: 60, jbMs: 100, jbTargetMs: 100, jbMinMs: 20, nowMs: 1000);
+      expect(wanDec, isNull);
       expect(guard.jbBloated, isFalse);
 
       // Same 110ms under Mach profile triggers after streak >= 2

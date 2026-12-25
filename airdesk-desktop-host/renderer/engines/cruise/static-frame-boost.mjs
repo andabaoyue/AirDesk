@@ -17,13 +17,13 @@ export const STATIC_BOOST_STATES = Object.freeze({
 });
 
 export function createStaticFrameBoostController({
-  enterDelayMs = 2000,
-  boostFps = 12,
+  enterDelayMs = 4000,
+  boostFps = 15,
   cooldownMs = 1500,
   lowMotionRatio = 0.22,
   wakeMotionRatio = 0.45,
 } = {}) {
-  const clampedBoostFps = Math.max(8, Math.min(12, Math.round(Number(boostFps) || 12)));
+  const clampedBoostFps = Math.max(8, Math.min(15, Math.round(Number(boostFps) || 15)));
   let enabled = true;
 
   const state = {

@@ -496,8 +496,8 @@
             <div class="field">
               <label for="framerateSelect">采集帧率上限</label>
               <select id="framerateSelect">
-                <option value="30" selected>30 fps 稳帧（推荐）</option>
-                <option value="60">60 fps 高刷（独显/高配，核显 1080p 可能卡顿）</option>
+                <option value="30" selected>30 fps 稳帧（纯软编/低配核显保底）</option>
+                <option value="60">60 fps 高刷（硬编主机自动默认）</option>
               </select>
             </div>
             <details class="adv-drawer">
@@ -522,9 +522,9 @@
                     <input id="enableVkb" type="checkbox" />
                     <span>启用移动端网页虚拟键盘入口</span>
                   </label>
-                  <label class="toggle-chip mode-cruise-only" title="巡航模式下静置阅读 2 秒自动收敛至 12fps 并优先拉回 1:1 清晰度，动鼠或敲键 <50ms 瞬时恢复">
+                  <label class="toggle-chip mode-cruise-only" title="巡航模式下静置阅读 4 秒自动收敛至 15fps 并优先拉回 1:1 清晰度，动鼠或敲键 <50ms 瞬时恢复">
                     <input id="enableStaticFrameBoost" type="checkbox" checked />
-                    <span>静帧清晰度增强（阅读静止 2s 自动拉回 1:1 清晰度）</span>
+                    <span>静帧清晰度增强（阅读静止 4s 自动拉回 1:1 清晰度）</span>
                   </label>
                   <label class="toggle-chip" title="连续 12 秒无鼠标键盘操作时自动降至 8fps 省电，收到任意操控立刻 0ms 恢复满帧">
                     <input id="enableIdleFpsSaver" type="checkbox" />
@@ -999,6 +999,28 @@
                   <div class="hud-traffic-row">
                     <span>本次累计</span>
                     <span id="vSideTrafficTotal" class="mono">0 B</span>
+                  </div>
+                </div>
+                <div id="vLatencyBreakdownBox" class="hud-latency-box" aria-label="四段延迟明账">
+                  <div class="hud-latency-row">
+                    <span>网络 (RTT/2)</span>
+                    <span id="vLatNetVal" class="mono hud-latency-val">--</span>
+                  </div>
+                  <div class="hud-latency-row">
+                    <span>编码</span>
+                    <span id="vLatEncVal" class="mono hud-latency-val">--</span>
+                  </div>
+                  <div class="hud-latency-row">
+                    <span>缓冲</span>
+                    <span id="vLatJbVal" class="mono hud-latency-val">--</span>
+                  </div>
+                  <div class="hud-latency-row">
+                    <span>解码</span>
+                    <span id="vLatDecVal" class="mono hud-latency-val">--</span>
+                  </div>
+                  <div class="hud-latency-row is-total">
+                    <span>估算端到端</span>
+                    <span id="vLatTotalVal" class="mono hud-latency-val">--</span>
                   </div>
                 </div>
                 <div id="vMachControlStrip" class="mode-mach-only" style="margin-bottom:8px;">

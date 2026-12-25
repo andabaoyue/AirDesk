@@ -2594,7 +2594,7 @@ async function runViewerControlRegressionTests() {
   // cleanupRtc genuinely resets it — if that ever changes, the restore above
   // becomes dead code and this guard should be revisited deliberately.
   assert.ok(
-    /cleanupRtc[\s\S]{0,2600}?controlEnabled = false;/.test(viewerSrc),
+    /cleanupRtc[\s\S]{0,3200}?controlEnabled = false;/.test(viewerSrc),
     'cleanupRtc is expected to reset controlEnabled; startRtc compensates for it'
   );
 
@@ -3162,7 +3162,7 @@ async function runDualModeEphemeralTests() {
     'reconcileFormAgainstStore must not write lastEndpoint in ephemeral mode'
   );
   assert.ok(
-    viewerSrc.includes("latencyMode: p.latencyMode || (p.id === 'office' ? 'sharp_text' : 'ultra_low')"),
+    viewerSrc.includes("latencyMode: p.latencyMode || (p.id === 'office' ? 'wan_low' : 'ultra_low')"),
     'HUD preset selector must honor per-preset latencyMode and map smooth/lan_ultra to ultra_low'
   );
   assert.ok(
@@ -3678,7 +3678,7 @@ async function runBatch1UiAndQualitySpecTests() {
   assert.equal(VIEWER_SCENE_PRESETS.office.resolution, '1080p');
   assert.equal(VIEWER_SCENE_PRESETS.office.fps, 60);
   assert.equal(VIEWER_SCENE_PRESETS.office.maxBitrateKbps, 8000);
-  assert.equal(VIEWER_SCENE_PRESETS.office.latencyMode, 'balanced');
+  assert.equal(VIEWER_SCENE_PRESETS.office.latencyMode, 'wan_low');
 
   assert.equal(VIEWER_SCENE_PRESETS.wan_eco.resolution, '720p');
   assert.equal(VIEWER_SCENE_PRESETS.wan_eco.fps, 30);
@@ -7639,8 +7639,8 @@ async function runWeakNetPhase1AbrScalingTests() {
 await runWeakNetPhase1AbrScalingTests();
 
 async function runWeakNetPhase2JitterBufferGuardTests() {
-  assert.equal(getJitterBufferProfile('ultra_low').softMs, 150);
-  assert.equal(getJitterBufferProfile('balanced').baseTargetMs, 20);
+  assert.equal(getJitterBufferProfile('ultra_low').softMs, 85);
+  assert.equal(getJitterBufferProfile('balanced').baseTargetMs, 15);
 
   const guard = createJitterBufferGuard();
 
@@ -7661,13 +7661,13 @@ async function runWeakNetPhase2JitterBufferGuardTests() {
   assert.equal(soft.resetNullFirst, true);
   assert.equal(guard.state.healCount, 1);
 
-  // Cooldown (8s) blocks immediate second soft_reclamp
+  // Cooldown (3s for ultra_low) blocks immediate second soft_reclamp
   assert.equal(
-    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 250, jbTargetMs: 270, rxFps: 30, nowMs: 14000 }),
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 110, jbTargetMs: 120, rxFps: 30, nowMs: 13000 }),
     null
   );
   assert.equal(
-    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 250, jbTargetMs: 270, rxFps: 30, nowMs: 16000 }),
+    guard.evaluate({ latencyMode: 'ultra_low', jbMs: 110, jbTargetMs: 120, rxFps: 30, nowMs: 14500 }),
     null
   );
 
@@ -7686,13 +7686,13 @@ async function runWeakNetPhase2JitterBufferGuardTests() {
   assert.equal(hard.requestTrackRebind, true, 'observedMs > 600ms must allow extreme-bloat track rebind');
   assert.equal(gHard.state.jbBloated, true);
 
-  // 4. Hard cooldown (20s) prevents immediate repeat escalation
+  // 4. Hard cooldown (12s for balanced) prevents immediate repeat escalation
   assert.equal(
     gHard.evaluate({ latencyMode: 'balanced', jbMs: 520, jbTargetMs: 900, rxFps: 24, nowMs: 24000 }),
     null
   );
 
-  // 5. Three consecutive healthy ticks restore baseTargetMs (30ms for balanced) and clear jbBloated
+  // 5. Three consecutive healthy ticks restore baseTargetMs (15ms for balanced) and clear jbBloated
   assert.equal(
     gHard.evaluate({ latencyMode: 'balanced', jbMs: 40, jbTargetMs: 60, rxFps: 30, nowMs: 30000 }),
     null
@@ -7703,7 +7703,7 @@ async function runWeakNetPhase2JitterBufferGuardTests() {
   );
   const restored = gHard.evaluate({ latencyMode: 'balanced', jbMs: 35, jbTargetMs: 50, rxFps: 30, nowMs: 34000 });
   assert.ok(restored && restored.action === 'restore_base', '3 healthy ticks must restore base target delay');
-  assert.equal(restored.applyTargetMs, 20);
+  assert.equal(restored.applyTargetMs, 15);
   assert.equal(gHard.state.jbBloated, false);
 
   // 6. Verify viewer.js wires jbGuard and reports jbSettingMs / jbBloated / jbHealCount in diag:rx
@@ -9276,7 +9276,7 @@ async function runV024DualModeDesktopTests() {
   assert.equal(JITTER_BUFFER_PROFILES.mach.softMs, 90);
   assert.equal(JITTER_BUFFER_PROFILES.mach.hardMs, 190);
   assert.equal(JITTER_BUFFER_PROFILES.ultra_low.baseTargetMs, 0);
-  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 20);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 15);
   const machJbGuard = createJitterBufferGuard();
   const s1 = machJbGuard.evaluate({ latencyMode: 'mach', jbMs: 95, rxFps: 60, nowMs: 10000 });
   assert.equal(s1, null, 'single sample must not immediately drain');
@@ -9460,19 +9460,19 @@ async function runV026CruiseQualityTests() {
   });
   assert.equal(videoDecision.actionKind, 'none', 'must not enter static boost during full-screen video');
 
-  // Static reading >= 2s + low motion + scaleDownBy=1.5 -> enter_boost with 10fps, 1.0x, detail
+  // Static reading >= 4s + low motion + scaleDownBy=1.5 -> enter_boost with 15fps, 1.0x, detail
   const boostDecision = sfb.evaluate({
     nowMs: now0 + 500,
-    lastRemoteInputAt: now0 - 3000,
+    lastRemoteInputAt: now0 - 4000,
     txKbps: 180,
-    txFps: 12,
+    txFps: 15,
     currentTargetKbps: 4000,
     baseMaxKbps: 12000,
     currentScaleDownBy: 1.5,
     hasActivePeer: true,
   });
   assert.equal(boostDecision.actionKind, 'enter_boost');
-  assert.equal(boostDecision.targetFps, 12);
+  assert.equal(boostDecision.targetFps, 15);
   assert.equal(boostDecision.scaleDownBy, 1.0);
   assert.equal(boostDecision.contentHint, 'detail');
   assert.equal(sfb.isActive(), true);
@@ -9494,12 +9494,12 @@ async function runV026CruiseQualityTests() {
   });
   assert.equal(duringCooldown.actionKind, 'none', 'cooldown must suppress immediate re-entry');
 
-  // Re-enter after cooldown, then exit on clientJbBloated
+  // Re-enter after cooldown (>= 4000ms since lastRemoteInputAt), then exit on clientJbBloated
   const reEnter = sfb.evaluate({
-    nowMs: now0 + 4000,
+    nowMs: now0 + 5500,
     lastRemoteInputAt: now0 + 1000,
     txKbps: 120,
-    txFps: 10,
+    txFps: 15,
     currentTargetKbps: 4000,
     baseMaxKbps: 12000,
     currentScaleDownBy: 1.5,
@@ -9507,7 +9507,7 @@ async function runV026CruiseQualityTests() {
   });
   assert.equal(reEnter.actionKind, 'enter_boost');
   const bloatExit = sfb.evaluate({
-    nowMs: now0 + 4500,
+    nowMs: now0 + 6000,
     lastRemoteInputAt: now0 + 1000,
     txKbps: 120,
     txFps: 10,
@@ -9649,8 +9649,8 @@ async function runV026CruiseQualityTests() {
     computeTieredVideoBitrates({ isRelay: false, lanNoStun: false, activePeerIsOverlay: true, fps: 60, resolution: '1080p' }),
     { minKbps: 1200, startKbps: 6000, maxKbps: 18000 }
   );
-  assert.equal(getJitterBufferProfile('wan_low').softMs, 165);
-  assert.equal(getJitterBufferProfile('balanced').softMs, 210);
+  assert.equal(getJitterBufferProfile('wan_low').softMs, 105);
+  assert.equal(getJitterBufferProfile('balanced').softMs, 130);
   assert.equal(getJitterBufferProfile('sharp_text').softMs, 260);
   assert.equal(getJitterBufferProfile('mach').softMs, 90, 'Mach JB profile must remain untouched');
   const cruiseRelayCapEnv = cruiseEngine.resolveBitrateEnvelope({
@@ -13232,6 +13232,62 @@ async function runV0282Phase1Tests() {
 }
 
 await runV0282Phase1Tests();
+
+// v0.28.2 Phase 2 Regressions (Cruise low-latency: hw 60fps default, tightened JB zero-clamp, 4-stage latency HUD, SFB 200ms/15fps)
+async function runV0282Phase2Tests() {
+  const { JITTER_BUFFER_PROFILES, createJitterBufferGuard } = await import(
+    '../renderer/modules/jitter-buffer-guard.mjs'
+  );
+  const { VIEWER_SCENE_PRESETS } = await import('../renderer/modules/viewer-protocol.mjs');
+  const { createStaticFrameBoostController } = await import(
+    '../renderer/engines/cruise/static-frame-boost.mjs'
+  );
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const viewerSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'viewer.js'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+
+  // 1. Tightened Cruise JB profiles & unconditional zero-clamp on soft_reclamp
+  assert.equal(JITTER_BUFFER_PROFILES.ultra_low.softMs, 85);
+  assert.equal(JITTER_BUFFER_PROFILES.ultra_low.hardMs, 160);
+  assert.equal(JITTER_BUFFER_PROFILES.ultra_low.healthyMs, 45);
+  assert.equal(JITTER_BUFFER_PROFILES.wan_low.softMs, 105);
+  assert.equal(JITTER_BUFFER_PROFILES.wan_low.hardMs, 195);
+  assert.equal(JITTER_BUFFER_PROFILES.wan_low.healthyMs, 55);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.baseTargetMs, 15);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.softMs, 130);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.hardMs, 240);
+  assert.equal(JITTER_BUFFER_PROFILES.balanced.healthyMs, 70);
+  assert.equal(VIEWER_SCENE_PRESETS.office.latencyMode, 'wan_low');
+
+  const jbSharp = createJitterBufferGuard();
+  jbSharp.evaluate({ latencyMode: 'sharp_text', jbMs: 280, rxFps: 30, nowMs: 1000 });
+  const softDec = jbSharp.evaluate({ latencyMode: 'sharp_text', jbMs: 280, rxFps: 30, nowMs: 3000 });
+  assert.ok(softDec && softDec.action === 'soft_reclamp', 'sharp_text must soft_reclamp after 2 ticks');
+  assert.equal(softDec.applyTargetMs, 0, 'soft_reclamp must always drain to 0ms');
+  assert.equal(softDec.resetNullFirst, true);
+  jbSharp.evaluate({ latencyMode: 'sharp_text', jbMs: 100, rxFps: 30, nowMs: 5000 });
+  jbSharp.evaluate({ latencyMode: 'sharp_text', jbMs: 100, rxFps: 30, nowMs: 7000 });
+  const restoreDec = jbSharp.evaluate({ latencyMode: 'sharp_text', jbMs: 100, rxFps: 30, nowMs: 9000 });
+  assert.ok(restoreDec && restoreDec.action === 'restore_base' && restoreDec.applyTargetMs === 35, 'sharp_text must restore baseTargetMs after 3 healthy ticks');
+
+  // 2. SFB 4s enterDelay / 15fps boost & 200ms poll interval
+  const sfb = createStaticFrameBoostController();
+  const notYet = sfb.evaluate({ nowMs: 103500, lastRemoteInputAt: 100000, txKbps: 200, txFps: 15, currentTargetKbps: 4000, baseMaxKbps: 8000, currentScaleDownBy: 1.0, hasActivePeer: true });
+  assert.equal(notYet.actionKind, 'none', 'SFB must wait 4000ms before entering static boost');
+  const entered = sfb.evaluate({ nowMs: 104500, lastRemoteInputAt: 100000, txKbps: 200, txFps: 15, currentTargetKbps: 4000, baseMaxKbps: 8000, currentScaleDownBy: 1.0, hasActivePeer: true });
+  assert.equal(entered.actionKind, 'enter_boost', 'SFB must enter static boost at >= 4000ms');
+  assert.equal(entered.targetFps, 15, 'SFB default boostFps must be 15fps');
+  assert.ok(hostSrc.includes('staticBoostPrevTs = ts;\n    } catch {}\n  }, 200);') || hostSrc.includes('staticBoostPrevTs = ts;\r\n    } catch {}\r\n  }, 200);'), 'host.js SFB motion poll must run at 200ms');
+
+  // 3. Capability-aware 60fps, swEncodeWarn floor, 4-stage latency HUD & detail-only invariant
+  assert.ok(hostSrc.includes("if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc)"), 'host.js must auto-default 60fps on hardware-encoder hosts');
+  assert.ok(hostSrc.includes('const swEncodeScaleFloor = !isMach && cruiseSwEncodeWarnActive && !sfbActiveNow ? 1.5 : 1.0;'), 'host.js must integrate swEncodeScaleFloor into applyVideoParameters');
+  assert.ok(viewerSrc.includes('fps: 60,'), 'viewer.js viewerPrefs initial fps must be 60');
+  assert.ok(!viewerSrc.includes("p.id === 'office' ? 'sharp_text'"), 'viewer.js must not fall back office preset to sharp_text');
+  assert.ok(htmlSrc.includes('id="vLatencyBreakdownBox"') && htmlSrc.includes('id="vLatNetVal"') && htmlSrc.includes('id="vLatTotalVal"'), 'index.html must include 4-stage latency breakdown HUD');
+}
+
+await runV0282Phase2Tests();
 
 console.log(
   `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B.`

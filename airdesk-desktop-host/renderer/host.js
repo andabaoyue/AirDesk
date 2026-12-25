@@ -808,8 +808,11 @@ function startStaticBoostMotionPoll() {
       staticBoostPrevBytesSent = bytesSent;
       staticBoostPrevTs = ts;
     } catch {}
-  }, 500);
+  }, 200);
 }
+let cruiseSwEncodeBadSinceMs = 0;
+let cruiseSwEncodeGoodSinceMs = 0;
+let cruiseSwEncodeWarnActive = false;
 let lastAppliedVideoParams = null;
 let lastSyncedClipboardText = '';
 let hostClipboardBaselineCaptured = false;
@@ -1495,7 +1498,12 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate, scaleDownBy = 
     ? clampRefreshFps(maxFramerate, getActiveDisplayRefreshRateHz()).effectiveFps
     : Math.min(maxFramerate, captureMaxFps());
   activeSessionTargetFps = effectiveFps;
-  const effectiveScale = isMach ? 1.0 : clampScaleDownBy(scaleDownBy);
+  const sfbForScale = getCruiseStaticBoost();
+  const sfbActiveNow = Boolean(sfbForScale && sfbForScale.isActive && sfbForScale.isActive());
+  const swEncodeScaleFloor = !isMach && cruiseSwEncodeWarnActive && !sfbActiveNow ? 1.5 : 1.0;
+  const effectiveScale = isMach
+    ? 1.0
+    : clampScaleDownBy(Math.max(Number(scaleDownBy) || 1.0, swEncodeScaleFloor));
   const currentTrack = videoSender.track || null;
   if (
     lastAppliedVideoParams &&
@@ -1992,6 +2000,41 @@ function startRtcStatsMonitor() {
           ? Number(sidecarStatsDiag.avgEncMs)
           : null;
 
+      if (!isMachSession && !isMachNativeLive && videoSender) {
+        const nowSw = Date.now();
+        const isSwOrSlowEnc =
+          (outboundStat && outboundStat.powerEfficientEncoder === false) ||
+          (typeof encodeMs === 'number' && Number.isFinite(encodeMs) && encodeMs > 18);
+        if (isSwOrSlowEnc) {
+          cruiseSwEncodeGoodSinceMs = 0;
+          if (!cruiseSwEncodeBadSinceMs) cruiseSwEncodeBadSinceMs = nowSw;
+          if (!cruiseSwEncodeWarnActive && nowSw - cruiseSwEncodeBadSinceMs >= 5000) {
+            cruiseSwEncodeWarnActive = true;
+            if (!staticBoostActiveDiag) {
+              applyVideoParameters(
+                abr.state.currentTargetKbps,
+                abr.state.adaptiveFpsCap || getEffectiveCaptureMaxFps(),
+                Math.max(abr.state.adaptiveScaleDownBy || 1.0, 1.5)
+              ).catch(() => {});
+            }
+          }
+        } else {
+          cruiseSwEncodeBadSinceMs = 0;
+          if (cruiseSwEncodeWarnActive) {
+            if (!cruiseSwEncodeGoodSinceMs) cruiseSwEncodeGoodSinceMs = nowSw;
+            if (nowSw - cruiseSwEncodeGoodSinceMs >= 6000) {
+              cruiseSwEncodeWarnActive = false;
+              cruiseSwEncodeGoodSinceMs = 0;
+              applyVideoParameters(
+                abr.state.currentTargetKbps,
+                abr.state.adaptiveFpsCap || getEffectiveCaptureMaxFps(),
+                abr.state.adaptiveScaleDownBy
+              ).catch(() => {});
+            }
+          }
+        }
+      }
+
       if (reliableDc && reliableDc.readyState === 'open') {
         const activeVt = localStream && localStream.getVideoTracks()[0];
         reliableDc.send(
@@ -2006,6 +2049,7 @@ function startRtcStatsMonitor() {
               : (outboundStat && typeof outboundStat.powerEfficientEncoder === 'boolean'
                 ? outboundStat.powerEfficientEncoder
                 : null),
+            swEncodeWarn: Boolean(!isMachSession && !isMachNativeLive && cruiseSwEncodeWarnActive),
             codec: isMachNativeLive ? (activeMachNativeNegotiation.codec || codecMime) : codecMime,
             profile: isMachNativeLive ? null : codecProfile,
             txKbps: diagTxKbps,
@@ -2231,6 +2275,9 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   staticBoostPrevClientDropped = null;
   cruiseHevcOverloadStreak = 0;
   cruiseHevcFallbackReason = null;
+  cruiseSwEncodeBadSinceMs = 0;
+  cruiseSwEncodeGoodSinceMs = 0;
+  cruiseSwEncodeWarnActive = false;
   const sfbReset = getCruiseStaticBoost();
   if (sfbReset && typeof sfbReset.reset === 'function') sfbReset.reset();
   mediaCapture.applyContentHintToActiveTrack();
@@ -4391,6 +4438,10 @@ async function init() {
   probeHostHardwareVideoEncoders()
     .then((caps) => {
       cachedHostVideoEncoders = caps;
+      const hasHwEnc = Boolean(caps && (caps.h264Hw || caps.hevcHw || caps.av1Hw));
+      if (framerateSelect && localStorage.getItem(STORAGE_FPS_KEY) === null && hasHwEnc) {
+        framerateSelect.value = '60';
+      }
       for (const ch of ['lan', 'relay']) {
         const sock = getChannelWs(ch);
         if (sock && sock.readyState === WebSocket.OPEN) {
@@ -6097,7 +6148,15 @@ async function init() {
 
   if (framerateSelect) {
     const savedFps = localStorage.getItem(STORAGE_FPS_KEY);
-    framerateSelect.value = savedFps === '60' ? '60' : '30';
+    if (savedFps === '60' || savedFps === '30') {
+      framerateSelect.value = savedFps;
+    } else {
+      const hasHwEnc = Boolean(
+        cachedHostVideoEncoders &&
+          (cachedHostVideoEncoders.h264Hw || cachedHostVideoEncoders.hevcHw || cachedHostVideoEncoders.av1Hw)
+      );
+      framerateSelect.value = hasHwEnc ? '60' : '30';
+    }
     framerateSelect.onchange = () => {
       localStorage.setItem(STORAGE_FPS_KEY, framerateSelect.value);
       mediaCapture.clearWarmDisplayTracks();

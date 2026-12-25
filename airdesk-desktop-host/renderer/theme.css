@@ -1849,6 +1849,39 @@ body:not(.viewer-popout-mode) #viewerStage:not(:fullscreen) .viewer-hud .hud-gro
   margin-top: 4px;
 }
 
+.hud-latency-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px 9px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 11.5px;
+}
+
+.hud-latency-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #CBD5E1;
+}
+
+.hud-latency-row.is-total {
+  padding-top: 4px;
+  margin-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  font-weight: 600;
+  color: #F8FAFC;
+}
+
+.hud-latency-val.is-warn {
+  color: var(--danger);
+  font-weight: 700;
+}
+
 .hud-divider {
   width: 1px;
   height: 15px;
