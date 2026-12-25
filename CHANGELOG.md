@@ -2,6 +2,29 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.32.0] - 2026-12-25
+
+### 架构减负、安全收口、AI 远程工作台与巡航低延迟综合演进（含 v0.28.1 / v0.28.2 / v0.30.0 / v0.31.0 / v0.32.0）
+- **Batch 12C 单体渐进拆解与巡航轻内核评估（`v0.32.0`）**：
+  - 按 Strangler Fig 模式从 `host.js` / `viewer.js` 抽离 `renderer/modules/clipboard-sync.mjs` 与 `renderer/modules/viewer-hud-controller.mjs`；
+  - 收敛双套 ABR 控制器（`B2-10`），`CruiseEngine` 与 `host.js` 共享单一 ABR 实例；
+  - 新增 `node:test` 模块化测试套件 `airdesk-desktop-host/test/suites/*.test.mjs` 并接入 `npm test`；
+  - 完成基于 RTX 5080 双机实测数据的巡航轻内核架构评估文档 `docs/eval-v0.32.0-cruise-native-lite.md`。
+- **纵深安全尾项收口与零云端轻量分发（`v0.31.0`）**：
+  - 提权服务安装（`B6-5`）：`native-helper.cjs` 自动写入 `C:\ProgramData\AirDesk\owner.sid` 与 `host-dir.txt`，并在提权脚本内由 `RNGCryptoServiceProvider` 生成 `pipe.secret`（彻底消除命令行暴露）；`win-elevated-service.cs` 的 `IsAllowedHostBinary` 新增可信目录白名单校验并拒绝 Temp/Downloads/UNC 路径；
+  - 网络与密码防护（`B6-9`）：Windows 防火墙规则默认收窄为 `profile=private,domain`；无人值守密码 5 次失败锁定升级为按源 IP 独立持久化冷却（防恶意 IP 锁死主人设备）；
+  - 新增零云端免费更新检查模块 `electron/modules/release-updater.cjs`（GitHub Releases API + 严格 HTTPS URL 白名单）与本地配置加密迁移模块 `electron/modules/config-backup.cjs`（AES-256-GCM + scrypt 口令导出/导入）。
+- **AI Agent / MCP 远程工作台深度进化（`v0.30.0`）**：
+  - 高透明人工审批与 Diff 预览（`B6-6`）：彻底解除审批弹窗 320 字符截断，改为可滚动全文 `<pre>`，新增高风险命令标红提示与 `edit_file` / `write_file` 行级 Diff 预览；
+  - `remote_screenshot` 新增按区域裁剪 `crop`（支持归一化比例与像素坐标），显著降低视觉 Token 消耗；
+  - 新增 AI 任务实时进度浮窗与本地实体鼠标接管自动暂停/一键恢复联动（防 AI 抢权）；
+  - 新增 4 档工作区安全预设模板及命令前缀白名单（严格拦截 `;` / `|` / `&&` / `$(` 等 Shell 串联绕过）。
+- **巡航模式低延迟专项与实战 UX 修复（`v0.28.2`）**：
+  - 解除 Host/Viewer 默认 30fps 隐形锁（硬编主机自动默认 60fps），桌面与 Android 同步收紧 `JitterBuffer` 阈值并统一 `soft_reclamp` 归零排空，新增四段延迟明账 HUD（网络/编码/缓冲/解码）与软编退化保护，SFB 唤醒轮询提速至 `200ms`（RTX 5080 双机实测 2560×1600 巡航 `57–61fps` / 端到端 `28–32ms`）；
+  - 新增 `av ↔ data_only` 一键双向原地升降轨（含独立窗口待机遮罩与 Mach Native 二次升轨恢复）、升轨联动「独立窗口打开」（一次性临时协助自动回退主窗口防断线），以及嵌入式窄窗 HUD 左右隔离防重叠。
+- **全量安全与稳定性审计闭环（`v0.28.1` Wave 1–3）**：
+  - 闭环全部 12 项 P0 与 Wave 2/3 共 12 个 Batch：`:47820` CSWSH Origin + Secret 校验、中继跨房隔离与右端 XFF 限流、认证 ECDH E2EE、独占键盘钩子修饰键校准、500MB 大文件 4MB 信用窗口流控、C++20 Async MFT 150ms 非阻塞自愈 + HDR→SDR + LAN 120fps、Android 音爆乱序宽限与裁剪尺寸、macOS Swift 输入精修、语法与静态 DOM ID 全量门禁。
+
 ## [v0.28.0] - 2026-12-17
 
 ### 音爆模式二期（P13）：Windows 原生抓屏硬编 Sidecar + WebCodecs / Android MediaCodec 硬解插槽

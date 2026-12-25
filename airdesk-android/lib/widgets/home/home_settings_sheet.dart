@@ -991,7 +991,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 style: TextStyle(fontSize: 15, color: c.textPrimary),
               ),
               trailing: Text(
-                'v0.28.0',
+                'v0.32.0',
                 style: TextStyle(
                   fontSize: 13.5,
                   color: c.textSecondary,
