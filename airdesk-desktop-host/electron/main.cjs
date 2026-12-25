@@ -43,6 +43,8 @@ const { sendWakeOnLan, isAllowedWolBroadcast, pickPrimaryPhysicalMac } = require
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor, normalizeScreenshotCrop } = require('./modules/agent-executor.cjs');
+const { checkGithubReleaseUpdate, isAllowedGithubReleaseUrl } = require('./modules/release-updater.cjs');
+const { exportEncryptedBackup, importEncryptedBackup } = require('./modules/config-backup.cjs');
 const { createMcpServer } = require('./modules/mcp-server.cjs');
 const {
   readClipboardImagePng,
@@ -1784,6 +1786,7 @@ ipcMain.handle('airdesk:create-password-challenge', (event, opts) => {
   const safe = opts && typeof opts === 'object' ? opts : {};
   return trustStore.createPasswordChallenge({
     challengeId: typeof safe.challengeId === 'string' ? safe.challengeId : '',
+    clientIp: typeof safe.ipMasked === 'string' ? safe.ipMasked : (typeof safe.clientIp === 'string' ? safe.clientIp : ''),
   });
 });
 
@@ -2124,6 +2127,99 @@ ipcMain.handle('airdesk:proxy-tun-rollback', (event) => {
     return proxyTunHelper.rollbackLatestClashVerge();
   } catch (err) {
     return { ok: false, code: 'ROLLBACK_FAILED', error: (err && err.message) || String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:check-update', async (event) => {
+  validateIpcSender(event, 'host');
+  return checkGithubReleaseUpdate({
+    currentVersion: APP_VERSION,
+    platform: process.platform,
+  });
+});
+
+ipcMain.handle('airdesk:open-release-url', async (event, rawUrl) => {
+  validateIpcSender(event, 'host');
+  if (!isAllowedGithubReleaseUrl(rawUrl)) {
+    return { ok: false, error: '非法发布页链接' };
+  }
+  await shell.openExternal(rawUrl);
+  return { ok: true };
+});
+
+ipcMain.handle('airdesk:config-export-backup', async (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const passphrase = typeof p.passphrase === 'string' ? p.passphrase : '';
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
+  let envelope;
+  try {
+    envelope = exportEncryptedBackup({
+      passphrase,
+      hosts: viewerStore.listHosts(),
+      prefs: viewerStore.getPrefs(),
+      lastEndpoint: viewerStore.getLastEndpoint(),
+      hostSettings: trustStore.getHostSettings(),
+      appVersion: APP_VERSION,
+    });
+  } catch (err) {
+    return { ok: false, code: (err && err.code) || 'EXPORT_FAILED', error: (err && err.message) || String(err) };
+  }
+  const defaultDir = (() => {
+    try {
+      return app.getPath('desktop');
+    } catch {
+      return os.homedir();
+    }
+  })();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const saveRes = await dialog.showSaveDialog(win, {
+    title: '导出 AirDesk 加密配置备份',
+    defaultPath: path.join(defaultDir, `airdesk-config-backup-${stamp}.airdesk-backup.json`),
+    filters: [{ name: 'AirDesk 加密备份 (*.json)', extensions: ['json'] }],
+  });
+  if (saveRes.canceled || !saveRes.filePath) {
+    return { ok: false, canceled: true };
+  }
+  const content = JSON.stringify(envelope, null, 2);
+  fs.writeFileSync(saveRes.filePath, content, { encoding: 'utf8', mode: 0o600 });
+  return { ok: true, filePath: saveRes.filePath, bytes: Buffer.byteLength(content, 'utf8'), hostsCount: viewerStore.listHosts().length };
+});
+
+ipcMain.handle('airdesk:config-import-backup', async (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const passphrase = typeof p.passphrase === 'string' ? p.passphrase : '';
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
+  const openRes = await dialog.showOpenDialog(win, {
+    title: '选择 AirDesk 加密配置备份文件',
+    properties: ['openFile'],
+    filters: [{ name: 'AirDesk 加密备份 (*.json)', extensions: ['json'] }],
+  });
+  if (openRes.canceled || !openRes.filePaths || !openRes.filePaths[0]) {
+    return { ok: false, canceled: true };
+  }
+  try {
+    const raw = fs.readFileSync(openRes.filePaths[0], 'utf8');
+    const restored = importEncryptedBackup({ envelope: raw, passphrase });
+    let importedHosts = 0;
+    for (const h of restored.hosts) {
+      if (h && typeof h === 'object' && (h.hostId || h.lastLanIp)) {
+        viewerStore.upsertHost(h);
+        importedHosts += 1;
+      }
+    }
+    if (restored.prefs) viewerStore.updatePrefs(restored.prefs);
+    if (restored.lastEndpoint) viewerStore.saveLastEndpoint(restored.lastEndpoint);
+    if (restored.hostSettings) trustStore.updateHostSettings(restored.hostSettings);
+    return {
+      ok: true,
+      importedHosts,
+      exportedAt: restored.exportedAt,
+      appVersion: restored.appVersion,
+    };
+  } catch (err) {
+    return { ok: false, code: (err && err.code) || 'IMPORT_FAILED', error: (err && err.message) || String(err) };
   }
 });
 

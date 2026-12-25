@@ -9,6 +9,8 @@ const ELEVATED_SERVICE_NAME = 'AirDeskElevatedInput';
 const ELEVATED_PIPE_PATH = '\\\\.\\pipe\\AirDeskElevatedInput';
 const ELEVATED_INSTALL_EXE = 'C:\\ProgramData\\AirDesk\\airdesk-elevated-service.exe';
 const ELEVATED_SECRET_PATH = 'C:\\ProgramData\\AirDesk\\pipe.secret';
+const ELEVATED_OWNER_SID_PATH = 'C:\\ProgramData\\AirDesk\\owner.sid';
+const ELEVATED_HOST_DIR_PATH = 'C:\\ProgramData\\AirDesk\\host-dir.txt';
 const VALID_CURSOR_SHAPES = new Set([
   'default', 'text', 'pointer', 'wait', 'progress', 'crosshair',
   'move', 'not-allowed', 'ew-resize', 'ns-resize', 'nesw-resize',
@@ -673,6 +675,21 @@ function createNativeHelperManager({
     return { ok: true, exePath: outExe };
   }
 
+  function resolveCurrentUserSidWin32() {
+    if (process.platform !== 'win32') return '';
+    try {
+      const out = execFileSync('whoami.exe', ['/user', '/fo', 'csv', '/nh'], {
+        windowsHide: true,
+        timeout: 4000,
+        encoding: 'utf8',
+      });
+      const m = /(S-1-5-[0-9-]+)/i.exec(String(out || ''));
+      return m ? m[1] : '';
+    } catch {
+      return '';
+    }
+  }
+
   async function installElevatedService() {
     if (process.platform !== 'win32') {
       return { ok: false, status: getElevatedServiceStatus(), error: '仅支持 Windows 系统' };
@@ -684,11 +701,20 @@ function createNativeHelperManager({
     const srcEsc = compiled.exePath.replace(/'/g, "''");
     const dstEsc = ELEVATED_INSTALL_EXE.replace(/'/g, "''");
     const secretEsc = ELEVATED_SECRET_PATH.replace(/'/g, "''");
-    const pipeSecret = crypto.randomBytes(32).toString('hex');
+    const ownerSidEsc = ELEVATED_OWNER_SID_PATH.replace(/'/g, "''");
+    const hostDirEsc = ELEVATED_HOST_DIR_PATH.replace(/'/g, "''");
+    const ownerSid = resolveCurrentUserSidWin32();
     const currentUser = (os.userInfo && os.userInfo().username) || process.env.USERNAME || '';
     const currentUserEsc = String(currentUser).replace(/'/g, "''");
+    const hostDirRaw = path.dirname(String(process.execPath || '')).replace(/'/g, "''");
     const svcEsc = ELEVATED_SERVICE_NAME;
-    const icaclsGrantUser = currentUserEsc ? `"${currentUserEsc}:(R)" ` : '';
+    // B6-5: Prefer installing user's SID in ACL & owner.sid; generate pipeSecret inside elevated PowerShell
+    // so the 256-bit secret NEVER appears in process command lines (-EncodedCommand).
+    const icaclsGrantOwner = ownerSid
+      ? `'*${ownerSid}:(R)' `
+      : currentUserEsc
+        ? `"${currentUserEsc}:(R)" `
+        : '';
     const innerScript = [
       "$ErrorActionPreference = 'Stop'",
       "$dstDir = Split-Path -Parent '" + dstEsc + "'",
@@ -698,8 +724,15 @@ function createNativeHelperManager({
       "sc.exe delete '" + svcEsc + "' | Out-Null",
       "Start-Sleep -Milliseconds 400",
       "Copy-Item -Force '" + srcEsc + "' '" + dstEsc + "'",
-      "[System.IO.File]::WriteAllText('" + secretEsc + "', '" + pipeSecret + "', [System.Text.Encoding]::ASCII)",
-      "icacls.exe '" + secretEsc + "' /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' " + icaclsGrantUser + "| Out-Null",
+      "$rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider; $b = New-Object byte[] 32; $rng.GetBytes($b); $rng.Dispose(); $sec = ([System.BitConverter]::ToString($b) -replace '-', '').ToLowerInvariant()",
+      "[System.IO.File]::WriteAllText('" + secretEsc + "', $sec, [System.Text.Encoding]::ASCII)",
+      "icacls.exe '" + secretEsc + "' /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' " + icaclsGrantOwner + "| Out-Null",
+      ownerSid
+        ? "[System.IO.File]::WriteAllText('" + ownerSidEsc + "', '" + ownerSid + "', [System.Text.Encoding]::ASCII); icacls.exe '" + ownerSidEsc + "' /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' '*" + ownerSid + ":(R)' | Out-Null"
+        : "if (Test-Path '" + ownerSidEsc + "') { Remove-Item -Force '" + ownerSidEsc + "' -ErrorAction SilentlyContinue }",
+      hostDirRaw
+        ? "[System.IO.File]::WriteAllText('" + hostDirEsc + "', '" + hostDirRaw + "', [System.Text.Encoding]::UTF8); icacls.exe '" + hostDirEsc + "' /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null"
+        : "if (Test-Path '" + hostDirEsc + "') { Remove-Item -Force '" + hostDirEsc + "' -ErrorAction SilentlyContinue }",
       "$binArg = '\"' + '" + dstEsc + "' + '\" --service'",
       "sc.exe create '" + svcEsc + "' binPath= $binArg start= auto DisplayName= 'AirDesk Elevated Input Service' | Out-Null",
       "sc.exe description '" + svcEsc + "' 'Optional SYSTEM input bridge for AirDesk UAC & lock screen control.' | Out-Null",
@@ -739,6 +772,8 @@ function createNativeHelperManager({
     disconnectElevatedPipe();
     const dstEsc = ELEVATED_INSTALL_EXE.replace(/'/g, "''");
     const secretEsc = ELEVATED_SECRET_PATH.replace(/'/g, "''");
+    const ownerSidEsc = ELEVATED_OWNER_SID_PATH.replace(/'/g, "''");
+    const hostDirEsc = ELEVATED_HOST_DIR_PATH.replace(/'/g, "''");
     const svcEsc = ELEVATED_SERVICE_NAME;
     const innerScript = [
       "sc.exe stop '" + svcEsc + "' | Out-Null",
@@ -746,6 +781,8 @@ function createNativeHelperManager({
       "sc.exe delete '" + svcEsc + "' | Out-Null",
       "if (Test-Path '" + dstEsc + "') { Remove-Item -Force '" + dstEsc + "' -ErrorAction SilentlyContinue }",
       "if (Test-Path '" + secretEsc + "') { Remove-Item -Force '" + secretEsc + "' -ErrorAction SilentlyContinue }",
+      "if (Test-Path '" + ownerSidEsc + "') { Remove-Item -Force '" + ownerSidEsc + "' -ErrorAction SilentlyContinue }",
+      "if (Test-Path '" + hostDirEsc + "') { Remove-Item -Force '" + hostDirEsc + "' -ErrorAction SilentlyContinue }",
     ].join('; ');
     const innerB64 = Buffer.from(innerScript, 'utf16le').toString('base64');
     const outerPs =

@@ -12217,9 +12217,10 @@ async function runBatch1SecurityTests() {
     assert.ok(typeof viewerInit.authTag === 'string' && viewerInit.authTag.length >= 32);
 
     // 2a. MITM tampers pubKeyJwk -> host MUST reject with E2EE_HANDSHAKE_AUTH_FAILED
+    const flippedX = (viewerInit.pubKeyJwk.x[0] === 'A' ? 'B' : 'A') + viewerInit.pubKeyJwk.x.slice(1);
     const tamperedInit = {
       ...viewerInit,
-      pubKeyJwk: { ...viewerInit.pubKeyJwk, x: 'A' + viewerInit.pubKeyJwk.x.slice(1) },
+      pubKeyJwk: { ...viewerInit.pubKeyJwk, x: flippedX },
     };
     await assert.rejects(
       () => hostE2ee.handleInit(tamperedInit),
@@ -13431,6 +13432,121 @@ async function runV0300Tests() {
 
 await runV0300Tests();
 
+// v0.31.0 Security Tail Closure (B6-5 owner.sid/host-dir/no-cli-secret, B6-9 firewall private/domain & per-IP lockout) + GitHub Updater + Encrypted Backup
+async function runV0310Tests() {
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const {
+    compareSemver,
+    isAllowedGithubReleaseUrl,
+    checkGithubReleaseUpdate,
+  } = require('../electron/modules/release-updater.cjs');
+  const {
+    exportEncryptedBackup,
+    importEncryptedBackup,
+  } = require('../electron/modules/config-backup.cjs');
+  const nhSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'native-helper.cjs'), 'utf8');
+  const csSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'win-elevated-service.cs'), 'utf8');
+  const lanSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+
+  // 1. B6-5: owner.sid + host-dir.txt + in-script RNG pipeSecret (never in CLI) + IsAllowedHostBinary dir validation
+  assert.ok(nhSrc.includes('ELEVATED_OWNER_SID_PATH') && nhSrc.includes('ELEVATED_HOST_DIR_PATH'), 'B6-5: native-helper must manage owner.sid and host-dir.txt');
+  assert.ok(nhSrc.includes('RNGCryptoServiceProvider') && !nhSrc.includes("const pipeSecret = crypto.randomBytes(32)"), 'B6-5: pipeSecret must be generated inside elevated script, not interpolated into command line');
+  assert.ok(csSrc.includes('TryLoadConfiguredHostDir()') && csSrc.includes('IsPathUnderDirectory(') && csSrc.includes('\\\\appdata\\\\local\\\\temp\\\\'), 'B6-5: IsAllowedHostBinary must validate directory and block temp/downloads/UNC paths');
+
+  // 2. B6-9: Firewall default private,domain + per-source-IP unattended password lockout
+  assert.ok(lanSrc.includes("const fwProfile = includePublic ? 'any' : 'private,domain';"), 'B6-9: firewall rule must default to private,domain');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v0310-'));
+  try {
+    const ts = createTrustStore({ userDataDir: tmpDir });
+    ts.setUnattendedPassword('SuperSecret#2026');
+    const now0 = Date.now();
+    // Attacker IP fails 5 times -> locked
+    for (let i = 0; i < 5; i++) {
+      const ch = ts.createPasswordChallenge({ clientIp: '198.51.100.9', nowTs: now0 + i });
+      assert.equal(ch.ok, true);
+      const vr = ts.verifyPasswordChallenge({
+        challengeId: ch.challengeId,
+        proof: '0'.repeat(64),
+        ipMasked: '198.51.100.9',
+        nowTs: now0 + i + 1,
+      });
+      if (i < 4) assert.equal(vr.code, 'PASSWORD_INVALID');
+      else assert.equal(vr.code, 'PASSWORD_LOCKED');
+    }
+    const attackerBlocked = ts.createPasswordChallenge({ clientIp: '198.51.100.9', nowTs: now0 + 10 });
+    assert.equal(attackerBlocked.ok, false);
+    assert.equal(attackerBlocked.code, 'PASSWORD_LOCKED', 'B6-9: attacker IP must be locked');
+
+    // Legitimate owner IP must NOT be locked out by attacker IP
+    const ownerChal = ts.createPasswordChallenge({ clientIp: '100.127.63.10', nowTs: now0 + 10 });
+    assert.equal(ownerChal.ok, true, 'B6-9: legitimate IP must remain unaffected by another IP lockout');
+    const ownerHash = crypto.scryptSync('SuperSecret#2026', Buffer.from(ownerChal.salt, 'hex'), ownerChal.dkLen, {
+      N: ownerChal.n,
+      r: ownerChal.r,
+      p: ownerChal.p,
+    }).toString('hex');
+    const hostId = ts.getOrCreateHostIdentity().hostId;
+    const ownerProof = crypto
+      .createHmac('sha256', Buffer.from(ownerHash, 'hex'))
+      .update(`airdesk-pw-v1:${hostId}:${ownerChal.challengeId}:${ownerChal.nonce}`)
+      .digest('hex');
+    const ownerRes = ts.verifyPasswordChallenge({
+      challengeId: ownerChal.challengeId,
+      proof: ownerProof,
+      ipMasked: '100.127.63.10',
+      nowTs: now0 + 11,
+    });
+    assert.equal(ownerRes.ok, true, 'B6-9: legitimate IP with valid proof must succeed while attacker IP is locked');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  // 3. GitHub Releases lightweight updater
+  assert.equal(compareSemver('0.31.0', '0.28.2'), 1);
+  assert.equal(compareSemver('v0.31.0', '0.31.0'), 0);
+  assert.equal(compareSemver('0.28.2', '0.31.0'), -1);
+  assert.equal(isAllowedGithubReleaseUrl('https://github.com/andabaoyue/AirDesk/releases/tag/v0.31.0'), true);
+  assert.equal(isAllowedGithubReleaseUrl('https://evil.example.com/andabaoyue/AirDesk/releases'), false);
+  const updRes = await checkGithubReleaseUpdate({
+    currentVersion: '0.28.2',
+    platform: 'win32',
+    fetchJson: async () => ({
+      tag_name: 'v0.31.0',
+      html_url: 'https://github.com/andabaoyue/AirDesk/releases/tag/v0.31.0',
+      assets: [{ name: 'AirDesk-Host-Setup-0.31.0.exe', browser_download_url: 'https://github.com/andabaoyue/AirDesk/releases/download/v0.31.0/AirDesk-Host-Setup-0.31.0.exe' }],
+    }),
+  });
+  assert.equal(updRes.ok, true);
+  assert.equal(updRes.hasUpdate, true);
+  assert.equal(updRes.latestVersion, '0.31.0');
+  assert.ok(updRes.downloadUrl.endsWith('.exe'));
+
+  // 4. Zero-cloud encrypted config backup (AES-256-GCM + scrypt)
+  assert.throws(() => exportEncryptedBackup({ passphrase: 'short' }), (e) => e && e.code === 'WEAK_PASSPHRASE');
+  const env = exportEncryptedBackup({
+    passphrase: 'MyBackupPass#2026',
+    hosts: [{ hostId: 'desk123', hostLabel: 'RTX 5080', lastLanIp: '100.127.63.64' }],
+    prefs: { fps: 60, preset: 'smooth' },
+    appVersion: '0.31.0',
+  });
+  assert.equal(env.format, 'airdesk-backup-v1');
+  const dec = importEncryptedBackup({ envelope: JSON.stringify(env), passphrase: 'MyBackupPass#2026' });
+  assert.equal(dec.ok, true);
+  assert.equal(dec.hosts.length, 1);
+  assert.equal(dec.hosts[0].hostId, 'desk123');
+  assert.throws(() => importEncryptedBackup({ envelope: env, passphrase: 'WrongPassword123' }), (e) => e && e.code === 'DECRYPT_FAILED');
+  const tampered = { ...env, ciphertext: Buffer.from('tampered_payload_bytes').toString('base64') };
+  assert.throws(() => importEncryptedBackup({ envelope: tampered, passphrase: 'MyBackupPass#2026' }), (e) => e && e.code === 'DECRYPT_FAILED');
+
+  // 5. UI presence checks
+  for (const id of ['btnCheckUpdate', 'btnOpenReleaseDownload', 'updateStatusText', 'backupPassphraseInput', 'btnExportConfigBackup', 'btnImportConfigBackup', 'backupStatusText']) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `v0.31.0: index.html missing #${id}`);
+  }
+}
+
+await runV0310Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B + v0.30.0 AI/MCP Workbench.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B + v0.30.0 AI/MCP Workbench + v0.31.0 Security & Zero-Cloud Distribution.`
 );

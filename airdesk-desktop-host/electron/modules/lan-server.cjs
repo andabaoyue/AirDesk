@@ -186,11 +186,12 @@ function createLanServerManager({
     }
   }
 
-  async function ensureFirewallRule(port = 47820) {
+  async function ensureFirewallRule(port = 47820, { includePublic = false } = {}) {
     const p = Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : 47820;
     const ruleName = 'AirDesk-' + p;
+    const fwProfile = includePublic ? 'any' : 'private,domain';
     if (process.platform !== 'win32') {
-      return { ok: true, firewall: { supported: false, allowed: true, ruleName } };
+      return { ok: true, firewall: { supported: false, allowed: true, ruleName, profile: fwProfile } };
     }
     try {
       const exeEsc = String(process.execPath || '').replace(/'/g, "''");
@@ -198,7 +199,8 @@ function createLanServerManager({
         ? ' & netsh advfirewall firewall delete rule name="AirDesk-App" >nul 2>&1 & ' +
           'netsh advfirewall firewall add rule name="AirDesk-App" dir=in action=allow program="' +
           exeEsc +
-          '" enable=yes profile=any'
+          '" enable=yes profile=' +
+          fwProfile
         : '';
       const cmdArgs =
         '/c netsh advfirewall firewall delete rule name="' +
@@ -208,12 +210,15 @@ function createLanServerManager({
         ruleName +
         '" dir=in action=allow protocol=TCP localport=' +
         p +
-        ' profile=any & ' +
+        ' profile=' +
+        fwProfile +
+        ' & ' +
         'netsh advfirewall firewall add rule name="' +
         ruleName +
         '" dir=in action=allow protocol=UDP localport=' +
         p +
-        ' profile=any' +
+        ' profile=' +
+        fwProfile +
         appRuleCmd;
       const psScript =
         "Start-Process -FilePath 'cmd.exe' -Verb RunAs -WindowStyle Hidden -Wait -ArgumentList '" +
@@ -1319,7 +1324,7 @@ function createLanServerManager({
             const isOverlayPeer = isOverlayIp(maskedIp);
             const requestedEngineMode = normalizeEngineMode(msg.engineMode);
             if (msg.authMode === 'password') {
-              const chal = trustStore.createPasswordChallenge({});
+              const chal = trustStore.createPasswordChallenge({ clientIp: maskedIp });
               if (!chal || !chal.ok) {
                 sendWs(ws, {
                   type: 'error',

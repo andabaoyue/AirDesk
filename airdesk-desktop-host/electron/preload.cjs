@@ -215,6 +215,12 @@ const airdeskAPI = Object.freeze({
     ),
   proxyTunRollback: () => ipcRenderer.invoke('airdesk:proxy-tun-rollback'),
   exportDiagBundle: () => ipcRenderer.invoke('airdesk:export-diag-bundle'),
+  checkUpdate: () => ipcRenderer.invoke('airdesk:check-update'),
+  openReleaseUrl: (url) => ipcRenderer.invoke('airdesk:open-release-url', String(url || '')),
+  exportConfigBackup: (passphrase) =>
+    ipcRenderer.invoke('airdesk:config-export-backup', { passphrase: String(passphrase || '') }),
+  importConfigBackup: (passphrase) =>
+    ipcRenderer.invoke('airdesk:config-import-backup', { passphrase: String(passphrase || '') }),
   setTitlebarTheme: (theme) =>
     ipcRenderer.invoke('airdesk:set-titlebar-theme', theme === 'light' ? 'light' : 'dark'),
   issueRelayTrustedToken: (opts) =>

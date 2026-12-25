@@ -503,6 +503,9 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     return hadAny;
   }
 
+  const ipLockoutBuckets = new Map(); // clientIpKey -> { failedAttempts, lockedUntilMs, lastSeenMs }
+  const MAX_IP_LOCKOUT_BUCKETS = 256;
+
   function ensureSecurityLoaded() {
     if (cachedSecurity) return cachedSecurity;
     const raw = readJsonSafe(securityPath);
@@ -519,6 +522,20 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
       lockedUntilMs: raw && Number.isFinite(raw.lockedUntilMs) ? Math.max(0, raw.lockedUntilMs) : 0,
       updatedAt: raw && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
     };
+    ipLockoutBuckets.clear();
+    if (raw && raw.ipLockouts && typeof raw.ipLockouts === 'object') {
+      let count = 0;
+      for (const [k, v] of Object.entries(raw.ipLockouts)) {
+        if (count >= MAX_IP_LOCKOUT_BUCKETS) break;
+        if (!v || typeof v !== 'object') continue;
+        ipLockoutBuckets.set(k, {
+          failedAttempts: Number.isFinite(v.failedAttempts) ? Math.max(0, v.failedAttempts) : 0,
+          lockedUntilMs: Number.isFinite(v.lockedUntilMs) ? Math.max(0, v.lockedUntilMs) : 0,
+          lastSeenMs: Number.isFinite(v.lastSeenMs) ? Math.max(0, v.lastSeenMs) : 0,
+        });
+        count += 1;
+      }
+    }
     // B6-8: Auto-upgrade legacy plaintext host-security.json hash to safeStorage ciphertext on first load.
     if (hasValidHash && wasPlaintext && codec.isAvailable()) {
       try {
@@ -530,9 +547,20 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
 
   function persistSecurity() {
     const sec = ensureSecurityLoaded();
+    const ipLockouts = {};
+    for (const [k, v] of ipLockoutBuckets.entries()) {
+      if (v && (v.failedAttempts > 0 || v.lockedUntilMs > 0)) {
+        ipLockouts[k] = {
+          failedAttempts: v.failedAttempts,
+          lockedUntilMs: v.lockedUntilMs,
+          lastSeenMs: v.lastSeenMs || 0,
+        };
+      }
+    }
     const diskSec = {
       ...sec,
       hash: sec.hash ? codec.encrypt(sec.hash) : null,
+      ipLockouts,
     };
     atomicWriteJson(securityPath, diskSec);
   }
@@ -543,17 +571,75 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     return mins > 0 ? `${mins} 分 ${secs} 秒` : `${secs} 秒`;
   }
 
-  function getUnattendedPasswordStatus(nowTs = Date.now()) {
+  function normalizeClientIpKey(rawIp) {
+    const clean = typeof rawIp === 'string' ? rawIp.trim().replace(/^::ffff:/i, '') : '';
+    return clean || 'default';
+  }
+
+  function getIpLockBucket(clientIp, nowTs = Date.now(), createIfMissing = false) {
+    const key = normalizeClientIpKey(clientIp);
+    let b = ipLockoutBuckets.get(key);
+    if (b) {
+      if (b.lockedUntilMs > 0 && nowTs >= b.lockedUntilMs) {
+        b.failedAttempts = 0;
+        b.lockedUntilMs = 0;
+      }
+      b.lastSeenMs = nowTs;
+      return b;
+    }
+    if (!createIfMissing) return null;
+    if (ipLockoutBuckets.size >= MAX_IP_LOCKOUT_BUCKETS) {
+      let oldestKey = null;
+      let oldestTs = Infinity;
+      for (const [k, v] of ipLockoutBuckets.entries()) {
+        if ((v.lastSeenMs || 0) < oldestTs) {
+          oldestTs = v.lastSeenMs || 0;
+          oldestKey = k;
+        }
+      }
+      if (oldestKey !== null) ipLockoutBuckets.delete(oldestKey);
+    }
+    b = { failedAttempts: 0, lockedUntilMs: 0, lastSeenMs: nowTs };
+    ipLockoutBuckets.set(key, b);
+    return b;
+  }
+
+  function getUnattendedPasswordStatus(nowTs = Date.now(), { clientIp = '' } = {}) {
     const sec = ensureSecurityLoaded();
     const enabled = Boolean(sec.salt && sec.hash);
-    const locked = enabled && sec.lockedUntilMs > nowTs;
-    const remainingLockSec = locked ? Math.max(1, Math.ceil((sec.lockedUntilMs - nowTs) / 1000)) : 0;
+    if (clientIp) {
+      const b = getIpLockBucket(clientIp, nowTs, false);
+      const locked = enabled && Boolean(b && b.lockedUntilMs > nowTs);
+      const remainingLockSec = locked ? Math.max(1, Math.ceil((b.lockedUntilMs - nowTs) / 1000)) : 0;
+      return {
+        enabled,
+        locked,
+        lockedUntilMs: locked ? b.lockedUntilMs : 0,
+        remainingLockSec,
+        failedAttempts: b ? b.failedAttempts : 0,
+        updatedAt: sec.updatedAt || 0,
+      };
+    }
+    let lockedIpCount = 0;
+    let maxLockedUntilMs = 0;
+    let maxFailed = 0;
+    for (const b of ipLockoutBuckets.values()) {
+      if (b.lockedUntilMs > nowTs) {
+        lockedIpCount += 1;
+        if (b.lockedUntilMs > maxLockedUntilMs) maxLockedUntilMs = b.lockedUntilMs;
+      }
+      if (b.failedAttempts > maxFailed) maxFailed = b.failedAttempts;
+    }
+    const locked = enabled && (lockedIpCount > 0 || sec.lockedUntilMs > nowTs);
+    const effLockedUntil = Math.max(maxLockedUntilMs, sec.lockedUntilMs > nowTs ? sec.lockedUntilMs : 0);
+    const remainingLockSec = locked ? Math.max(1, Math.ceil((effLockedUntil - nowTs) / 1000)) : 0;
     return {
       enabled,
       locked,
-      lockedUntilMs: locked ? sec.lockedUntilMs : 0,
+      lockedIpCount,
+      lockedUntilMs: locked ? effLockedUntil : 0,
       remainingLockSec,
-      failedAttempts: locked ? sec.failedAttempts : (sec.lockedUntilMs > 0 && nowTs >= sec.lockedUntilMs ? 0 : sec.failedAttempts),
+      failedAttempts: maxFailed || (locked ? sec.failedAttempts : 0),
       updatedAt: sec.updatedAt || 0,
     };
   }
@@ -580,6 +666,7 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     };
     persistSecurity();
     pendingChallenges.clear();
+    ipLockoutBuckets.clear();
     return { ok: true, status: getUnattendedPasswordStatus() };
   }
 
@@ -593,10 +680,11 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
     };
     persistSecurity();
     pendingChallenges.clear();
+    ipLockoutBuckets.clear();
     return { ok: true, status: getUnattendedPasswordStatus() };
   }
 
-  function createPasswordChallenge({ challengeId, nowTs = Date.now() } = {}) {
+  function createPasswordChallenge({ challengeId, clientIp = '', ipMasked = '', nowTs = Date.now() } = {}) {
     const sec = ensureSecurityLoaded();
     if (!sec.salt || !sec.hash) {
       return {
@@ -605,12 +693,14 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         message: '目标电脑未开启无人值守访问密码',
       };
     }
-    if (sec.lockedUntilMs > nowTs) {
-      const remainingSec = Math.max(1, Math.ceil((sec.lockedUntilMs - nowTs) / 1000));
+    const ipKey = normalizeClientIpKey(clientIp || ipMasked || 'WAN');
+    const bucket = getIpLockBucket(ipKey, nowTs, false);
+    if (bucket && bucket.lockedUntilMs > nowTs) {
+      const remainingSec = Math.max(1, Math.ceil((bucket.lockedUntilMs - nowTs) / 1000));
       return {
         ok: false,
         code: 'PASSWORD_LOCKED',
-        lockedUntilMs: sec.lockedUntilMs,
+        lockedUntilMs: bucket.lockedUntilMs,
         remainingSec,
         message: `访问密码错误次数过多，已锁定，请 ${formatRemainingLock(remainingSec)}后再试`,
       };
@@ -669,12 +759,14 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         message: '目标电脑未开启无人值守访问密码',
       };
     }
-    if (sec.lockedUntilMs > nowTs) {
-      const remainingSec = Math.max(1, Math.ceil((sec.lockedUntilMs - nowTs) / 1000));
+    const ipKey = normalizeClientIpKey(ipMasked || 'WAN');
+    const bucket = getIpLockBucket(ipKey, nowTs, true);
+    if (bucket.lockedUntilMs > nowTs) {
+      const remainingSec = Math.max(1, Math.ceil((bucket.lockedUntilMs - nowTs) / 1000));
       return {
         ok: false,
         code: 'PASSWORD_LOCKED',
-        lockedUntilMs: sec.lockedUntilMs,
+        lockedUntilMs: bucket.lockedUntilMs,
         remainingSec,
         message: `访问密码错误次数过多，已锁定，请 ${formatRemainingLock(remainingSec)}后再试`,
       };
@@ -698,6 +790,8 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
         : null;
 
     if (proofBuf && proofBuf.length === expected.length && crypto.timingSafeEqual(proofBuf, expected)) {
+      bucket.failedAttempts = 0;
+      bucket.lockedUntilMs = 0;
       sec.failedAttempts = 0;
       sec.lockedUntilMs = 0;
       persistSecurity();
@@ -716,25 +810,21 @@ function createTrustStore({ userDataDir, onTrustedDevicesChanged, secretCodec } 
       };
     }
 
-    if (sec.lockedUntilMs > 0 && nowTs >= sec.lockedUntilMs) {
-      sec.failedAttempts = 0;
-      sec.lockedUntilMs = 0;
-    }
-    sec.failedAttempts = (sec.failedAttempts || 0) + 1;
-    if (sec.failedAttempts >= MAX_PASSWORD_ATTEMPTS) {
-      sec.lockedUntilMs = nowTs + PASSWORD_LOCK_DURATION_MS;
+    bucket.failedAttempts = (bucket.failedAttempts || 0) + 1;
+    if (bucket.failedAttempts >= MAX_PASSWORD_ATTEMPTS) {
+      bucket.lockedUntilMs = nowTs + PASSWORD_LOCK_DURATION_MS;
       persistSecurity();
       const remainingSec = Math.ceil(PASSWORD_LOCK_DURATION_MS / 1000);
       return {
         ok: false,
         code: 'PASSWORD_LOCKED',
-        lockedUntilMs: sec.lockedUntilMs,
+        lockedUntilMs: bucket.lockedUntilMs,
         remainingSec,
         message: `访问密码连续错误 ${MAX_PASSWORD_ATTEMPTS} 次，已锁定 5 分钟`,
       };
     }
     persistSecurity();
-    const remainingAttempts = MAX_PASSWORD_ATTEMPTS - sec.failedAttempts;
+    const remainingAttempts = MAX_PASSWORD_ATTEMPTS - bucket.failedAttempts;
     return {
       ok: false,
       code: 'PASSWORD_INVALID',

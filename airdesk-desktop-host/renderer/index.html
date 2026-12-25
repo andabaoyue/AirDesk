@@ -841,6 +841,25 @@
             <span id="diagBundleStatus" class="helper-text"></span>
           </div>
         </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div class="card-title">版本更新与零云端加密迁移</div>
+          </div>
+          <div class="row" style="margin-top: 0; align-items: center; flex-wrap: wrap; gap: 8px;">
+            <button id="btnCheckUpdate" type="button" class="secondary sm">检查 GitHub 新版本</button>
+            <button id="btnOpenReleaseDownload" type="button" class="primary sm" style="display:none;">前往下载新版本</button>
+            <span id="updateStatusText" class="helper-text">零云端账号依赖，通过 GitHub Releases 免费通道检查更新。</span>
+          </div>
+          <div class="row" style="margin-top: 10px; flex-wrap: wrap; gap: 6px;">
+            <input id="backupPassphraseInput" type="password" placeholder="输入备份加密/解密口令（至少 8 位）" style="flex:1; min-width:200px;" />
+            <button id="btnExportConfigBackup" type="button" class="secondary sm">加密导出配置</button>
+            <button id="btnImportConfigBackup" type="button" class="secondary sm">解密导入配置</button>
+          </div>
+          <div id="backupStatusText" class="helper-text" style="margin-top: 6px;">
+            采用本地 AES-256-GCM + scrypt 加密导出常用主机列表与偏好设置，跨设备迁移无需任何云端账号。
+          </div>
+        </div>
       </section>
     </div>
   </div>

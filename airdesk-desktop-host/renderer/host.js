@@ -6455,6 +6455,102 @@ if (!IS_VIEWER_POPOUT) {
     };
   }
 
+  const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const btnOpenReleaseDownload = document.getElementById('btnOpenReleaseDownload');
+  const updateStatusText = document.getElementById('updateStatusText');
+  let latestReleaseDownloadUrl = '';
+  if (btnCheckUpdate) {
+    btnCheckUpdate.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.checkUpdate !== 'function') return;
+      btnCheckUpdate.disabled = true;
+      if (updateStatusText) updateStatusText.textContent = '正在检查 GitHub Releases 最新版本...';
+      try {
+        const res = await window.airdeskAPI.checkUpdate();
+        if (res && res.ok) {
+          if (res.hasUpdate) {
+            latestReleaseDownloadUrl = res.downloadUrl || res.releaseUrl || '';
+            if (updateStatusText) {
+              updateStatusText.textContent = `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`;
+            }
+            if (btnOpenReleaseDownload) btnOpenReleaseDownload.style.display = latestReleaseDownloadUrl ? 'inline-flex' : 'none';
+          } else {
+            latestReleaseDownloadUrl = '';
+            if (updateStatusText) {
+              updateStatusText.textContent = `当前已是最新版本（v${res.currentVersion}）`;
+            }
+            if (btnOpenReleaseDownload) btnOpenReleaseDownload.style.display = 'none';
+          }
+        } else {
+          if (updateStatusText) updateStatusText.textContent = `检查更新失败：${(res && res.error) || '网络不可达'}`;
+        }
+      } catch (err) {
+        if (updateStatusText) updateStatusText.textContent = `检查更新异常：${err.message}`;
+      } finally {
+        btnCheckUpdate.disabled = false;
+      }
+    };
+  }
+  if (btnOpenReleaseDownload) {
+    btnOpenReleaseDownload.onclick = () => {
+      if (latestReleaseDownloadUrl && window.airdeskAPI && typeof window.airdeskAPI.openReleaseUrl === 'function') {
+        window.airdeskAPI.openReleaseUrl(latestReleaseDownloadUrl).catch(() => {});
+      }
+    };
+  }
+
+  const backupPassphraseInput = document.getElementById('backupPassphraseInput');
+  const btnExportConfigBackup = document.getElementById('btnExportConfigBackup');
+  const btnImportConfigBackup = document.getElementById('btnImportConfigBackup');
+  const backupStatusText = document.getElementById('backupStatusText');
+  if (btnExportConfigBackup) {
+    btnExportConfigBackup.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.exportConfigBackup !== 'function') return;
+      const pass = backupPassphraseInput ? backupPassphraseInput.value : '';
+      if (!pass || pass.length < 8) {
+        if (backupStatusText) backupStatusText.textContent = '请先输入至少 8 位加密口令';
+        return;
+      }
+      btnExportConfigBackup.disabled = true;
+      try {
+        const res = await window.airdeskAPI.exportConfigBackup(pass);
+        if (res && res.canceled) {
+          if (backupStatusText) backupStatusText.textContent = '已取消导出';
+        } else if (res && res.ok) {
+          if (backupStatusText) backupStatusText.textContent = `已加密导出（${res.hostsCount || 0} 台主机）：${res.filePath || ''}`;
+          showNotice('加密配置备份已导出');
+        } else {
+          if (backupStatusText) backupStatusText.textContent = `导出失败：${(res && res.error) || '未知错误'}`;
+        }
+      } finally {
+        btnExportConfigBackup.disabled = false;
+      }
+    };
+  }
+  if (btnImportConfigBackup) {
+    btnImportConfigBackup.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.importConfigBackup !== 'function') return;
+      const pass = backupPassphraseInput ? backupPassphraseInput.value : '';
+      if (!pass || pass.length < 8) {
+        if (backupStatusText) backupStatusText.textContent = '请先输入至少 8 位解密口令';
+        return;
+      }
+      btnImportConfigBackup.disabled = true;
+      try {
+        const res = await window.airdeskAPI.importConfigBackup(pass);
+        if (res && res.canceled) {
+          if (backupStatusText) backupStatusText.textContent = '已取消导入';
+        } else if (res && res.ok) {
+          if (backupStatusText) backupStatusText.textContent = `已解密导入 ${res.importedHosts || 0} 台主机与配置（建议重开界面生效）`;
+          showNotice('加密配置已导入');
+        } else {
+          if (backupStatusText) backupStatusText.textContent = `导入失败：${(res && res.error) || '口令错误或文件损坏'}`;
+        }
+      } finally {
+        btnImportConfigBackup.disabled = false;
+      }
+    };
+  }
+
   initThemeToggle();
   initCapabilityStripNav();
   initProxyTunHelper();
