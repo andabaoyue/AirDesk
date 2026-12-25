@@ -6,8 +6,8 @@ import {
 } from '../../modules/sdp-codec.mjs';
 import { createStaticFrameBoostController } from './static-frame-boost.mjs';
 
-export function createCruiseEngine() {
-  const abr = createAbrController();
+export function createCruiseEngine({ abr: sharedAbr = null } = {}) {
+  const abr = sharedAbr || createAbrController();
   const staticFrameBoost = createStaticFrameBoostController();
 
   return {

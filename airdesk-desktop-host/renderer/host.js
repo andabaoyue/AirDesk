@@ -20,6 +20,7 @@ import {
   isWanCandidatePath,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
+import { createClipboardSyncController } from './modules/clipboard-sync.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { negotiateMachPipeline } from './engines/mach/mach-negotiator.mjs';
 import {
@@ -859,8 +860,7 @@ let cruiseSwEncodeBadSinceMs = 0;
 let cruiseSwEncodeGoodSinceMs = 0;
 let cruiseSwEncodeWarnActive = false;
 let lastAppliedVideoParams = null;
-let lastSyncedClipboardText = '';
-let hostClipboardBaselineCaptured = false;
+const hostClipboardSync = createClipboardSyncController();
 let syncingClipboardPending = false;
 let lastPliHandledAt = 0;
 let disconnectGraceTimer = null;
@@ -870,7 +870,7 @@ let hostElevatedConnected = false;
 let secureDesktopRecoverTimer = null;
 
 const abr = createAbrController();
-let activeSessionEngine = createStreamEngine(ENGINE_MODES.CRUISE);
+let activeSessionEngine = createStreamEngine(ENGINE_MODES.CRUISE, { abr });
 let activeRelayMaxBitrateKbps = null;
 let activeSessionCapReason = null;
 let activeSessionTargetFps = 60;
@@ -919,7 +919,7 @@ function setActiveSessionEngine(mode) {
   if (activeSessionEngine && typeof activeSessionEngine.dispose === 'function') {
     activeSessionEngine.dispose();
   }
-  activeSessionEngine = createStreamEngine(normalized);
+  activeSessionEngine = createStreamEngine(normalized, { abr });
   activeSessionCapReason = null;
   if (normalized === ENGINE_MODES.MACH && isIdleThrottled) {
     isIdleThrottled = false;
@@ -2216,16 +2216,9 @@ function startRtcStatsMonitor() {
           .readClipboard()
           .then((clipRes) => {
             const txt = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
-            const normTxt = String(txt || '').replace(/\r\n/g, '\n');
-            if (!hostClipboardBaselineCaptured) {
-              // B4-3: Silently record initial clipboard baseline on first poll so connecting never auto-pushes stale text.
-              lastSyncedClipboardText = normTxt;
-              hostClipboardBaselineCaptured = true;
-              return;
-            }
-            if (normTxt && normTxt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
-              lastSyncedClipboardText = normTxt;
-              reliableDc.send(JSON.stringify({ t: 'clip:data', text: txt, auto: true }));
+            const evalRes = hostClipboardSync.evaluateHostPoll(txt);
+            if (evalRes.shouldPush && reliableDc && reliableDc.readyState === 'open') {
+              reliableDc.send(JSON.stringify({ t: 'clip:data', text: evalRes.text, auto: true }));
             }
           })
           .catch(() => {})
@@ -2269,8 +2262,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   isIdleThrottled = false;
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
-  lastSyncedClipboardText = '';
-  hostClipboardBaselineCaptured = false;
+  hostClipboardSync.reset();
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionMediaMode = 'av';
@@ -4023,9 +4015,8 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
-        const normalizedText = String(data.text || '').replace(/\r\n/g, '\n');
-        // B4-3: Update lastSyncedClipboardText before writing so the host auto-poll never echoes it back.
-        lastSyncedClipboardText = normalizedText;
+        // B4-3: Update clipboard sync baseline before writing so host auto-poll never echoes it back.
+        hostClipboardSync.recordInbound(data.text);
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
         if (!activeSessionCapabilities.clipboardSync) return;
@@ -4042,7 +4033,7 @@ async function handleOffer(remoteSdp) {
         }
         const res = await window.airdeskAPI.readClipboard();
         const pulledText = String((res && res.text) || '');
-        lastSyncedClipboardText = pulledText.replace(/\r\n/g, '\n');
+        hostClipboardSync.recordPulled(pulledText);
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: pulledText }));
       } else if (data.t === 'audio:set') {
         if (!currentControlEnabled) {

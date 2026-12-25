@@ -12689,7 +12689,7 @@ async function runBatch6ATests() {
   assert.equal(raised.currentBitrateKbps, 20000, 'B2-4: raising ceiling must not jump currentBitrateKbps instantaneously');
   assert.ok(hostSrc.includes('let ctrlMsgChain = Promise.resolve()'), 'B2-4: host.js must declare ctrlMsgChain');
   assert.ok(hostSrc.includes('machHostPipeline.updateBitrateCeiling(nextFullKbps)'), 'B2-4: policy must update machHostPipeline bitrate ceiling');
-  assert.ok(hostSrc.includes('lastSyncedClipboardText = normalizedText'), 'B4-3: clip:push must normalize and update lastSyncedClipboardText');
+  assert.ok(hostSrc.includes('hostClipboardSync.recordInbound(data.text)'), 'B4-3: clip:push must normalize and update hostClipboardSync baseline');
   assert.ok(mrSrc.includes('await startPromise'), 'B3-12: managed-relay stop() must wait for in-flight startPromise');
 }
 
@@ -12718,9 +12718,10 @@ async function runBatch6BTests() {
   assert.ok(viewerSrc.includes('VIEWER_WS_PONG_TIMEOUT_MS = 10000'), 'B3-9: viewer pong timeout must be 10s');
   assert.ok(viewerSrc.includes("type: 'ws:ping'") && viewerSrc.includes("msg.type === 'ws:pong'"), 'B3-9: viewer must send ws:ping and clear timeout on ws:pong');
 
-  // 3. B4-3: Host silent initial clipboard baseline & Viewer manual clip:push sync
-  assert.ok(hostSrc.includes('let hostClipboardBaselineCaptured = false;'), 'B4-3: host must track initial clipboard baseline capture');
-  assert.ok(hostSrc.includes('if (!hostClipboardBaselineCaptured)'), 'B4-3: host auto-poll must silently record initial clipboard baseline');
+  // 3. B4-3: Host silent initial clipboard baseline & Viewer manual clip:push sync (extracted to clipboard-sync.mjs in Batch 12C)
+  const clipSyncSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'modules', 'clipboard-sync.mjs'), 'utf8');
+  assert.ok(hostSrc.includes('hostClipboardSync.evaluateHostPoll(txt)'), 'B4-3: host auto-poll must delegate to clipboard-sync.mjs');
+  assert.ok(clipSyncSrc.includes('if (!baselineCaptured)'), 'B4-3: clipboard-sync must silently record initial clipboard baseline');
   assert.ok(
     /lastAutoSyncedClip = text;\r?\n\s+sendReliable\(\{ t: 'clip:push', text \}\);/.test(viewerSrc),
     'B4-3: viewer manual clip:push must update lastAutoSyncedClip'

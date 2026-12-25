@@ -49,6 +49,7 @@ import {
   formatTrafficDuration,
 } from './modules/traffic-meter.mjs';
 import { createJitterBufferGuard } from './modules/jitter-buffer-guard.mjs';
+import { renderViewerHudTelemetry } from './modules/viewer-hud-controller.mjs';
 import {
   VIEWER_DC_LABELS,
   VIEWER_LATENCY_MODES,
@@ -1587,51 +1588,25 @@ function updateHudUi() {
       vHudPointerModeBadge.disabled = !pc || !controlEnabled;
     }
   }
-  if (vHudStats) {
-    const rttText = latestRttMs !== null ? `${latestRttMs}ms` : '--';
-    const netMs = latestRttMs !== null ? Math.round((latestRttMs / 2) * 10) / 10 : null;
-    const netText = netMs !== null ? `${netMs}ms` : '--';
-    const encMs = latestTxEncodeMs !== null ? Math.round(latestTxEncodeMs * 10) / 10 : null;
-    const encHwTag = latestTxHw === true ? '硬编' : latestTxHw === false ? '软编' : '';
-    const encText = encMs !== null ? `${encMs}ms${encHwTag ? ` (${encHwTag})` : ''}` : '--';
-    const fpsText = latestFps !== null ? `${latestFps}fps` : '--';
-    const decText = latestDecodeMs !== null ? `${latestDecodeMs}ms` : '--';
-    const jbText = latestJbMs !== null ? `${latestJbMs}ms` : '--';
-    const jbTargetText = latestJbTargetMs !== null ? `${latestJbTargetMs}ms` : '--';
-    const healTag = jbGuard.state.healCount > 0 ? ` · 自愈 ${jbGuard.state.healCount} 次` : '';
-    const pathTag = latestIcePathLabel ? ` · 链路 ${latestIcePathLabel}` : '';
-    const kbpsText = latestKbps !== null ? `${latestKbps}kbps` : '--';
-    const parts = [netMs, encMs, latestJbMs, latestDecodeMs].filter((v) => typeof v === 'number' && Number.isFinite(v));
-    const totalMs = parts.length > 0 ? Math.round(parts.reduce((a, b) => a + b, 0) * 10) / 10 : null;
-    const totalText = totalMs !== null ? `${totalMs}ms` : '--';
-    const encNameText = latestTxEncoderName || '--';
-    vHudStats.textContent = `RTT ${rttText} · ${fpsText} · ${kbpsText}`;
-    vHudStats.title = `网络 ${netText} + 编码 ${encText} + 缓冲 ${jbText}(标:${jbTargetText}) + 解码 ${decText} ≈ 估 ${totalText}${healTag}${pathTag} | 编码器: ${encNameText}`;
-    if (vLatNetVal) vLatNetVal.textContent = netText;
-    if (vLatEncVal) {
-      vLatEncVal.textContent = encText;
-      const encWarn = latestTxHw === false || (encMs !== null && encMs > 18);
-      vLatEncVal.classList.toggle('is-warn', encWarn);
-      vLatEncVal.title = latestTxEncoderName ? `编码器: ${latestTxEncoderName}` : '';
-    }
-    if (vLatJbVal) vLatJbVal.textContent = `${jbText} / 标 ${jbTargetText}`;
-    if (vLatDecVal) vLatDecVal.textContent = decText;
-    if (vLatTotalVal) vLatTotalVal.textContent = totalText;
-  }
-  if (vHudHealthDot || vHudPeekDot) {
-    let tier = '';
-    if (latestRttMs !== null || latestJbMs !== null) {
-      const rtt = latestRttMs !== null ? latestRttMs : 0;
-      const jb = latestJbMs !== null ? latestJbMs : 0;
-      if (rtt > 120 || jb > 75) tier = 'poor';
-      else if (rtt > 50 || jb > 35) tier = 'warn';
-      else tier = 'good';
-    }
-    if (vHudHealthDot) {
-      vHudHealthDot.className = tier ? `hud-health-dot ${tier}` : 'hud-health-dot';
-    }
+  if (vHudStats || vHudHealthDot || vHudPeekDot) {
+    const hudFmt = renderViewerHudTelemetry(
+      { vHudStats, vLatNetVal, vLatEncVal, vLatJbVal, vLatDecVal, vLatTotalVal, vHudHealthDot },
+      {
+        rttMs: latestRttMs,
+        encodeMs: latestTxEncodeMs,
+        txHw: latestTxHw,
+        encoderName: latestTxEncoderName,
+        fps: latestFps,
+        decodeMs: latestDecodeMs,
+        jbMs: latestJbMs,
+        jbTargetMs: latestJbTargetMs,
+        healCount: jbGuard.state.healCount,
+        pathLabel: latestIcePathLabel,
+        kbps: latestKbps,
+      }
+    );
     if (vHudPeekDot) {
-      vHudPeekDot.className = tier ? `peek-dot ${tier}` : 'peek-dot';
+      vHudPeekDot.className = hudFmt.healthTier ? `peek-dot ${hudFmt.healthTier}` : 'peek-dot';
     }
   }
   if (vHudPinBtn) {
