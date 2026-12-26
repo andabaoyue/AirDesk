@@ -35,6 +35,7 @@ const DEFAULT_CONFIRM_TIMEOUT_MS = 25 * 1000;
 const MAX_CONFIRM_QUEUE_SIZE = 4;
 const MAX_APPROVAL_TARGET_CHARS = 16384;
 const MAX_DIFF_PREVIEW_LINES = 80;
+const MAX_DIFF_PREVIEW_READ_BYTES = 2 * 1024 * 1024;
 
 const AGENT_WORKSPACE_PRESETS = Object.freeze({
   readonly_inspect: Object.freeze({
@@ -160,16 +161,20 @@ function buildLineDiffPreview({ tool, filePath = '', oldText = '', newText = '',
   if (tool === 'edit_file') {
     let startLine = 1;
     let matches = 0;
+    const safeOldText = typeof oldText === 'string' ? oldText : '';
     try {
-      if (filePath && fs.existsSync(filePath)) {
-        const original = fs.readFileSync(filePath, 'utf8');
-        const idx = original.indexOf(oldText);
-        if (idx >= 0) {
-          startLine = original.slice(0, idx).split(/\r?\n/).length;
-          let pos = 0;
-          while ((pos = original.indexOf(oldText, pos)) !== -1) {
-            matches += 1;
-            pos += Math.max(1, oldText.length);
+      if (safeOldText.length > 0 && filePath && fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        if (st.isFile() && st.size <= MAX_DIFF_PREVIEW_READ_BYTES) {
+          const original = fs.readFileSync(filePath, 'utf8');
+          const idx = original.indexOf(safeOldText);
+          if (idx >= 0) {
+            startLine = original.slice(0, idx).split(/\r?\n/).length;
+            let pos = 0;
+            while ((pos = original.indexOf(safeOldText, pos)) !== -1) {
+              matches += 1;
+              pos += safeOldText.length;
+            }
           }
         }
       }
@@ -191,11 +196,28 @@ function buildLineDiffPreview({ tool, filePath = '', oldText = '', newText = '',
   if (tool === 'write_file') {
     const nextArr = String(content || '').split(/\r?\n/);
     let prevArr = null;
+    let skippedLargeOriginal = false;
     try {
-      if (filePath && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
-        prevArr = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+      if (filePath && fs.existsSync(filePath)) {
+        const st = fs.statSync(filePath);
+        if (st.isFile()) {
+          if (st.size <= MAX_DIFF_PREVIEW_READ_BYTES) {
+            prevArr = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+          } else {
+            skippedLargeOriginal = true;
+          }
+        }
       }
     } catch {}
+
+    if (skippedLargeOriginal) {
+      pushLine('@@ ', `覆写大文件 (>2MB，跳过原文件 Diff，新内容 ${nextArr.length} 行) @@`);
+      for (const l of nextArr) {
+        addedLines += 1;
+        pushLine('+', l);
+      }
+      return { filePath, isNewFile: false, addedLines, removedLines, truncated, lines };
+    }
 
     if (!prevArr) {
       isNewFile = true;
@@ -1386,6 +1408,17 @@ function createAgentExecutor({
         let approvalRisk = null;
         let approvalDiff = null;
         if (tool === 'write_file' || tool === 'edit_file') {
+          if (tool === 'edit_file') {
+            if (
+              typeof safeArgs.oldText !== 'string' ||
+              safeArgs.oldText.length === 0 ||
+              typeof safeArgs.newText !== 'string'
+            ) {
+              throw makeErr('INVALID_ARGS', 'edit_file requires non-empty oldText and string newText');
+            }
+          } else if (typeof safeArgs.content !== 'string') {
+            throw makeErr('INVALID_ARGS', 'write_file requires string content');
+          }
           const validatedPath = resolveAndValidatePath(safeArgs.path, {
             allowedRoots: policy.allowedRoots,
             homeDir,

@@ -1124,6 +1124,13 @@ function createLanServerManager({
           cb(false, 403, 'Forbidden: cross-origin WebSocket rejected');
         },
       });
+      wss.on('error', (err) => {
+        // Listen-phase errors (e.g. EADDRINUSE) are handled by server's onListenError;
+        // keep an error handler on wss so ws never synchronously throws and aborts error dispatch.
+        if (localSignalingRunning) {
+          console.warn('[AirDesk Local WSS] Non-fatal error:', err && err.message ? err.message : err);
+        }
+      });
 
       const ttlTimer = setInterval(() => {
         const now = Date.now();

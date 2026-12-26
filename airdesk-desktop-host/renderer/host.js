@@ -4065,7 +4065,7 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'display:modes_req') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRequest === 'function') {
-          const reqDisplayId = String(data.displayId || activeDisplayId || '');
+          const reqDisplayId = String(data.displayId || (displaySelect && displaySelect.value) || '');
           const res = await window.airdeskAPI.displayModeRequest({
             displayId: reqDisplayId,
             deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
@@ -4085,7 +4085,7 @@ async function handleOffer(remoteSdp) {
       } else if (data.t === 'display:set_mode') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeSet === 'function') {
           const res = await window.airdeskAPI.displayModeSet({
-            displayId: data.displayId || activeDisplayId,
+            displayId: String(data.displayId || (displaySelect && displaySelect.value) || ''),
             deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
             width: Number(data.width),
             height: Number(data.height),
@@ -5272,22 +5272,24 @@ async function init() {
     };
   }
   async function writeTextToClipboardSafe(text) {
+    if (window.airdeskAPI && typeof window.airdeskAPI.viewerWriteClipboard === 'function') {
+      try {
+        const res = await window.airdeskAPI.viewerWriteClipboard(String(text || ''));
+        if (res && res.ok) return true;
+      } catch {}
+    }
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
         await navigator.clipboard.writeText(text);
         return true;
       } catch {}
     }
-    if (window.airdeskAPI && typeof window.airdeskAPI.writeClipboard === 'function') {
-      await window.airdeskAPI.writeClipboard(text);
-      return true;
-    }
     return false;
   }
   async function readTextFromClipboardSafe() {
-    if (window.airdeskAPI && typeof window.airdeskAPI.readClipboard === 'function') {
+    if (window.airdeskAPI && typeof window.airdeskAPI.viewerReadClipboard === 'function') {
       try {
-        const res = await window.airdeskAPI.readClipboard();
+        const res = await window.airdeskAPI.viewerReadClipboard();
         if (typeof res === 'string') return res;
         if (res && typeof res.text === 'string') return res.text;
       } catch {}
@@ -5402,8 +5404,10 @@ async function init() {
           label: cachedHostname || 'AirDesk Desktop',
           role: 'viewer',
         });
-        await writeTextToClipboardSafe(token);
-        if (isLoopbackRelayUrl(targetUrl)) {
+        const copied = await writeTextToClipboardSafe(token);
+        if (!copied) {
+          showNotice('写入剪贴板失败，请重试或手动复制中继地址');
+        } else if (isLoopbackRelayUrl(targetUrl)) {
           showNotice('已复制控制端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
         } else {
           showNotice('已复制控制端分享口令（不含访问密钥，附带本机 Host ID，可安全发给控制端）');
@@ -5430,8 +5434,10 @@ async function init() {
           label: cachedHostname || 'AirDesk Desktop',
           role: 'host',
         });
-        await writeTextToClipboardSafe(token);
-        if (isLoopbackRelayUrl(targetUrl)) {
+        const copied = await writeTextToClipboardSafe(token);
+        if (!copied) {
+          showNotice('写入剪贴板失败，请重试或手动复制中继地址');
+        } else if (isLoopbackRelayUrl(targetUrl)) {
           showNotice('已复制被控端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
         } else {
           showNotice('已复制被控端分享口令（注意：包含中继访问密钥，仅限发给信任的被控端电脑）');
@@ -5655,6 +5661,7 @@ async function init() {
         capabilities: buildHostSessionCapabilities(false),
       });
       await syncSessionCapabilitiesToMain();
+      let needsReconnectForAgent = false;
       if (hostAgentRpc.isOpen()) {
         hostAgentRpc
           .sendHello({
@@ -5662,9 +5669,20 @@ async function init() {
             mediaMode: activeSessionMediaMode,
           })
           .catch(() => {});
+      } else if (
+        activeSessionCapabilities.agentBridge !== 'off' &&
+        !activeSessionEphemeral &&
+        pc &&
+        pc.connectionState !== 'closed'
+      ) {
+        needsReconnectForAgent = true;
       }
       renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
-      showNotice('已将 AI 远程代理通道设为：' + currentHostAgentBridgeMode);
+      showNotice(
+        needsReconnectForAgent
+          ? `已将 AI 远程代理通道设为：${currentHostAgentBridgeMode}（当前已连接会话需断开重连后生效）`
+          : '已将 AI 远程代理通道设为：' + currentHostAgentBridgeMode
+      );
     };
   }
   if (agentAllowedRootsInput) {

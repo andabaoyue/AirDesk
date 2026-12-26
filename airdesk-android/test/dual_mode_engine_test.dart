@@ -310,4 +310,31 @@ void main() {
       expect(cruisePayload.containsKey('machConfig'), isFalse);
     });
   });
+
+  group('v0.32.0 BUG-05 Mach cellular guard zero-cellular direct host exemption', () => {
+    test('exempts USB loopback, bracketed/mapped IPv6, RFC1918 LAN and link-local hosts', () {
+      expect(isZeroCellularDirectHost('127.0.0.1'), isTrue);
+      expect(isZeroCellularDirectHost('127.0.0.1:47825'), isTrue);
+      expect(isZeroCellularDirectHost('localhost:47820'), isTrue);
+      expect(isZeroCellularDirectHost('::1'), isTrue);
+      expect(isZeroCellularDirectHost('[::1]:47825'), isTrue);
+      expect(isZeroCellularDirectHost('::ffff:127.0.0.1'), isTrue);
+      expect(isZeroCellularDirectHost('10.146.141.49'), isTrue);
+      expect(isZeroCellularDirectHost('192.168.0.172:47820'), isTrue);
+      expect(isZeroCellularDirectHost('172.16.10.5'), isTrue);
+      expect(isZeroCellularDirectHost('169.254.12.34'), isTrue);
+      expect(isZeroCellularDirectHost('fe80::1%wlan0'), isTrue);
+    });
+
+    test('does NOT exempt Tailscale/CGNAT, public IPs, or empty hosts', () {
+      expect(isZeroCellularDirectHost('100.127.63.64'), isFalse);
+      expect(isZeroCellularDirectHost('100.64.0.1:47820'), isFalse);
+      expect(isZeroCellularDirectHost('::ffff:100.127.63.64'), isFalse);
+      expect(isZeroCellularDirectHost('fd7a:115c:a1e0::1'), isFalse);
+      expect(isZeroCellularDirectHost('8.8.8.8'), isFalse);
+      expect(isZeroCellularDirectHost('relay.example.com'), isFalse);
+      expect(isZeroCellularDirectHost(''), isFalse);
+      expect(isZeroCellularDirectHost(null), isFalse);
+    });
+  });
 }
