@@ -930,6 +930,13 @@ export function createRelayServer(options = {}) {
   });
 
   const wss = new WebSocketServer({ server, path: '/ws/signaling', maxPayload: 256 * 1024 });
+  wss.on('error', (err) => {
+    // Prevent synchronous uncaughtException when server.listen() hits EADDRINUSE;
+    // server's own error listener handles bind failures cleanly.
+    if (server.listening) {
+      console.warn('[AirDesk Relay WSS] Non-fatal error:', err && err.message ? err.message : err);
+    }
+  });
 
   const maintenanceTimer = setInterval(() => {
     const now = Date.now();

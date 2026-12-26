@@ -496,6 +496,8 @@ execFileSync(process.execPath, ['--input-type=module', '--check'], {
       enableLocalLanAlongsideRelay: true,
       agentBridgeMode: 'off',
       agentAllowedRoots: [],
+      agentCommandAllowlist: [],
+      agentAutoPauseOnOverride: true,
       allowRemotePrivacyCurtain: false,
       allowRemoteLock: true,
       allowRemotePower: false,
@@ -12215,9 +12217,10 @@ async function runBatch1SecurityTests() {
     assert.ok(typeof viewerInit.authTag === 'string' && viewerInit.authTag.length >= 32);
 
     // 2a. MITM tampers pubKeyJwk -> host MUST reject with E2EE_HANDSHAKE_AUTH_FAILED
+    const flippedX = (viewerInit.pubKeyJwk.x[0] === 'A' ? 'B' : 'A') + viewerInit.pubKeyJwk.x.slice(1);
     const tamperedInit = {
       ...viewerInit,
-      pubKeyJwk: { ...viewerInit.pubKeyJwk, x: 'A' + viewerInit.pubKeyJwk.x.slice(1) },
+      pubKeyJwk: { ...viewerInit.pubKeyJwk, x: flippedX },
     };
     await assert.rejects(
       () => hostE2ee.handleInit(tamperedInit),
@@ -12686,7 +12689,7 @@ async function runBatch6ATests() {
   assert.equal(raised.currentBitrateKbps, 20000, 'B2-4: raising ceiling must not jump currentBitrateKbps instantaneously');
   assert.ok(hostSrc.includes('let ctrlMsgChain = Promise.resolve()'), 'B2-4: host.js must declare ctrlMsgChain');
   assert.ok(hostSrc.includes('machHostPipeline.updateBitrateCeiling(nextFullKbps)'), 'B2-4: policy must update machHostPipeline bitrate ceiling');
-  assert.ok(hostSrc.includes('lastSyncedClipboardText = normalizedText'), 'B4-3: clip:push must normalize and update lastSyncedClipboardText');
+  assert.ok(hostSrc.includes('hostClipboardSync.recordInbound(data.text)'), 'B4-3: clip:push must normalize and update hostClipboardSync baseline');
   assert.ok(mrSrc.includes('await startPromise'), 'B3-12: managed-relay stop() must wait for in-flight startPromise');
 }
 
@@ -12715,9 +12718,10 @@ async function runBatch6BTests() {
   assert.ok(viewerSrc.includes('VIEWER_WS_PONG_TIMEOUT_MS = 10000'), 'B3-9: viewer pong timeout must be 10s');
   assert.ok(viewerSrc.includes("type: 'ws:ping'") && viewerSrc.includes("msg.type === 'ws:pong'"), 'B3-9: viewer must send ws:ping and clear timeout on ws:pong');
 
-  // 3. B4-3: Host silent initial clipboard baseline & Viewer manual clip:push sync
-  assert.ok(hostSrc.includes('let hostClipboardBaselineCaptured = false;'), 'B4-3: host must track initial clipboard baseline capture');
-  assert.ok(hostSrc.includes('if (!hostClipboardBaselineCaptured)'), 'B4-3: host auto-poll must silently record initial clipboard baseline');
+  // 3. B4-3: Host silent initial clipboard baseline & Viewer manual clip:push sync (extracted to clipboard-sync.mjs in Batch 12C)
+  const clipSyncSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'modules', 'clipboard-sync.mjs'), 'utf8');
+  assert.ok(hostSrc.includes('hostClipboardSync.evaluateHostPoll(txt)'), 'B4-3: host auto-poll must delegate to clipboard-sync.mjs');
+  assert.ok(clipSyncSrc.includes('if (!baselineCaptured)'), 'B4-3: clipboard-sync must silently record initial clipboard baseline');
   assert.ok(
     /lastAutoSyncedClip = text;\r?\n\s+sendReliable\(\{ t: 'clip:push', text \}\);/.test(viewerSrc),
     'B4-3: viewer manual clip:push must update lastAutoSyncedClip'
@@ -13295,6 +13299,255 @@ async function runV0282Phase2Tests() {
 
 await runV0282Phase2Tests();
 
+// v0.30.0 AI Agent / MCP Workbench Upgrades (full approval + diff preview B6-6, crop screenshot, pause/yield, workspace presets & command allowlist)
+async function runV0300Tests() {
+  const {
+    AGENT_WORKSPACE_PRESETS,
+    resolveAgentWorkspacePreset,
+    analyzeCommandRisk,
+    validateCommandAgainstAllowlist,
+    buildLineDiffPreview,
+    normalizeScreenshotCrop,
+    createAgentExecutor,
+  } = require('../electron/modules/agent-executor.cjs');
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+  const hostSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'host.js'), 'utf8');
+  const mcpSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'mcp-server.cjs'), 'utf8');
+
+  // 1. B6-6: Full-command approval (>320 chars NOT truncated) + risk analyzer + line diff preview
+  const longCmd = 'npm test ' + '--arg=value '.repeat(40) + '&& rm -rf /tmp/build';
+  assert.ok(longCmd.length > 400);
+  const risk = analyzeCommandRisk(longCmd);
+  assert.equal(risk.level, 'high', 'v0.30.0: recursive delete + long command must trigger high risk');
+  assert.ok(risk.flags.some((f) => f.id === 'recursive_delete'), 'v0.30.0: must detect recursive_delete flag');
+  assert.ok(risk.flags.some((f) => f.id === 'long_command'), 'v0.30.0: must detect long_command flag');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v0300-'));
+  try {
+    const sampleFile = path.join(tmpDir, 'demo.txt');
+    fs.writeFileSync(sampleFile, 'line1\nline2\nline3\n', 'utf8');
+
+    const editDiff = buildLineDiffPreview({
+      tool: 'edit_file',
+      filePath: sampleFile,
+      oldText: 'line2',
+      newText: 'line2_updated\nline2b',
+    });
+    assert.equal(editDiff.removedLines, 1);
+    assert.equal(editDiff.addedLines, 2);
+    assert.ok(editDiff.lines.some((l) => l.kind === 'del' && l.text === '-line2'));
+    assert.ok(editDiff.lines.some((l) => l.kind === 'add' && l.text === '+line2_updated'));
+
+    const writeDiff = buildLineDiffPreview({
+      tool: 'write_file',
+      filePath: sampleFile,
+      content: 'line1\nline2_changed\nline3\n',
+    });
+    assert.equal(writeDiff.isNewFile, false);
+    assert.equal(writeDiff.removedLines, 1);
+    assert.equal(writeDiff.addedLines, 1);
+
+    // Confirm mode sends full command (>320 chars) + risk + diffPreview
+    const capturedApprovals = [];
+    const execInstance = createAgentExecutor({
+      getPolicy: () => ({ mode: 'confirm', allowedRoots: [tmpDir], allowedCommandPrefixes: [] }),
+      homeDir: tmpDir,
+      requestToolApproval: async (req) => {
+        capturedApprovals.push(req);
+        return { approved: false, reason: 'test_inspect' };
+      },
+      captureScreenshot: async (opts) => ({ ...opts, ok: true }),
+    });
+    await assert.rejects(
+      () => execInstance.execute({ reqId: 'r1', tool: 'exec', args: { command: longCmd, cwd: tmpDir } }),
+      (e) => e && e.code === 'CONFIRM_DENIED'
+    );
+    assert.equal(capturedApprovals.length, 1);
+    assert.ok(capturedApprovals[0].target.length > 400, 'B6-6: confirm target must NOT be truncated at 320 chars');
+    assert.equal(capturedApprovals[0].risk.level, 'high');
+
+    await assert.rejects(
+      () =>
+        execInstance.execute({
+          reqId: 'r2',
+          tool: 'edit_file',
+          args: { path: sampleFile, oldText: 'line2', newText: 'line2_v2' },
+        }),
+      (e) => e && e.code === 'CONFIRM_DENIED'
+    );
+    assert.equal(capturedApprovals.length, 2);
+    assert.ok(capturedApprovals[1].diffPreview && capturedApprovals[1].diffPreview.addedLines === 1);
+
+    // 2. Pause / physical-override yield blocks mutating tools while keeping readonly tools working
+    execInstance.setPaused(true, 'physical_mouse_override');
+    assert.equal(execInstance.getStatus().paused, true);
+    await assert.rejects(
+      () => execInstance.execute({ reqId: 'r3', tool: 'write_file', args: { path: sampleFile, content: 'x' } }),
+      (e) => e && e.code === 'AGENT_PAUSED'
+    );
+    const shotRes = await execInstance.execute({
+      reqId: 'r4',
+      tool: 'remote_screenshot',
+      args: { maxWidth: 1280, crop: { x: 0.25, y: 0.25, width: 0.5, height: 0.5 } },
+    });
+    assert.ok(shotRes && shotRes.crop && shotRes.crop.width === 0.5, 'v0.30.0: remote_screenshot must forward crop');
+    execInstance.setPaused(false);
+    assert.equal(execInstance.getStatus().paused, false);
+
+    // 3. Screenshot crop normalization (normalized & pixel modes)
+    const normCrop = normalizeScreenshotCrop({ x: 0.25, y: 0.5, width: 0.5, height: 0.5 }, 1280, 720);
+    assert.deepEqual(normCrop, { x: 320, y: 360, width: 640, height: 360 });
+    const pxCrop = normalizeScreenshotCrop({ x: 100, y: 50, width: 400, height: 300, normalized: false }, 1280, 720);
+    assert.deepEqual(pxCrop, { x: 100, y: 50, width: 400, height: 300 });
+
+    // 4. Workspace presets & command allowlist (including shell-chaining rejection)
+    assert.ok(AGENT_WORKSPACE_PRESETS.project_build && AGENT_WORKSPACE_PRESETS.project_confirm);
+    const resolved = resolveAgentWorkspacePreset('project_build', { projectDir: tmpDir });
+    assert.equal(resolved.mode, 'full');
+    assert.deepEqual(resolved.allowedRoots, [tmpDir]);
+    assert.ok(resolved.allowedCommandPrefixes.includes('npm'));
+    assert.equal(validateCommandAgainstAllowlist('npm test', resolved.allowedCommandPrefixes).ok, true);
+    assert.equal(validateCommandAgainstAllowlist('npm test && del /s /q C:\\', resolved.allowedCommandPrefixes).ok, false);
+    assert.equal(validateCommandAgainstAllowlist('powershell -c whoami', resolved.allowedCommandPrefixes).ok, false);
+
+    // 5. TrustStore persists agentCommandAllowlist & agentAutoPauseOnOverride
+    const ts = createTrustStore({ userDataDir: tmpDir });
+    const updated = ts.updateHostSettings({
+      agentCommandAllowlist: ['npm.cmd', 'git', 'bad;cmd'],
+      agentAutoPauseOnOverride: false,
+    });
+    assert.deepEqual(updated.agentCommandAllowlist, ['npm', 'git']);
+    assert.equal(updated.agentAutoPauseOnOverride, false);
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  // 6. UI & MCP schema presence checks
+  assert.ok(mcpSrc.includes('crop: {') && mcpSrc.includes('normalized:'), 'v0.30.0: MCP remote_screenshot schema must expose crop');
+  for (const id of ['agentConfirmRiskBanner', 'agentConfirmDiff', 'agentProgressBar', 'btnAgentPauseToggle', 'agentPresetSelect', 'agentCmdAllowlistInput']) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `v0.30.0: index.html missing #${id}`);
+  }
+  assert.ok(hostSrc.includes('agentSetPaused'), 'v0.30.0: host.js must wire agentSetPaused');
+}
+
+await runV0300Tests();
+
+// v0.31.0 Security Tail Closure (B6-5 owner.sid/host-dir/no-cli-secret, B6-9 firewall private/domain & per-IP lockout) + GitHub Updater + Encrypted Backup
+async function runV0310Tests() {
+  const { createTrustStore } = require('../electron/modules/trust-store.cjs');
+  const {
+    compareSemver,
+    isAllowedGithubReleaseUrl,
+    checkGithubReleaseUpdate,
+  } = require('../electron/modules/release-updater.cjs');
+  const {
+    exportEncryptedBackup,
+    importEncryptedBackup,
+  } = require('../electron/modules/config-backup.cjs');
+  const nhSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'native-helper.cjs'), 'utf8');
+  const csSrc = fs.readFileSync(path.join(__dirname, '..', 'native', 'win-elevated-service.cs'), 'utf8');
+  const lanSrc = fs.readFileSync(path.join(__dirname, '..', 'electron', 'modules', 'lan-server.cjs'), 'utf8');
+  const htmlSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer', 'index.html'), 'utf8');
+
+  // 1. B6-5: owner.sid + host-dir.txt + in-script RNG pipeSecret (never in CLI) + IsAllowedHostBinary dir validation
+  assert.ok(nhSrc.includes('ELEVATED_OWNER_SID_PATH') && nhSrc.includes('ELEVATED_HOST_DIR_PATH'), 'B6-5: native-helper must manage owner.sid and host-dir.txt');
+  assert.ok(nhSrc.includes('RNGCryptoServiceProvider') && !nhSrc.includes("const pipeSecret = crypto.randomBytes(32)"), 'B6-5: pipeSecret must be generated inside elevated script, not interpolated into command line');
+  assert.ok(csSrc.includes('TryLoadConfiguredHostDir()') && csSrc.includes('IsPathUnderDirectory(') && csSrc.includes('\\\\appdata\\\\local\\\\temp\\\\'), 'B6-5: IsAllowedHostBinary must validate directory and block temp/downloads/UNC paths');
+
+  // 2. B6-9: Firewall default private,domain + per-source-IP unattended password lockout
+  assert.ok(lanSrc.includes("const fwProfile = includePublic ? 'any' : 'private,domain';"), 'B6-9: firewall rule must default to private,domain');
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'airdesk-v0310-'));
+  try {
+    const ts = createTrustStore({ userDataDir: tmpDir });
+    ts.setUnattendedPassword('SuperSecret#2026');
+    const now0 = Date.now();
+    // Attacker IP fails 5 times -> locked
+    for (let i = 0; i < 5; i++) {
+      const ch = ts.createPasswordChallenge({ clientIp: '198.51.100.9', nowTs: now0 + i });
+      assert.equal(ch.ok, true);
+      const vr = ts.verifyPasswordChallenge({
+        challengeId: ch.challengeId,
+        proof: '0'.repeat(64),
+        ipMasked: '198.51.100.9',
+        nowTs: now0 + i + 1,
+      });
+      if (i < 4) assert.equal(vr.code, 'PASSWORD_INVALID');
+      else assert.equal(vr.code, 'PASSWORD_LOCKED');
+    }
+    const attackerBlocked = ts.createPasswordChallenge({ clientIp: '198.51.100.9', nowTs: now0 + 10 });
+    assert.equal(attackerBlocked.ok, false);
+    assert.equal(attackerBlocked.code, 'PASSWORD_LOCKED', 'B6-9: attacker IP must be locked');
+
+    // Legitimate owner IP must NOT be locked out by attacker IP
+    const ownerChal = ts.createPasswordChallenge({ clientIp: '100.127.63.10', nowTs: now0 + 10 });
+    assert.equal(ownerChal.ok, true, 'B6-9: legitimate IP must remain unaffected by another IP lockout');
+    const ownerHash = crypto.scryptSync('SuperSecret#2026', Buffer.from(ownerChal.salt, 'hex'), ownerChal.dkLen, {
+      N: ownerChal.n,
+      r: ownerChal.r,
+      p: ownerChal.p,
+    }).toString('hex');
+    const hostId = ts.getOrCreateHostIdentity().hostId;
+    const ownerProof = crypto
+      .createHmac('sha256', Buffer.from(ownerHash, 'hex'))
+      .update(`airdesk-pw-v1:${hostId}:${ownerChal.challengeId}:${ownerChal.nonce}`)
+      .digest('hex');
+    const ownerRes = ts.verifyPasswordChallenge({
+      challengeId: ownerChal.challengeId,
+      proof: ownerProof,
+      ipMasked: '100.127.63.10',
+      nowTs: now0 + 11,
+    });
+    assert.equal(ownerRes.ok, true, 'B6-9: legitimate IP with valid proof must succeed while attacker IP is locked');
+  } finally {
+    try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+
+  // 3. GitHub Releases lightweight updater
+  assert.equal(compareSemver('0.31.0', '0.28.2'), 1);
+  assert.equal(compareSemver('v0.31.0', '0.31.0'), 0);
+  assert.equal(compareSemver('0.28.2', '0.31.0'), -1);
+  assert.equal(isAllowedGithubReleaseUrl('https://github.com/andabaoyue/AirDesk/releases/tag/v0.31.0'), true);
+  assert.equal(isAllowedGithubReleaseUrl('https://evil.example.com/andabaoyue/AirDesk/releases'), false);
+  const updRes = await checkGithubReleaseUpdate({
+    currentVersion: '0.28.2',
+    platform: 'win32',
+    fetchJson: async () => ({
+      tag_name: 'v0.31.0',
+      html_url: 'https://github.com/andabaoyue/AirDesk/releases/tag/v0.31.0',
+      assets: [{ name: 'AirDesk-Host-Setup-0.31.0.exe', browser_download_url: 'https://github.com/andabaoyue/AirDesk/releases/download/v0.31.0/AirDesk-Host-Setup-0.31.0.exe' }],
+    }),
+  });
+  assert.equal(updRes.ok, true);
+  assert.equal(updRes.hasUpdate, true);
+  assert.equal(updRes.latestVersion, '0.31.0');
+  assert.ok(updRes.downloadUrl.endsWith('.exe'));
+
+  // 4. Zero-cloud encrypted config backup (AES-256-GCM + scrypt)
+  assert.throws(() => exportEncryptedBackup({ passphrase: 'short' }), (e) => e && e.code === 'WEAK_PASSPHRASE');
+  const env = exportEncryptedBackup({
+    passphrase: 'MyBackupPass#2026',
+    hosts: [{ hostId: 'desk123', hostLabel: 'RTX 5080', lastLanIp: '100.127.63.64' }],
+    prefs: { fps: 60, preset: 'smooth' },
+    appVersion: '0.31.0',
+  });
+  assert.equal(env.format, 'airdesk-backup-v1');
+  const dec = importEncryptedBackup({ envelope: JSON.stringify(env), passphrase: 'MyBackupPass#2026' });
+  assert.equal(dec.ok, true);
+  assert.equal(dec.hosts.length, 1);
+  assert.equal(dec.hosts[0].hostId, 'desk123');
+  assert.throws(() => importEncryptedBackup({ envelope: env, passphrase: 'WrongPassword123' }), (e) => e && e.code === 'DECRYPT_FAILED');
+  const tampered = { ...env, ciphertext: Buffer.from('tampered_payload_bytes').toString('base64') };
+  assert.throws(() => importEncryptedBackup({ envelope: tampered, passphrase: 'MyBackupPass#2026' }), (e) => e && e.code === 'DECRYPT_FAILED');
+
+  // 5. UI presence checks
+  for (const id of ['btnCheckUpdate', 'btnOpenReleaseDownload', 'updateStatusText', 'backupPassphraseInput', 'btnExportConfigBackup', 'btnImportConfigBackup', 'backupStatusText']) {
+    assert.ok(htmlSrc.includes(`id="${id}"`), `v0.31.0: index.html missing #${id}`);
+  }
+}
+
+await runV0310Tests();
+
 console.log(
-  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B.`
+  `[AirDesk Tests] Passed syntax checks (${cjsFiles.length} CJS, ${mjsFiles.length} MJS, host.js, viewer.js) + sdp-codec, abr-controller, trust-store, PR 0, PR 1, PR 2, PR 3, dual-mode ephemeral, trusted reconnect, Phase 1 architecture hardening, v0.12.1 fixes, Batch 1 UI/quality spec, v0.13 Phase 1/2/3 AI Agent Bridge & Local MCP, v0.14 Phase A/B/C/D, v0.14.1 WAN compat, v0.15.0 NAT diagnostics & E2EE WSS fallback, v0.15.1 audit regressions, v0.16.0 Phase A/B/C/D, v0.17.0 Phase A managed relay Cloudflare TURN, v0.17.0 Phase B confirm approval mode, v0.17.0 Phase C redacted diagnostics bundle, v0.18.0 Phase 1/2 UI Shell, dual-theme & KPI telemetry, weak-net Phase 1/2 dynamic ABR scaling & JitterBuffer self-healing, v0.19.0 proxy TUN helper, v0.19.1 VPN-agnostic TURN & UX, v0.20.0 M0 MAC passthrough, v0.21.0 Phase D1, v0.21.0 Phase D2, v0.23.0 Desktop UI Redesign, v0.24.0 Dual-Mode (Cruise/Mach) Batch 1, v0.26.0 Cruise Quality, v0.27.0 Tablet & macOS, v0.28.0 Mach Phase 2 + Traffic Meter & Store, v0.28.1 Batch 1-3 + 5 + 6A-C + 8A-B + 9 + 10 + 11 + 12A-B + v0.30.0 AI/MCP Workbench + v0.31.0 Security & Zero-Cloud Distribution.`
 );

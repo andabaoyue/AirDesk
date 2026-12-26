@@ -20,6 +20,7 @@ import {
   isWanCandidatePath,
 } from './modules/sdp-codec.mjs';
 import { clampScaleDownBy, createAbrController } from './modules/abr-controller.mjs';
+import { createClipboardSyncController } from './modules/clipboard-sync.mjs';
 import { createMediaCaptureManager } from './modules/media-capture.mjs';
 import { negotiateMachPipeline } from './engines/mach/mach-negotiator.mjs';
 import {
@@ -96,10 +97,20 @@ const enableAutoStartCheckbox = document.getElementById('enableAutoStart');
 const enableAutoHostOnStartCheckbox = document.getElementById('enableAutoHostOnStart');
 const trustTtlSelect = document.getElementById('trustTtlSelect');
 const agentBridgeModeSelect = document.getElementById('agentBridgeModeSelect');
+const agentPresetSelect = document.getElementById('agentPresetSelect');
+const btnApplyAgentPreset = document.getElementById('btnApplyAgentPreset');
 const agentAllowedRootsInput = document.getElementById('agentAllowedRootsInput');
 const btnSaveAgentRoots = document.getElementById('btnSaveAgentRoots');
+const agentCmdAllowlistInput = document.getElementById('agentCmdAllowlistInput');
+const btnSaveAgentCmdAllowlist = document.getElementById('btnSaveAgentCmdAllowlist');
+const agentAutoPauseOnOverrideCheck = document.getElementById('agentAutoPauseOnOverrideCheck');
 const btnKillAgentJobs = document.getElementById('btnKillAgentJobs');
 const agentStatusBadge = document.getElementById('agentStatusBadge');
+const agentProgressBar = document.getElementById('agentProgressBar');
+const agentProgressDot = document.getElementById('agentProgressDot');
+const agentProgressText = document.getElementById('agentProgressText');
+const btnAgentPauseToggle = document.getElementById('btnAgentPauseToggle');
+const btnAgentProgressStop = document.getElementById('btnAgentProgressStop');
 const agentAuditCountBadge = document.getElementById('agentAuditCountBadge');
 const agentAuditList = document.getElementById('agentAuditList');
 const btnKillAgentBridge = document.getElementById('btnKillAgentBridge');
@@ -160,7 +171,9 @@ const approvalDesc = document.getElementById('approvalDesc');
 const agentConfirmCard = document.getElementById('agentConfirmCard');
 const agentConfirmCountdown = document.getElementById('agentConfirmCountdown');
 const agentConfirmMeta = document.getElementById('agentConfirmMeta');
+const agentConfirmRiskBanner = document.getElementById('agentConfirmRiskBanner');
 const agentConfirmTarget = document.getElementById('agentConfirmTarget');
+const agentConfirmDiff = document.getElementById('agentConfirmDiff');
 const btnAgentConfirmAllow = document.getElementById('btnAgentConfirmAllow');
 const btnAgentConfirmDeny = document.getElementById('btnAgentConfirmDeny');
 const btnAgentConfirmKill = document.getElementById('btnAgentConfirmKill');
@@ -288,26 +301,59 @@ let agentDc = null;
 let hostAgentWssE2ee = null;
 let relayFatalErrorMsg = '';
 let lastAgentActiveExecs = 0;
+let lastAgentPausedState = false;
 
 function renderAgentStatusBadge(st) {
-  if (!agentStatusBadge) return;
   const mode = (st && st.mode) || currentHostAgentBridgeMode || 'off';
   const running = (st && st.runningJobs) || 0;
   const active = (st && st.activeExecs) || 0;
+  const paused = Boolean(st && st.paused);
   lastAgentActiveExecs = active;
-  const label =
-    running > 0 || active > 0
-      ? `执行中 (${running} 后台 / ${active} 命令)`
-      : mode === 'full'
-        ? '完整执行已开'
-        : mode === 'confirm'
-          ? '交互审批已开'
-          : mode === 'readonly'
-          ? '只读模式已开'
-          : '已关闭';
-  agentStatusBadge.className =
-    'pill ' + (running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
-  agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+  lastAgentPausedState = paused;
+  if (agentStatusBadge) {
+    const label = paused
+      ? 'AI 已暂停（键鼠接管）'
+      : running > 0 || active > 0
+        ? `执行中 (${running} 后台 / ${active} 命令)`
+        : mode === 'full'
+          ? '完整执行已开'
+          : mode === 'confirm'
+            ? '交互审批已开'
+            : mode === 'readonly'
+              ? '只读模式已开'
+              : '已关闭';
+    agentStatusBadge.className =
+      'pill ' + (paused ? 'warn' : running > 0 || active > 0 ? 'live' : mode !== 'off' ? 'waiting' : '');
+    agentStatusBadge.innerHTML = `<span class="pill-dot"></span><span>${label}</span>`;
+  }
+  if (agentProgressBar) {
+    const activeTools = Array.isArray(st && st.activeTools) ? st.activeTools : [];
+    const jobSummaries = Array.isArray(st && st.runningJobSummaries) ? st.runningJobSummaries : [];
+    const visible = paused || running > 0 || active > 0 || activeTools.length > 0;
+    agentProgressBar.style.display = visible ? 'flex' : 'none';
+    agentProgressBar.classList.toggle('is-paused', paused);
+    if (agentProgressDot) {
+      agentProgressDot.style.background = paused ? 'var(--warn)' : 'var(--emerald)';
+    }
+    if (agentProgressText) {
+      if (paused) {
+        agentProgressText.textContent =
+          st && st.pauseReason === 'physical_mouse_override'
+            ? '检测到本机实体鼠标操作，已自动暂停 AI 写入与新命令（点击右侧恢复）'
+            : 'AI 执行已暂停（新写入与 Shell 命令已拦截，点击右侧恢复）';
+      } else {
+        const curTool = activeTools[0]
+          ? `${activeTools[0].tool}${activeTools[0].target ? ': ' + activeTools[0].target : ''}`
+          : jobSummaries[0]
+            ? `后台任务: ${jobSummaries[0].command}`
+            : '';
+        agentProgressText.textContent = `AI 正在执行（${active} 实时 / ${running} 后台）${curTool ? ' · ' + curTool : ''}`;
+      }
+    }
+    if (btnAgentPauseToggle) {
+      btnAgentPauseToggle.textContent = paused ? '恢复 AI 执行' : '暂停 AI / 接管';
+    }
+  }
   syncCapabilityStrip({ agentState: { mode, running, active } });
 }
 
@@ -814,8 +860,7 @@ let cruiseSwEncodeBadSinceMs = 0;
 let cruiseSwEncodeGoodSinceMs = 0;
 let cruiseSwEncodeWarnActive = false;
 let lastAppliedVideoParams = null;
-let lastSyncedClipboardText = '';
-let hostClipboardBaselineCaptured = false;
+const hostClipboardSync = createClipboardSyncController();
 let syncingClipboardPending = false;
 let lastPliHandledAt = 0;
 let disconnectGraceTimer = null;
@@ -825,7 +870,7 @@ let hostElevatedConnected = false;
 let secureDesktopRecoverTimer = null;
 
 const abr = createAbrController();
-let activeSessionEngine = createStreamEngine(ENGINE_MODES.CRUISE);
+let activeSessionEngine = createStreamEngine(ENGINE_MODES.CRUISE, { abr });
 let activeRelayMaxBitrateKbps = null;
 let activeSessionCapReason = null;
 let activeSessionTargetFps = 60;
@@ -874,7 +919,7 @@ function setActiveSessionEngine(mode) {
   if (activeSessionEngine && typeof activeSessionEngine.dispose === 'function') {
     activeSessionEngine.dispose();
   }
-  activeSessionEngine = createStreamEngine(normalized);
+  activeSessionEngine = createStreamEngine(normalized, { abr });
   activeSessionCapReason = null;
   if (normalized === ENGINE_MODES.MACH && isIdleThrottled) {
     isIdleThrottled = false;
@@ -2171,16 +2216,9 @@ function startRtcStatsMonitor() {
           .readClipboard()
           .then((clipRes) => {
             const txt = clipRes && typeof clipRes.text === 'string' ? clipRes.text : '';
-            const normTxt = String(txt || '').replace(/\r\n/g, '\n');
-            if (!hostClipboardBaselineCaptured) {
-              // B4-3: Silently record initial clipboard baseline on first poll so connecting never auto-pushes stale text.
-              lastSyncedClipboardText = normTxt;
-              hostClipboardBaselineCaptured = true;
-              return;
-            }
-            if (normTxt && normTxt !== lastSyncedClipboardText && reliableDc && reliableDc.readyState === 'open') {
-              lastSyncedClipboardText = normTxt;
-              reliableDc.send(JSON.stringify({ t: 'clip:data', text: txt, auto: true }));
+            const evalRes = hostClipboardSync.evaluateHostPoll(txt);
+            if (evalRes.shouldPush && reliableDc && reliableDc.readyState === 'open') {
+              reliableDc.send(JSON.stringify({ t: 'clip:data', text: evalRes.text, auto: true }));
             }
           })
           .catch(() => {})
@@ -2224,8 +2262,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   isIdleThrottled = false;
   resetAdaptiveBitrate();
   lastRemoteInputAt = Date.now();
-  lastSyncedClipboardText = '';
-  hostClipboardBaselineCaptured = false;
+  hostClipboardSync.reset();
   if (!preserveSessionPolicy) {
     activeSessionEphemeral = false;
     activeSessionMediaMode = 'av';
@@ -3978,9 +4015,8 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'clip:push') {
         if (!activeSessionCapabilities.clipboardSync) return;
-        const normalizedText = String(data.text || '').replace(/\r\n/g, '\n');
-        // B4-3: Update lastSyncedClipboardText before writing so the host auto-poll never echoes it back.
-        lastSyncedClipboardText = normalizedText;
+        // B4-3: Update clipboard sync baseline before writing so host auto-poll never echoes it back.
+        hostClipboardSync.recordInbound(data.text);
         await window.airdeskAPI.writeClipboard(data.text);
       } else if (data.t === 'clip:pull') {
         if (!activeSessionCapabilities.clipboardSync) return;
@@ -3997,7 +4033,7 @@ async function handleOffer(remoteSdp) {
         }
         const res = await window.airdeskAPI.readClipboard();
         const pulledText = String((res && res.text) || '');
-        lastSyncedClipboardText = pulledText.replace(/\r\n/g, '\n');
+        hostClipboardSync.recordPulled(pulledText);
         if (dc.readyState === 'open') dc.send(JSON.stringify({ t: 'clip:data', text: pulledText }));
       } else if (data.t === 'audio:set') {
         if (!currentControlEnabled) {
@@ -4029,7 +4065,7 @@ async function handleOffer(remoteSdp) {
         }
       } else if (data.t === 'display:modes_req') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeRequest === 'function') {
-          const reqDisplayId = String(data.displayId || activeDisplayId || '');
+          const reqDisplayId = String(data.displayId || (displaySelect && displaySelect.value) || '');
           const res = await window.airdeskAPI.displayModeRequest({
             displayId: reqDisplayId,
             deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
@@ -4049,7 +4085,7 @@ async function handleOffer(remoteSdp) {
       } else if (data.t === 'display:set_mode') {
         if (window.airdeskAPI && typeof window.airdeskAPI.displayModeSet === 'function') {
           const res = await window.airdeskAPI.displayModeSet({
-            displayId: data.displayId || activeDisplayId,
+            displayId: String(data.displayId || (displaySelect && displaySelect.value) || ''),
             deviceName: typeof data.deviceName === 'string' ? data.deviceName : '',
             width: Number(data.width),
             height: Number(data.height),
@@ -5236,22 +5272,24 @@ async function init() {
     };
   }
   async function writeTextToClipboardSafe(text) {
+    if (window.airdeskAPI && typeof window.airdeskAPI.viewerWriteClipboard === 'function') {
+      try {
+        const res = await window.airdeskAPI.viewerWriteClipboard(String(text || ''));
+        if (res && res.ok) return true;
+      } catch {}
+    }
     if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
       try {
         await navigator.clipboard.writeText(text);
         return true;
       } catch {}
     }
-    if (window.airdeskAPI && typeof window.airdeskAPI.writeClipboard === 'function') {
-      await window.airdeskAPI.writeClipboard(text);
-      return true;
-    }
     return false;
   }
   async function readTextFromClipboardSafe() {
-    if (window.airdeskAPI && typeof window.airdeskAPI.readClipboard === 'function') {
+    if (window.airdeskAPI && typeof window.airdeskAPI.viewerReadClipboard === 'function') {
       try {
-        const res = await window.airdeskAPI.readClipboard();
+        const res = await window.airdeskAPI.viewerReadClipboard();
         if (typeof res === 'string') return res;
         if (res && typeof res.text === 'string') return res.text;
       } catch {}
@@ -5366,8 +5404,10 @@ async function init() {
           label: cachedHostname || 'AirDesk Desktop',
           role: 'viewer',
         });
-        await writeTextToClipboardSafe(token);
-        if (isLoopbackRelayUrl(targetUrl)) {
+        const copied = await writeTextToClipboardSafe(token);
+        if (!copied) {
+          showNotice('写入剪贴板失败，请重试或手动复制中继地址');
+        } else if (isLoopbackRelayUrl(targetUrl)) {
           showNotice('已复制控制端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
         } else {
           showNotice('已复制控制端分享口令（不含访问密钥，附带本机 Host ID，可安全发给控制端）');
@@ -5394,8 +5434,10 @@ async function init() {
           label: cachedHostname || 'AirDesk Desktop',
           role: 'host',
         });
-        await writeTextToClipboardSafe(token);
-        if (isLoopbackRelayUrl(targetUrl)) {
+        const copied = await writeTextToClipboardSafe(token);
+        if (!copied) {
+          showNotice('写入剪贴板失败，请重试或手动复制中继地址');
+        } else if (isLoopbackRelayUrl(targetUrl)) {
           showNotice('已复制被控端分享口令，但当前地址为本机 127.0.0.1（其他电脑无法访问），请先开启 Tailscale Funnel 公网端口或填入公网地址');
         } else {
           showNotice('已复制被控端分享口令（注意：包含中继访问密钥，仅限发给信任的被控端电脑）');
@@ -5619,6 +5661,7 @@ async function init() {
         capabilities: buildHostSessionCapabilities(false),
       });
       await syncSessionCapabilitiesToMain();
+      let needsReconnectForAgent = false;
       if (hostAgentRpc.isOpen()) {
         hostAgentRpc
           .sendHello({
@@ -5626,15 +5669,107 @@ async function init() {
             mediaMode: activeSessionMediaMode,
           })
           .catch(() => {});
+      } else if (
+        activeSessionCapabilities.agentBridge !== 'off' &&
+        !activeSessionEphemeral &&
+        pc &&
+        pc.connectionState !== 'closed'
+      ) {
+        needsReconnectForAgent = true;
       }
       renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
-      showNotice('已将 AI 远程代理通道设为：' + currentHostAgentBridgeMode);
+      showNotice(
+        needsReconnectForAgent
+          ? `已将 AI 远程代理通道设为：${currentHostAgentBridgeMode}（当前已连接会话需断开重连后生效）`
+          : '已将 AI 远程代理通道设为：' + currentHostAgentBridgeMode
+      );
     };
   }
   if (agentAllowedRootsInput) {
     agentAllowedRootsInput.value = Array.isArray(hostSettings.agentAllowedRoots)
       ? hostSettings.agentAllowedRoots.join(', ')
       : '';
+  }
+  if (agentCmdAllowlistInput) {
+    agentCmdAllowlistInput.value = Array.isArray(hostSettings.agentCommandAllowlist)
+      ? hostSettings.agentCommandAllowlist.join(', ')
+      : '';
+  }
+  if (agentAutoPauseOnOverrideCheck) {
+    agentAutoPauseOnOverrideCheck.checked = hostSettings.agentAutoPauseOnOverride !== false;
+    agentAutoPauseOnOverrideCheck.onchange = async () => {
+      await window.airdeskAPI.updateHostSettings({
+        agentAutoPauseOnOverride: Boolean(agentAutoPauseOnOverrideCheck.checked),
+      });
+    };
+  }
+  if (btnApplyAgentPreset && agentPresetSelect) {
+    btnApplyAgentPreset.onclick = async () => {
+      const presetId = agentPresetSelect.value;
+      const presetMap = {
+        readonly_inspect: { mode: 'readonly', cmdList: [] },
+        project_confirm: { mode: 'confirm', cmdList: [] },
+        project_build: {
+          mode: 'full',
+          cmdList: ['npm', 'npx', 'node', 'pnpm', 'yarn', 'git', 'flutter', 'dart', 'dotnet', 'cmake', 'pytest', 'python', 'cargo', 'go'],
+        },
+        full_dev: { mode: 'full', cmdList: [] },
+      };
+      const picked = presetMap[presetId] || presetMap.project_confirm;
+      const roots = agentAllowedRootsInput
+        ? agentAllowedRootsInput.value.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      const res = await window.airdeskAPI.updateHostSettings({
+        agentBridgeMode: picked.mode,
+        agentAllowedRoots: roots,
+        agentCommandAllowlist: picked.cmdList,
+      });
+      if (res && res.settings) {
+        if (agentBridgeModeSelect) {
+          agentBridgeModeSelect.value = res.settings.agentBridgeMode;
+          if (typeof agentBridgeModeSelect.onchange === 'function') {
+            await agentBridgeModeSelect.onchange();
+          }
+        }
+        if (agentCmdAllowlistInput && Array.isArray(res.settings.agentCommandAllowlist)) {
+          agentCmdAllowlistInput.value = res.settings.agentCommandAllowlist.join(', ');
+        }
+      }
+      showNotice('已应用 AI 工作区安全模板：' + presetId);
+    };
+  }
+  if (btnSaveAgentCmdAllowlist && agentCmdAllowlistInput) {
+    btnSaveAgentCmdAllowlist.onclick = async () => {
+      const cmdList = agentCmdAllowlistInput.value
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await window.airdeskAPI.updateHostSettings({ agentCommandAllowlist: cmdList });
+      if (res && res.settings && Array.isArray(res.settings.agentCommandAllowlist)) {
+        agentCmdAllowlistInput.value = res.settings.agentCommandAllowlist.join(', ');
+      }
+      showNotice(
+        cmdList.length === 0
+          ? '已清空命令白名单（恢复为按通道模式控制）'
+          : '已保存 AI 命令前缀白名单（' + cmdList.length + ' 项，已禁用 Shell 串联符绕过）'
+      );
+    };
+  }
+  if (btnAgentPauseToggle) {
+    btnAgentPauseToggle.onclick = async () => {
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentSetPaused === 'function') {
+        const nextPaused = !lastAgentPausedState;
+        await window.airdeskAPI.agentSetPaused(nextPaused, nextPaused ? 'manual_ui_pause' : 'manual_ui_resume');
+        showNotice(nextPaused ? '已暂停 AI 写入与新命令执行' : '已恢复 AI 执行通道');
+      }
+    };
+  }
+  if (btnAgentProgressStop) {
+    btnAgentProgressStop.onclick = async () => {
+      if (btnKillAgentJobs && typeof btnKillAgentJobs.onclick === 'function') {
+        await btnKillAgentJobs.onclick();
+      }
+    };
   }
   if (btnSaveAgentRoots && agentAllowedRootsInput) {
     btnSaveAgentRoots.onclick = async () => {
@@ -5798,8 +5933,45 @@ async function init() {
         const detailText = req.detail ? ` ｜ ${req.detail}` : '';
         agentConfirmMeta.textContent = `工具：${req.tool || 'unknown'} ｜ 来源：${req.caller || 'remote'}${detailText}`;
       }
+      if (agentConfirmRiskBanner) {
+        const flags = req.risk && Array.isArray(req.risk.flags) ? req.risk.flags : [];
+        if (flags.length > 0) {
+          agentConfirmRiskBanner.className =
+            'confirm-risk-banner' + (req.risk.level === 'high' ? '' : ' is-warn');
+          agentConfirmRiskBanner.textContent =
+            (req.risk.level === 'high' ? '高风险提示：' : '注意：') +
+            flags.map((f) => f.label).join(' · ');
+          agentConfirmRiskBanner.style.display = 'block';
+        } else {
+          agentConfirmRiskBanner.style.display = 'none';
+          agentConfirmRiskBanner.textContent = '';
+        }
+      }
       if (agentConfirmTarget) {
-        agentConfirmTarget.textContent = String(req.target || '(无目标摘要)');
+        const suffix = req.targetTruncated ? '\n... [命令超过 16KB 已截断展示]' : '';
+        agentConfirmTarget.textContent = String(req.target || '(无目标摘要)') + suffix;
+      }
+      if (agentConfirmDiff) {
+        agentConfirmDiff.textContent = '';
+        const diffLines = req.diffPreview && Array.isArray(req.diffPreview.lines) ? req.diffPreview.lines : [];
+        if (diffLines.length > 0) {
+          for (const dl of diffLines) {
+            const lineEl = document.createElement('div');
+            lineEl.className =
+              'confirm-diff-line ' + (dl.kind === 'add' ? 'is-add' : dl.kind === 'del' ? 'is-del' : 'is-meta');
+            lineEl.textContent = String(dl.text || '');
+            agentConfirmDiff.appendChild(lineEl);
+          }
+          if (req.diffPreview.truncated) {
+            const moreEl = document.createElement('div');
+            moreEl.className = 'confirm-diff-line is-meta';
+            moreEl.textContent = `... 变更较多已折叠预览（共 -${req.diffPreview.removedLines} / +${req.diffPreview.addedLines} 行）`;
+            agentConfirmDiff.appendChild(moreEl);
+          }
+          agentConfirmDiff.style.display = 'block';
+        } else {
+          agentConfirmDiff.style.display = 'none';
+        }
       }
       const updateCountdown = () => {
         const leftSec = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
@@ -6289,6 +6461,102 @@ if (!IS_VIEWER_POPOUT) {
   if (btnQuickDiag && btnExportDiagBundle) {
     btnQuickDiag.onclick = () => {
       btnExportDiagBundle.click();
+    };
+  }
+
+  const btnCheckUpdate = document.getElementById('btnCheckUpdate');
+  const btnOpenReleaseDownload = document.getElementById('btnOpenReleaseDownload');
+  const updateStatusText = document.getElementById('updateStatusText');
+  let latestReleaseDownloadUrl = '';
+  if (btnCheckUpdate) {
+    btnCheckUpdate.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.checkUpdate !== 'function') return;
+      btnCheckUpdate.disabled = true;
+      if (updateStatusText) updateStatusText.textContent = '正在检查 GitHub Releases 最新版本...';
+      try {
+        const res = await window.airdeskAPI.checkUpdate();
+        if (res && res.ok) {
+          if (res.hasUpdate) {
+            latestReleaseDownloadUrl = res.downloadUrl || res.releaseUrl || '';
+            if (updateStatusText) {
+              updateStatusText.textContent = `发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}）`;
+            }
+            if (btnOpenReleaseDownload) btnOpenReleaseDownload.style.display = latestReleaseDownloadUrl ? 'inline-flex' : 'none';
+          } else {
+            latestReleaseDownloadUrl = '';
+            if (updateStatusText) {
+              updateStatusText.textContent = `当前已是最新版本（v${res.currentVersion}）`;
+            }
+            if (btnOpenReleaseDownload) btnOpenReleaseDownload.style.display = 'none';
+          }
+        } else {
+          if (updateStatusText) updateStatusText.textContent = `检查更新失败：${(res && res.error) || '网络不可达'}`;
+        }
+      } catch (err) {
+        if (updateStatusText) updateStatusText.textContent = `检查更新异常：${err.message}`;
+      } finally {
+        btnCheckUpdate.disabled = false;
+      }
+    };
+  }
+  if (btnOpenReleaseDownload) {
+    btnOpenReleaseDownload.onclick = () => {
+      if (latestReleaseDownloadUrl && window.airdeskAPI && typeof window.airdeskAPI.openReleaseUrl === 'function') {
+        window.airdeskAPI.openReleaseUrl(latestReleaseDownloadUrl).catch(() => {});
+      }
+    };
+  }
+
+  const backupPassphraseInput = document.getElementById('backupPassphraseInput');
+  const btnExportConfigBackup = document.getElementById('btnExportConfigBackup');
+  const btnImportConfigBackup = document.getElementById('btnImportConfigBackup');
+  const backupStatusText = document.getElementById('backupStatusText');
+  if (btnExportConfigBackup) {
+    btnExportConfigBackup.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.exportConfigBackup !== 'function') return;
+      const pass = backupPassphraseInput ? backupPassphraseInput.value : '';
+      if (!pass || pass.length < 8) {
+        if (backupStatusText) backupStatusText.textContent = '请先输入至少 8 位加密口令';
+        return;
+      }
+      btnExportConfigBackup.disabled = true;
+      try {
+        const res = await window.airdeskAPI.exportConfigBackup(pass);
+        if (res && res.canceled) {
+          if (backupStatusText) backupStatusText.textContent = '已取消导出';
+        } else if (res && res.ok) {
+          if (backupStatusText) backupStatusText.textContent = `已加密导出（${res.hostsCount || 0} 台主机）：${res.filePath || ''}`;
+          showNotice('加密配置备份已导出');
+        } else {
+          if (backupStatusText) backupStatusText.textContent = `导出失败：${(res && res.error) || '未知错误'}`;
+        }
+      } finally {
+        btnExportConfigBackup.disabled = false;
+      }
+    };
+  }
+  if (btnImportConfigBackup) {
+    btnImportConfigBackup.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.importConfigBackup !== 'function') return;
+      const pass = backupPassphraseInput ? backupPassphraseInput.value : '';
+      if (!pass || pass.length < 8) {
+        if (backupStatusText) backupStatusText.textContent = '请先输入至少 8 位解密口令';
+        return;
+      }
+      btnImportConfigBackup.disabled = true;
+      try {
+        const res = await window.airdeskAPI.importConfigBackup(pass);
+        if (res && res.canceled) {
+          if (backupStatusText) backupStatusText.textContent = '已取消导入';
+        } else if (res && res.ok) {
+          if (backupStatusText) backupStatusText.textContent = `已解密导入 ${res.importedHosts || 0} 台主机与配置（建议重开界面生效）`;
+          showNotice('加密配置已导入');
+        } else {
+          if (backupStatusText) backupStatusText.textContent = `导入失败：${(res && res.error) || '口令错误或文件损坏'}`;
+        }
+      } finally {
+        btnImportConfigBackup.disabled = false;
+      }
     };
   }
 

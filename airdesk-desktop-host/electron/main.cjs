@@ -42,7 +42,9 @@ const { discoverLanHosts } = require('./modules/lan-discovery.cjs');
 const { sendWakeOnLan, isAllowedWolBroadcast, pickPrimaryPhysicalMac } = require('./modules/wol.cjs');
 const { createSecretCodec } = require('./modules/secret-codec.cjs');
 const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
-const { createAgentExecutor } = require('./modules/agent-executor.cjs');
+const { createAgentExecutor, normalizeScreenshotCrop } = require('./modules/agent-executor.cjs');
+const { checkGithubReleaseUpdate, isAllowedGithubReleaseUrl } = require('./modules/release-updater.cjs');
+const { exportEncryptedBackup, importEncryptedBackup } = require('./modules/config-backup.cjs');
 const { createMcpServer } = require('./modules/mcp-server.cjs');
 const {
   readClipboardImagePng,
@@ -323,6 +325,15 @@ const helperManager = createNativeHelperManager({
     if (typeof privacyCurtain !== 'undefined' && privacyCurtain) {
       privacyCurtain.disable('physical_mouse_override');
     }
+    if (typeof agentExecutor !== 'undefined' && agentExecutor && typeof agentExecutor.getStatus === 'function') {
+      try {
+        const hs = trustStore.getHostSettings();
+        const st = agentExecutor.getStatus();
+        if (hs && hs.agentAutoPauseOnOverride !== false && !st.paused && (st.activeExecs > 0 || st.runningJobs > 0)) {
+          agentExecutor.setPaused(true, 'physical_mouse_override');
+        }
+      } catch {}
+    }
   },
   onSecureDesktop: (active) => {
     if (active && typeof privacyCurtain !== 'undefined' && privacyCurtain) {
@@ -429,13 +440,21 @@ function getEffectiveAgentPolicy() {
   const settings = trustStore.getHostSettings();
   const sess = sessionCapabilities.get();
   if (!hasActiveSession || sess.ephemeral) {
-    return { mode: 'off', allowedRoots: settings.agentAllowedRoots };
+    return {
+      mode: 'off',
+      allowedRoots: settings.agentAllowedRoots,
+      allowedCommandPrefixes: settings.agentCommandAllowlist || [],
+    };
   }
   const hostMode = settings.agentBridgeMode || 'off';
   const sessMode = (sess.capabilities && sess.capabilities.agentBridge) || 'off';
   const minRank = Math.min(AGENT_MODE_RANK[hostMode] || 0, AGENT_MODE_RANK[sessMode] || 0);
   const mode = minRank === 3 ? 'full' : minRank === 2 ? 'confirm' : minRank === 1 ? 'readonly' : 'off';
-  return { mode, allowedRoots: settings.agentAllowedRoots };
+  return {
+    mode,
+    allowedRoots: settings.agentAllowedRoots,
+    allowedCommandPrefixes: settings.agentCommandAllowlist || [],
+  };
 }
 
 const agentAuditLogger = createAgentAuditLogger({
@@ -516,7 +535,7 @@ const agentExecutor = createAgentExecutor({
   getPolicy: getEffectiveAgentPolicy,
   userDataDir: app.getPath('userData'),
   auditLogger: agentAuditLogger,
-  requestToolApproval: ({ confirmId, reqId, tool, target, detail, caller, timeoutMs, signal }) =>
+  requestToolApproval: ({ confirmId, reqId, tool, target, targetTruncated, detail, risk, diffPreview, caller, timeoutMs, signal }) =>
     new Promise((resolve) => {
       if (!mainWindow || mainWindow.isDestroyed()) {
         resolve({ approved: false, code: 'CONFIRM_DENIED', reason: 'Host window unavailable' });
@@ -558,12 +577,15 @@ const agentExecutor = createAgentExecutor({
         reqId,
         tool,
         target,
+        targetTruncated: Boolean(targetTruncated),
         detail,
+        risk: risk || null,
+        diffPreview: diffPreview || null,
         caller,
         timeoutMs,
       });
     }),
-  captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75 } = {}) => {
+  captureScreenshot: async ({ displayId = '', maxWidth = 1280, quality = 75, crop = null } = {}) => {
     try {
       const targetHeight = Math.round((maxWidth * 9) / 16);
       const sources = await desktopCapturer.getSources({
@@ -578,12 +600,19 @@ const agentExecutor = createAgentExecutor({
       const picked =
         (displayId && sources.find((s) => s.id === displayId || String(s.display_id) === String(displayId))) ||
         sources[0];
-      const jpegBuf = picked.thumbnail.toJPEG(quality);
-      const size = picked.thumbnail.getSize();
+      const fullSize = picked.thumbnail.getSize();
+      const cropRect = crop ? normalizeScreenshotCrop(crop, fullSize.width, fullSize.height) : null;
+      const outImg = cropRect && typeof picked.thumbnail.crop === 'function' ? picked.thumbnail.crop(cropRect) : picked.thumbnail;
+      const jpegBuf = outImg.toJPEG(quality);
+      const size = outImg.getSize();
       return {
         mimeType: 'image/jpeg',
         width: size.width,
         height: size.height,
+        fullWidth: fullSize.width,
+        fullHeight: fullSize.height,
+        cropped: Boolean(cropRect),
+        cropRect: cropRect || null,
         displayId: picked.id,
         bytes: jpegBuf.length,
         dataBase64: jpegBuf.toString('base64'),
@@ -1757,6 +1786,7 @@ ipcMain.handle('airdesk:create-password-challenge', (event, opts) => {
   const safe = opts && typeof opts === 'object' ? opts : {};
   return trustStore.createPasswordChallenge({
     challengeId: typeof safe.challengeId === 'string' ? safe.challengeId : '',
+    clientIp: typeof safe.ipMasked === 'string' ? safe.ipMasked : (typeof safe.clientIp === 'string' ? safe.clientIp : ''),
   });
 });
 
@@ -1956,6 +1986,12 @@ ipcMain.handle('airdesk:agent-get-status', (event) => {
   return agentExecutor.getStatus();
 });
 
+ipcMain.handle('airdesk:agent-set-paused', (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  return agentExecutor.setPaused(Boolean(p.paused), typeof p.reason === 'string' ? p.reason : 'manual_ui');
+});
+
 ipcMain.handle('airdesk:agent-audit-recent', (event, limit) => {
   validateIpcSender(event, 'host');
   const cap = Math.max(1, Math.min(50, Number(limit) || 20));
@@ -2091,6 +2127,99 @@ ipcMain.handle('airdesk:proxy-tun-rollback', (event) => {
     return proxyTunHelper.rollbackLatestClashVerge();
   } catch (err) {
     return { ok: false, code: 'ROLLBACK_FAILED', error: (err && err.message) || String(err) };
+  }
+});
+
+ipcMain.handle('airdesk:check-update', async (event) => {
+  validateIpcSender(event, 'host');
+  return checkGithubReleaseUpdate({
+    currentVersion: APP_VERSION,
+    platform: process.platform,
+  });
+});
+
+ipcMain.handle('airdesk:open-release-url', async (event, rawUrl) => {
+  validateIpcSender(event, 'host');
+  if (!isAllowedGithubReleaseUrl(rawUrl)) {
+    return { ok: false, error: '非法发布页链接' };
+  }
+  await shell.openExternal(rawUrl);
+  return { ok: true };
+});
+
+ipcMain.handle('airdesk:config-export-backup', async (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const passphrase = typeof p.passphrase === 'string' ? p.passphrase : '';
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
+  let envelope;
+  try {
+    envelope = exportEncryptedBackup({
+      passphrase,
+      hosts: viewerStore.listHosts(),
+      prefs: viewerStore.getPrefs(),
+      lastEndpoint: viewerStore.getLastEndpoint(),
+      hostSettings: trustStore.getHostSettings(),
+      appVersion: APP_VERSION,
+    });
+  } catch (err) {
+    return { ok: false, code: (err && err.code) || 'EXPORT_FAILED', error: (err && err.message) || String(err) };
+  }
+  const defaultDir = (() => {
+    try {
+      return app.getPath('desktop');
+    } catch {
+      return os.homedir();
+    }
+  })();
+  const stamp = new Date().toISOString().slice(0, 10);
+  const saveRes = await dialog.showSaveDialog(win, {
+    title: '导出 AirDesk 加密配置备份',
+    defaultPath: path.join(defaultDir, `airdesk-config-backup-${stamp}.airdesk-backup.json`),
+    filters: [{ name: 'AirDesk 加密备份 (*.json)', extensions: ['json'] }],
+  });
+  if (saveRes.canceled || !saveRes.filePath) {
+    return { ok: false, canceled: true };
+  }
+  const content = JSON.stringify(envelope, null, 2);
+  fs.writeFileSync(saveRes.filePath, content, { encoding: 'utf8', mode: 0o600 });
+  return { ok: true, filePath: saveRes.filePath, bytes: Buffer.byteLength(content, 'utf8'), hostsCount: viewerStore.listHosts().length };
+});
+
+ipcMain.handle('airdesk:config-import-backup', async (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const passphrase = typeof p.passphrase === 'string' ? p.passphrase : '';
+  const win = BrowserWindow.fromWebContents(event.sender) || mainWindow || null;
+  const openRes = await dialog.showOpenDialog(win, {
+    title: '选择 AirDesk 加密配置备份文件',
+    properties: ['openFile'],
+    filters: [{ name: 'AirDesk 加密备份 (*.json)', extensions: ['json'] }],
+  });
+  if (openRes.canceled || !openRes.filePaths || !openRes.filePaths[0]) {
+    return { ok: false, canceled: true };
+  }
+  try {
+    const raw = fs.readFileSync(openRes.filePaths[0], 'utf8');
+    const restored = importEncryptedBackup({ envelope: raw, passphrase });
+    let importedHosts = 0;
+    for (const h of restored.hosts) {
+      if (h && typeof h === 'object' && (h.hostId || h.lastLanIp)) {
+        viewerStore.upsertHost(h);
+        importedHosts += 1;
+      }
+    }
+    if (restored.prefs) viewerStore.updatePrefs(restored.prefs);
+    if (restored.lastEndpoint) viewerStore.saveLastEndpoint(restored.lastEndpoint);
+    if (restored.hostSettings) trustStore.updateHostSettings(restored.hostSettings);
+    return {
+      ok: true,
+      importedHosts,
+      exportedAt: restored.exportedAt,
+      appVersion: restored.appVersion,
+    };
+  } catch (err) {
+    return { ok: false, code: (err && err.code) || 'IMPORT_FAILED', error: (err && err.message) || String(err) };
   }
 });
 

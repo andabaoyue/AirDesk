@@ -50,6 +50,75 @@ class _PrevInSnap {
   });
 }
 
+/// Returns true when [rawHost] resolves to a zero-cellular local/USB direct target
+/// (loopback, RFC1918 private LAN, or link-local), while explicitly excluding
+/// Tailscale/CGNAT (100.64.0.0/10, fd7a:115c:a1e0::/48) and public addresses.
+bool isZeroCellularDirectHost(String? rawHost) {
+  var s = (rawHost ?? '').trim().toLowerCase();
+  if (s.isEmpty) return false;
+  // Strip optional URL scheme and path
+  final schemeIdx = s.indexOf('://');
+  if (schemeIdx >= 0) {
+    s = s.substring(schemeIdx + 3);
+  }
+  final slashIdx = s.indexOf('/');
+  if (slashIdx >= 0) {
+    s = s.substring(0, slashIdx);
+  }
+  // Unwrap bracketed IPv6 with optional :port, e.g. [::1]:47825
+  if (s.startsWith('[')) {
+    final endBracket = s.indexOf(']');
+    if (endBracket > 1) {
+      s = s.substring(1, endBracket);
+    }
+  } else {
+    // Strip :port for IPv4 / hostname (single colon only; preserve IPv6 literals)
+    final firstColon = s.indexOf(':');
+    final lastColon = s.lastIndexOf(':');
+    if (firstColon > 0 && firstColon == lastColon) {
+      s = s.substring(0, firstColon);
+    }
+  }
+  // Strip IPv6 zone identifier (e.g. fe80::1%wlan0)
+  final pctIdx = s.indexOf('%');
+  if (pctIdx >= 0) {
+    s = s.substring(0, pctIdx);
+  }
+  if (s.startsWith('::ffff:')) {
+    s = s.substring(7);
+  }
+  if (s == 'localhost' || s == '::1' || s == '0:0:0:0:0:0:0:1') {
+    return true;
+  }
+  if (s.startsWith('fd7a:115c:a1e0:')) {
+    return false;
+  }
+  if (s.startsWith('fe80:') ||
+      s.startsWith('fe9') ||
+      s.startsWith('fea') ||
+      s.startsWith('feb')) {
+    return s.contains(':');
+  }
+  final parts = s.split('.');
+  if (parts.length == 4) {
+    final octets = <int>[];
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return false;
+      octets.add(n);
+    }
+    final a = octets[0];
+    final b = octets[1];
+    if (a == 127) return true; // Loopback / USB adb reverse
+    if (a == 10) return true; // RFC1918 10.0.0.0/8
+    if (a == 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+    if (a == 192 && b == 168) return true; // RFC1918 192.168.0.0/16
+    if (a == 169 && b == 254) return true; // Link-local / USB RNDIS
+    return false;
+  }
+  return false;
+}
+
 class WebRtcSessionService extends ChangeNotifier {
   final StorageService storage;
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
@@ -487,16 +556,20 @@ class WebRtcSessionService extends ChangeNotifier {
     final guardEnabled = await storage.getMachTrafficGuardEnabled();
     if (!guardEnabled) return;
     final isCellular = await NativeBridge.isOnCellularNetwork();
-    if (!isCellular && !routeIsRelay) return;
+    final isRelaySignaling = (_activeSignalingUrl?.trim() ?? '').isNotEmpty;
+    final exemptCellular =
+        !routeIsRelay && !isRelaySignaling && isZeroCellularDirectHost(_activeHostIp);
+    final effectiveCellular = exemptCellular ? false : isCellular;
+    if (!effectiveCellular && !routeIsRelay) return;
     final kbps = currentMachCaps?.maxBitrateKbps ?? machConfig.maxBitrateKbps;
     final estMbPerMin = ((kbps * 60) / 8000).round().clamp(30, 999);
-    final reasonLabel = isCellular && routeIsRelay
+    final reasonLabel = effectiveCellular && routeIsRelay
         ? '移动蜂窝网络 + TURN 中继'
-        : (isCellular ? '移动蜂窝网络 (4G/5G)' : '公网 TURN 中继');
+        : (effectiveCellular ? '移动蜂窝网络 (4G/5G)' : '公网 TURN 中继');
     machTrafficGuardPrompt = MachTrafficGuardPrompt(
       estimatedMbPerMin: estMbPerMin,
       reasonLabel: reasonLabel,
-      isCellular: isCellular,
+      isCellular: effectiveCellular,
       isRelay: routeIsRelay,
     );
     notifyListeners();

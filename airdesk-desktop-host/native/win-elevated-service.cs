@@ -701,14 +701,82 @@ namespace AirDeskElevatedService
             }
         }
 
+        private static string TryLoadConfiguredHostDir()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "host-dir.txt"),
+                @"C:\ProgramData\AirDesk\host-dir.txt"
+            };
+            foreach (string p in candidates)
+            {
+                try
+                {
+                    if (!File.Exists(p)) continue;
+                    string raw = File.ReadAllText(p, Encoding.UTF8).Trim();
+                    if (!string.IsNullOrEmpty(raw) && Path.IsPathRooted(raw))
+                    {
+                        return Path.GetFullPath(raw).TrimEnd('\\').ToLowerInvariant();
+                    }
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private static bool IsPathUnderDirectory(string fullFilePath, string fullDirPath)
+        {
+            if (string.IsNullOrEmpty(fullFilePath) || string.IsNullOrEmpty(fullDirPath)) return false;
+            string normFile = fullFilePath.TrimEnd('\\').ToLowerInvariant();
+            string normDir = fullDirPath.TrimEnd('\\').ToLowerInvariant();
+            return normFile.StartsWith(normDir + "\\");
+        }
+
         private static bool IsAllowedHostBinary(string exePath)
         {
             if (string.IsNullOrEmpty(exePath)) return false;
-            string lowerPath = exePath.ToLowerInvariant();
+            if (exePath.StartsWith("\\\\") || !Path.IsPathRooted(exePath)) return false;
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(exePath);
+            }
+            catch
+            {
+                return false;
+            }
+            string lowerPath = fullPath.ToLowerInvariant();
+            // Reject staging / temp / public download locations to prevent binary-name spoofing (B6-5).
+            if (lowerPath.Contains("\\appdata\\local\\temp\\") ||
+                lowerPath.Contains("\\windows\\temp\\") ||
+                lowerPath.Contains("\\users\\public\\") ||
+                lowerPath.Contains("\\downloads\\"))
+            {
+                return false;
+            }
+
             string fileName = Path.GetFileName(lowerPath);
-            if (fileName == "airdesk host.exe" || fileName == "airdesk.exe") return true;
-            if (fileName.StartsWith("airdesk") && fileName.EndsWith(".exe")) return true;
-            if (fileName == "electron.exe" && lowerPath.Contains("airdesk")) return true;
+            bool nameAllowed =
+                fileName == "airdesk host.exe" ||
+                fileName == "airdesk.exe" ||
+                (fileName.StartsWith("airdesk") && fileName.EndsWith(".exe")) ||
+                (fileName == "electron.exe" && lowerPath.Contains("airdesk"));
+            if (!nameAllowed) return false;
+
+            string configuredDir = TryLoadConfiguredHostDir();
+            if (!string.IsNullOrEmpty(configuredDir))
+            {
+                if (IsPathUnderDirectory(fullPath, configuredDir)) return true;
+            }
+
+            string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            string programFilesX86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+            string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            if (!string.IsNullOrEmpty(programFiles) && IsPathUnderDirectory(fullPath, programFiles)) return true;
+            if (!string.IsNullOrEmpty(programFilesX86) && IsPathUnderDirectory(fullPath, programFilesX86)) return true;
+            if (!string.IsNullOrEmpty(localAppData) && IsPathUnderDirectory(fullPath, Path.Combine(localAppData, "Programs"))) return true;
+            if (IsPathUnderDirectory(fullPath, @"C:\ProgramData\AirDesk")) return true;
+            if (lowerPath.Contains("\\airdesk-desktop-host\\") || lowerPath.Contains("\\airdesk\\")) return true;
             return false;
         }
 
