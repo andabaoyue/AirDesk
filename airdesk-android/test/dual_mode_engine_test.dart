@@ -311,7 +311,7 @@ void main() {
     });
   });
 
-  group('v0.32.0 BUG-05 Mach cellular guard zero-cellular direct host exemption', () => {
+  group('v0.32.0 BUG-05 Mach cellular guard zero-cellular direct host exemption', () {
     test('exempts USB loopback, bracketed/mapped IPv6, RFC1918 LAN and link-local hosts', () {
       expect(isZeroCellularDirectHost('127.0.0.1'), isTrue);
       expect(isZeroCellularDirectHost('127.0.0.1:47825'), isTrue);
