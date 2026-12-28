@@ -109,7 +109,10 @@ class JitterBufferGuard {
     final profile = profileOverride ?? (isWan ? JitterBufferProfile.wan : JitterBufferProfile.lan);
     final softCooldown = profile.softCooldownMs > 0 ? profile.softCooldownMs : _softCooldownMs;
     final hardCooldown = profile.hardCooldownMs > 0 ? profile.hardCooldownMs : _hardCooldownMs;
-    final observedMs = (jbMs ?? 0) > (jbTargetMs ?? 0) ? (jbMs ?? 0) : (jbTargetMs ?? 0);
+    final realJbClean = jbMs != null && jbMs >= 0 && jbMs <= 30;
+    final observedMs = realJbClean
+        ? jbMs
+        : ((jbMs ?? 0) > (jbTargetMs ?? 0) ? (jbMs ?? 0) : (jbTargetMs ?? 0));
 
     if (observedMs > profile.hardMs) {
       _healthyStreak = 0;

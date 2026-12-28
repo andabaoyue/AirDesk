@@ -1057,90 +1057,100 @@ class StageControlDrawer extends StatelessWidget {
           const SizedBox(height: 8),
           ...rows,
           const SizedBox(height: 10),
-          Text(
-            '巡航 · GPU 锐化（CAS）',
-            style: TextStyle(fontSize: 12.5, color: c.textPrimary, fontWeight: FontWeight.w600),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            CruiseCasShaderController.isShaderSupported
-                ? '本地零流量锐化小字与代码边缘'
-                : '当前渲染器不支持着色器，自动启用高阶缩放滤波',
-            style: TextStyle(fontSize: 11, color: c.textSecondary),
-          ),
-          const SizedBox(height: 6),
-          Row(
-            children: [
-              for (final lvl in CruiseCasLevel.values) ...[
-                if (lvl != CruiseCasLevel.off) const SizedBox(width: 6),
-                Expanded(
-                  child: Material(
-                    color: session.cruiseCasLevel == lvl ? c.accentSoft : c.surfaceSubtle,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(10),
-                      side: BorderSide(
-                        color: session.cruiseCasLevel == lvl ? c.accent : c.divider,
-                      ),
-                    ),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () => session.setCruiseCasLevel(lvl),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 8),
-                        child: Center(
-                          child: Text(
-                            lvl.label,
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: session.cruiseCasLevel == lvl
-                                  ? FontWeight.w600
-                                  : FontWeight.w500,
-                              color: session.cruiseCasLevel == lvl
-                                  ? c.accent
-                                  : c.textPrimary,
+          ListenableBuilder(
+            listenable: session,
+            builder: (context, _) {
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '巡航 · GPU 锐化（CAS）',
+                    style: TextStyle(fontSize: 12.5, color: c.textPrimary, fontWeight: FontWeight.w600),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    CruiseCasShaderController.isShaderSupported
+                        ? '本地零流量锐化小字与代码边缘'
+                        : '当前渲染器不支持着色器，自动启用高阶缩放滤波',
+                    style: TextStyle(fontSize: 11, color: c.textSecondary),
+                  ),
+                  const SizedBox(height: 6),
+                  Row(
+                    children: [
+                      for (final lvl in CruiseCasLevel.values) ...[
+                        if (lvl != CruiseCasLevel.off) const SizedBox(width: 6),
+                        Expanded(
+                          child: Material(
+                            color: session.cruiseCasLevel == lvl ? c.accentSoft : c.surfaceSubtle,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              side: BorderSide(
+                                color: session.cruiseCasLevel == lvl ? c.accent : c.divider,
+                              ),
+                            ),
+                            child: InkWell(
+                              borderRadius: BorderRadius.circular(10),
+                              onTap: () => session.setCruiseCasLevel(lvl),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 8),
+                                child: Center(
+                                  child: Text(
+                                    lvl.label,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: session.cruiseCasLevel == lvl
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: session.cruiseCasLevel == lvl
+                                          ? c.accent
+                                          : c.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ),
                             ),
                           ),
                         ),
-                      ),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-          const SizedBox(height: 8),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-            decoration: BoxDecoration(
-              color: c.surfaceSubtle,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: c.divider),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        '智能省流编码（自动优先 HEVC）',
-                        style: TextStyle(fontSize: 12, color: c.textPrimary, fontWeight: FontWeight.w500),
-                      ),
-                      Text(
-                        session.resolveCruiseCodecDecision().preferHevc
-                            ? '双端真硬编/硬解就绪 · 优先 HEVC'
-                            : '当前自动走 H.264 通用硬编',
-                        style: TextStyle(fontSize: 10.5, color: c.textSecondary),
-                      ),
+                      ],
                     ],
                   ),
-                ),
-                Switch(
-                  value: session.cruiseSmartHevcEnabled,
-                  onChanged: (v) => session.setCruiseSmartHevcEnabled(v),
-                ),
-              ],
-            ),
+                  const SizedBox(height: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: c.divider),
+                    ),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '智能省流编码（自动优先 HEVC）',
+                                style: TextStyle(fontSize: 12, color: c.textPrimary, fontWeight: FontWeight.w500),
+                              ),
+                              Text(
+                                session.resolveCruiseCodecDecision().preferHevc
+                                    ? '双端真硬编/硬解就绪 · 优先 HEVC'
+                                    : '当前自动走 H.264 通用硬编',
+                                style: TextStyle(fontSize: 10.5, color: c.textSecondary),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch(
+                          value: session.cruiseSmartHevcEnabled,
+                          onChanged: (v) => session.setCruiseSmartHevcEnabled(v),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
           ),
         ],
         const SizedBox(height: 10),

@@ -546,20 +546,38 @@ class WebRtcSessionService extends ChangeNotifier {
 
   Future<void> setCruiseSmartHevcEnabled(bool enabled) async {
     cruiseSmartHevcEnabled = enabled;
+    if (enabled) {
+      cruiseRuntimeHevcBlocked = false;
+    }
     await storage.setCruiseSmartHevcEnabled(enabled);
     notifyListeners();
+    if (engineMode == EngineMode.cruise && phase == SessionPhase.connected) {
+      final nextPreferHevc = resolveCruiseCodecDecision().preferHevc;
+      final ok = await renegotiateCruiseCodec(
+        preferHevc: nextPreferHevc,
+        toastMessage: nextPreferHevc ? '已切换至 HEVC 省流硬编' : '已切换至 H.264 通用硬编',
+      );
+      if (!ok) {
+        _emitToast(
+          nextPreferHevc ? '已开启 HEVC 优先，重连后生效' : '已切换为 H.264 通用硬编，重连后生效',
+        );
+      }
+    }
   }
 
-  /// Dedicated in-place H.264 fallback renegotiation for Cruise HEVC overload.
-  /// Guarded by [cruiseRuntimeHevcBlocked] + [_codecFallbackInFlight] dual lock.
-  Future<bool> renegotiateCruiseCodecFallback() async {
+  /// Bidirectional in-place Cruise codec renegotiation (H.264 <-> HEVC).
+  Future<bool> renegotiateCruiseCodec({
+    required bool preferHevc,
+    String? toastMessage,
+  }) async {
     if (engineMode != EngineMode.cruise) return false;
-    if (cruiseRuntimeHevcBlocked || _codecFallbackInFlight) return false;
-    cruiseRuntimeHevcBlocked = true;
-    notifyListeners();
+    if (_codecFallbackInFlight) return false;
     final targetPc = _pc;
     final ws = _ws;
-    if (targetPc == null || ws == null || ws.readyState != WebSocket.open) {
+    if (targetPc == null ||
+        ws == null ||
+        ws.readyState != WebSocket.open ||
+        targetPc.signalingState != RTCSignalingState.RTCSignalingStateStable) {
       return false;
     }
     _codecFallbackInFlight = true;
@@ -569,7 +587,7 @@ class WebRtcSessionService extends ChangeNotifier {
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return false;
       final preferredSdp = activeEngine.patchOfferSdp(
         offer.sdp ?? '',
-        cruisePreferHevc: false,
+        cruisePreferHevc: preferHevc,
         machConfig: machConfig,
         decoderCaps: decoderCaps,
         hostRefreshRateHz: hostDisplayRefreshHz,
@@ -579,7 +597,9 @@ class WebRtcSessionService extends ChangeNotifier {
       await targetPc.setLocalDescription(finalOffer);
       if (_manualDisconnect || _rtcGen != myRtcGen || _pc != targetPc) return false;
       _sendWs({'type': 'rtc:offer', 'sdp': finalOffer.sdp, 'renegotiate': true});
-      _emitToast('主机 HEVC 编码负载过高，已自动回退 H.264 硬编');
+      if (toastMessage != null && toastMessage.isNotEmpty) {
+        _emitToast(toastMessage);
+      }
       return true;
     } catch (_) {
       try {
@@ -591,6 +611,24 @@ class WebRtcSessionService extends ChangeNotifier {
     } finally {
       _codecFallbackInFlight = false;
     }
+  }
+
+  /// Dedicated in-place H.264 fallback renegotiation for Cruise HEVC overload/runaway.
+  /// Guarded by [cruiseRuntimeHevcBlocked] + [_codecFallbackInFlight] dual lock.
+  Future<bool> renegotiateCruiseCodecFallback({
+    String reason = 'hevc_sw_or_overload',
+  }) async {
+    if (engineMode != EngineMode.cruise) return false;
+    if (cruiseRuntimeHevcBlocked || _codecFallbackInFlight) return false;
+    final toast = reason == 'hevc_bitrate_runaway'
+        ? '主机 HEVC 码率/缩放失控，已自动回退 H.264 硬编'
+        : '主机 HEVC 编码负载过高，已自动回退 H.264 硬编';
+    final ok = await renegotiateCruiseCodec(preferHevc: false, toastMessage: toast);
+    if (ok) {
+      cruiseRuntimeHevcBlocked = true;
+      notifyListeners();
+    }
+    return ok;
   }
 
   Future<void> refreshEnginePreferences({bool probeHardware = true}) async {
@@ -2280,8 +2318,13 @@ class WebRtcSessionService extends ChangeNotifier {
       _lastRxAliveAtMs = DateTime.now().millisecondsSinceEpoch;
       telemetry = telemetry.copyWithTx(d);
       if (engineMode == EngineMode.cruise &&
-          telemetry.codecFallbackReason == 'hevc_sw_or_overload') {
-        unawaited(renegotiateCruiseCodecFallback());
+          (telemetry.codecFallbackReason == 'hevc_sw_or_overload' ||
+              telemetry.codecFallbackReason == 'hevc_bitrate_runaway')) {
+        unawaited(
+          renegotiateCruiseCodecFallback(
+            reason: telemetry.codecFallbackReason ?? 'hevc_sw_or_overload',
+          ),
+        );
       }
       notifyListeners();
     } else if (t == 'clip:data') {

@@ -138,6 +138,38 @@ void main() {
       expect(guard.jbBloated, isFalse);
     });
 
+    test('zero-playout clean link (jbMs <= 30) ignores nominal inflated jbTargetMs and clears jbBloated', () {
+      final guard = JitterBufferGuard();
+      // Nominal jbTargetMs=250 with real jbMs=18 must never trigger softReclamp / hardEscalate / jbBloated
+      for (var i = 0; i < 6; i++) {
+        final d = guard.evaluate(
+          isWan: false,
+          rxFps: 45,
+          jbMs: 18,
+          jbTargetMs: 250,
+          jbMinMs: 250,
+          nowMs: 1000 + i * 2000,
+        );
+        expect(d, isNull);
+        expect(guard.jbBloated, isFalse);
+      }
+
+      // First drive into real jbBloated with real high jbMs
+      guard.evaluate(isWan: false, rxFps: 30, jbMs: 220, jbTargetMs: 250, nowMs: 20000);
+      guard.evaluate(isWan: false, rxFps: 30, jbMs: 220, jbTargetMs: 250, nowMs: 21000);
+      final hard = guard.evaluate(isWan: false, rxFps: 30, jbMs: 220, jbTargetMs: 250, nowMs: 22000);
+      expect(hard, isNotNull);
+      expect(hard!.jbBloated, isTrue);
+      expect(guard.jbBloated, isTrue);
+
+      // Once real jbMs settles <= 30ms, even if nominal jbTargetMs stays 250ms, 3 ticks clear jbBloated
+      guard.evaluate(isWan: false, rxFps: 45, jbMs: 20, jbTargetMs: 250, nowMs: 24000);
+      guard.evaluate(isWan: false, rxFps: 45, jbMs: 18, jbTargetMs: 250, nowMs: 26000);
+      expect(guard.jbBloated, isTrue);
+      guard.evaluate(isWan: false, rxFps: 45, jbMs: 16, jbTargetMs: 250, nowMs: 28000);
+      expect(guard.jbBloated, isFalse);
+    });
+
     test('computeStatsDeltaSeconds normalizes both Android microsecond and millisecond WebRTC timestamps', () {
       // Android libwebrtc microseconds (~1.79e15, 2s apart = 2,000,000 us)
       expect(
