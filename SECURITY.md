@@ -13,10 +13,15 @@ AirDesk 遵循**默认只读、按需授权、零云端留存画面**的安全�
 4. **Windows 可选 SYSTEM 提权服务边界**：
    - 默认以普通用户权限（`asInvoker`）运行；
    - 可选安装的后台服务（`AirDeskElevatedInput`）在独立命名管道 `\\.\pipe\AirDeskElevatedInput` 上启用 `PipeOptionFirstInstance`、拒绝网络访问、校验客户端进程属于当前活跃 Console Session，并校验由管理员安装时写入且仅 SYSTEM 与 Administrators 可读的 `C:\ProgramData\AirDesk\pipe.secret`。
+5. **双向 AI 远控与反向手机 MCP 安全边界（`v0.33.0`）**：
+   - **物理双端口隔离**：电脑端反向手机 MCP（`airdesk-mobile`）独立监听 `127.0.0.1:47831`（与 Viewer 正向桌面 MCP `47830` 物理隔离），仅接受回环 `Host`、拒绝任意 `Origin` 头，并使用独立 256-bit Bearer Token（`timingSafeEqual` 校验）与请求级 JSON Schema 校验；
+   - **手机端默认关闭与临时会话硬锁**：Android 端默认 `off`，`ephemeral` 临时协助会话强制锁死 `off` 且拒绝持久化修改；`confirm` 模式下所有写入与界面交互工具均需手机用户 25 秒内显式批准，且审批槽持有至原生动作执行完成，防止并发审批竞态；`full` 模式默认 30 分钟自动降级回 `confirm`；
+   - **沙盒与敏感窗口防护**：文件读写严格限制在 `Download/AirDesk` canonicalPath 内并拦截路径穿越与逃逸软链；`mobile_open_url` 仅放行 `http`/`https`；无障碍读/截屏/点击/输入/按键前遍历所有可见交互窗口（`getWindows()`），拦截密码管理器、TOTP 认证器、系统权限/安装器、高敏设置页与 AirDesk 自身界面，并对 `FLAG_SECURE` 画面返回 `ERR_SECURE_SURFACE`。
 
 ## 已知能力边界
 
 - **UAC / 安全桌面（Secure Desktop）**：未安装可选 SYSTEM 服务时，Electron 非管理员模式无法向 Windows UAC 提示框、任务管理器或锁屏界面注入输入；Electron `desktopCapturer` 在 Secure Desktop 切换期间按操作系统机制可能出现短暂黑屏或采集中断。
+- **Android 敏感窗口防护边界**：内置黑名单覆盖主流密码管理器、认证器、系统权限/安装器与高敏设置页，但无法穷举所有地区性银行/支付或自定义 OEM 应用包名；如在手机上操作高敏金融页面，请优先保持 `confirm` 审批模式或随时点击悬浮「熔断」按钮暂停 AI 操控。
 - **不引入虚拟显示器驱动（VDD）**：本项目不携带或安装内核级虚拟显示器驱动。
 
 ## 上报安全漏洞

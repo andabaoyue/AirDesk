@@ -68,8 +68,10 @@ class AirDeskLayoutMetrics {
 
     final stageDrawerFloating = width >= 720;
     final stageDrawerWidth = stageDrawerFloating
-        ? math.min(388.0, width * 0.42)
-        : (width < 520 ? math.min(340.0, width * 0.84) : math.min(350.0, width * 0.46));
+        ? math.min(388.0, math.max(320.0, width * 0.42))
+        : (width < 520
+            ? math.min(340.0, width * 0.84)
+            : math.min(360.0, math.max(304.0, width * 0.56)));
 
     final touchpadGainScale = (width / 800.0).clamp(0.9, 1.45).toDouble();
 

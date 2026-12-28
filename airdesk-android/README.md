@@ -1,4 +1,4 @@
-# AirDesk Android Client (`airdesk-android` · v0.23.0)
+# AirDesk Android Client (`airdesk-android` · v0.33.0)
 
 AirDesk 的独立 Android 控制端（Flutter + 原生 Kotlin Platform Channel），配合 `airdesk-desktop-host` 与可选中继实现局域网 / 手机热点 / USB 有线 / Tailscale / 公网中继低延迟桌面串流与双向文件传输。
 
@@ -10,6 +10,7 @@ AirDesk 的独立 Android 控制端（Flutter + 原生 Kotlin Platform Channel�
 - **硬件解码优先 + 弱网自愈**：优先协商 H.264 / H.265 硬件解码，注入零缓冲 `playout-delay` 扩展并配合 `JitterBufferGuard` 两阶段膨胀自愈；悬浮遥测 HUD 实时展示双端帧率、抖动缓冲与 RTT。
 - **热点 / USB / 异地组网直连**：原生 Kotlin 层直接枚举 OS 网络接口，兼容被 `ConnectivityManager` 忽略的 `wlan2` / `ap0` / `rndis0` 与 `adb reverse`，并在局域网直连时自动过滤无关虚拟网卡干扰。
 - **双向文件传输**：支持 WebRTC `file-transfer` 通道与局域网 HTTP 快传，文件统一落盘至 `Download/AirDesk`。
+- **反向手机 MCP 通道（`v0.33.0`）**：在手机远控电脑期间，可按需开启反向 AI 通道（默认 `off`，支持 `readonly` / `confirm` / `full` 与 30 分钟自动回落），通过电脑 Host `127.0.0.1:47831` 暴露 16 项结构化工具（Tier 1 沙盒读写/剪贴板/链接/通知 + Tier 2 无障碍控件树、Android 11+ 零弹窗截屏、点击/滑动/中文输入/导航键/应用启动），内置串行 25 秒审批、全窗口敏感应用与 `FLAG_SECURE` 防护、前台服务保活与后台悬浮一键熔断。
 
 ## 本地构建
 

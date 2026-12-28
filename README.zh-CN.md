@@ -17,7 +17,7 @@ Windows / macOS 双端主控与被控 · Android 原生客户端 & Web PWA · �
 </div>
 
 <p align="center">
-  <img src="docs/assets/hero-showcase.png" alt="AirDesk v0.23.0 桌面端与 Android 端实机界面" width="100%" />
+  <img src="docs/assets/hero-showcase.png" alt="AirDesk v0.33.0 桌面端与 Android 端实机界面" width="100%" />
 </p>
 
 AirDesk 是一款面向个人自控与 AI 远程工作流的开源远控工具。它用硬件加速 WebRTC（H.264 / H.265）传输画面，坚持零内核驱动，支持局域网、手机热点、USB 与 Tailscale 零服务器直连；同时内置本地 MCP Server，让 Claude Code、Cursor 等工具无需配置 SSH 就能安全操作你的远端电脑。
@@ -48,11 +48,12 @@ AirDesk 是一款面向个人自控与 AI 远程工作流的开源远控工具�
 - **手机与 Android 平板大屏深度适配**：支持直接触控、分体触控板（左键/拖拽锁/右键/中键 + 独立垂直滚轮条 + 左右手切换）、可自定义快捷组合键悬浮条、竖屏应急模式（弹出软键盘自动抬升被遮挡光标），以及中性深黑（Neutral Obsidian）与纯白浅色（Clean Paper）双主题。平板宽屏（`≥ 720dp`）自动切换首页与设置页双栏布局（50/50 窄分屏平滑回退单栏）、远控抽屉升级为右侧 `388dp` 浮层、全新平板音爆默认上限提升至 `60 Mbps`，并加固外接键鼠体验（磁吸键盘 `Esc` 防误退、基于 `hostPlatform` 自动识别的跨平台 `Cmd ↔ Ctrl` 映射、失焦自动防粘键、Pointer Capture 纵横滚轮与侧键透传）。
 - **macOS（Apple Silicon）双模式闭环**：提供原生 `arm64` `.dmg` 安装包、随深浅主题联动的 `hiddenInset` 融合标题栏、内置屏幕录制/辅助功能权限引导卡与免重启热检服务、`mac-input-helper` 独立左右修饰键与多屏边界夹紧、ProMotion 120Hz 与 VideoToolbox H.264/HEVC 硬编，以及 macOS 14.2+ 实验性桌面音频回环（未就绪时优雅降级纯画面）。
 
-### 3. 内置 MCP Server（给 AI 用的远程通道）
+### 3. 内置双向 MCP Server（给 AI 用的跨端远程通道）
 - **无画面纯数据模式（`data_only`）**：只建加密 WebRTC DataChannel，不拉起音视频采集，省电省流且不受锁屏采集限制；需要盯屏时可随时一键原地升轨开画面，不中断在途任务。
-- **开箱即用本地 MCP**：在桌面 Viewer 里一键启动仅监听 `127.0.0.1` 的 Streamable HTTP MCP 服务（附 `airdesk-mcp-stdio.mjs` 转发器），Cursor、Claude Code、Claude Desktop 零 SSH 即可调用 10 项远端工具（系统信息、列目录、分页读写改文件、命令执行、后台任务管理、按需单帧截屏）。
+- **正向桌面 MCP（`127.0.0.1:47830` · `airdesk-remote`）**：在桌面 Viewer 里一键启动本地 Streamable HTTP MCP 服务（附 `airdesk-mcp-stdio.mjs` 转发器），Cursor、Claude Code、Claude Desktop 零 SSH 即可调用 10 项远端桌面工具（系统信息、列目录、分页读写改文件、命令执行、后台任务管理、按需单帧截屏）。
+- **反向手机 MCP（`127.0.0.1:47831` · `airdesk-mobile` · `v0.33.0`）**：与 `47830` 物理隔离的 Host 侧本地 MCP 服务，让电脑上的 Coding Agent 通过当前已连接的加密 `agent-rpc` 通道反向操作 Android 手机/平板，提供 16 项 `mobile_*` 结构化工具（Tier 1 沙盒文件/剪贴板/链接/通知 + Tier 2 无障碍控件树、Android 11+ 零弹窗截屏、点击/滑动/中文输入/系统键/应用启停）。手机端默认 `off`，提供串行 25 秒审批卡、敏感窗口与认证器防护、串流内快捷胶囊、后台悬浮熔断与 `full` 模式 30 分钟自动回落。
 - **E2EE WSS 降级通道**：当跨网环境阻断 WebRTC UDP 时，MCP 工具调用与按需单帧截屏自动降级走端到端加密 WebSocket 通道（`X25519 + HKDF-SHA256 + AES-256-GCM`），照常救场。
-- **四档权限与实时熔断**：被控端默认关闭（`off` / `readonly` / `confirm` / `full`），临时会话强制锁死 `off`。在 `confirm` 交互审批档下，只读自动放行，写文件与执行命令弹出 25 秒非阻塞审批卡；路径白名单默认仅放行用户主目录，强制屏蔽 `.ssh` / `.aws` / `.gnupg`，被控端实时显示脱敏操作流水并提供一键熔断与 5 MB 轮转审计日志。
+- **四档权限与实时熔断**：桌面与手机均默认关闭（`off` / `readonly` / `confirm` / `full`），临时会话强制锁死 `off`。在 `confirm` 交互审批档下，写入与界面交互需 25 秒内人工批准，配套一键熔断与脱敏审计日志。
 
 ### 4. 日常高频工具与隐私保护
 - **纯内存 PNG 图片剪贴板**：桌面与 Android 跨机直接粘贴截图，8 MB 上限 + PNG 魔数校验，桌面接收端全程纯内存聚合不落盘。

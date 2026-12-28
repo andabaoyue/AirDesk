@@ -1,5 +1,6 @@
 package dev.airdesk.airdesk_app
 
+import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.ClipData
@@ -8,11 +9,13 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
+import android.media.projection.MediaProjectionManager
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -33,6 +36,9 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.WindowManager
+import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -60,9 +66,12 @@ class MainActivity : FlutterActivity() {
         private const val METHOD_CHANNEL = "dev.airdesk.app/native"
         private const val EVENT_CHANNEL = "dev.airdesk.app/input_events"
         private const val INTENT_EVENT_CHANNEL = "dev.airdesk.app/app_intents"
+        private const val MOBILE_AGENT_EVENT_CHANNEL = "dev.airdesk.app/mobile_agent_events"
         private const val REQ_PICK_FILE = 47821
         private const val REQ_SCAN_QR = 47822
         private const val REQ_PICK_CLIP_IMAGE = 47823
+        private const val REQ_MEDIA_PROJECTION = 47824
+        private const val REQ_POST_NOTIFICATIONS = 47825
         private const val MAX_FILE_TRANSFER_BYTES = 500L * 1024 * 1024
         private const val MAX_CLIPBOARD_IMAGE_BYTES = 8 * 1024 * 1024
         private const val CLIP_CACHE_DIR_NAME = "airdesk_clip"
@@ -80,6 +89,9 @@ class MainActivity : FlutterActivity() {
     private var pendingFilePickResult: MethodChannel.Result? = null
     private var pendingQrScanResult: MethodChannel.Result? = null
     private var pendingClipImagePickResult: MethodChannel.Result? = null
+    private var pendingMediaProjectionResult: MethodChannel.Result? = null
+    private var pendingNotifPermResult: MethodChannel.Result? = null
+    private val mobileAgentSandbox by lazy { MobileAgentSandboxBridge(applicationContext) }
     private val fileIoExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var allowAllOverlayTun = false
@@ -93,6 +105,9 @@ class MainActivity : FlutterActivity() {
     private var inStreamFullscreen = false
     private var activeStreamOrientation = "landscape"
     private var isActivityResumed = false
+    private var windowHasFocus = true
+    @Volatile
+    private var inAppApprovalHostActive = false
     private val wakeLockHandler = Handler(Looper.getMainLooper())
     private val wakeLockRefreshRunnable = object : Runnable {
         override fun run() {
@@ -363,10 +378,12 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        MobileAgentPromptController.setAppForeground(this, true)
     }
 
     override fun onPause() {
         isActivityResumed = false
+        MobileAgentPromptController.setAppForeground(this, false)
         super.onPause()
     }
 
@@ -376,6 +393,14 @@ class MainActivity : FlutterActivity() {
         if (!isInMultiWindowMode && inStreamFullscreen && isActivityResumed && !isFinishing && !isDestroyed) {
             enterFullscreenMode(activeStreamOrientation)
         }
+        applyPointerCaptureState()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        AirDeskAccessibilityService.instance?.invalidateUiTreeCache()
+        MobileAgentPromptController.reclampOverlays(this)
+        applyPointerCaptureState()
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -438,6 +463,17 @@ class MainActivity : FlutterActivity() {
 
                 override fun onCancel(arguments: Any?) {
                     eventSink = null
+                }
+            })
+
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, MOBILE_AGENT_EVENT_CHANNEL)
+            .setStreamHandler(object : EventChannel.StreamHandler {
+                override fun onListen(arguments: Any?, events: EventChannel.EventSink?) {
+                    MobileAgentEventBus.attach(events)
+                }
+
+                override fun onCancel(arguments: Any?) {
+                    MobileAgentEventBus.attach(null)
                 }
             })
 
@@ -650,6 +686,182 @@ class MainActivity : FlutterActivity() {
                             pendingQrScanResult = null
                             result.error("SCAN_FAILED", e.message, null)
                         }
+                    }
+                    "mobileAgentGetCapabilities" -> {
+                        val a11yActive = AirDeskAccessibilityService.instance != null
+                        val screenCapReady = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && a11yActive) ||
+                            MobileScreenCaptureHelper.isReady()
+                        val overlayOk = Build.VERSION.SDK_INT < Build.VERSION_CODES.M || Settings.canDrawOverlays(this@MainActivity)
+                        val notifOk = NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled()
+                        val (sandboxDir, sandboxScope) = mobileAgentSandbox.resolveSandboxInfo()
+                        result.success(
+                            mapOf(
+                                "appSandbox" to true,
+                                "sandboxRoot" to sandboxDir.absolutePath,
+                                "sandboxScope" to sandboxScope,
+                                "accessibility" to a11yActive,
+                                "screenCapture" to screenCapReady,
+                                "overlayPermission" to overlayOk,
+                                "notificationsEnabled" to notifOk,
+                                "sdkInt" to Build.VERSION.SDK_INT,
+                                "shizuku" to false
+                            )
+                        )
+                    }
+                    "mobileAgentExecuteTool" -> {
+                        val tool = call.argument<String>("tool") ?: ""
+                        @Suppress("UNCHECKED_CAST")
+                        val args = call.argument<Map<String, Any?>>("args") ?: emptyMap()
+                        executeMobileAgentTool(tool, args, result)
+                    }
+                    "mobileAgentOpenAccessibilitySettings" -> {
+                        try {
+                            val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {}
+                        result.success(true)
+                    }
+                    "mobileAgentOpenOverlaySettings" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            try {
+                                val intent = Intent(
+                                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                    Uri.parse("package:$packageName")
+                                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                                startActivity(intent)
+                            } catch (_: Exception) {}
+                        }
+                        result.success(true)
+                    }
+                    "mobileAgentRequestNotificationPermission" -> {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            val granted = ContextCompat.checkSelfPermission(
+                                this@MainActivity,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                result.success(true)
+                            } else if (pendingNotifPermResult != null) {
+                                result.success(false)
+                            } else {
+                                pendingNotifPermResult = result
+                                ActivityCompat.requestPermissions(
+                                    this@MainActivity,
+                                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                                    REQ_POST_NOTIFICATIONS
+                                )
+                            }
+                        } else {
+                            result.success(NotificationManagerCompat.from(this@MainActivity).areNotificationsEnabled())
+                        }
+                    }
+                    "mobileAgentOpenNotificationSettings" -> {
+                        try {
+                            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                            } else {
+                                Intent(
+                                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.parse("package:$packageName")
+                                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                            }
+                            startActivity(intent)
+                        } catch (_: Exception) {}
+                        result.success(true)
+                    }
+                    "mobileAgentOpenAppDetailsSettings" -> {
+                        try {
+                            val intent = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
+                            startActivity(intent)
+                        } catch (_: Exception) {}
+                        result.success(true)
+                    }
+                    "mobileAgentSetInAppApprovalHostActive" -> {
+                        inAppApprovalHostActive = call.argument<Boolean>("active") == true
+                        result.success(true)
+                    }
+                    "mobileAgentRequestMediaProjection" -> {
+                        if (MobileScreenCaptureHelper.isReady()) {
+                            result.success(true)
+                            return@setMethodCallHandler
+                        }
+                        if (pendingMediaProjectionResult != null) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                        if (mgr == null) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        pendingMediaProjectionResult = result
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(mgr.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+                        } catch (_: Exception) {
+                            pendingMediaProjectionResult = null
+                            result.success(false)
+                        }
+                    }
+                    "mobileAgentSetForegroundService" -> {
+                        val active = call.argument<Boolean>("active") == true
+                        val statusText = call.argument<String>("statusText") ?: "AirDesk 反向 AI 通道运行中"
+                        if (active) {
+                            MobileAgentForegroundService.start(
+                                this@MainActivity,
+                                statusText,
+                                withMediaProjection = MobileScreenCaptureHelper.isReady()
+                            )
+                        } else {
+                            MobileAgentForegroundService.stop(this@MainActivity)
+                        }
+                        result.success(true)
+                    }
+                    "mobileAgentShowConfirmPrompt" -> {
+                        val confirmId = call.argument<String>("confirmId") ?: ""
+                        val tool = call.argument<String>("tool") ?: ""
+                        val summary = call.argument<String>("summary") ?: ""
+                        val detail = call.argument<String>("detail") ?: ""
+                        val timeoutMs = call.argument<Int>("timeoutMs") ?: 25000
+                        // P1-13: Always post heads-up notification; only suppress the native
+                        // overlay card when the stage is actively resumed, focused, and uncovered.
+                        val useInAppOnly = isActivityResumed && windowHasFocus && inAppApprovalHostActive
+                        if (confirmId.isNotEmpty()) {
+                            MobileAgentPromptController.showConfirmPrompt(
+                                this@MainActivity,
+                                confirmId,
+                                tool,
+                                summary,
+                                detail,
+                                timeoutMs,
+                                suppressOverlayCard = useInAppOnly
+                            )
+                        }
+                        result.success(true)
+                    }
+                    "mobileAgentDismissConfirmPrompt" -> {
+                        val confirmId = call.argument<String>("confirmId") ?: ""
+                        if (confirmId.isNotEmpty()) {
+                            MobileAgentPromptController.dismissPrompt(this@MainActivity, confirmId)
+                        }
+                        result.success(true)
+                    }
+                    "mobileAgentSetFloatingPill" -> {
+                        val visible = call.argument<Boolean>("visible") == true
+                        val statusText = call.argument<String>("statusText") ?: "AI 运行中"
+                        val paused = call.argument<Boolean>("paused") == true
+                        MobileAgentPromptController.updateFloatingPill(
+                            this@MainActivity, visible, statusText, paused
+                        )
+                        result.success(true)
                     }
                     else -> result.notImplemented()
                 }
@@ -868,7 +1080,145 @@ class MainActivity : FlutterActivity() {
             }
             return
         }
+        if (requestCode == REQ_MEDIA_PROJECTION) {
+            val cb = pendingMediaProjectionResult
+            pendingMediaProjectionResult = null
+            if (cb == null) return
+            if (resultCode == Activity.RESULT_OK && data != null) {
+                // P1-14: Wait for FGS startForeground(..., MEDIA_PROJECTION) completion callback
+                // instead of a racy 120ms fixed delay.
+                MobileAgentForegroundService.startAndAwaitMediaProjectionReady(
+                    this@MainActivity,
+                    "AirDesk 反向 AI 截屏就绪"
+                ) { fgsReady ->
+                    val ok = if (fgsReady) {
+                        MobileScreenCaptureHelper.startWithPermission(applicationContext, resultCode, data)
+                    } else {
+                        false
+                    }
+                    cb.success(ok)
+                }
+            } else {
+                cb.success(false)
+            }
+            return
+        }
         super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val cb = pendingNotifPermResult
+            pendingNotifPermResult = null
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            cb?.success(granted)
+            return
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+    }
+
+    private fun executeMobileAgentTool(
+        tool: String,
+        args: Map<String, Any?>,
+        result: MethodChannel.Result
+    ) {
+        when (tool) {
+            "mobile_info" -> fileIoExecutor.execute {
+                val res = mobileAgentSandbox.getDeviceInfo(isActivityResumed)
+                runOnUiThread { result.success(res) }
+            }
+            "mobile_list_dir" -> fileIoExecutor.execute {
+                val res = mobileAgentSandbox.listDir(args)
+                runOnUiThread { result.success(res) }
+            }
+            "mobile_read_file" -> fileIoExecutor.execute {
+                val res = mobileAgentSandbox.readFile(args)
+                runOnUiThread { result.success(res) }
+            }
+            "mobile_write_file" -> fileIoExecutor.execute {
+                val res = mobileAgentSandbox.writeFile(args)
+                runOnUiThread { result.success(res) }
+            }
+            "mobile_clipboard_get" -> runOnUiThread {
+                result.success(mobileAgentSandbox.clipboardGet(isActivityResumed))
+            }
+            "mobile_clipboard_set" -> runOnUiThread {
+                result.success(mobileAgentSandbox.clipboardSet(args))
+            }
+            "mobile_open_url" -> runOnUiThread {
+                result.success(mobileAgentSandbox.openUrl(args))
+            }
+            "mobile_notify" -> runOnUiThread {
+                result.success(mobileAgentSandbox.postNotification(args))
+            }
+            "mobile_list_apps" -> fileIoExecutor.execute {
+                val res = mobileAgentSandbox.listLaunchableApps(args)
+                runOnUiThread { result.success(res) }
+            }
+            "mobile_launch_app" -> runOnUiThread {
+                result.success(mobileAgentSandbox.launchApp(args))
+            }
+            "mobile_ui_tree" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (svc == null) {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "AccessibilityService is not enabled"))
+                } else {
+                    result.success(svc.captureUiTree(args))
+                }
+            }
+            "mobile_screenshot" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && svc != null) {
+                    svc.captureScreenshotApi30(args) { res ->
+                        runOnUiThread { result.success(res) }
+                    }
+                } else if (MobileScreenCaptureHelper.isReady()) {
+                    fileIoExecutor.execute {
+                        val res = MobileScreenCaptureHelper.captureSingleFrame(args)
+                        runOnUiThread { result.success(res) }
+                    }
+                } else {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "Screenshot requires AccessibilityService (Android 11+) or MediaProjection permission"))
+                }
+            }
+            "mobile_tap" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (svc == null) {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "AccessibilityService is not enabled"))
+                } else {
+                    svc.performTap(args) { res -> runOnUiThread { result.success(res) } }
+                }
+            }
+            "mobile_swipe" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (svc == null) {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "AccessibilityService is not enabled"))
+                } else {
+                    svc.performSwipe(args) { res -> runOnUiThread { result.success(res) } }
+                }
+            }
+            "mobile_input_text" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (svc == null) {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "AccessibilityService is not enabled"))
+                } else {
+                    result.success(svc.performInputText(args))
+                }
+            }
+            "mobile_key" -> {
+                val svc = AirDeskAccessibilityService.instance
+                if (svc == null) {
+                    result.success(mapOf("ok" to false, "code" to "ERR_TIER_DISABLED", "error" to "AccessibilityService is not enabled"))
+                } else {
+                    result.success(svc.performNavKey(args))
+                }
+            }
+            else -> result.success(mapOf("ok" to false, "code" to "UNKNOWN_TOOL", "error" to "Unsupported tool: $tool"))
+        }
     }
 
     private fun sanitizeLocalFileName(name: String): String {
@@ -1352,6 +1702,19 @@ class MainActivity : FlutterActivity() {
                 return true
             }
             if (isExternal) {
+                // P1-11: Tablet hardware-mouse escape hatch: Alt+Esc (or Meta+Esc)
+                // releases Pointer Capture locally and notifies Flutter so _syncPointerCaptureWithUi
+                // does not immediately re-lock before the user clicks MCP pill / drawer.
+                if (event.action == KeyEvent.ACTION_DOWN &&
+                    (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK) &&
+                    (event.isAltPressed || event.isMetaPressed) &&
+                    pointerCaptureEnabled
+                ) {
+                    pointerCaptureEnabled = false
+                    applyPointerCaptureState()
+                    eventSink?.success(mapOf("t" to "pointer_capture_released"))
+                    return true
+                }
                 // Many tablet magnetic/Bluetooth keyboards map physical Esc to KEYCODE_BACK
                 val code = if (event.keyCode == KeyEvent.KEYCODE_BACK) {
                     "Escape"
@@ -1397,18 +1760,22 @@ class MainActivity : FlutterActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        windowHasFocus = hasFocus
         if (!hasFocus) {
             releaseCapturedMouseButtons()
             if (captureExternalInput) {
                 eventSink?.success(mapOf("t" to "k:release_all", "reason" to "window_focus_lost"))
             }
         }
+        // P1-12: Release Pointer Capture on focus loss (e.g. split-screen sibling focus)
+        // and re-acquire cleanly when AirDesk regains window focus.
+        applyPointerCaptureState()
     }
 
     private fun applyPointerCaptureState() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val decor = window?.decorView ?: return
-        if (captureExternalInput && pointerCaptureEnabled) {
+        if (captureExternalInput && pointerCaptureEnabled && windowHasFocus) {
             decor.isFocusable = true
             decor.isFocusableInTouchMode = true
             decor.setOnCapturedPointerListener { _, event ->
@@ -1431,6 +1798,15 @@ class MainActivity : FlutterActivity() {
         if (!captureExternalInput || eventSink == null) return false
 
         val buttons = event.buttonState
+        // Re-audit #9: Mouse-only escape hatch (left + right + middle chord) releases Pointer Capture
+        // without requiring a hardware keyboard so tablet mouse-only users can always reach MCP/drawer.
+        val releaseChord = MotionEvent.BUTTON_PRIMARY or MotionEvent.BUTTON_SECONDARY or MotionEvent.BUTTON_TERTIARY
+        if ((buttons and releaseChord) == releaseChord && pointerCaptureEnabled) {
+            pointerCaptureEnabled = false
+            applyPointerCaptureState()
+            eventSink?.success(mapOf("t" to "pointer_capture_released"))
+            return true
+        }
         if (buttons != capturedMouseButtons) {
             val prev = capturedMouseButtons
             capturedMouseButtons = buttons

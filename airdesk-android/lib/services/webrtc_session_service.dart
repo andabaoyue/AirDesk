@@ -5,6 +5,7 @@ import 'dart:ui' show Offset;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import '../models/airdesk_models.dart';
+import 'agent_rpc_service.dart';
 import 'display_mode_selector.dart';
 import 'engines/cruise_cas_shader.dart';
 import 'engines/cruise_engine.dart';
@@ -13,6 +14,7 @@ import 'engines/mach_packet.dart';
 import 'engines/stream_engine.dart';
 import 'file_transfer_manager.dart';
 import 'jitter_buffer_guard.dart';
+import 'mobile_agent_executor.dart';
 import 'native_bridge.dart';
 import 'scrypt_helper.dart';
 import 'sdp_helper.dart';
@@ -276,6 +278,160 @@ class WebRtcSessionService extends ChangeNotifier {
   RTCPeerConnection? _pc;
   RTCDataChannel? _reliableDc;
   RTCDataChannel? _unreliableDc;
+  RTCDataChannel? _agentDc;
+  bool _sessionEphemeral = false;
+  String _cachedLocalDeviceLabel = 'Android';
+  StreamSubscription<Map<String, dynamic>>? _mobileAgentNativeEventSub;
+
+  late final MobileAgentExecutor mobileAgent = MobileAgentExecutor(
+    storage: storage,
+    onStateChangedForHost: _broadcastMobileAgentCapabilitiesToHost,
+  );
+
+  Timer? _engineSwitchTimer;
+  bool hostSupportsMobileAgentBridge = false;
+
+  late final AgentRpcTransport _agentRpc = AgentRpcTransport(
+    role: 'android',
+    onHello: (msg) {
+      // Re-audit #10: Only mark reverse Mobile MCP supported when Host explicitly advertises it.
+      if (msg['mobileAgentBridge'] == true) {
+        hostSupportsMobileAgentBridge = true;
+        notifyListeners();
+      }
+    },
+    onRequest: ({
+      required String reqId,
+      required String tool,
+      required Map<String, dynamic> args,
+      required AgentRpcCancelToken cancelToken,
+    }) =>
+        mobileAgent.executeTool(
+      reqId: reqId,
+      tool: tool,
+      args: args,
+      cancelToken: cancelToken,
+    ),
+    onStateChange: (state, detail) {
+      if (state == 'open') {
+        mobileAgent.setSessionContext(
+          connected: true,
+          isEphemeral: _sessionEphemeral,
+        );
+        unawaited(_sendMobileAgentHello());
+      } else if (state == 'closed') {
+        // P1-10: Do NOT stop FGS here during transient RTC rebuilds (engine switch / ICE restart).
+        // Logical session disconnect is handled explicitly in session:closed and disconnect().
+      }
+      notifyListeners();
+    },
+  );
+
+  void _ensureMobileAgentListeners() {
+    if (_mobileAgentNativeEventSub != null) return;
+    mobileAgent.addListener(notifyListeners);
+    unawaited(mobileAgent.loadSettings());
+    _mobileAgentNativeEventSub = NativeBridge.mobileAgentEvents.listen((evt) {
+      final kind = (evt['event'] ?? '').toString();
+      if (kind == 'confirm_decision') {
+        final cid = (evt['confirmId'] ?? '').toString();
+        final approved = evt['approved'] == true;
+        if (cid.isNotEmpty) {
+          mobileAgent.resolveApproval(cid, approved);
+        }
+      } else if (kind == 'emergency_stop') {
+        triggerMobileAgentEmergencyStop('native_estop');
+      } else if (kind == 'toggle_pause') {
+        mobileAgent.setPaused(!mobileAgent.paused, reason: 'floating_pill');
+      } else if (kind == 'external_interaction') {
+        if (mobileAgent.shouldPauseOnExternalInteraction && !mobileAgent.paused) {
+          mobileAgent.setPaused(true, reason: 'physical_touch_override');
+          _emitToast('检测到手动操作，已自动暂停电脑 AI 控制');
+        }
+      } else if (kind == 'capabilities_changed') {
+        unawaited(
+          mobileAgent
+              .refreshCapabilities()
+              .then((_) => _broadcastMobileAgentCapabilitiesToHost()),
+        );
+      }
+    });
+  }
+
+  bool get mobileAgentChannelOpen =>
+      _agentRpc.isOpen && hostSupportsMobileAgentBridge;
+
+  void triggerMobileAgentEmergencyStop([String reason = 'manual_estop']) {
+    _agentRpc.cancelAllIncoming(reason);
+    mobileAgent.triggerEmergencyStop(reason: reason);
+    _emitToast('已紧急熔断电脑 AI 对手机的操控');
+  }
+
+  Future<bool> enableOrResumeMobileAgent() async {
+    if (mobileAgent.isEphemeralSession) {
+      _emitToast('临时协助会话禁止开启反向手机 MCP');
+      return false;
+    }
+    if (_agentRpc.isOpen && !hostSupportsMobileAgentBridge) {
+      _emitToast('当前电脑端版本不支持反向手机 MCP，请升级电脑端至 v0.33.0+');
+      return false;
+    }
+    if (mobileAgent.configuredMode == MobileAgentBridgeMode.off) {
+      await mobileAgent.setConfiguredMode(MobileAgentBridgeMode.confirm);
+    }
+    if (mobileAgent.paused) {
+      mobileAgent.setPaused(false, reason: 'stage_pill_enable');
+    }
+    await mobileAgent.refreshCapabilities();
+    if (_agentRpc.isOpen && hostSupportsMobileAgentBridge) {
+      _broadcastMobileAgentCapabilitiesToHost();
+      _emitToast('反向手机 MCP 已开启（${mobileAgent.effectiveMode.label}模式）');
+      return true;
+    }
+    _emitToast('MCP 通道未就绪，请点「重连会话」重建连接');
+    return false;
+  }
+
+  Future<bool> resyncMobileAgentChannel() async {
+    await mobileAgent.refreshCapabilities();
+    if (!_agentRpc.isOpen) {
+      return false;
+    }
+    if (!hostSupportsMobileAgentBridge) {
+      _emitToast('当前电脑端版本不支持反向手机 MCP，请升级电脑端至 v0.33.0+');
+      return false;
+    }
+    if (mobileAgent.paused && mobileAgent.effectiveMode != MobileAgentBridgeMode.off) {
+      mobileAgent.setPaused(false, reason: 'stage_resync');
+    }
+    _broadcastMobileAgentCapabilitiesToHost();
+    _emitToast('已重新同步手机 MCP 状态至电脑 Host');
+    return true;
+  }
+
+  Future<void> _sendMobileAgentHello() async {
+    if (!_agentRpc.isOpen) return;
+    await mobileAgent.loadSettings();
+    if (!_agentRpc.isOpen) return;
+    final payload = mobileAgent.buildHelloPayload(
+      deviceLabel: _cachedLocalDeviceLabel,
+    );
+    await _agentRpc.sendHello(payload).catchError((_) {});
+  }
+
+  void _broadcastMobileAgentCapabilitiesToHost() {
+    if (!_agentRpc.isOpen) return;
+    final payload = mobileAgent.buildHelloPayload(
+      deviceLabel: _cachedLocalDeviceLabel,
+    );
+    unawaited(_agentRpc.sendEvent('capabilities_changed', payload).catchError((_) {}));
+    unawaited(_agentRpc.sendHello(payload).catchError((_) {}));
+  }
+
+  Map<String, dynamic> _buildJoinCapabilities() => {
+        ...decoderCaps.toClientCapabilitiesMap(),
+        'mobileAgentBridge': true,
+      };
 
   late final FileTransferManager _fileTransfer = FileTransferManager(
     onToast: _emitToast,
@@ -673,6 +829,15 @@ class WebRtcSessionService extends ChangeNotifier {
     pendingEngineSwitchTarget = target;
     engineSwitching = true;
     engineSwitchBusyMcp = false;
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = Timer(const Duration(seconds: 8), () {
+      if (!engineSwitching) return;
+      engineSwitching = false;
+      pendingEngineSwitchTarget = null;
+      engineSwitchBusyMcp = false;
+      _emitToast('引擎切换超时，已恢复原模式');
+      notifyListeners();
+    });
     notifyListeners();
     _sendWs(
       buildEngineSwitchPayload(
@@ -1261,6 +1426,8 @@ class WebRtcSessionService extends ChangeNotifier {
         );
         final deviceModel = await NativeBridge.getDeviceModelName();
         final deviceLabel = await storage.getDeviceLabel('$deviceModel (APK)');
+        _cachedLocalDeviceLabel = deviceLabel;
+        _ensureMobileAgentListeners();
         if (_manualDisconnect || _ws != sock || _wsGen != myWsGen) return;
         _sendWs(
           buildClientJoinPayload(
@@ -1269,7 +1436,7 @@ class WebRtcSessionService extends ChangeNotifier {
             hostId: hostId,
             attachExisting: true,
             engineMode: engineMode,
-            clientCapabilities: decoderCaps.toClientCapabilitiesMap(),
+            clientCapabilities: _buildJoinCapabilities(),
           ),
         );
       } catch (_) {
@@ -1392,6 +1559,8 @@ class WebRtcSessionService extends ChangeNotifier {
     );
 
     await refreshEnginePreferences();
+    _cachedLocalDeviceLabel = deviceLabel;
+    _ensureMobileAgentListeners();
     if (_manualDisconnect || _wsGen != myWsGen) return;
     final joinPayload = buildClientJoinPayload(
       deviceLabel: deviceLabel,
@@ -1400,7 +1569,7 @@ class WebRtcSessionService extends ChangeNotifier {
       hostId: hostId,
       authMode: usePasswordAuth ? 'password' : null,
       engineMode: engineMode,
-      clientCapabilities: decoderCaps.toClientCapabilitiesMap(),
+      clientCapabilities: _buildJoinCapabilities(),
     );
     _sendWs(joinPayload);
   }
@@ -1602,6 +1771,15 @@ class WebRtcSessionService extends ChangeNotifier {
       _hostOfflineRetryTimer = null;
       hostLabel = (msg['hostLabel'] ?? (isRelayMode ? '远程电脑' : hostIp)).toString();
       controlEnabled = msg['mode'] == 'full_control';
+      _sessionEphemeral = msg['ephemeral'] == true;
+      final approvedCaps = msg['capabilities'];
+      if (approvedCaps is Map && approvedCaps['mobileAgentBridge'] == true) {
+        hostSupportsMobileAgentBridge = true;
+      }
+      mobileAgent.setSessionContext(
+        connected: true,
+        isEphemeral: _sessionEphemeral,
+      );
       hostAudioEnabled = msg['audioEnabled'] == true;
       audioMuted = !hostAudioEnabled;
       final newToken = (msg['sessionToken'] ?? '').toString();
@@ -1654,6 +1832,11 @@ class WebRtcSessionService extends ChangeNotifier {
         );
       }
       if (shouldSkipRtcRebuildOnApproved(msg, hasLivePc: _pc != null && !_manualDisconnect)) {
+        _engineSwitchTimer?.cancel();
+        _engineSwitchTimer = null;
+        engineSwitching = false;
+        pendingEngineSwitchTarget = null;
+        engineSwitchBusyMcp = false;
         _remoteAudioTrack?.enabled = !audioMuted;
         _emitToast('信令通道已静默重连，画面保持中');
         notifyListeners();
@@ -1700,6 +1883,8 @@ class WebRtcSessionService extends ChangeNotifier {
       _lastResolvedIceServers = iceServers;
       await _startRtc(iceServers);
     } else if (type == 'session:engine_ready') {
+      _engineSwitchTimer?.cancel();
+      _engineSwitchTimer = null;
       final ok = msg['ok'] != false;
       final busyMcp = msg['busyMcp'] == true || msg['reason'] == 'busy_mcp';
       if (!ok) {
@@ -1786,6 +1971,11 @@ class WebRtcSessionService extends ChangeNotifier {
       notifyListeners();
     } else if (type == 'session:closed') {
       final reason = (msg['reason'] ?? '电脑端已关闭共享').toString();
+      _engineSwitchTimer?.cancel();
+      _engineSwitchTimer = null;
+      engineSwitching = false;
+      pendingEngineSwitchTarget = null;
+      engineSwitchBusyMcp = false;
       await _flushTrafficSession();
       await _cleanupRtc();
       _setPhase(SessionPhase.disconnected, reason);
@@ -1804,7 +1994,8 @@ class WebRtcSessionService extends ChangeNotifier {
   ) async {
     final myRtcGen = ++_rtcGen;
     try {
-      await _cleanupRtc();
+      // P1-10: Keep logical session & FGS alive while swapping RTC PeerConnection.
+      await _cleanupRtc(preserveLogicalSession: true);
       if (_manualDisconnect || _rtcGen != myRtcGen) return;
       _setPhase(SessionPhase.negotiatingRtc, '正在建立超低延迟 WebRTC 视频通道...');
 
@@ -1986,6 +2177,14 @@ class WebRtcSessionService extends ChangeNotifier {
     );
     if (isStale()) return;
     _fileTransfer.attachChannel(fileDc, isStale: isStale);
+
+    final agentDc = await pc.createDataChannel(
+      agentRpcDcLabel,
+      RTCDataChannelInit()..ordered = true,
+    );
+    if (isStale()) return;
+    _agentDc = agentDc;
+    _agentRpc.attachRtcChannel(agentDc);
 
     final isRelayChanInit = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
     final initRoute = classifyTrafficRoute(
@@ -2924,7 +3123,7 @@ class WebRtcSessionService extends ChangeNotifier {
 
   Future<void> sendLocalFile(PickedLocalFile file) => _fileTransfer.sendLocalFile(file);
 
-  Future<void> _cleanupRtc() async {
+  Future<void> _cleanupRtc({bool preserveLogicalSession = false}) async {
     _deactivateMachNative('rtc_cleanup', notifyHost: false);
     _iceRestartTimer?.cancel();
     _iceRestartTimer = null;
@@ -2964,6 +3163,14 @@ class WebRtcSessionService extends ChangeNotifier {
     telemetry = const TelemetrySnapshot();
     _pendingRemoteIce.clear();
     await _fileTransfer.cleanup();
+    _agentRpc.detachChannel('rtc_cleanup');
+    if (!preserveLogicalSession) {
+      mobileAgent.setSessionContext(connected: false, isEphemeral: false);
+    }
+    try {
+      await _agentDc?.close();
+    } catch (_) {}
+    _agentDc = null;
     try {
       await _reliableDc?.close();
     } catch (_) {}
@@ -2990,6 +3197,9 @@ class WebRtcSessionService extends ChangeNotifier {
 
   Future<void> disconnect({bool silent = false, bool resetOfflineRetry = true}) async {
     _manualDisconnect = true;
+    hostSupportsMobileAgentBridge = false;
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = null;
     engineSwitching = false;
     engineSwitchBusyMcp = false;
     pendingEngineSwitchTarget = null;
@@ -3082,11 +3292,18 @@ class WebRtcSessionService extends ChangeNotifier {
 
   @override
   void dispose() {
+    _engineSwitchTimer?.cancel();
+    _engineSwitchTimer = null;
     _machNativeEventSub?.cancel();
     _machNativeEventSub = null;
+    _mobileAgentNativeEventSub?.cancel();
+    _mobileAgentNativeEventSub = null;
+    mobileAgent.removeListener(notifyListeners);
     final wasInit = _rendererInitialized;
     _rendererInitialized = false;
-    disconnect(silent: true);
+    unawaited(disconnect(silent: true).whenComplete(() {
+      mobileAgent.dispose();
+    }));
     if (wasInit) {
       remoteRenderer.dispose();
     }

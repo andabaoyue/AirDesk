@@ -248,6 +248,150 @@ for (const [label, src] of [
   }
 }
 
+// 7. Mobile Agent Bridge capability & tool contract parity
+if (contract.clientCapabilities) {
+  for (const clientKey of ['desktopHost', 'desktopViewer', 'android', 'webPwa']) {
+    const caps = contract.clientCapabilities[clientKey];
+    if (!caps || typeof caps.mobileAgentBridge !== 'string') {
+      fail(`[capabilities] clientCapabilities.${clientKey} is missing mobileAgentBridge`);
+    }
+  }
+}
+if (!contract.mobileAgentTools || !Array.isArray(contract.mobileAgentTools.tier1) || !Array.isArray(contract.mobileAgentTools.tier2)) {
+  fail('[mobile-mcp] contract.mobileAgentTools.tier1 and tier2 must be defined arrays');
+} else {
+  const expectedMobileTools = [
+    ...contract.mobileAgentTools.tier1,
+    ...contract.mobileAgentTools.tier2,
+  ];
+  const expectedSet = new Set(expectedMobileTools);
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const mcpMod = req(path.join(repoRoot, 'airdesk-desktop-host/electron/modules/mcp-server.cjs'));
+  const hostMobileTools = Array.isArray(mcpMod.MOBILE_MCP_TOOLS) ? mcpMod.MOBILE_MCP_TOOLS : [];
+  const hostByName = new Map(hostMobileTools.map((t) => [t.name, t]));
+
+  // P1-7: Reject unregistered tools on Host MCP server
+  for (const t of hostMobileTools) {
+    if (!expectedSet.has(t.name)) {
+      fail(`[mobile-mcp] mcp-server.cjs declares unregistered tool "${t.name}"`);
+    }
+  }
+
+  const mobileExecSrc = readRel('airdesk-android/lib/services/mobile_agent_executor.dart');
+  const mainActSrc = readRel('airdesk-android/android/app/src/main/kotlin/dev/airdesk/airdesk_app/MainActivity.kt');
+  const sandboxSrc = readRel('airdesk-android/android/app/src/main/kotlin/dev/airdesk/airdesk_app/MobileAgentSandboxBridge.kt');
+  const a11ySrc = readRel('airdesk-android/android/app/src/main/kotlin/dev/airdesk/airdesk_app/AirDeskAccessibilityService.kt');
+  const screenCapSrc = readRel('airdesk-android/android/app/src/main/kotlin/dev/airdesk/airdesk_app/MobileScreenCaptureHelper.kt');
+  const mainCjsSrc = readRel('airdesk-desktop-host/electron/main.cjs');
+  const hostJsSrc = readRel('airdesk-desktop-host/renderer/host.js');
+  const mcpServerSrc = readRel('airdesk-desktop-host/electron/modules/mcp-server.cjs');
+
+  // Re-audit #8: Exact bidirectional set check on contracts keys, Dart registry, and Kotlin dispatch
+  const toolContracts = contract.mobileAgentTools.contracts || {};
+  for (const contractKey of Object.keys(toolContracts)) {
+    if (!expectedSet.has(contractKey)) {
+      fail(`[mobile-mcp] contract.mobileAgentTools.contracts contains unregistered tool "${contractKey}"`);
+    }
+  }
+
+  const dartRegBlockMatch = mobileExecSrc.match(/kMobileAgentToolRegistry\s*=\s*\{([\s\S]*?)\n\};/);
+  if (!dartRegBlockMatch) {
+    fail('[mobile-mcp] mobile_agent_executor.dart missing kMobileAgentToolRegistry block');
+  } else {
+    const dartDeclaredTools = [...dartRegBlockMatch[1].matchAll(/'(mobile_[a-z0-9_]+)'\s*:/g)].map((m) => m[1]);
+    const dartSet = new Set(dartDeclaredTools);
+    for (const dt of dartDeclaredTools) {
+      if (!expectedSet.has(dt)) {
+        fail(`[mobile-mcp] mobile_agent_executor.dart declares unregistered tool "${dt}"`);
+      }
+    }
+    for (const exp of expectedMobileTools) {
+      if (!dartSet.has(exp)) {
+        fail(`[mobile-mcp] mobile_agent_executor.dart is missing tool registry "${exp}"`);
+      }
+    }
+  }
+
+  const ktDispatchBlockMatch = mainActSrc.match(/private fun executeMobileAgentTool\([\s\S]*?\n    \}/);
+  if (!ktDispatchBlockMatch) {
+    fail('[mobile-mcp] MainActivity.kt missing executeMobileAgentTool block');
+  } else {
+    const ktDispatched = [...ktDispatchBlockMatch[0].matchAll(/"(mobile_[a-z0-9_]+)"\s*->/g)].map((m) => m[1]);
+    const ktSet = new Set(ktDispatched);
+    for (const kt of ktDispatched) {
+      if (!expectedSet.has(kt)) {
+        fail(`[mobile-mcp] MainActivity.kt dispatches unregistered tool "${kt}"`);
+      }
+    }
+    for (const exp of expectedMobileTools) {
+      if (!ktSet.has(exp)) {
+        fail(`[mobile-mcp] MainActivity.kt is missing native dispatch for "${exp}"`);
+      }
+    }
+  }
+
+  // Deep normalized inputSchema comparison (strips only human description strings)
+  function normalizeSchema(node) {
+    if (Array.isArray(node)) return node.map(normalizeSchema);
+    if (node && typeof node === 'object') {
+      const out = {};
+      for (const k of Object.keys(node).sort()) {
+        if (k === 'description') continue;
+        out[k] = normalizeSchema(node[k]);
+      }
+      return out;
+    }
+    return node;
+  }
+
+  for (const toolName of expectedMobileTools) {
+    const hostTool = hostByName.get(toolName);
+    const tc = toolContracts[toolName];
+    if (!hostTool) {
+      fail(`[mobile-mcp] mcp-server.cjs is missing tool schema "${toolName}"`);
+      continue;
+    }
+    if (!tc || !tc.inputSchema) {
+      fail(`[mobile-mcp] contract.mobileAgentTools.contracts.${toolName} missing inputSchema`);
+      continue;
+    }
+    const actualNorm = JSON.stringify(normalizeSchema(hostTool.inputSchema || {}));
+    const expectedNorm = JSON.stringify(normalizeSchema(tc.inputSchema));
+    if (actualNorm !== expectedNorm) {
+      fail(`[mobile-mcp] ${toolName} inputSchema mismatch:\n    host:     ${actualNorm}\n    contract: ${expectedNorm}`);
+    }
+  }
+
+  // Re-audit #8: Extract emitted error codes strictly from real code emission sites (never comments/descriptions)
+  const emittedErrorCodes = new Set();
+  const codeSources = [mobileExecSrc, sandboxSrc, a11ySrc, screenCapSrc, mainCjsSrc, hostJsSrc, mcpServerSrc];
+  const emissionPatterns = [
+    /AgentRpcException\(\s*'([A-Z0-9_]+)'/g,
+    /"code"\s+to\s+"([A-Z0-9_]+)"/g,
+    /\bcode:\s*['"]([A-Z0-9_]+)['"]/g,
+    /\.code\s*=\s*['"]([A-Z0-9_]+)['"]/g,
+    /disconnectedCode:\s*['"]([A-Z0-9_]+)['"]/g,
+    /`\[([A-Z0-9_]+)\]/g,
+    /\|\|\s*['"]([A-Z0-9_]+)['"]/g,
+    /\?\?\s*'([A-Z0-9_]+)'/g,
+    /if\s*\(\w+\)\s*"([A-Z0-9_]+)"\s*else\s*"([A-Z0-9_]+)"/g,
+  ];
+  for (const src of codeSources) {
+    for (const pat of emissionPatterns) {
+      for (const m of src.matchAll(pat)) {
+        if (m[1]) emittedErrorCodes.add(m[1]);
+        if (m[2]) emittedErrorCodes.add(m[2]);
+      }
+    }
+  }
+  for (const errCode of (contract.mobileAgentTools.errorCodes || [])) {
+    if (!emittedErrorCodes.has(errCode)) {
+      fail(`[mobile-mcp] Contract errorCode "${errCode}" has no real code emission site`);
+    }
+  }
+}
+
 if (errors.length > 0) {
   console.error('[AirDesk Protocol Contract] FAILED with', errors.length, 'issue(s):');
   for (const e of errors) console.error('  -', e);

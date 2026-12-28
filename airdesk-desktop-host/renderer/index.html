@@ -71,7 +71,7 @@
           <div class="brand-title">
             <span>AirDesk</span>
             <span id="sidebarEngineBadge" class="mode-badge">巡航</span>
-            <span id="appVersionBadge" class="badge-ver">v0.32.0</span>
+            <span id="appVersionBadge" class="badge-ver">v0.33.0</span>
           </div>
         </div>
       </div>
@@ -762,6 +762,24 @@
               </div>
             </div>
           </details>
+        </div>
+
+        <div id="mobileMcpCard" class="card">
+          <div class="card-head">
+            <div class="card-title">反向手机 AI 代理 (Mobile MCP)</div>
+            <div class="row" style="margin-top:0;">
+              <span id="hMobileMcpStatusBadge" class="pill"><span class="pill-dot"></span><span>未启动</span></span>
+            </div>
+          </div>
+          <div class="row" style="margin-top:6px; flex-wrap:wrap; gap:6px;">
+            <button id="hBtnMobileMcpToggle" type="button" class="secondary sm">启动手机 MCP</button>
+            <button id="hBtnMobileMcpRotate" type="button" class="secondary sm" disabled>轮换 Token</button>
+            <button id="hBtnCopyMobileMcpHttp" type="button" class="secondary sm" disabled>复制 HTTP 配置</button>
+            <button id="hBtnCopyMobileMcpStdio" type="button" class="secondary sm" disabled>复制 stdio 配置</button>
+          </div>
+          <div id="hMobileMcpInfoLine" class="helper-text" style="margin-top:8px;">
+            启动后本机 Cursor / Claude / Antigravity 可在 127.0.0.1:47831 通过当前已连接的 Android 加密通道反向操控手机（与 47830 桌面 MCP 物理隔离；手机端默认关闭，需在 Android 设置页手动开启）。
+          </div>
         </div>
 
         <div class="card">

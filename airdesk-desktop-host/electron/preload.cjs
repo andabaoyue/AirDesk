@@ -440,6 +440,36 @@ const airdeskAPI = Object.freeze({
     ipcRenderer.on('airdesk:viewer-mcp-status', listener);
     return () => ipcRenderer.removeListener('airdesk:viewer-mcp-status', listener);
   },
+  copyHostText: (text) => {
+    if (typeof text !== 'string' || text.length === 0 || text.length > 100000) {
+      return Promise.resolve({ ok: false, denied: true });
+    }
+    return ipcRenderer.invoke('airdesk:copy-host-text', text);
+  },
+  mobileMcpGetInfo: () => ipcRenderer.invoke('airdesk:mobile-mcp-get-info'),
+  mobileMcpToggle: (enable) => ipcRenderer.invoke('airdesk:mobile-mcp-toggle', Boolean(enable)),
+  mobileMcpRotateToken: () => ipcRenderer.invoke('airdesk:mobile-mcp-rotate-token'),
+  mobileMcpRegisterBridge: (meta) =>
+    ipcRenderer.invoke(
+      'airdesk:mobile-mcp-register-bridge',
+      meta && typeof meta === 'object' ? meta : {}
+    ),
+  mobileMcpUnregisterBridge: () => ipcRenderer.invoke('airdesk:mobile-mcp-unregister-bridge'),
+  mobileMcpRpcReply: (payload) =>
+    ipcRenderer.invoke(
+      'airdesk:mobile-mcp-rpc-reply',
+      payload && typeof payload === 'object' ? payload : {}
+    ),
+  onMobileMcpRpcCall: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:mobile-mcp-rpc-call', listener);
+    return () => ipcRenderer.removeListener('airdesk:mobile-mcp-rpc-call', listener);
+  },
+  onMobileMcpStatus: (cb) => {
+    const listener = (_e, data) => cb(data);
+    ipcRenderer.on('airdesk:mobile-mcp-status', listener);
+    return () => ipcRenderer.removeListener('airdesk:mobile-mcp-status', listener);
+  },
   getMacPermissions: () => ipcRenderer.invoke('airdesk:get-mac-permissions'),
   openMacPrivacySettings: (pane) =>
     ipcRenderer.invoke(

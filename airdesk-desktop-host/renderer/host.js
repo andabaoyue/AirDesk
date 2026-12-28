@@ -299,17 +299,28 @@ let activeRemoteDeviceLabel = 'remote';
 let activeSessionCapabilities = { fileTransfer: true, clipboardSync: true, agentBridge: 'off', agentWssFallback: false };
 let agentDc = null;
 let hostAgentWssE2ee = null;
+let activeMobileAgentHello = null;
+let hostMobileMcpInfo = null;
 let relayFatalErrorMsg = '';
 let lastAgentActiveExecs = 0;
+let lastAgentRunningJobs = 0;
+let lastAgentPendingApprovals = 0;
 let lastAgentPausedState = false;
 
-function renderAgentStatusBadge(st) {
+function renderAgentStatusBadge(st, { preserveCounts = false } = {}) {
   const mode = (st && st.mode) || currentHostAgentBridgeMode || 'off';
-  const running = (st && st.runningJobs) || 0;
-  const active = (st && st.activeExecs) || 0;
-  const paused = Boolean(st && st.paused);
-  lastAgentActiveExecs = active;
-  lastAgentPausedState = paused;
+  const running = preserveCounts ? lastAgentRunningJobs : ((st && st.runningJobs) || 0);
+  const active = preserveCounts ? lastAgentActiveExecs : ((st && st.activeExecs) || 0);
+  const pendingApprovals = preserveCounts
+    ? lastAgentPendingApprovals
+    : ((st && st.pendingApprovals) || 0);
+  const paused = preserveCounts ? lastAgentPausedState : Boolean(st && st.paused);
+  if (!preserveCounts) {
+    lastAgentActiveExecs = active;
+    lastAgentRunningJobs = running;
+    lastAgentPendingApprovals = pendingApprovals;
+    lastAgentPausedState = paused;
+  }
   if (agentStatusBadge) {
     const label = paused
       ? 'AI 已暂停（键鼠接管）'
@@ -357,8 +368,166 @@ function renderAgentStatusBadge(st) {
   syncCapabilityStrip({ agentState: { mode, running, active } });
 }
 
+function renderHostMobileMcpUi(info) {
+  hostMobileMcpInfo = info || null;
+  const badge = document.getElementById('hMobileMcpStatusBadge');
+  const toggleBtn = document.getElementById('hBtnMobileMcpToggle');
+  const rotateBtn = document.getElementById('hBtnMobileMcpRotate');
+  const copyHttpBtn = document.getElementById('hBtnCopyMobileMcpHttp');
+  const copyStdioBtn = document.getElementById('hBtnCopyMobileMcpStdio');
+  const infoLine = document.getElementById('hMobileMcpInfoLine');
+  const running = Boolean(info && info.running);
+  const bridge = info && info.activeBridge ? info.activeBridge : null;
+
+  if (toggleBtn) toggleBtn.textContent = running ? '停止手机 MCP' : '启动手机 MCP';
+  if (rotateBtn) rotateBtn.disabled = !running;
+  if (copyHttpBtn) copyHttpBtn.disabled = !running || !info.httpConfigJson;
+  if (copyStdioBtn) copyStdioBtn.disabled = !running || !info.stdioConfigJson;
+
+  if (badge) {
+    badge.className = 'pill';
+    let label = '未启动';
+    if (running && bridge && bridge.mode !== 'off') {
+      // P2-9: Use existing .live pill class (theme.css defines waiting/live/warn/err).
+      badge.classList.add(bridge.paused ? 'warn' : 'live');
+      const modeLabel =
+        bridge.mode === 'full' ? '全权' : bridge.mode === 'confirm' ? '审批' : '只读';
+      label = bridge.paused
+        ? `已暂停 · ${bridge.hostLabel || 'Android'}`
+        : `就绪 (${modeLabel}) · :${info.port}`;
+    } else if (running) {
+      badge.classList.add('warn');
+      label = `待机 :${info.port}`;
+    }
+    // P2-9: Avoid innerHTML with remote hostLabel to prevent HTML/CSS injection.
+    const dot = document.createElement('span');
+    dot.className = 'pill-dot';
+    const textSpan = document.createElement('span');
+    textSpan.textContent = label;
+    badge.replaceChildren(dot, textSpan);
+  }
+
+  if (infoLine) {
+    if (!running) {
+      infoLine.textContent =
+        '启动后本机 Cursor / Claude / Antigravity 可在 127.0.0.1:47831 通过当前已连接的 Android 加密通道反向操控手机（与 47830 桌面 MCP 物理隔离；手机端默认关闭，需在 Android 设置页手动开启）。';
+    } else if (bridge && bridge.mode !== 'off') {
+      const tiers = bridge.tiers || {};
+      const tierFlags = [
+        tiers.appSandbox !== false ? 'Tier1沙盒' : '',
+        tiers.accessibility ? 'Tier2无障碍' : '',
+        tiers.screenCapture ? '截屏' : '',
+      ]
+        .filter(Boolean)
+        .join(' / ');
+      infoLine.textContent =
+        `监听 ${info.url} · 已连接手机「${bridge.hostLabel || 'Android'}」` +
+        `（模式: ${bridge.mode}${bridge.paused ? ' · 已暂停' : ''}${tierFlags ? ' · ' + tierFlags : ''}）` +
+        ` · 活跃 AI 会话 ${info.activeSessions || 0}`;
+    } else {
+      infoLine.textContent =
+        `监听 ${info.url}（Bearer Token 已启用）· 等待已连接 Android 设备在设置页开启「反向 AI 通道 (Mobile MCP)」。`;
+    }
+  }
+}
+
+function syncMobileAgentBridgeRegistration() {
+  if (!window.airdeskAPI) return;
+  const hello = activeMobileAgentHello;
+  const mode = hello ? normalizeAgentBridgeMode(hello.bridgeMode || hello.mode, activeSessionEphemeral) : 'off';
+  if (
+    hello &&
+    hello.direction === 'host_to_client' &&
+    hello.executorPlatform === 'android' &&
+    mode !== 'off' &&
+    hostAgentRpc.isOpen()
+  ) {
+    if (typeof window.airdeskAPI.mobileMcpRegisterBridge === 'function') {
+      window.airdeskAPI
+        .mobileMcpRegisterBridge({
+          hostLabel: hello.deviceLabel || activeRemoteDeviceLabel || 'Android',
+          mode,
+          mediaMode: activeSessionMediaMode,
+          tiers: hello.tiers && typeof hello.tiers === 'object' ? hello.tiers : {},
+          paused: Boolean(hello.paused),
+        })
+        .then((info) => renderHostMobileMcpUi(info))
+        .catch(() => {});
+    }
+  } else if (typeof window.airdeskAPI.mobileMcpUnregisterBridge === 'function') {
+    window.airdeskAPI
+      .mobileMcpUnregisterBridge()
+      .then((info) => renderHostMobileMcpUi(info))
+      .catch(() => {});
+  }
+}
+
+function clearMobileAgentBridge() {
+  activeMobileAgentHello = null;
+  if (window.airdeskAPI && typeof window.airdeskAPI.mobileMcpUnregisterBridge === 'function') {
+    window.airdeskAPI
+      .mobileMcpUnregisterBridge()
+      .then((info) => renderHostMobileMcpUi(info))
+      .catch(() => {});
+  }
+}
+
+function handlePeerAgentHello(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.direction === 'host_to_client' && msg.executorPlatform === 'android') {
+    activeMobileAgentHello = {
+      direction: 'host_to_client',
+      executorPlatform: 'android',
+      bridgeMode: normalizeAgentBridgeMode(msg.bridgeMode || msg.mode, activeSessionEphemeral),
+      tiers: msg.tiers && typeof msg.tiers === 'object' ? { ...msg.tiers } : {},
+      paused: Boolean(msg.paused),
+      deviceLabel: typeof msg.deviceLabel === 'string' && msg.deviceLabel ? msg.deviceLabel : activeRemoteDeviceLabel || 'Android',
+      tools: Array.isArray(msg.tools) ? msg.tools.slice() : [],
+    };
+    syncMobileAgentBridgeRegistration();
+  }
+}
+
+function handlePeerAgentEvent(msg) {
+  if (!msg || typeof msg !== 'object') return;
+  const evName = typeof msg.event === 'string' ? msg.event : '';
+  const data = msg.data && typeof msg.data === 'object' ? msg.data : {};
+  if (evName === 'capabilities_changed' || evName === 'state_changed') {
+    if (activeMobileAgentHello || data.executorPlatform === 'android' || data.direction === 'host_to_client') {
+      activeMobileAgentHello = {
+        direction: 'host_to_client',
+        executorPlatform: 'android',
+        bridgeMode: normalizeAgentBridgeMode(
+          data.bridgeMode !== undefined ? data.bridgeMode : activeMobileAgentHello && activeMobileAgentHello.bridgeMode,
+          activeSessionEphemeral
+        ),
+        tiers: data.tiers && typeof data.tiers === 'object'
+          ? { ...data.tiers }
+          : (activeMobileAgentHello && activeMobileAgentHello.tiers) || {},
+        paused: data.paused !== undefined ? Boolean(data.paused) : Boolean(activeMobileAgentHello && activeMobileAgentHello.paused),
+        deviceLabel:
+          (typeof data.deviceLabel === 'string' && data.deviceLabel) ||
+          (activeMobileAgentHello && activeMobileAgentHello.deviceLabel) ||
+          activeRemoteDeviceLabel ||
+          'Android',
+        tools: Array.isArray(data.tools)
+          ? data.tools.slice()
+          : (activeMobileAgentHello && activeMobileAgentHello.tools) || [],
+      };
+      syncMobileAgentBridgeRegistration();
+    }
+  }
+}
+
 const hostAgentRpc = createAgentRpcTransport({
   role: 'host',
+  onHello: handlePeerAgentHello,
+  onEvent: handlePeerAgentEvent,
+  onStateChange: ({ state }) => {
+    if (state === 'closed') {
+      clearMobileAgentBridge();
+    }
+  },
   onRequest: async ({ reqId, tool, args, signal }) => {
     const mode = normalizeAgentBridgeMode(
       activeSessionCapabilities.agentBridge,
@@ -2297,6 +2466,7 @@ function cleanupPeerConnection(scheduleIdleRelease = true, { preserveSessionPoli
   }
   syncingClipboardPending = false;
   fileTransfer.cleanupOnDisconnect();
+  clearMobileAgentBridge();
   hostAgentRpc.detachChannel('peer_cleanup');
   if (hostAgentWssE2ee) {
     try {
@@ -3153,13 +3323,18 @@ async function handleSignalingMessage(channel, msg, sock) {
       return;
     }
     const targetMode = normalizeEngineMode(msg.engineMode);
-    if (lastAgentActiveExecs > 0 && msg.force !== true) {
+    // Re-audit #7: Check AND lock engineSwitchInFlight BEFORE any await so two
+    // concurrent session:engine_switch frames cannot both pass the gate.
+    // Also set busyMcp: false so clients never pop a "force interrupt AI" dialog
+    // just because another switch is already in progress.
+    if (engineSwitchInFlight) {
       if (sock && sock.readyState === WebSocket.OPEN) {
         sock.send(
           JSON.stringify({
             type: 'session:engine_ready',
             ok: false,
-            busyMcp: true,
+            reason: 'switch_in_progress',
+            busyMcp: false,
             engineMode: activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE,
             relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
             hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
@@ -3168,12 +3343,45 @@ async function handleSignalingMessage(channel, msg, sock) {
       }
       return;
     }
-    if (window.airdeskAPI && typeof window.airdeskAPI.injectInput === 'function') {
-      window.airdeskAPI.injectInput({ t: 'k:release_all', reason: 'engine_switch' }).catch(() => {});
-    }
-    if (engineSwitchInFlight) return;
     engineSwitchInFlight = true;
     try {
+      // P1-8: Check live executor status (runningJobs, activeExecs, pendingApprovals, activeTools) + mobile RPC.
+      let liveDesktopBusy =
+        lastAgentActiveExecs > 0 || lastAgentRunningJobs > 0 || lastAgentPendingApprovals > 0;
+      if (window.airdeskAPI && typeof window.airdeskAPI.agentGetStatus === 'function') {
+        try {
+          const st = await window.airdeskAPI.agentGetStatus();
+          if (st && typeof st === 'object') {
+            liveDesktopBusy =
+              (st.activeExecs || 0) > 0 ||
+              (st.runningJobs || 0) > 0 ||
+              (st.pendingApprovals || 0) > 0 ||
+              (Array.isArray(st.activeTools) && st.activeTools.length > 0);
+          }
+        } catch {}
+      }
+      const hasPendingMobileRpc = hostAgentRpc.getStats().pendingOutgoing > 0;
+      if ((liveDesktopBusy || hasPendingMobileRpc) && msg.force !== true) {
+        if (sock && sock.readyState === WebSocket.OPEN) {
+          sock.send(
+            JSON.stringify({
+              type: 'session:engine_ready',
+              ok: false,
+              busyMcp: true,
+              engineMode: activeSessionEngine ? activeSessionEngine.mode : ENGINE_MODES.CRUISE,
+              relayMaxBitrateKbps: activeRelayMaxBitrateKbps,
+              hostDisplayFrequency: getActiveDisplayRefreshRateHz(),
+            })
+          );
+        }
+        return;
+      }
+      if (msg.force === true && window.airdeskAPI && typeof window.airdeskAPI.agentKillAll === 'function') {
+        await window.airdeskAPI.agentKillAll('engine_switch_forced').catch(() => {});
+      }
+      if (window.airdeskAPI && typeof window.airdeskAPI.injectInput === 'function') {
+        window.airdeskAPI.injectInput({ t: 'k:release_all', reason: 'engine_switch' }).catch(() => {});
+      }
       cleanupPeerConnection(false, { preserveSessionPolicy: true });
       setActiveSessionEngine(targetMode);
       // B2-2: await active display re-capture before signalling session:engine_ready so rtc:offer never races track stop().
@@ -3730,6 +3938,7 @@ async function handleOffer(remoteSdp) {
           .sendHello({
             mode: bridgeMode,
             mediaMode: activeSessionMediaMode,
+            mobileAgentBridge: true,
           })
           .catch(() => {});
       };
@@ -5015,6 +5224,7 @@ async function init() {
     activeSessionCapabilities.agentBridge = 'off';
     activeSessionCapabilities.agentWssFallback = false;
     syncSessionCapabilitiesToMain().catch(() => {});
+    clearMobileAgentBridge();
     hostAgentRpc.detachChannel('emergency_stop');
     if (hostAgentWssE2ee) {
       try {
@@ -5656,7 +5866,7 @@ async function init() {
     };
   }
   currentHostAgentBridgeMode = normalizeAgentBridgeMode(hostSettings.agentBridgeMode, false);
-  renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
+  renderAgentStatusBadge({ mode: currentHostAgentBridgeMode }, { preserveCounts: true });
   if (agentBridgeModeSelect) {
     agentBridgeModeSelect.value = currentHostAgentBridgeMode;
     agentBridgeModeSelect.onchange = async () => {
@@ -5673,14 +5883,15 @@ async function init() {
       );
       activeSessionCapabilities.agentWssFallback =
         !activeSessionEphemeral && activeSessionCapabilities.agentBridge !== 'off';
-      if (activeSessionCapabilities.agentBridge === 'off') {
-        hostAgentRpc.detachChannel('agent_disabled');
-        if (hostAgentWssE2ee) {
-          try {
-            hostAgentWssE2ee.close('agent_disabled');
-          } catch {}
-          hostAgentWssE2ee = null;
-        }
+      // Keep the bidirectional `agent-rpc` DataChannel attached even when Host inbound
+      // `agentBridge === 'off'`: inbound desktop tool requests are strictly rejected in
+      // `hostAgentRpc.onRequest`, while preserving the channel so a connected Android phone
+      // can enable Reverse Mobile MCP at any point during the session without reconnecting.
+      if (activeSessionCapabilities.agentBridge === 'off' && hostAgentWssE2ee && !activeMobileAgentHello) {
+        try {
+          hostAgentWssE2ee.close('agent_disabled');
+        } catch {}
+        hostAgentWssE2ee = null;
       }
       sendOnAllOpenSignaling({
         type: 'host:update_config',
@@ -5693,6 +5904,7 @@ async function init() {
           .sendHello({
             mode: activeSessionCapabilities.agentBridge,
             mediaMode: activeSessionMediaMode,
+            mobileAgentBridge: true,
           })
           .catch(() => {});
       } else if (
@@ -5703,7 +5915,7 @@ async function init() {
       ) {
         needsReconnectForAgent = true;
       }
-      renderAgentStatusBadge({ mode: currentHostAgentBridgeMode, runningJobs: 0, activeExecs: 0 });
+      renderAgentStatusBadge({ mode: currentHostAgentBridgeMode }, { preserveCounts: true });
       showNotice(
         needsReconnectForAgent
           ? `已将 AI 远程代理通道设为：${currentHostAgentBridgeMode}（当前已连接会话需断开重连后生效）`
@@ -5824,6 +6036,111 @@ async function init() {
   }
   if (window.airdeskAPI && typeof window.airdeskAPI.onAgentStatus === 'function') {
     window.airdeskAPI.onAgentStatus((st) => renderAgentStatusBadge(st));
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onMobileMcpStatus === 'function') {
+    window.airdeskAPI.onMobileMcpStatus((info) => renderHostMobileMcpUi(info));
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.onMobileMcpRpcCall === 'function') {
+    window.airdeskAPI.onMobileMcpRpcCall(async ({ callId, tool, args }) => {
+      if (!callId) return;
+      if (!hostAgentRpc.isOpen() || !activeMobileAgentHello || activeMobileAgentHello.bridgeMode === 'off') {
+        window.airdeskAPI
+          .mobileMcpRpcReply({
+            callId,
+            ok: false,
+            error: {
+              code: 'MOBILE_BRIDGE_OFFLINE',
+              message: 'Android Mobile MCP 通道未连接或手机端未开启权限',
+            },
+          })
+          .catch(() => {});
+        return;
+      }
+      const timeoutMs = activeMobileAgentHello.bridgeMode === 'confirm' ? 65000 : 45000;
+      try {
+        const result = await hostAgentRpc.sendRequest(tool, args || {}, { timeoutMs });
+        window.airdeskAPI
+          .mobileMcpRpcReply({ callId, ok: true, result })
+          .catch(() => {});
+      } catch (err) {
+        window.airdeskAPI
+          .mobileMcpRpcReply({
+            callId,
+            ok: false,
+            error: {
+              code: (err && err.code) || 'MOBILE_EXEC_FAILED',
+              message: (err && err.message) || String(err || 'Android execution failed'),
+            },
+          })
+          .catch(() => {});
+      }
+    });
+  }
+  if (window.airdeskAPI && typeof window.airdeskAPI.mobileMcpGetInfo === 'function') {
+    window.airdeskAPI
+      .mobileMcpGetInfo()
+      .then((info) => renderHostMobileMcpUi(info))
+      .catch(() => {});
+  }
+  const hBtnMobileMcpToggle = document.getElementById('hBtnMobileMcpToggle');
+  const hBtnMobileMcpRotate = document.getElementById('hBtnMobileMcpRotate');
+  const hBtnCopyMobileMcpHttp = document.getElementById('hBtnCopyMobileMcpHttp');
+  const hBtnCopyMobileMcpStdio = document.getElementById('hBtnCopyMobileMcpStdio');
+  if (hBtnMobileMcpToggle) {
+    hBtnMobileMcpToggle.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.mobileMcpToggle !== 'function') return;
+      hBtnMobileMcpToggle.disabled = true;
+      try {
+        const nextEnable = !(hostMobileMcpInfo && hostMobileMcpInfo.running);
+        const info = await window.airdeskAPI.mobileMcpToggle(nextEnable);
+        renderHostMobileMcpUi(info);
+        if (nextEnable) syncMobileAgentBridgeRegistration();
+        showNotice(nextEnable ? `已启动反向手机 MCP 服务 (${info.url})` : '已停止反向手机 MCP 服务');
+      } catch (err) {
+        showNotice('切换反向手机 MCP 服务失败：' + (err && err.message ? err.message : err), 4500);
+      } finally {
+        hBtnMobileMcpToggle.disabled = false;
+      }
+    };
+  }
+  if (hBtnMobileMcpRotate) {
+    hBtnMobileMcpRotate.onclick = async () => {
+      if (!window.airdeskAPI || typeof window.airdeskAPI.mobileMcpRotateToken !== 'function') return;
+      const info = await window.airdeskAPI.mobileMcpRotateToken();
+      renderHostMobileMcpUi(info);
+      showNotice('已轮换反向手机 MCP Bearer Token，请重新复制配置');
+    };
+  }
+  if (hBtnCopyMobileMcpHttp) {
+    hBtnCopyMobileMcpHttp.onclick = async () => {
+      const txt = hostMobileMcpInfo && hostMobileMcpInfo.httpConfigJson;
+      if (!txt) return;
+      // P1-17: Use host-local copyHostText IPC (works even without an active remote control session).
+      const res =
+        window.airdeskAPI && typeof window.airdeskAPI.copyHostText === 'function'
+          ? await window.airdeskAPI.copyHostText(txt)
+          : { ok: false };
+      if (res && res.ok === true) {
+        showNotice('已复制反向手机 MCP HTTP 配置（airdesk-mobile）');
+      } else {
+        showNotice('复制反向手机 MCP HTTP 配置失败', 4000);
+      }
+    };
+  }
+  if (hBtnCopyMobileMcpStdio) {
+    hBtnCopyMobileMcpStdio.onclick = async () => {
+      const txt = hostMobileMcpInfo && hostMobileMcpInfo.stdioConfigJson;
+      if (!txt) return;
+      const res =
+        window.airdeskAPI && typeof window.airdeskAPI.copyHostText === 'function'
+          ? await window.airdeskAPI.copyHostText(txt)
+          : { ok: false };
+      if (res && res.ok === true) {
+        showNotice('已复制反向手机 MCP stdio 配置（airdesk-mobile）');
+      } else {
+        showNotice('复制反向手机 MCP stdio 配置失败', 4000);
+      }
+    };
   }
   const AGENT_AUDIT_MAX_ITEMS = 20;
   let agentAuditEntries = [];

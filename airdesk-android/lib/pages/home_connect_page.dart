@@ -1544,6 +1544,7 @@ class _HomeConnectPageState extends State<HomeConnectPage> {
       MaterialPageRoute<void>(
         builder: (_) => HomeSettingsPage(
           storage: widget.storage,
+          mobileAgent: widget.session.mobileAgent,
           themeModeNotifier: widget.themeModeNotifier,
           engineModeNotifier: widget.engineModeNotifier,
           initialEngineMode: _engineMode,

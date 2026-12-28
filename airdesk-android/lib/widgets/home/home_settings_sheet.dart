@@ -1,8 +1,11 @@
+import 'dart:convert';
 // ignore: deprecated_member_use
 import 'package:flutter/material.dart';
 import '../../models/airdesk_models.dart';
 import '../../services/engines/cruise_cas_shader.dart';
 import '../../services/keyboard_remap.dart';
+import '../../services/mobile_agent_executor.dart';
+import '../../services/native_bridge.dart';
 import '../../services/storage_service.dart';
 import '../../services/tablet_layout.dart';
 import '../../services/traffic_meter.dart';
@@ -40,6 +43,7 @@ class HomeSettingsPage extends StatefulWidget {
     required bool forceTurn,
   }) onSaveRelayDefaults;
   final Future<bool> Function() onRequestBatteryExempt;
+  final MobileAgentExecutor? mobileAgent;
 
   const HomeSettingsPage({
     super.key,
@@ -69,6 +73,7 @@ class HomeSettingsPage extends StatefulWidget {
     required this.onAddRemoteHost,
     required this.onSaveRelayDefaults,
     required this.onRequestBatteryExempt,
+    this.mobileAgent,
   });
 
   @override
@@ -94,6 +99,10 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   KeyRemapMode _keyRemapMode = KeyRemapMode.auto;
   int _tabletNavIndex = 0;
   TrafficStatsStoreData _trafficStats = const TrafficStatsStoreData();
+  MobileAgentBridgeMode _mobileAgentMode = MobileAgentBridgeMode.off;
+  bool _mobileAgentAutoDowngradeFull = true;
+  MobileAgentTiers _mobileAgentTiers = const MobileAgentTiers();
+  List<MobileAgentAuditEntry> _mobileAgentAudit = const [];
 
   @override
   void initState() {
@@ -118,13 +127,288 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     final smartHevc = await widget.storage.getCruiseSmartHevcEnabled();
     final keyRemapWire = await widget.storage.getKeyRemapMode();
     final traffic = await widget.storage.getTrafficStats();
+    final mobileModeRaw = await widget.storage.getMobileAgentMode();
+    final mobileAutoDown = await widget.storage.getMobileAgentAutoDowngradeFull();
+    final mobileCapsRaw = await NativeBridge.mobileAgentGetCapabilities();
+    final mobileAuditRaw = await widget.storage.getMobileAgentAuditJson();
+    final parsedAudit = <MobileAgentAuditEntry>[];
+    if (mobileAuditRaw != null && mobileAuditRaw.isNotEmpty) {
+      try {
+        final arr = jsonDecode(mobileAuditRaw);
+        if (arr is List) {
+          for (final item in arr.whereType<Map>()) {
+            parsedAudit.add(
+              MobileAgentAuditEntry.fromJson(Map<String, dynamic>.from(item)),
+            );
+          }
+        }
+      } catch (_) {}
+    }
     if (!mounted) return;
     setState(() {
       _cruiseCasLevel = CruiseCasLevel.fromWire(casWire);
       _cruiseSmartHevc = smartHevc;
       _keyRemapMode = KeyRemapMode.fromWire(keyRemapWire);
       _trafficStats = traffic;
+      _mobileAgentMode = MobileAgentBridgeMode.parse(mobileModeRaw);
+      _mobileAgentAutoDowngradeFull = mobileAutoDown;
+      _mobileAgentTiers = MobileAgentTiers.fromMap(mobileCapsRaw);
+      _mobileAgentAudit = parsedAudit;
     });
+  }
+
+  Future<void> _refreshMobileAgentCaps() async {
+    final caps = await NativeBridge.mobileAgentGetCapabilities();
+    if (!mounted) return;
+    setState(() => _mobileAgentTiers = MobileAgentTiers.fromMap(caps));
+  }
+
+  Future<void> _showMobileMcpSettingsSheet() async {
+    await _refreshMobileAgentCaps();
+    if (!mounted) return;
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: context.adColors.surface,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+      ),
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final c = ctx.adColors;
+            Future<void> refreshBoth() async {
+              final caps = await NativeBridge.mobileAgentGetCapabilities();
+              if (!mounted) return;
+              setState(() => _mobileAgentTiers = MobileAgentTiers.fromMap(caps));
+              if (ctx.mounted) setSheetState(() {});
+            }
+
+            return SafeArea(
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(ctx).size.height * 0.84,
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '反向 AI 通道 (Mobile MCP)',
+                                  style: TextStyle(
+                                    fontSize: 16,
+                                    fontWeight: FontWeight.w700,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  '允许已连接电脑端的 Coding Agent 通过当前加密通道反向操控手机（默认关闭）',
+                                  style: TextStyle(fontSize: 12, color: c.textSecondary),
+                                ),
+                              ],
+                            ),
+                          ),
+                          IconButton(
+                            onPressed: refreshBoth,
+                            tooltip: '刷新权限状态',
+                            icon: Icon(Icons.refresh_rounded, color: c.textSecondary),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      SegmentedButton<MobileAgentBridgeMode>(
+                        segments: const [
+                          ButtonSegment(value: MobileAgentBridgeMode.off, label: Text('关闭')),
+                          ButtonSegment(value: MobileAgentBridgeMode.readonly, label: Text('只读')),
+                          ButtonSegment(value: MobileAgentBridgeMode.confirm, label: Text('审批')),
+                          ButtonSegment(value: MobileAgentBridgeMode.full, label: Text('全权')),
+                        ],
+                        selected: {_mobileAgentMode},
+                        onSelectionChanged: (sel) async {
+                          final next = sel.first;
+                          if (widget.mobileAgent != null) {
+                            await widget.mobileAgent!.setConfiguredMode(next);
+                          } else {
+                            await widget.storage.setMobileAgentMode(next.wire);
+                          }
+                          if (!mounted) return;
+                          setState(() => _mobileAgentMode = next);
+                          if (ctx.mounted) setSheetState(() {});
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        switch (_mobileAgentMode) {
+                          MobileAgentBridgeMode.off => '默认关闭：拒绝电脑端任何反向手机 MCP 调用。',
+                          MobileAgentBridgeMode.readonly =>
+                            '只读模式：仅放行设备信息、沙盒列目录/读文件、控件树与单帧截屏，禁止点击与写入。',
+                          MobileAgentBridgeMode.confirm =>
+                            '交互审批（推荐）：只读自动放行；点击/滑动/输入/写文件逐条弹出 25 秒确认卡片或通知。',
+                          MobileAgentBridgeMode.full =>
+                            '全权模式：自动放行 Tier 1/2 操作（仍硬性拦截系统权限弹窗、密码框与支付敏感页）。',
+                        },
+                        style: TextStyle(fontSize: 12, color: c.textSecondary),
+                      ),
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '全权模式 30 分钟后自动回落为「审批」',
+                          style: TextStyle(fontSize: 13.5, color: c.textPrimary),
+                        ),
+                        value: _mobileAgentAutoDowngradeFull,
+                        onChanged: (v) async {
+                          if (widget.mobileAgent != null) {
+                            await widget.mobileAgent!.setAutoDowngradeFull(v);
+                          } else {
+                            await widget.storage.setMobileAgentAutoDowngradeFull(v);
+                          }
+                          if (!mounted) return;
+                          setState(() => _mobileAgentAutoDowngradeFull = v);
+                          if (ctx.mounted) setSheetState(() {});
+                        },
+                      ),
+                      Divider(color: c.divider),
+                      Text(
+                        '能力档位与系统授权',
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('Tier 1 · 应用沙盒与基础信息', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                        subtitle: Text(
+                          _mobileAgentTiers.sandboxRoot.isNotEmpty
+                              ? '${_mobileAgentTiers.sandboxScope == 'public_downloads' ? '公开下载目录' : '应用私有目录（Android 11+ 分区存储）'}: ${_mobileAgentTiers.sandboxRoot}'
+                              : 'Download/AirDesk 文件读写、剪贴板、打开链接',
+                          style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                        ),
+                        trailing: Text('已就绪', style: TextStyle(color: c.ok, fontWeight: FontWeight.w600, fontSize: 12)),
+                      ),
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('Tier 2 · 无障碍服务（控件树 / 点击 / 零弹窗截屏）', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                        subtitle: Text(
+                          'Android 13/14+ 侧载 APK 请先在「应用信息 → 右上角」开启「允许受限制的设置」后再开启无障碍',
+                          style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                        ),
+                        trailing: _mobileAgentTiers.accessibility
+                            ? Text('已开启', style: TextStyle(color: c.ok, fontWeight: FontWeight.w600, fontSize: 12))
+                            : TextButton(
+                                onPressed: () async {
+                                  await NativeBridge.mobileAgentOpenAccessibilitySettings();
+                                },
+                                child: const Text('去开启'),
+                              ),
+                      ),
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('后台审批通知（Heads-up 允许/拒绝）', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                        subtitle: Text(
+                          '若未开启悬浮窗，请在系统「通知管理」开启 AirDesk「悬浮通知」，否则小米/OPPO 等系统会折叠进下拉栏',
+                          style: TextStyle(color: c.textSecondary, fontSize: 11.5),
+                        ),
+                        trailing: _mobileAgentTiers.notificationsEnabled
+                            ? TextButton(
+                                onPressed: () async {
+                                  await NativeBridge.mobileAgentOpenNotificationSettings();
+                                },
+                                child: const Text('悬浮设置'),
+                              )
+                            : TextButton(
+                                onPressed: () async {
+                                  await NativeBridge.mobileAgentRequestNotificationPermission();
+                                  await refreshBoth();
+                                },
+                                child: const Text('去授权'),
+                              ),
+                      ),
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('悬浮急停胶囊与全局审批浮卡（推荐开启）', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                        subtitle: Text('跨 App 操控最佳体验：退后台自动显示可拖拽急停胶囊与倒计时审批浮卡', style: TextStyle(color: c.textSecondary, fontSize: 11.5)),
+                        trailing: _mobileAgentTiers.overlayPermission
+                            ? Text('已开启', style: TextStyle(color: c.ok, fontWeight: FontWeight.w600, fontSize: 12))
+                            : TextButton(
+                                onPressed: () async {
+                                  await NativeBridge.mobileAgentOpenOverlaySettings();
+                                },
+                                child: const Text('去开启'),
+                              ),
+                      ),
+                      ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: Text('后台弹出界面权限（小米/HyperOS 跨 App 必开）', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                        subtitle: Text('若需 AI 在后台自动打开其他应用或网页，请在「应用信息 → 其他权限」开启「后台弹出界面」', style: TextStyle(color: c.textSecondary, fontSize: 11.5)),
+                        trailing: TextButton(
+                          onPressed: () async {
+                            await NativeBridge.mobileAgentOpenAppDetailsSettings();
+                          },
+                          child: const Text('应用信息'),
+                        ),
+                      ),
+                      if (!_mobileAgentTiers.screenCapture)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text('单帧截屏兜底授权 (MediaProjection)', style: TextStyle(color: c.textPrimary, fontSize: 13.5)),
+                          subtitle: Text('Android 11+ 开启无障碍后无需此项；低版本或单独截屏可授权', style: TextStyle(color: c.textSecondary, fontSize: 11.5)),
+                          trailing: TextButton(
+                            onPressed: () async {
+                              await NativeBridge.mobileAgentRequestMediaProjection();
+                              await refreshBoth();
+                            },
+                            child: const Text('授权'),
+                          ),
+                        ),
+                      if (_mobileAgentAudit.isNotEmpty) ...[
+                        Divider(color: c.divider),
+                        Text(
+                          '最近脱敏调用记录 (${_mobileAgentAudit.length})',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        for (final entry in _mobileAgentAudit.take(12))
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 4),
+                            child: Text(
+                              '[${entry.outcome}] ${entry.tool}: ${entry.summary} (${entry.durationMs}ms)',
+                              style: TextStyle(fontSize: 11.5, color: c.textSecondary),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                    ],
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   Future<void> _showTrafficDetailsSheet() async {
@@ -578,6 +862,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
     final showRuntimeAboutSection = !layout.useTwoPane || _tabletNavIndex == 3;
 
     final singlePaneList = ListView(
+        key: layout.useTwoPane ? ValueKey<int>(_tabletNavIndex) : null,
         padding: const EdgeInsets.fromLTRB(16, 4, 16, 32),
         children: [
           if (showModeSection) ...[
@@ -1140,6 +1425,39 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
             ),
             ListTile(
               minTileHeight: 54,
+              onTap: _showMobileMcpSettingsSheet,
+              title: Text(
+                '反向 AI 通道 (Mobile MCP)',
+                style: TextStyle(fontSize: 15, color: c.textPrimary),
+              ),
+              subtitle: Text(
+                _mobileAgentMode == MobileAgentBridgeMode.off
+                    ? '默认关闭 · 开启后电脑端 Coding Agent 可反向操控手机'
+                    : '模式: ${_mobileAgentMode.label} · ${_mobileAgentTiers.accessibility ? 'Tier 2 无障碍已就绪' : 'Tier 1 应用沙盒'}',
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _mobileAgentMode.label,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      color: _mobileAgentMode == MobileAgentBridgeMode.off
+                          ? c.textSecondary
+                          : c.accentText,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(Icons.chevron_right_rounded, size: 18, color: c.textSecondary),
+                ],
+              ),
+            ),
+            ListTile(
+              minTileHeight: 54,
               onTap: _showTrafficDetailsSheet,
               title: Text(
                 '传输与流量统计',
@@ -1174,7 +1492,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                 style: TextStyle(fontSize: 15, color: c.textPrimary),
               ),
               trailing: Text(
-                'v0.32.0',
+                'v0.33.0',
                 style: TextStyle(
                   fontSize: 13.5,
                   color: c.textSecondary,

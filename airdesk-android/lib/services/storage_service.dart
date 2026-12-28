@@ -63,6 +63,10 @@ class StorageService {
   static const _kEngineMode = 'engine_mode';
   static const _kMachConfigJson = 'mach_config_json';
   static const _kMachTrafficGuardEnabled = 'mach_traffic_guard_enabled';
+  static const _kMobileAgentMode = 'airdesk_mobile_agent_mode_v1';
+  static const _kMobileAgentAutoDowngradeFull =
+      'airdesk_mobile_agent_auto_downgrade_full_v1';
+  static const _kMobileAgentAuditJson = 'airdesk_mobile_agent_audit_v1';
 
   Future<Map<String, String>> _getTokensMap() async {
     final prefs = await SharedPreferences.getInstance();
@@ -759,5 +763,40 @@ class StorageService {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_kTrafficStatsJson);
     return const TrafficStatsStoreData();
+  }
+
+  Future<String> getMobileAgentMode() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = (prefs.getString(_kMobileAgentMode) ?? 'off').trim().toLowerCase();
+    if (raw == 'readonly' || raw == 'confirm' || raw == 'full') return raw;
+    return 'off';
+  }
+
+  Future<void> setMobileAgentMode(String mode) async {
+    final prefs = await SharedPreferences.getInstance();
+    final norm = mode.trim().toLowerCase();
+    final safe =
+        (norm == 'readonly' || norm == 'confirm' || norm == 'full') ? norm : 'off';
+    await prefs.setString(_kMobileAgentMode, safe);
+  }
+
+  Future<bool> getMobileAgentAutoDowngradeFull() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_kMobileAgentAutoDowngradeFull) ?? true;
+  }
+
+  Future<void> setMobileAgentAutoDowngradeFull(bool enabled) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_kMobileAgentAutoDowngradeFull, enabled);
+  }
+
+  Future<String?> getMobileAgentAuditJson() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getString(_kMobileAgentAuditJson);
+  }
+
+  Future<void> setMobileAgentAuditJson(String rawJson) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kMobileAgentAuditJson, rawJson);
   }
 }

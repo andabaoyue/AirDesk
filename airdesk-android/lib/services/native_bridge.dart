@@ -49,9 +49,11 @@ class NativeBridge {
   static const _method = MethodChannel('dev.airdesk.app/native');
   static const _events = EventChannel('dev.airdesk.app/input_events');
   static const _intentEvents = EventChannel('dev.airdesk.app/app_intents');
+  static const _mobileAgentEvents = EventChannel('dev.airdesk.app/mobile_agent_events');
 
   static Stream<NativeInputEvent>? _cachedStream;
   static Stream<Map<String, dynamic>>? _cachedIntentStream;
+  static Stream<Map<String, dynamic>>? _cachedMobileAgentStream;
 
   static Stream<NativeInputEvent> get hardwareInputEvents {
     _cachedStream ??= _events
@@ -372,5 +374,158 @@ class NativeBridge {
       }
     } catch (_) {}
     return null;
+  }
+
+  // --- v0.33.0: Reverse Mobile MCP Native Bridge ---
+
+  static Stream<Map<String, dynamic>> get mobileAgentEvents {
+    _cachedMobileAgentStream ??= _mobileAgentEvents
+        .receiveBroadcastStream()
+        .where((e) => e is Map)
+        .map((e) => Map<String, dynamic>.from(e as Map<dynamic, dynamic>));
+    return _cachedMobileAgentStream!;
+  }
+
+  static Future<Map<String, dynamic>> mobileAgentGetCapabilities() async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('mobileAgentGetCapabilities');
+      if (raw is Map) {
+        return Map<String, dynamic>.from(raw);
+      }
+    } catch (_) {}
+    return const {
+      'appSandbox': true,
+      'accessibility': false,
+      'screenCapture': false,
+      'overlayPermission': false,
+      'notificationsEnabled': true,
+      'shizuku': false,
+    };
+  }
+
+  static Future<Map<String, dynamic>> mobileAgentExecuteTool(
+    String tool,
+    Map<String, dynamic> args,
+  ) async {
+    try {
+      final raw = await _method.invokeMethod<dynamic>('mobileAgentExecuteTool', {
+        'tool': tool,
+        'args': args,
+      });
+      if (raw is Map) {
+        return Map<String, dynamic>.from(raw);
+      }
+      return {'ok': false, 'code': 'INVALID_NATIVE_REPLY', 'error': 'Empty native result'};
+    } on PlatformException catch (e) {
+      return {
+        'ok': false,
+        'code': e.code.isNotEmpty ? e.code : 'NATIVE_ERROR',
+        'error': e.message ?? e.toString(),
+      };
+    } catch (e) {
+      return {'ok': false, 'code': 'NATIVE_ERROR', 'error': e.toString()};
+    }
+  }
+
+  static Future<void> mobileAgentOpenAccessibilitySettings() async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentOpenAccessibilitySettings');
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentOpenOverlaySettings() async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentOpenOverlaySettings');
+    } catch (_) {}
+  }
+
+  static Future<bool> mobileAgentRequestNotificationPermission() async {
+    try {
+      final ok = await _method.invokeMethod<bool>('mobileAgentRequestNotificationPermission');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> mobileAgentOpenNotificationSettings() async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentOpenNotificationSettings');
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentOpenAppDetailsSettings() async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentOpenAppDetailsSettings');
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentSetInAppApprovalHostActive(bool active) async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentSetInAppApprovalHostActive', {
+        'active': active,
+      });
+    } catch (_) {}
+  }
+
+  static Future<bool> mobileAgentRequestMediaProjection() async {
+    try {
+      final ok = await _method.invokeMethod<bool>('mobileAgentRequestMediaProjection');
+      return ok == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<void> mobileAgentSetForegroundService({
+    required bool active,
+    String statusText = '',
+  }) async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentSetForegroundService', {
+        'active': active,
+        'statusText': statusText,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentShowConfirmPrompt({
+    required String confirmId,
+    required String tool,
+    required String summary,
+    required String detail,
+    required int timeoutMs,
+  }) async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentShowConfirmPrompt', {
+        'confirmId': confirmId,
+        'tool': tool,
+        'summary': summary,
+        'detail': detail,
+        'timeoutMs': timeoutMs,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentDismissConfirmPrompt(String confirmId) async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentDismissConfirmPrompt', {
+        'confirmId': confirmId,
+      });
+    } catch (_) {}
+  }
+
+  static Future<void> mobileAgentSetFloatingPill({
+    required bool visible,
+    required String statusText,
+    required bool paused,
+  }) async {
+    try {
+      await _method.invokeMethod<void>('mobileAgentSetFloatingPill', {
+        'visible': visible,
+        'statusText': statusText,
+        'paused': paused,
+      });
+    } catch (_) {}
   }
 }

@@ -45,7 +45,11 @@ const { createAgentAuditLogger } = require('./modules/agent-audit.cjs');
 const { createAgentExecutor, normalizeScreenshotCrop } = require('./modules/agent-executor.cjs');
 const { checkGithubReleaseUpdate, isAllowedGithubReleaseUrl } = require('./modules/release-updater.cjs');
 const { exportEncryptedBackup, importEncryptedBackup } = require('./modules/config-backup.cjs');
-const { createMcpServer } = require('./modules/mcp-server.cjs');
+const {
+  createMcpServer,
+  DEFAULT_MOBILE_MCP_PORT,
+  MOBILE_MCP_TOOLS,
+} = require('./modules/mcp-server.cjs');
 const {
   readClipboardImagePng,
   writeClipboardImagePng,
@@ -531,6 +535,42 @@ const mcpServer = createMcpServer({
   },
 });
 
+const pendingMobileMcpCalls = new Map(); // callId -> { resolve, reject, timer, ownerId }
+const watchedMobileMcpSenders = new Set(); // webContents.id
+
+function rejectPendingMobileMcpCalls(ownerId = null, reason = 'Android session disconnected') {
+  for (const [callId, entry] of pendingMobileMcpCalls.entries()) {
+    if (ownerId && entry.ownerId !== ownerId) continue;
+    clearTimeout(entry.timer);
+    pendingMobileMcpCalls.delete(callId);
+    const err = new Error(reason);
+    err.code = 'BRIDGE_DISCONNECTED';
+    entry.reject(err);
+  }
+}
+
+function broadcastMobileMcpStatus(info) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('airdesk:mobile-mcp-status', info);
+  }
+}
+
+const mobileMcpServer = createMcpServer({
+  version: APP_VERSION,
+  preferredPort: DEFAULT_MOBILE_MCP_PORT,
+  portStep: 2,
+  serverName: 'airdesk-mobile',
+  tools: MOBILE_MCP_TOOLS,
+  imageTools: ['mobile_screenshot'],
+  disconnectedCode: 'MOBILE_BRIDGE_OFFLINE',
+  disconnectedMessage:
+    'No Android device with Mobile MCP enabled is connected to this AirDesk Host. Connect your Android phone and enable Mobile MCP in Android settings.',
+  stdioScriptPath: MCP_STDIO_SCRIPT_PATH,
+  onStateChanged: (info) => {
+    broadcastMobileMcpStatus(info);
+  },
+});
+
 const agentExecutor = createAgentExecutor({
   getPolicy: getEffectiveAgentPolicy,
   userDataDir: app.getPath('userData'),
@@ -936,6 +976,7 @@ function registerGlobalShortcuts() {
 }
 
 function createTray() {
+  if (tray) return;
   try {
     const icon = nativeImage.createFromDataURL(TRAY_ICON_DATA_URL);
     tray = new Tray(icon);
@@ -947,6 +988,8 @@ function createTray() {
           if (mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.show();
             mainWindow.focus();
+          } else {
+            createWindow(false);
           }
         },
       },
@@ -981,6 +1024,8 @@ function createTray() {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.show();
         mainWindow.focus();
+      } else {
+        createWindow(false);
       }
     });
   } catch {
@@ -1196,7 +1241,15 @@ function openOrFocusViewerPopoutWindow(connectSpec) {
 }
 
 function createWindow(startHidden = false) {
-  mainWindow = new BrowserWindow({
+  // P1-16: Idempotent guard prevents macOS activate race from creating duplicate mainWindows.
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (!startHidden) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+    return mainWindow;
+  }
+  const win = new BrowserWindow({
     width: 1120,
     height: 760,
     minWidth: 920,
@@ -1228,38 +1281,46 @@ function createWindow(startHidden = false) {
       backgroundThrottling: true,
     },
   });
+  mainWindow = win;
   if (process.platform !== 'darwin') {
     Menu.setApplicationMenu(null);
-    mainWindow.setMenu(null);
+    win.setMenu(null);
   }
-  mainWindow.setMenuBarVisibility(false);
+  win.setMenuBarVisibility(false);
 
-  mainWindow.webContents.on('will-navigate', (e, url) => {
+  win.webContents.on('will-navigate', (e, url) => {
     if (url !== EXPECTED_RENDERER_URL) e.preventDefault();
   });
 
-  attachViewerHotkeyCapture(mainWindow);
-  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  attachViewerHotkeyCapture(win);
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
 
   // Minimize to tray instead of killing active streams when closing window
-  mainWindow.on('close', (e) => {
+  win.on('close', (e) => {
     if (!isQuitting && tray) {
       e.preventDefault();
-      mainWindow.hide();
+      win.hide();
     }
   });
 
-  mainWindow.loadFile(path.join(APP_ROOT_DIR, 'renderer', 'index.html'));
+  win.on('closed', () => {
+    if (mainWindow === win) {
+      mainWindow = null;
+    }
+  });
+
+  win.loadFile(path.join(APP_ROOT_DIR, 'renderer', 'index.html'));
 
   // A wake request can arrive before the window exists (the signaling server
   // starts first). Consume it once the page is actually ready to receive IPC.
-  mainWindow.webContents.once('did-finish-load', () => {
+  win.webContents.once('did-finish-load', () => {
     if (!pendingWakeHostOnLoad) return;
     pendingWakeHostOnLoad = false;
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('airdesk:wake-host-for-reconnect');
+    if (!win.isDestroyed()) {
+      win.webContents.send('airdesk:wake-host-for-reconnect');
     }
   });
+  return win;
 }
 
 function syncBackgroundThrottling() {
@@ -1363,7 +1424,14 @@ app.whenReady().then(async () => {
   }
 
   const hostSettings = trustStore.getHostSettings();
-  const isAutoStartLaunch = process.argv.includes('--autostart') || process.argv.includes('--hidden');
+  let macOpenedAtLogin = false;
+  if (process.platform === 'darwin') {
+    try {
+      macOpenedAtLogin = Boolean(app.getLoginItemSettings().wasOpenedAtLogin);
+    } catch {}
+  }
+  const isAutoStartLaunch =
+    process.argv.includes('--autostart') || process.argv.includes('--hidden') || macOpenedAtLogin;
   const startMinimizedToTray = isAutoStartLaunch && Boolean(hostSettings.autoHostOnStartup);
   createWindow(startMinimizedToTray);
   createTray();
@@ -1371,6 +1439,17 @@ app.whenReady().then(async () => {
     mainWindow.show();
   }
   registerGlobalShortcuts();
+
+  // P1-16: Register activate AFTER initial window creation so Dock click during
+  // startup awaits cannot race and spawn a duplicate untrusted BrowserWindow.
+  app.on('activate', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    } else {
+      createWindow(false);
+    }
+  });
 
   // Monitor display hot-plug events and push updated list to renderer
   const notifyDisplaysChanged = () => {
@@ -1381,14 +1460,6 @@ app.whenReady().then(async () => {
   screen.on('display-added', notifyDisplaysChanged);
   screen.on('display-removed', notifyDisplaysChanged);
   screen.on('display-metrics-changed', notifyDisplaysChanged);
-});
-
-app.on('activate', () => {
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.show();
-  } else {
-    createWindow();
-  }
 });
 
 app.on('window-all-closed', () => {
@@ -1434,6 +1505,8 @@ app.on('will-quit', () => {
   activeAgentAbortControllers.clear();
   rejectPendingViewerMcpCalls(null, 'AirDesk is quitting');
   mcpServer.stop().catch(() => {});
+  rejectPendingMobileMcpCalls(null, 'AirDesk is quitting');
+  mobileMcpServer.stop().catch(() => {});
   helperManager.sendToHelper({ t: 'sys:session_state', active: false });
   helperManager.sendToHelper({ t: 'sys:fast_win_anim', enabled: false });
   virtualAudioManager.restoreVirtualAudioOutput().catch(() => {});
@@ -2864,10 +2937,19 @@ ipcMain.handle('airdesk:viewer-mcp-register-bridge', (event, meta) => {
 
   if (!watchedViewerMcpSenders.has(sender.id)) {
     watchedViewerMcpSenders.add(sender.id);
+    const cleanupViewerSender = (reason) => {
+      mcpServer.unregisterViewerBridge(ownerId);
+      rejectPendingViewerMcpCalls(ownerId, reason);
+    };
     sender.once('destroyed', () => {
       watchedViewerMcpSenders.delete(sender.id);
-      mcpServer.unregisterViewerBridge(ownerId);
-      rejectPendingViewerMcpCalls(ownerId, 'Viewer window closed');
+      cleanupViewerSender('Viewer window closed');
+    });
+    sender.on('render-process-gone', () => {
+      cleanupViewerSender('Viewer renderer crashed');
+    });
+    sender.on('did-start-navigation', (_ev, _url, _isInPlace, isMainFrame) => {
+      if (isMainFrame) cleanupViewerSender('Viewer renderer reloaded');
     });
   }
 
@@ -2896,7 +2978,15 @@ ipcMain.handle('airdesk:viewer-mcp-register-bridge', (event, meta) => {
         }, bridgeRpcTimeoutMs);
         if (typeof timer.unref === 'function') timer.unref();
         pendingViewerMcpCalls.set(callId, { resolve, reject, timer, ownerId });
-        sender.send('airdesk:viewer-mcp-rpc-call', { callId, tool, args, sessionId });
+        try {
+          sender.send('airdesk:viewer-mcp-rpc-call', { callId, tool, args, sessionId });
+        } catch (sendErr) {
+          clearTimeout(timer);
+          pendingViewerMcpCalls.delete(callId);
+          const err = new Error((sendErr && sendErr.message) || 'Failed to dispatch Viewer MCP RPC');
+          err.code = 'BRIDGE_DISCONNECTED';
+          reject(err);
+        }
       }),
   });
 
@@ -2925,6 +3015,133 @@ ipcMain.handle('airdesk:viewer-mcp-rpc-reply', (event, payload) => {
     entry.resolve(p.result);
   } else {
     const err = new Error((p.error && p.error.message) || 'Remote agent execution failed');
+    err.code = (p.error && p.error.code) || 'REMOTE_ERROR';
+    entry.reject(err);
+  }
+  return { ok: true };
+});
+
+// P1-17: Host-local clipboard helper for copying local MCP config JSON without
+// requiring an active remote control session (still strictly host-window scoped).
+ipcMain.handle('airdesk:copy-host-text', (event, text) => {
+  validateIpcSender(event, 'host');
+  if (typeof text === 'string' && text.length > 0 && text.length <= 100000) {
+    clipboard.writeText(text);
+    return { ok: true };
+  }
+  return { ok: false, denied: true };
+});
+
+// --- v0.33.0: Host-side Reverse Mobile MCP Server (127.0.0.1:47831 -> Connected Android) ---
+ipcMain.handle('airdesk:mobile-mcp-get-info', (event) => {
+  validateIpcSender(event, 'host');
+  return mobileMcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:mobile-mcp-toggle', async (event, enable) => {
+  validateIpcSender(event, 'host');
+  if (enable) {
+    return mobileMcpServer.start();
+  }
+  rejectPendingMobileMcpCalls(null, 'Local Mobile MCP Server stopped');
+  return mobileMcpServer.stop();
+});
+
+ipcMain.handle('airdesk:mobile-mcp-rotate-token', (event) => {
+  validateIpcSender(event, 'host');
+  return mobileMcpServer.rotateToken();
+});
+
+ipcMain.handle('airdesk:mobile-mcp-register-bridge', (event, meta) => {
+  validateIpcSender(event, 'host');
+  const sender = event.sender;
+  const ownerId = String(sender.id);
+  const m = meta && typeof meta === 'object' ? meta : {};
+
+  if (!watchedMobileMcpSenders.has(sender.id)) {
+    watchedMobileMcpSenders.add(sender.id);
+    const cleanupSender = (reason) => {
+      mobileMcpServer.unregisterBridge(ownerId);
+      rejectPendingMobileMcpCalls(ownerId, reason);
+    };
+    sender.once('destroyed', () => {
+      watchedMobileMcpSenders.delete(sender.id);
+      cleanupSender('Host window closed');
+    });
+    // P2-6: Immediately clean up on renderer crash or reload instead of waiting 50-75s timeout.
+    sender.on('render-process-gone', () => {
+      cleanupSender('Host renderer crashed');
+    });
+    sender.on('did-start-navigation', (_ev, _url, _isInPlace, isMainFrame) => {
+      if (isMainFrame) cleanupSender('Host renderer reloaded');
+    });
+  }
+
+  const bridgeMode = typeof m.mode === 'string' ? m.mode : 'off';
+  const bridgeRpcTimeoutMs = bridgeMode === 'confirm' ? 75000 : 50000;
+
+  mobileMcpServer.registerBridge({
+    ownerId,
+    hostLabel: typeof m.hostLabel === 'string' ? m.hostLabel : 'Android',
+    mode: bridgeMode,
+    mediaMode: m.mediaMode === 'data_only' ? 'data_only' : 'av',
+    platform: 'android',
+    tiers: m.tiers && typeof m.tiers === 'object' ? m.tiers : null,
+    paused: Boolean(m.paused),
+    invoke: ({ tool, args, sessionId }) =>
+      new Promise((resolve, reject) => {
+        if (sender.isDestroyed()) {
+          const err = new Error('Host window is no longer available');
+          err.code = 'BRIDGE_DISCONNECTED';
+          reject(err);
+          return;
+        }
+        const callId = crypto.randomUUID();
+        const timer = setTimeout(() => {
+          pendingMobileMcpCalls.delete(callId);
+          const err = new Error(`Android Mobile MCP tool "${tool}" timed out`);
+          err.code = 'TIMEOUT';
+          reject(err);
+        }, bridgeRpcTimeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+        pendingMobileMcpCalls.set(callId, { resolve, reject, timer, ownerId });
+        try {
+          sender.send('airdesk:mobile-mcp-rpc-call', { callId, tool, args, sessionId });
+        } catch (sendErr) {
+          clearTimeout(timer);
+          pendingMobileMcpCalls.delete(callId);
+          const err = new Error((sendErr && sendErr.message) || 'Failed to dispatch Mobile MCP RPC to Host');
+          err.code = 'BRIDGE_DISCONNECTED';
+          reject(err);
+        }
+      }),
+  });
+
+  return mobileMcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:mobile-mcp-unregister-bridge', (event) => {
+  validateIpcSender(event, 'host');
+  const ownerId = String(event.sender.id);
+  mobileMcpServer.unregisterBridge(ownerId);
+  rejectPendingMobileMcpCalls(ownerId, 'Android session disconnected');
+  return mobileMcpServer.getInfo();
+});
+
+ipcMain.handle('airdesk:mobile-mcp-rpc-reply', (event, payload) => {
+  validateIpcSender(event, 'host');
+  const p = payload && typeof payload === 'object' ? payload : {};
+  const callId = typeof p.callId === 'string' ? p.callId : '';
+  const entry = pendingMobileMcpCalls.get(callId);
+  if (!entry || entry.ownerId !== String(event.sender.id)) {
+    return { ok: false, ignored: true };
+  }
+  clearTimeout(entry.timer);
+  pendingMobileMcpCalls.delete(callId);
+  if (p.ok) {
+    entry.resolve(p.result);
+  } else {
+    const err = new Error((p.error && p.error.message) || 'Android agent execution failed');
     err.code = (p.error && p.error.code) || 'REMOTE_ERROR';
     entry.reject(err);
   }

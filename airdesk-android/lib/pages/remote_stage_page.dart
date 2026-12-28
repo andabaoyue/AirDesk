@@ -13,6 +13,7 @@ import '../services/native_bridge.dart';
 import '../services/storage_service.dart';
 import '../services/tablet_layout.dart';
 import '../services/webrtc_session_service.dart';
+import '../widgets/agent/agent_approval_sheet.dart';
 import '../theme/airdesk_theme.dart';
 import '../widgets/stage/stage_display_confirm_banner.dart';
 import '../widgets/stage/stage_host_display_panel.dart';
@@ -51,6 +52,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   String _lastSyncedClip = '';
   bool _showHud = false;
   bool _drawerOpen = false;
+  bool _mcpSheetOpen = false;
   bool _showManualDisplayModes = false;
   VoidCallback? _dismissPortraitManualSheet;
   bool _showVkb = false;
@@ -140,8 +142,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     WidgetsBinding.instance.addObserver(this);
     NativeBridge.setLowLatencyLocks(true);
     NativeBridge.setCaptureExternalInput(true);
+    NativeBridge.mobileAgentSetInAppApprovalHostActive(true);
 
     widget.session.addListener(_onSessionUpdated);
+    widget.session.mobileAgent.addListener(_onMobileAgentChanged);
     widget.session.remoteCursorNorm.addListener(_onRemoteCursorUpdated);
     widget.session.remoteRenderer.addListener(_onRendererValueChanged);
     _lastUiCruiseCasLevel = widget.session.cruiseCasLevel;
@@ -160,6 +164,13 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _showToast(txt.isEmpty ? '电脑剪贴板为空' : '已同步电脑剪贴板到手机 (${txt.length}字)');
     });
     _hwSub = NativeBridge.hardwareInputEvents.listen((evt) {
+      if (evt.kind == 'pointer_capture_released') {
+        if (!_pointerCaptureSuspendedByEscape) {
+          _pointerCaptureSuspendedByEscape = true;
+          _showToast('已临时释放鼠标捕获，可点击 MCP / 抽屉（点击画面恢复）');
+        }
+        return;
+      }
       if (!widget.session.controlEnabled) return;
       if (evt.kind == 'k:release_all') {
         widget.session.sendReliable({'t': 'k:release_all', 'reason': 'window_focus_lost'});
@@ -233,10 +244,45 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     _syncPointerCaptureWithUi();
   }
 
+  int _activeModalDepth = 0;
+  bool _pointerCaptureSuspendedByEscape = false;
+
+  Future<T?> _runStageModal<T>(Future<T?> Function() openModal) async {
+    _releaseDragLockIfNeeded();
+    _releaseLockedMods(notifyUi: false);
+    _activeModalDepth += 1;
+    // Re-audit #9: Every stage modal/dialog yields in-app approval host & releases Pointer Capture
+    // so pending confirm prompts promote to native overlay/notification instead of hiding behind modal barrier.
+    NativeBridge.mobileAgentSetInAppApprovalHostActive(false);
+    widget.session.mobileAgent.repostCurrentApprovalToNative();
+    _syncPointerCaptureWithUi();
+    try {
+      return await openModal();
+    } finally {
+      _activeModalDepth = (_activeModalDepth - 1).clamp(0, 99);
+      if (mounted) {
+        NativeBridge.mobileAgentSetInAppApprovalHostActive(_activeModalDepth == 0);
+        _syncPointerCaptureWithUi();
+      }
+    }
+  }
+
+  void _onMobileAgentChanged() {
+    if (!mounted) return;
+    // P1-11: Automatically release Pointer Capture whenever an approval card is active
+    // so tablet external-mouse users can click Allow/Deny immediately.
+    _syncPointerCaptureWithUi();
+  }
+
   void _syncPointerCaptureWithUi() {
+    final hasApproval = widget.session.mobileAgent.currentApproval != null;
     final active = _pointerCaptureEnabled &&
+        !_pointerCaptureSuspendedByEscape &&
         !_drawerOpen &&
+        !_mcpSheetOpen &&
+        _activeModalDepth == 0 &&
         !_showVkb &&
+        !hasApproval &&
         widget.session.controlEnabled;
     NativeBridge.setPointerCapture(active);
   }
@@ -257,6 +303,11 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _activePointers.clear();
       _doubleTapSnap.reset();
       _resetGestureState();
+      // P1-12: Release Pointer Capture on inactive as well (split-screen/system shade).
+      NativeBridge.setPointerCapture(false);
+      // P1-13: Yield in-app approval host and promote any pending approval to native overlay.
+      NativeBridge.mobileAgentSetInAppApprovalHostActive(false);
+      widget.session.mobileAgent.repostCurrentApprovalToNative();
       if (widget.session.controlEnabled) {
         widget.session.sendReliable({'t': 'k:release_all', 'reason': 'android_background'});
       }
@@ -264,7 +315,6 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
         if (widget.session.machNativeTextureId != null) {
           unawaited(NativeBridge.machDecoderFlush());
         }
-        NativeBridge.setPointerCapture(false);
         NativeBridge.setCaptureExternalInput(false);
         NativeBridge.setLowLatencyLocks(false);
       }
@@ -276,6 +326,7 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       }
       NativeBridge.setLowLatencyLocks(true);
       NativeBridge.setCaptureExternalInput(true);
+      NativeBridge.mobileAgentSetInAppApprovalHostActive(_activeModalDepth == 0 && !_mcpSheetOpen);
       _syncPointerCaptureWithUi();
       if (widget.session.phase == SessionPhase.disconnected) {
         unawaited(widget.session.reconnectSaved());
@@ -388,13 +439,15 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       currentMode: currentMode,
       hostScaleFactor: activeDisp?.scaleFactor ?? 1.0,
     );
-    final picked = await showPortraitDisplayModeSheet(
-      context: context,
-      grouped: grouped,
-      currentMode: currentMode,
-      originalMode: originalForCurrent,
-      recommendedMode: touchMode,
-      onRegisterDismiss: (dismiss) => _dismissPortraitManualSheet = dismiss,
+    final picked = await _runStageModal(
+      () => showPortraitDisplayModeSheet(
+        context: context,
+        grouped: grouped,
+        currentMode: currentMode,
+        originalMode: originalForCurrent,
+        recommendedMode: touchMode,
+        onRegisterDismiss: (dismiss) => _dismissPortraitManualSheet = dismiss,
+      ),
     );
     _dismissPortraitManualSheet = null;
     if (picked != null && mounted) {
@@ -490,82 +543,84 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
 
   Future<void> _showMachTrafficGuardSheet(MachTrafficGuardPrompt prompt) async {
     final c = AirDeskColors.darkMach;
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: c.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
-      ),
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.warning_amber_rounded, color: c.warn, size: 22),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '音爆满码 · 高流量提醒',
-                        style: TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                          color: c.textPrimary,
+    await _runStageModal(
+      () => showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: c.surface,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+        ),
+        builder: (ctx) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.warning_amber_rounded, color: c.warn, size: 22),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '音爆满码 · 高流量提醒',
+                          style: TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                            color: c.textPrimary,
+                          ),
                         ),
                       ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                Text(
-                  '检测到当前处于 ${prompt.reasonLabel}，音爆模式预计每分钟消耗约 ${prompt.estimatedMbPerMin} MB 流量。',
-                  style: TextStyle(fontSize: 13.5, color: c.textSecondary, height: 1.45),
-                ),
-                const SizedBox(height: 16),
-                SizedBox(
-                  width: double.infinity,
-                  child: FilledButton(
-                    onPressed: () {
-                      Navigator.of(ctx).pop();
-                      widget.session.dismissMachTrafficGuard(suppressForSession: true);
-                      unawaited(widget.session.switchEngineMode(EngineMode.cruise));
-                    },
-                    child: const Text('切回巡航省流'),
+                    ],
                   ),
-                ),
-                const SizedBox(height: 8),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          unawaited(widget.session.applyMachRelayCap20M());
-                        },
-                        child: const Text('限速 20Mbps 继续'),
-                      ),
+                  const SizedBox(height: 8),
+                  Text(
+                    '检测到当前处于 ${prompt.reasonLabel}，音爆模式预计每分钟消耗约 ${prompt.estimatedMbPerMin} MB 流量。',
+                    style: TextStyle(fontSize: 13.5, color: c.textSecondary, height: 1.45),
+                  ),
+                  const SizedBox(height: 16),
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () {
+                        Navigator.of(ctx).pop();
+                        widget.session.dismissMachTrafficGuard(suppressForSession: true);
+                        unawaited(widget.session.switchEngineMode(EngineMode.cruise));
+                      },
+                      child: const Text('切回巡航省流'),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextButton(
-                        onPressed: () {
-                          Navigator.of(ctx).pop();
-                          widget.session.dismissMachTrafficGuard(suppressForSession: true);
-                        },
-                        child: const Text('保持满码继续'),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton(
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            unawaited(widget.session.applyMachRelayCap20M());
+                          },
+                          child: const Text('限速 20Mbps 继续'),
+                        ),
                       ),
-                    ),
-                  ],
-                ),
-              ],
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: TextButton(
+                          onPressed: () {
+                            Navigator.of(ctx).pop();
+                            widget.session.dismissMachTrafficGuard(suppressForSession: true);
+                          },
+                          child: const Text('保持满码继续'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
     _machGuardDialogOpen = false;
     if (widget.session.machTrafficGuardPrompt != null) {
@@ -574,21 +629,23 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   Future<void> _showBusyMcpSwitchDialog() async {
-    final force = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('AI 代理正在操作桌面'),
-        content: const Text('当前电脑端 AI 代理正在执行桌面操作，强制切换引擎会重建视频通道约 1 秒。确定继续吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('强制切换'),
-          ),
-        ],
+    final force = await _runStageModal(
+      () => showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('AI 代理正在操作桌面'),
+          content: const Text('当前电脑端 AI 代理正在执行桌面操作，强制切换引擎会重建视频通道约 1 秒。确定继续吗？'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('强制切换'),
+            ),
+          ],
+        ),
       ),
     );
     _busyMcpDialogOpen = false;
@@ -669,10 +726,13 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     NativeBridge.clearClipboardImageCache();
     widget.session.remoteRenderer.removeListener(_onRendererValueChanged);
     widget.session.remoteCursorNorm.removeListener(_onRemoteCursorUpdated);
+    widget.session.mobileAgent.removeListener(_onMobileAgentChanged);
     widget.session.removeListener(_onSessionUpdated);
     NativeBridge.setPointerCapture(false);
     NativeBridge.setCaptureExternalInput(false);
     NativeBridge.setLowLatencyLocks(false);
+    NativeBridge.mobileAgentSetInAppApprovalHostActive(false);
+    widget.session.mobileAgent.repostCurrentApprovalToNative();
     NativeBridge.exitStreamFullscreen();
     _localCursorNorm.dispose();
     _zoomCtrl.dispose();
@@ -739,6 +799,10 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   void _handlePointerDown(PointerDownEvent ev, Size stageSize) {
+    if (_pointerCaptureSuspendedByEscape) {
+      _pointerCaptureSuspendedByEscape = false;
+      _syncPointerCaptureWithUi();
+    }
     _activePointers.add(ev.pointer);
     _maxPointerCount = math.max(_maxPointerCount, _activePointers.length);
     if (_inputMode == InputControlMode.touchpad) {
@@ -1687,6 +1751,88 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
                       onExitStage: _exitStage,
                     ),
                   ),
+                Positioned(
+                  top: (_showHud ? 58.0 : 10.0) +
+                      (_showShortcutBar && !_showVkb ? 44.0 : 0.0),
+                  left: 12,
+                  child: ListenableBuilder(
+                    listenable: widget.session.mobileAgent,
+                    builder: (context, _) {
+                      final agent = widget.session.mobileAgent;
+                      if (widget.session.phase != SessionPhase.connected ||
+                          agent.isEphemeralSession) {
+                        return const SizedBox.shrink();
+                      }
+                      return SafeArea(
+                        bottom: false,
+                        right: false,
+                        child: AgentStatusPill(
+                          executor: agent,
+                          onOpenSettings: () async {
+                            setState(() => _mcpSheetOpen = true);
+                            try {
+                              await _runStageModal(
+                                () => showMobileMcpQuickSheet(
+                                  context: context,
+                                  executor: agent,
+                                  isChannelOpen: () =>
+                                      widget.session.mobileAgentChannelOpen,
+                                  onEmergencyStop: () => widget.session
+                                      .triggerMobileAgentEmergencyStop('stage_sheet'),
+                                  onEnableOrResume: () =>
+                                      widget.session.enableOrResumeMobileAgent(),
+                                  onResyncChannel: () =>
+                                      widget.session.resyncMobileAgentChannel(),
+                                  onReconnectSession: () =>
+                                      widget.session.reconnectSaved(),
+                                ),
+                              );
+                            } finally {
+                              if (mounted) {
+                                setState(() => _mcpSheetOpen = false);
+                                _syncPointerCaptureWithUi();
+                              }
+                            }
+                          },
+                          onEmergencyStop: () => widget.session
+                              .triggerMobileAgentEmergencyStop('stage_pill'),
+                          onEnableOrResume: () =>
+                              unawaited(widget.session.enableOrResumeMobileAgent()),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 24,
+                  child: ListenableBuilder(
+                    listenable: widget.session.mobileAgent,
+                    builder: (context, _) {
+                      final approval =
+                          widget.session.mobileAgent.currentApproval;
+                      if (approval == null) {
+                        return const SizedBox.shrink();
+                      }
+                      return SafeArea(
+                        top: false,
+                        child: Align(
+                          alignment: Alignment.bottomCenter,
+                          child: AgentApprovalCard(
+                            key: ValueKey(approval.confirmId),
+                            request: approval,
+                            onDecision: (approved) =>
+                                widget.session.mobileAgent.resolveApproval(
+                              approval.confirmId,
+                              approved,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
               ],
             );
           },

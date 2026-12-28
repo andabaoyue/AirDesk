@@ -246,6 +246,262 @@
       "agent:error"
     ]
   },
+  "mobileAgentTools": {
+    "tier1": [
+      "mobile_info",
+      "mobile_list_dir",
+      "mobile_read_file",
+      "mobile_write_file",
+      "mobile_clipboard_get",
+      "mobile_clipboard_set",
+      "mobile_open_url",
+      "mobile_notify"
+    ],
+    "tier2": [
+      "mobile_screenshot",
+      "mobile_ui_tree",
+      "mobile_tap",
+      "mobile_swipe",
+      "mobile_input_text",
+      "mobile_key",
+      "mobile_launch_app",
+      "mobile_list_apps"
+    ],
+    "contracts": {
+      "mobile_info": {
+        "tier": 1,
+        "requiresWrite": false,
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "mobile_list_dir": {
+        "tier": 1,
+        "requiresWrite": false,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" },
+            "maxEntries": { "type": "integer", "minimum": 1, "maximum": 500 }
+          }
+        }
+      },
+      "mobile_read_file": {
+        "tier": 1,
+        "requiresWrite": false,
+        "inputSchema": {
+          "type": "object",
+          "required": ["path"],
+          "properties": {
+            "path": { "type": "string" },
+            "startLine": { "type": "integer", "minimum": 1 },
+            "endLine": { "type": "integer", "minimum": 1 },
+            "maxBytes": { "type": "integer", "minimum": 1024, "maximum": 65536 }
+          }
+        }
+      },
+      "mobile_write_file": {
+        "tier": 1,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["path", "content"],
+          "properties": {
+            "path": { "type": "string", "minLength": 1 },
+            "content": { "type": "string", "maxLength": 524288, "maxBytes": 524288 },
+            "createDirs": { "type": "boolean" },
+            "mode": { "type": "string", "enum": ["overwrite", "create_only"] }
+          }
+        }
+      },
+      "mobile_clipboard_get": {
+        "tier": 1,
+        "requiresWrite": false,
+        "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
+      },
+      "mobile_clipboard_set": {
+        "tier": 1,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string", "maxLength": 100000 }
+          }
+        }
+      },
+      "mobile_open_url": {
+        "tier": 1,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["url"],
+          "properties": {
+            "url": { "type": "string" }
+          }
+        }
+      },
+      "mobile_notify": {
+        "tier": 1,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["title", "body"],
+          "properties": {
+            "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "body": { "type": "string", "minLength": 1, "maxLength": 1000 }
+          }
+        }
+      },
+      "mobile_screenshot": {
+        "tier": 2,
+        "requiresWrite": false,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "maxWidth": { "type": "integer", "minimum": 240, "maximum": 1080 },
+            "quality": { "type": "integer", "minimum": 30, "maximum": 85 },
+            "crop": {
+              "type": "object",
+              "required": ["x", "y", "width", "height"],
+              "properties": {
+                "x": { "type": "number", "minimum": 0, "maximum": 1 },
+                "y": { "type": "number", "minimum": 0, "maximum": 1 },
+                "width": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+                "height": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+              }
+            }
+          }
+        }
+      },
+      "mobile_ui_tree": {
+        "tier": 2,
+        "requiresWrite": false,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "maxNodes": { "type": "integer", "minimum": 10, "maximum": 300 },
+            "includeNonInteractive": { "type": "boolean" }
+          }
+        }
+      },
+      "mobile_tap": {
+        "tier": 2,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "anyOf": [{ "required": ["nodeId"] }, { "required": ["x", "y"] }],
+          "properties": {
+            "x": { "type": "number", "minimum": 0, "maximum": 1 },
+            "y": { "type": "number", "minimum": 0, "maximum": 1 },
+            "nodeId": { "type": "string" },
+            "longPress": { "type": "boolean" },
+            "durationMs": { "type": "integer", "minimum": 40, "maximum": 2000 }
+          }
+        }
+      },
+      "mobile_swipe": {
+        "tier": 2,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["startX", "startY", "endX", "endY"],
+          "properties": {
+            "startX": { "type": "number", "minimum": 0, "maximum": 1 },
+            "startY": { "type": "number", "minimum": 0, "maximum": 1 },
+            "endX": { "type": "number", "minimum": 0, "maximum": 1 },
+            "endY": { "type": "number", "minimum": 0, "maximum": 1 },
+            "durationMs": { "type": "integer", "minimum": 80, "maximum": 2000 }
+          }
+        }
+      },
+      "mobile_input_text": {
+        "tier": 2,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["text"],
+          "properties": {
+            "text": { "type": "string", "maxLength": 16384 },
+            "nodeId": { "type": "string" },
+            "clearFirst": { "type": "boolean" }
+          }
+        }
+      },
+      "mobile_key": {
+        "tier": 2,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["key"],
+          "properties": {
+            "key": { "type": "string", "enum": ["BACK", "HOME", "RECENTS", "NOTIFICATIONS"] }
+          }
+        }
+      },
+      "mobile_launch_app": {
+        "tier": 2,
+        "requiresWrite": true,
+        "inputSchema": {
+          "type": "object",
+          "required": ["packageName"],
+          "properties": {
+            "packageName": { "type": "string", "pattern": "^[a-zA-Z0-9._]+$" }
+          }
+        }
+      },
+      "mobile_list_apps": {
+        "tier": 2,
+        "requiresWrite": false,
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "includeSystem": { "type": "boolean" }
+          }
+        }
+      }
+    },
+    "errorCodes": [
+      "MOBILE_AGENT_DISABLED",
+      "MOBILE_AGENT_PAUSED",
+      "MOBILE_BRIDGE_OFFLINE",
+      "MOBILE_EXEC_FAILED",
+      "BRIDGE_DISCONNECTED",
+      "TIMEOUT",
+      "REMOTE_ERROR",
+      "PERMISSION_DENIED",
+      "CONFIRM_DENIED",
+      "CANCELLED",
+      "UNKNOWN_TOOL",
+      "INVALID_ARGS",
+      "INVALID_PATH",
+      "PAYLOAD_TOO_LARGE",
+      "NOT_FOUND",
+      "ALREADY_EXISTS",
+      "PARENT_NOT_FOUND",
+      "IO_ERROR",
+      "NODE_NOT_FOUND",
+      "NO_ACTIVE_WINDOW",
+      "NO_EDITABLE_FIELD",
+      "NO_FRAME_AVAILABLE",
+      "SCREENSHOT_FAILED",
+      "API_UNSUPPORTED",
+      "GESTURE_CANCELLED",
+      "GESTURE_FAILED",
+      "INPUT_FAILED",
+      "KEY_FAILED",
+      "APP_NOT_FOUND",
+      "LAUNCH_FAILED",
+      "INTENT_FAILED",
+      "CLIPBOARD_ERROR",
+      "UNAVAILABLE",
+      "NOTIFICATION_DISABLED",
+      "NOTIFICATION_PERMISSION_DENIED",
+      "EXECUTION_FAILED",
+      "ERR_TIER_DISABLED",
+      "ERR_SENSITIVE_WINDOW_BLOCKED",
+      "ERR_SECURE_SURFACE",
+      "ERR_CLIPBOARD_BACKGROUND_RESTRICTED"
+    ]
+  },
   "clientCapabilities": {
     "desktopHost": {
       "ephemeral": "supported",
@@ -254,6 +510,7 @@
       "relayProbe": "na",
       "dataOnly": "supported",
       "agentBridge": "supported",
+      "mobileAgentBridge": "supported",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
       "cruiseQualityV26": "supported",
@@ -266,6 +523,7 @@
       "relayProbe": "supported",
       "dataOnly": "supported",
       "agentBridge": "supported",
+      "mobileAgentBridge": "na",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
       "cruiseQualityV26": "supported",
@@ -278,6 +536,7 @@
       "relayProbe": "supported",
       "dataOnly": "na",
       "agentBridge": "na",
+      "mobileAgentBridge": "supported",
       "dynamicDisplayMode": "supported",
       "dualEngineMach": "supported",
       "cruiseQualityV26": "supported",
@@ -290,6 +549,7 @@
       "relayProbe": "na",
       "dataOnly": "na",
       "agentBridge": "na",
+      "mobileAgentBridge": "na",
       "dynamicDisplayMode": "planned",
       "dualEngineMach": "na",
       "cruiseQualityV26": "na",

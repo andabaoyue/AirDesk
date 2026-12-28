@@ -2,6 +2,26 @@
 
 所有重要版本变更都会记录在本文件中。
 
+## [v0.33.0] - 2026-12-28
+
+### 双向 AI 远控：反向手机 MCP 通道（Reverse Mobile MCP · 16 项 Android 操控工具 · 物理双端口隔离）
+- **双端口物理隔离与 Host 侧本地 MCP 服务（`127.0.0.1:47831`）**：
+  - 桌面端 Host 新增独立反向手机 MCP 服务（`airdesk-mobile`，默认 `127.0.0.1:47831`，与 Viewer 桌面 MCP `47830` 采用 `+2` 步进隔离并拥有独立 256-bit Bearer Token、DNS Rebinding Host/Origin 防护、并发 `start()` 单飞锁与 `tools/call` 严格 JSON Schema 校验）；
+  - 复用现有加密 WebRTC `agent-rpc` DataChannel（支持 `16KB` UTF-8/JSON 安全分片重组与 `mobile_screenshot` 标准 MCP `image` 块回传），电脑端正向 AI 权限切换为 `off` 时不再提前拆除反向通道；
+  - Host 控制台新增「反向手机 MCP」开关、Token 轮换、以及独立于远控操控权限的 `airdesk:copy-host-text` 配置复制（支持 HTTP 与 macOS `ELECTRON_RUN_AS_NODE=1` stdio 配置）。
+- **Android 16 项 Tier 1 + Tier 2 工具矩阵**：
+  - **Tier 1 App 沙盒（8 项，零无障碍依赖）**：`mobile_info`、`mobile_list_dir`、`mobile_read_file`（4MB 源文件上限 + 流式读取）、`mobile_write_file`（严格校验 `overwrite`/`create_only`）、`mobile_clipboard_get`、`mobile_clipboard_set`、`mobile_open_url`（仅 `http`/`https`）、`mobile_notify`；全部文件操作受 `Download/AirDesk` canonicalPath 沙盒约束并过滤逃逸软链；
+  - **Tier 2 无障碍 UI 自动化与零弹窗截屏（8 项）**：`mobile_screenshot`（Android 11+ 优先 `AccessibilityService.takeScreenshot()` 零弹窗截屏 + `FLAG_SECURE` 拦截与 API 30–33 黑帧兜底，低版本回退可自适应旋转重建的 `MediaProjection`）、`mobile_ui_tree`（`<60KB` 语义控件树 + 密码字段脱敏 + 窗口/旋转代次绑定）、`mobile_tap`、`mobile_swipe`、`mobile_input_text`（指定 `nodeId` 严格 fail-closed 禁止回退）、`mobile_key`、`mobile_launch_app`、`mobile_list_apps`。
+- **纵深安全边界与防失控体系**：
+  - 手机端默认关闭（`off` / `readonly` / `confirm` / `full`），临时协助会话（`ephemeral`）硬锁 `off` 且禁止持久化提权，`full` 模式默认 30 分钟自动回落 `confirm`；
+  - 写/交互工具实行**审批 + 原生执行全程串行互斥锁**并审批后二次复核实时模式与暂停态；全窗口（`getWindows()`）敏感应用/密码管理器/认证器/系统权限页/AirDesk 自身防读防操控隔离；
+  - 串流舞台内提供左侧停靠极简 `[● MCP > | 熔断/开启]` 状态胶囊与快捷设置抽屉，后台自动切换为边界夹紧可拖拽悬浮急停胶囊与 25 秒倒计时居中审批浮卡（打开 modal 或退后台自动补发原生提示防静默超时）；前台服务（`connectedDevice|mediaProjection`）与逻辑会话生命周期解耦，引擎切换/重连不中断。
+- **平板与 macOS 专项加固**：
+  - 平板统一采用 API 30+ `maximumWindowMetrics` 屏幕尺寸、520dp+ 抽屉宽度平滑防溢出、外接鼠标 Pointer Capture 审批卡自动暂释 + `Alt/Meta + Esc` 本地逃生与失焦/获焦自动同步恢复；
+  - 修复 macOS `app.on('activate')` 启动期竞态、托盘窗口重建与 `wasOpenedAtLogin` 登录静默启动检测。
+
+> **升级提示**：桌面正向 MCP（`airdesk-remote`）回退端口序列已调整为 `[47830, 47832, 47834, 0]`，将 `47831` 专留给反向手机 MCP（`airdesk-mobile`）；若此前旧配置恰好落在 `47831`，请升级后重新复制配置。
+
 ## [v0.32.0] - 2026-12-25
 
 ### 架构减负、安全收口、AI 远程工作台与巡航低延迟综合演进（含 v0.28.1 / v0.28.2 / v0.30.0 / v0.31.0 / v0.32.0）
