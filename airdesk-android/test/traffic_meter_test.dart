@@ -230,6 +230,18 @@ void main() {
       );
       expect(mdns.routeLabel, 'LAN 直连');
       expect(mdns.isLocalFree, isTrue);
+
+      final hotspotIpv6 = classifyTrafficRoute(
+        isRelaySignaling: false,
+        forceTurnRelay: false,
+        activeHostIp: '10.146.141.49',
+        localCandidateType: 'host',
+        remoteCandidateType: 'host',
+        localCandidateAddr: '240a:42ac:1:0:aa:bb:cc:dd',
+        remoteCandidateAddr: '240a:42ac:1::1234',
+      );
+      expect(hotspotIpv6.routeLabel, 'LAN 直连');
+      expect(hotspotIpv6.isLocalFree, isTrue);
     });
 
     test('predicts local-free before first stats pair arrives without flashing WAN', () {
@@ -327,6 +339,42 @@ void main() {
       );
       expect(relayP2p.routeLabel, 'P2P 直连');
       expect(relayP2p.isLocalFree, isFalse);
+
+      final diffPrefixIpv6 = classifyTrafficRoute(
+        isRelaySignaling: false,
+        forceTurnRelay: false,
+        activeHostIp: '10.146.141.49',
+        localCandidateType: 'host',
+        remoteCandidateType: 'host',
+        localCandidateAddr: '240a:42ac:1:0::1',
+        remoteCandidateAddr: '240a:42ac:1:1::2',
+      );
+      expect(diffPrefixIpv6.routeLabel, '公网直连');
+      expect(diffPrefixIpv6.isLocalFree, isFalse);
+
+      final relaySamePrefixIpv6 = classifyTrafficRoute(
+        isRelaySignaling: true,
+        forceTurnRelay: false,
+        activeHostIp: '10.146.141.49',
+        localCandidateType: 'host',
+        remoteCandidateType: 'host',
+        localCandidateAddr: '240a:42ac:1::1',
+        remoteCandidateAddr: '240a:42ac:1::2',
+      );
+      expect(relaySamePrefixIpv6.routeLabel, 'P2P 直连');
+      expect(relaySamePrefixIpv6.isLocalFree, isFalse);
+
+      final tailscaleIpv6 = classifyTrafficRoute(
+        isRelaySignaling: false,
+        forceTurnRelay: false,
+        activeHostIp: '10.146.141.49',
+        localCandidateType: 'host',
+        remoteCandidateType: 'host',
+        localCandidateAddr: 'fd7a:115c:a1e0::1',
+        remoteCandidateAddr: 'fd7a:115c:a1e0::2',
+      );
+      expect(tailscaleIpv6.routeLabel, 'Tailscale');
+      expect(tailscaleIpv6.isLocalFree, isFalse);
     });
   });
 }

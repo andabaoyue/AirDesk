@@ -174,6 +174,27 @@ bool _isPublicNonLocalCandidateAddr(String? rawAddr) {
   return !isZeroCellularDirectHost(s);
 }
 
+bool _isSameIpv6Slash64(String? rawA, String? rawB) {
+  final a = _normalizeHostLiteral(rawA);
+  final b = _normalizeHostLiteral(rawB);
+  if (a.isEmpty || b.isEmpty) return false;
+  final ipA = InternetAddress.tryParse(a);
+  final ipB = InternetAddress.tryParse(b);
+  if (ipA == null ||
+      ipB == null ||
+      ipA.type != InternetAddressType.IPv6 ||
+      ipB.type != InternetAddressType.IPv6) {
+    return false;
+  }
+  final bytesA = ipA.rawAddress;
+  final bytesB = ipB.rawAddress;
+  if (bytesA.length != 16 || bytesB.length != 16) return false;
+  for (var i = 0; i < 8; i++) {
+    if (bytesA[i] != bytesB[i]) return false;
+  }
+  return true;
+}
+
 /// Single source of truth for classifying WebRTC traffic into local-free vs WAN/metered.
 ({String routeLabel, bool isLocalFree}) classifyTrafficRoute({
   required bool isRelaySignaling,
@@ -222,8 +243,16 @@ bool _isPublicNonLocalCandidateAddr(String? rawAddr) {
     return (routeLabel: isRelaySignaling ? 'P2P 直连' : '公网直连', isLocalFree: false);
   }
 
-  // 5. Public non-.local candidate addresses veto local-free classification
-  if (_isPublicNonLocalCandidateAddr(lAddr) || _isPublicNonLocalCandidateAddr(rAddr)) {
+  // 5. Public non-.local candidate addresses veto local-free classification,
+  //    except when a verified local direct signaling session uses same-/64 IPv6 host-to-host
+  //    (e.g. Android 5G hotspot assigning carrier IPv6 /64 prefix to both wlan2 and PC).
+  final sameLocalIpv6HostPair = !isRelaySignaling &&
+      isZeroCellularDirectHost(activeHostIp) &&
+      lType == 'host' &&
+      rType == 'host' &&
+      _isSameIpv6Slash64(normLAddr, normRAddr);
+  if (!sameLocalIpv6HostPair &&
+      (_isPublicNonLocalCandidateAddr(lAddr) || _isPublicNonLocalCandidateAddr(rAddr))) {
     return (routeLabel: isRelaySignaling ? 'P2P 直连' : '公网直连', isLocalFree: false);
   }
 
