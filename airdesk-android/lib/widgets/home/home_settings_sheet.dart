@@ -82,7 +82,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
   late bool _machTrafficGuardEnabled;
   late ScenePreset _preset;
   CruiseCasLevel _cruiseCasLevel = CruiseCasLevel.off;
-  bool _cruiseSmartHevc = true;
+  bool _cruiseSmartHevc = false;
   late bool _allowOverlayTun;
   String? _tailscaleIp;
   late List<String> _overlayIps;
@@ -699,23 +699,78 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                     widget.onSelectPreset(p);
                   },
                 ),
-              SwitchListTile(
-                title: Text(
-                  '智能省流编码（自动优先 HEVC）',
-                  style: TextStyle(fontSize: 15, color: c.textPrimary),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '巡航 · 视频编码',
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '默认 H.264 通用硬编，优先 HEVC 为实验性省流选项（本机：${widget.decoderCaps.summaryLabel}）',
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                    const SizedBox(height: 10),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(11),
+                        border: Border.all(color: c.divider),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final opt in const [
+                            (false, 'H.264 通用'),
+                            (true, '优先 HEVC'),
+                          ])
+                            Expanded(
+                              child: GestureDetector(
+                                behavior: HitTestBehavior.opaque,
+                                onTap: () async {
+                                  if (_cruiseSmartHevc == opt.$1) return;
+                                  setState(() => _cruiseSmartHevc = opt.$1);
+                                  await widget.storage.setCruiseSmartHevcEnabled(opt.$1);
+                                  widget.onToggleHevc(opt.$1);
+                                },
+                                child: Container(
+                                  constraints: const BoxConstraints(minHeight: 38),
+                                  alignment: Alignment.center,
+                                  padding: const EdgeInsets.symmetric(vertical: 7),
+                                  decoration: BoxDecoration(
+                                    color: _cruiseSmartHevc == opt.$1 ? c.surface : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: _cruiseSmartHevc == opt.$1
+                                        ? Border.all(color: c.divider)
+                                        : null,
+                                  ),
+                                  child: Text(
+                                    opt.$2,
+                                    style: TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: _cruiseSmartHevc == opt.$1
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: _cruiseSmartHevc == opt.$1
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                subtitle: Text(
-                  '双端真硬编+硬解自动走 HEVC，否则安全回退 H.264（本机：${widget.decoderCaps.summaryLabel}）',
-                  style: TextStyle(fontSize: 12.5, color: c.textSecondary),
-                ),
-                value: _cruiseSmartHevc,
-                onChanged: (v) async {
-                  setState(() {
-                    _cruiseSmartHevc = v;
-                  });
-                  await widget.storage.setCruiseSmartHevcEnabled(v);
-                  widget.onToggleHevc(v);
-                },
               ),
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),

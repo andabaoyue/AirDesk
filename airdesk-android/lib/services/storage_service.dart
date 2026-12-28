@@ -51,7 +51,7 @@ class StorageService {
   static const _kDeviceLabel = 'airdesk_device_label_v1';
   static const _kPreferHevc = 'airdesk_prefer_hevc_v1';
   static const _kCruiseCasLevel = 'airdesk_cruise_cas_level_v1';
-  static const _kCruiseSmartHevc = 'airdesk_cruise_smart_hevc_v1';
+  static const _kCruiseSmartHevc = 'airdesk_cruise_smart_hevc_v2';
   static const _kPointerCapture = 'airdesk_pointer_capture_v1';
   static const _kAutoClipboard = 'airdesk_auto_clipboard_v1';
   static const _kTouchpadSplitLayout = 'airdesk_touchpad_split_v1';
@@ -564,9 +564,9 @@ class StorageService {
   Future<bool> getCruiseSmartHevcEnabled() async {
     final prefs = await SharedPreferences.getInstance();
     if (prefs.containsKey(_kCruiseSmartHevc)) {
-      return prefs.getBool(_kCruiseSmartHevc) ?? true;
+      return prefs.getBool(_kCruiseSmartHevc) ?? false;
     }
-    return true;
+    return false;
   }
 
   Future<void> setCruiseSmartHevcEnabled(bool enabled) async {

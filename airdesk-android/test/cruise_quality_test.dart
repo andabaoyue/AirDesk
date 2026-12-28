@@ -62,15 +62,19 @@ void main() {
       expect(CruiseCasLevel.text.sharpness, 0.80);
     });
 
-    test('StorageService defaults cruise_cas_level to off and smart_hevc to true', () async {
+    test('StorageService defaults cruise_cas_level to off and smart_hevc to false (v2)', () async {
       SharedPreferences.setMockInitialValues({});
       final storage = StorageService();
       expect(await storage.getCruiseCasLevelWire(), 'off');
-      expect(await storage.getCruiseSmartHevcEnabled(), true);
+      expect(await storage.getCruiseSmartHevcEnabled(), false);
 
       await storage.setCruiseCasLevelWire('text');
-      await storage.setCruiseSmartHevcEnabled(false);
+      await storage.setCruiseSmartHevcEnabled(true);
       expect(await storage.getCruiseCasLevelWire(), 'text');
+      expect(await storage.getCruiseSmartHevcEnabled(), true);
+
+      // Legacy v1 key with true must migrate cleanly to safe default false under v2 key
+      SharedPreferences.setMockInitialValues({'airdesk_cruise_smart_hevc_v1': true});
       expect(await storage.getCruiseSmartHevcEnabled(), false);
     });
   });

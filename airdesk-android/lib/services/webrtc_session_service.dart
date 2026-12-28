@@ -525,7 +525,7 @@ class WebRtcSessionService extends ChangeNotifier {
     notifyListeners();
   }
   CruiseCasLevel cruiseCasLevel = CruiseCasLevel.off;
-  bool cruiseSmartHevcEnabled = true;
+  bool cruiseSmartHevcEnabled = false;
   bool cruiseRuntimeHevcBlocked = false;
   bool _codecFallbackInFlight = false;
 
@@ -545,6 +545,8 @@ class WebRtcSessionService extends ChangeNotifier {
   }
 
   Future<void> setCruiseSmartHevcEnabled(bool enabled) async {
+    if (!enabled && !cruiseSmartHevcEnabled) return;
+    if (enabled && cruiseSmartHevcEnabled && !cruiseRuntimeHevcBlocked) return;
     cruiseSmartHevcEnabled = enabled;
     if (enabled) {
       cruiseRuntimeHevcBlocked = false;
@@ -552,14 +554,18 @@ class WebRtcSessionService extends ChangeNotifier {
     await storage.setCruiseSmartHevcEnabled(enabled);
     notifyListeners();
     if (engineMode == EngineMode.cruise && phase == SessionPhase.connected) {
-      final nextPreferHevc = resolveCruiseCodecDecision().preferHevc;
+      final decision = resolveCruiseCodecDecision();
+      if (enabled && !decision.preferHevc) {
+        _emitToast('当前设备不支持双端 HEVC 硬编/硬解，保持 H.264');
+        return;
+      }
       final ok = await renegotiateCruiseCodec(
-        preferHevc: nextPreferHevc,
-        toastMessage: nextPreferHevc ? '已切换至 HEVC 省流硬编' : '已切换至 H.264 通用硬编',
+        preferHevc: decision.preferHevc,
+        toastMessage: decision.preferHevc ? '已切换至 HEVC 省流硬编' : '已切换至 H.264 通用硬编',
       );
       if (!ok) {
         _emitToast(
-          nextPreferHevc ? '已开启 HEVC 优先，重连后生效' : '已切换为 H.264 通用硬编，重连后生效',
+          decision.preferHevc ? '已开启 HEVC 优先，重连后生效' : '已切换为 H.264 通用硬编，重连后生效',
         );
       }
     }

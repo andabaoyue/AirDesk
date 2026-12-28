@@ -1114,39 +1114,84 @@ class StageControlDrawer extends StatelessWidget {
                       ],
                     ],
                   ),
-                  const SizedBox(height: 8),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                    decoration: BoxDecoration(
-                      color: c.surfaceSubtle,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: c.divider),
-                    ),
-                    child: Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
+                  const SizedBox(height: 10),
+                  Builder(
+                    builder: (context) {
+                      final decision = session.resolveCruiseCodecDecision();
+                      final isHevcSelected = session.cruiseSmartHevcEnabled;
+                      final String subtitleText;
+                      final Color subtitleColor;
+                      if (!isHevcSelected) {
+                        subtitleText = '通用硬编 · 延迟最低，兼容性最好';
+                        subtitleColor = c.textSecondary;
+                      } else if (decision.preferHevc) {
+                        subtitleText = '双端真硬编/硬解就绪 · 优先 HEVC（实验性）';
+                        subtitleColor = c.textSecondary;
+                      } else if (decision.reason == 'runtime_overload_fallback') {
+                        subtitleText = '已自动回退 H.264（点击「优先 HEVC」可重试）';
+                        subtitleColor = c.warn;
+                      } else {
+                        subtitleText = '当前设备不支持双端 HEVC 硬编/硬解，自动走 H.264';
+                        subtitleColor = c.textSecondary;
+                      }
+                      return Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '巡航 · 视频编码',
+                            style: TextStyle(fontSize: 12.5, color: c.textPrimary, fontWeight: FontWeight.w600),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            subtitleText,
+                            style: TextStyle(fontSize: 11, color: subtitleColor),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
                             children: [
-                              Text(
-                                '智能省流编码（自动优先 HEVC）',
-                                style: TextStyle(fontSize: 12, color: c.textPrimary, fontWeight: FontWeight.w500),
-                              ),
-                              Text(
-                                session.resolveCruiseCodecDecision().preferHevc
-                                    ? '双端真硬编/硬解就绪 · 优先 HEVC'
-                                    : '当前自动走 H.264 通用硬编',
-                                style: TextStyle(fontSize: 10.5, color: c.textSecondary),
-                              ),
+                              for (final (i, opt) in const [
+                                (false, 'H.264 通用'),
+                                (true, '优先 HEVC'),
+                              ].indexed) ...[
+                                if (i > 0) const SizedBox(width: 6),
+                                Expanded(
+                                  child: Material(
+                                    color: isHevcSelected == opt.$1 ? c.accentSoft : c.surfaceSubtle,
+                                    shape: RoundedRectangleBorder(
+                                      borderRadius: BorderRadius.circular(10),
+                                      side: BorderSide(
+                                        color: isHevcSelected == opt.$1 ? c.accent : c.divider,
+                                      ),
+                                    ),
+                                    child: InkWell(
+                                      borderRadius: BorderRadius.circular(10),
+                                      onTap: () => session.setCruiseSmartHevcEnabled(opt.$1),
+                                      child: Padding(
+                                        padding: const EdgeInsets.symmetric(vertical: 8),
+                                        child: Center(
+                                          child: Text(
+                                            opt.$2,
+                                            style: TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: isHevcSelected == opt.$1
+                                                  ? FontWeight.w600
+                                                  : FontWeight.w500,
+                                              color: isHevcSelected == opt.$1
+                                                  ? c.accent
+                                                  : c.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
-                        ),
-                        Switch(
-                          value: session.cruiseSmartHevcEnabled,
-                          onChanged: (v) => session.setCruiseSmartHevcEnabled(v),
-                        ),
-                      ],
-                    ),
+                        ],
+                      );
+                    },
                   ),
                 ],
               );
