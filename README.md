@@ -2,9 +2,9 @@
 
 # AirDesk
 
-**Low-latency WebRTC remote desktop with a built-in MCP bridge for AI agents.**
+**Zero-driver low-latency remote desktop with bidirectional Desktop & Android MCP servers for AI agents.**
 
-Windows & macOS Host/Viewer · Android APK & Web PWA · Built-in or Self-Hosted Relay · Zero Kernel Drivers
+Windows & macOS Host/Viewer · Android Phone/Tablet & Web PWA · Built-in or Self-Hosted Relay · 26 MCP Tools
 
 [![Release](https://img.shields.io/github/v/release/andabaoyue/AirDesk?style=flat-square&color=2F6FEB)](https://github.com/andabaoyue/AirDesk/releases/latest)
 [![CI](https://img.shields.io/github/actions/workflow/status/andabaoyue/AirDesk/ci.yml?style=flat-square&label=CI)](https://github.com/andabaoyue/AirDesk/actions/workflows/ci.yml)
@@ -12,7 +12,7 @@ Windows & macOS Host/Viewer · Android APK & Web PWA · Built-in or Self-Hosted 
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=flat-square)](LICENSE)
 [![Downloads](https://img.shields.io/github/downloads/andabaoyue/AirDesk/total?style=flat-square&color=64748B)](https://github.com/andabaoyue/AirDesk/releases)
 
-**English** · [简体中文](README.zh-CN.md) · [Download Latest](https://github.com/andabaoyue/AirDesk/releases/latest) · [Architecture](docs/architecture.md) · [Self-Hosting](docs/self-hosting.md)
+**English** · [简体中文](README.zh-CN.md) · [Download Latest](https://github.com/andabaoyue/AirDesk/releases/latest) · [Changelog](CHANGELOG.md) · [Architecture](docs/architecture.md) · [Self-Hosting](docs/self-hosting.md)
 
 </div>
 
@@ -20,88 +20,112 @@ Windows & macOS Host/Viewer · Android APK & Web PWA · Built-in or Self-Hosted 
   <img src="docs/assets/hero-showcase.png" alt="AirDesk v0.33.0 Desktop and Android Showcase" width="100%" />
 </p>
 
-AirDesk is an open-source remote desktop built for personal machines and AI-assisted workflows. It streams your screen over hardware-accelerated WebRTC (H.264 / H.265) with zero kernel drivers, connects directly over LAN, phone hotspot, USB, or Tailscale without a cloud server, and exposes a local MCP server so tools like Claude Code and Cursor can operate your remote machine without SSH.
+AirDesk is an open-source remote desktop built for personal multi-device work and AI coding workflows.
+
+Video streams over hardware-accelerated WebRTC (H.264 / H.265) or a native Windows C++20 sidecar with zero virtual display drivers and zero kernel drivers. Connect directly over LAN, phone hotspot, USB tethering, or Tailscale—no cloud account required. Both ends also ship physically isolated local MCP servers: let Cursor or Claude Code operate a remote desktop without SSH (`:47830`), or let a PC coding agent operate a connected Android phone/tablet in reverse (`:47831`).
 
 ## Why AirDesk?
 
 | Feature | AirDesk | RustDesk | Parsec / Moonlight |
 | :--- | :--- | :--- | :--- |
-| Primary focus | Personal remote work & AI agent workflows | General remote support | Game streaming |
+| Primary focus | Personal remote work + bidirectional Desktop & Android AI workflows | General remote support | Game streaming |
 | Kernel drivers | **None** (no virtual display or kernel driver) | Optional drivers for some features | GPU / virtual display setup |
-| Zero-server direct link | LAN, phone hotspot, USB (`47820`), Tailscale | Relay or manual direct IP | LAN / VPN |
+| Zero-server direct link | LAN, phone hotspot, USB (`:47820`), Tailscale | Relay or manual direct IP | LAN / VPN |
 | Relay setup | Built-in managed relay (Tailscale Funnel + Cloudflare TURN GUI), or Docker | Self-hosted server stack | Cloud-managed / local |
-| Mobile ergonomics | Split touchpad, shortcut bar, portrait cursor avoidance | Basic touch controls | Landscape / gamepad focus |
-| AI agent bridge | **Local MCP Server + `confirm` approval + E2EE WSS fallback** | None | None |
+| Mobile & tablet ergonomics | Split touchpad, shortcut bar, portrait keyboard avoidance, tablet two-pane + auto key remap | Basic touch controls | Landscape / gamepad focus |
+| AI agent bridge | **Bidirectional local MCP** (Desktop `:47830` 10 tools + Android `:47831` 16 tools, with approval & E-Stop) | None | None |
 
 ## What It Does
 
-### 1. Three Ways to Connect
-- **LAN, Phone Hotspot, or USB**: The desktop host runs a built-in HTTP/WS/UDP signaling service on port `47820`. No internet connection or cloud account is required. Android enumerates interfaces directly (`wlan2`, `ap0`, `rndis0`, `adb reverse`) so hotspots and USB tethering work out of the box.
-- **Tailscale / ZeroTier**: Detects `100.64.0.0/10` and `fd7a:115c:a1e0:*` addresses automatically while filtering out local proxy virtual adapters.
-- **Built-in Managed Relay or Self-Hosted Docker Relay**: Run the bundled relay directly inside the desktop app (`127.0.0.1:47821`, zero external Node setup), paired with built-in Tailscale Funnel (isolated ports `8443`/`10000`, never touching `443`) or a reverse proxy to expose it externally. Includes GUI Cloudflare Realtime TURN setup (credentials encrypted via Electron `safeStorage`) and `airdesk-relay://v1/` one-click share links—or deploy `airdesk-relay-server` on your own server with Docker Compose.
+### 1. Bidirectional AI MCP: Control Remote PCs, or Let Your PC Agent Control Android
 
-### 2. Desktop-to-Desktop & Mobile Control
-- **Dual-Mode Engines (`Cruise` / `Mach`)**: Switch between **Cruise** (bandwidth-saving weak-network engine with ABR downscaling, lightweight client GPU CAS sharpening on WebGL2/Impeller, 2s static-frame 1:1 clarity boost with `<50ms` input wake, and dual-end hardware-gated smart HEVC) and **Mach** (1:1 native resolution lock, up to 60/90/120fps matching host display refresh rate, 20–100 Mbps bitrate tuning, cellular/TURN traffic guard, and **Mach Phase 2 native pipeline**: Windows C++20 DXGI + D3D11 VideoProcessor + MF HW MFT 4:2:0 Sidecar over `mach-video` AMF1 DataChannel feeding Desktop WebCodecs `<canvas>` or Android `MediaCodec` + `SurfaceProducer`, with 4:4:4 protocol negotiation slots reserved, live HUD pipeline badges, and `<1s` transparent fallback to WebRTC) via the slash-split circle switcher in Settings, or switch live mid-session in ~1s without re-authenticating.
-- **Low-latency video**: Hardware H.264/H.265 negotiation, zero-buffer `playout-delay` hints, ABR resolution downscaling + jitter-buffer self-healing on weak links, and automatic Windows animation suppression while streaming.
-- **Driverless resolution matching**: Switch the host's physical display resolution from desktop or Android to match your client screen, backed by a 15-second auto-rollback safety timer and zero virtual display drivers.
-- **Desktop shortcuts & peripherals**: Fullscreen system-key capture (`Alt+Tab`, `Win+D`, `Ctrl+Shift+Esc`, `Ctrl+Alt+Del`), multi-monitor hotkeys (`Ctrl+Alt+Shift+1~9`), and mouse side buttons (`x1`/`x2`). *(Note: `Ctrl+Alt+Del` and UAC prompts require the optional Windows `SYSTEM` input service.)*
-- **Phone-first touch, tablet split-pane & peripherals**: Direct touch, split touchpad (Drag Lock, dedicated vertical scroll strip, left-handed toggle), customizable floating shortcut bar, portrait emergency mode (soft keyboard auto-shifts the cursor into view), and Neutral Obsidian / Clean Paper light & dark themes. On Android tablets (`≥ 720dp`), Home and Settings automatically switch to responsive two-pane layouts (falling back cleanly in narrow split-screen), the stage drawer floats on the right (`388dp`), Mach defaults to `60 Mbps` for new tablet installs, and external keyboards/mice support `KEYCODE_BACK → Escape`, cross-platform `Cmd ↔ Ctrl` remapping (auto-detected via `hostPlatform`), horizontal scroll (`AXIS_HSCROLL`), and Pointer Capture side buttons.
-- **macOS Apple Silicon support**: Native `arm64` `.dmg` packaging, integrated `hiddenInset` titlebar synced with light/dark theme, in-app Screen Recording & Accessibility permission guide card with live re-check (`AXIsProcessTrusted` + `CGEventTap` recovery), independent left/right modifier key tracking with multi-display `CGDisplayBounds` clamping, ProMotion 120Hz & VideoToolbox H.264/HEVC encoding, and experimental macOS 14.2+ desktop audio loopback with graceful video-only fallback.
+Both local Streamable HTTP MCP servers run on separate loopback ports with independent 256-bit Bearer tokens, binding strictly to `127.0.0.1` and rejecting non-loopback `Host` headers or any `Origin` header.
 
-### 3. Built-in Bidirectional MCP Servers for AI Agents
-- **Headless `data_only` mode**: Open an encrypted WebRTC DataChannel without starting video capture—minimal battery/bandwidth usage and unaffected by lock screens. Upgrade to live video in place at any time without dropping running tasks.
-- **Forward Desktop MCP (`127.0.0.1:47830`, `airdesk-remote`)**: Start the viewer's local Streamable HTTP MCP server (or bridge via `airdesk-mcp-stdio.mjs`) to give Claude Code, Cursor, or Claude Desktop 10 structured remote desktop tools: system info, directory listing, paginated file read/write/edit, command execution, background jobs, and on-demand screenshots.
-- **Reverse Mobile MCP (`127.0.0.1:47831`, `airdesk-mobile`, `v0.33.0`)**: Physically isolated from port `47830`, lets a PC coding agent operate a connected Android phone/tablet in reverse over the encrypted `agent-rpc` DataChannel via 16 structured `mobile_*` tools (Tier 1 `Download/AirDesk` sandbox, clipboard, URL, notifications + Tier 2 Accessibility UI tree, Android 11+ zero-prompt screenshots with `FLAG_SECURE` blocking, gestures, Unicode input, and app launch). Defaults to `off` on Android with serialized `confirm` approval cards, sensitive-window/authenticator blocking, background draggable E-Stop pill, and 30-minute `full` auto-downgrade.
-- **E2EE WSS fallback**: When WebRTC UDP is blocked on strict networks, MCP tool calls and on-demand single-frame screenshots fall back over an end-to-end encrypted WebSocket channel (`X25519 + HKDF-SHA256 + AES-256-GCM`).
-- **4-tier permissions & live kill switch**: Host and Android both default to `off` (`off` / `readonly` / `confirm` / `full`), with `ephemeral` sessions hard-locked to `off`. In `confirm` mode, reads auto-pass while writes/interactions trigger a 25-second approval card, backed by one-click emergency stop and redacted audit logs.
+- **Forward Desktop MCP (`127.0.0.1:47830` · `airdesk-remote` · 10 tools)**
+  - Start it from the desktop viewer (or bridge via `airdesk-mcp-stdio.mjs`) so Cursor, Claude Code, or Claude Desktop can inspect system info, list directories, read/write/edit files, run commands/background jobs, and take on-demand screenshots (with `crop` region support to save vision tokens)—without setting up SSH.
+  - **Headless `data_only` mode**: Keep an encrypted DataChannel open with zero video capture and no lock-screen restriction; upgrade to live video in place whenever you need to watch the screen.
+  - **E2EE WSS fallback**: When strict networks block WebRTC UDP, MCP tool calls and single-frame screenshots fall back over end-to-end encrypted WebSocket (`X25519 + HKDF-SHA256 + AES-256-GCM`).
+  - **Human-in-the-loop guardrails**: Full-text scrollable `confirm` dialogs with line-level diffs and high-risk command highlights, 4 workspace policy presets, shell command prefix allowlists (blocking `;`, `|`, `&&`, `$(` chaining), and automatic AI pause the moment you touch the physical mouse.
 
-### 4. Everyday Utilities & Privacy
-- **In-memory PNG clipboard**: Copy screenshots across desktop and Android over the DataChannel (8 MB cap, PNG header check, zero temp files on desktop).
-- **Windows Privacy Screen**: Blank the physical host monitor on Windows 10 2004+ (`WDA_EXCLUDEFROMCAPTURE`) while keeping the remote stream clear, backed by 6 automatic exit triggers (moving the local mouse, `Ctrl+Alt+Esc`, UAC/lock screen, read-only switch, disconnect, or exit).
-- **Wake-on-LAN & True Sleep**: Auth-gated MAC delivery (virtual NICs filtered out) paired with Windows `SetSuspendState` sleep and remote lock so WoL stays reliable.
-- **Bidirectional file transfer & sanitized diagnostics**: Transfer files via WebRTC DataChannel or LAN HTTP (Android saves to `Download/AirDesk`), and export a one-click redacted diagnostic bundle when troubleshooting.
+- **Reverse Mobile MCP (`127.0.0.1:47831` · `airdesk-mobile` · 16 `mobile_*` tools)**
+  - Start it on the desktop host so your local PC coding agent can operate a connected Android phone or tablet over the existing encrypted `agent-rpc` DataChannel.
+  - **Tier 1 App Sandbox (8 tools, no Accessibility required)**: device status, `Download/AirDesk` sandbox file listing/read/write (blocking `..` traversal and escaping symlinks), clipboard get/set, `http/https`-only URL opening, and local notifications.
+  - **Tier 2 UI Automation (8 tools)**: compact `<60KB` Accessibility UI tree (password fields redacted), zero-prompt Android 11+ screenshots (blocking `FLAG_SECURE` screens with `ERR_SECURE_SURFACE`, with `MediaProjection` fallback on older versions), tap/long-press/swipe, Unicode `ACTION_SET_TEXT`, global nav keys, app launch, and launchable app inventory.
+  - **Safety controls**: Defaults to `off` on Android and hard-locked `off` for `ephemeral` sessions; serialized 25-second `confirm` approval cards (overlay or Heads-up notification in background); all-window blocking of password managers, authenticators, system permission dialogs, and AirDesk itself; one-tap draggable E-Stop pill; and 30-minute auto-downgrade from `full` back to `confirm`.
+
+### 2. Dual Streaming Engines: Cruise & Mach
+
+Switch engines from the slash-split circle in Settings, or switch live mid-session in ~1s without re-authenticating.
+
+- **Cruise — Low bandwidth, weak-network resilience, daily work**
+  - Defaults to universal `H.264`, with a two-state toggle for `Prefer HEVC` (enabled only when both ends pass hardware codec checks).
+  - Lightweight client GPU CAS sharpening (WebGL2 on desktop / Impeller on Android), 2s static-frame clarity boost with `<50ms` input wake, ABR resolution downscaling + two-stage jitter-buffer recovery, and a 4-stage latency HUD (network / encode / buffer / decode).
+  - Real-device benchmark (RTX 5080, 2560×1600): `57–61fps` at `28–32ms` end-to-end latency.
+
+- **Mach — 1:1 native resolution, high refresh rate, high bitrate**
+  - Locks 1:1 native resolution with 60/90/120fps matching the host display, 20–100 Mbps bitrate presets, and cellular/TURN traffic guards.
+  - Windows hosts ship a zero-driver C++20 native sidecar (DXGI Desktop Duplication + D3D11 + Media Foundation HW MFT) streaming over `mach-video` AMF1 to Desktop WebCodecs `<canvas>` or Android `MediaCodec`; any fault falls back transparently to WebRTC in `<1s`.
+
+### 3. Three Ways to Connect
+
+- **LAN, Phone Hotspot, or USB**: The desktop host runs built-in HTTP/WS/UDP signaling on `:47820`. Android enumerates `wlan2`, `ap0`, `rndis0`, and `adb reverse` directly so hotspots and USB tethering work with zero cellular data.
+- **Tailscale / ZeroTier**: Automatically picks up `100.64.0.0/10` and `fd7a:115c:a1e0:*` addresses while filtering out local proxy virtual adapters.
+- **Built-in Managed Relay or Self-Hosted Docker Relay**: Run the bundled relay inside the desktop app (`127.0.0.1:47821`, zero external Node setup) with built-in Tailscale Funnel (isolated `8443`/`10000` ports, never touching `443`), GUI Cloudflare Realtime TURN configuration (encrypted via Electron `safeStorage`), and `airdesk-relay://v1/` share links—or deploy `airdesk-relay-server` on your own VPS via Docker Compose.
+
+### 4. Platform Ergonomics & Zero-Cloud Utilities
+
+- **Windows Host**: Driverless physical resolution matching with a 15-second auto-rollback timer, fullscreen system-key capture (`Alt+Tab`, `Win+D`, `Ctrl+Shift+Esc`, `Ctrl+Alt+Del`), `Ctrl+Alt+Shift+1~9` display switching, mouse side buttons (`x1`/`x2`), Windows 10 2004+ Privacy Screen (`WDA_EXCLUDEFROMCAPTURE` with 6 automatic exit triggers), Wake-on-LAN, and true sleep (`SetSuspendState`). *(Note: `Ctrl+Alt+Del` and UAC prompts require the optional Windows `SYSTEM` input service.)*
+- **macOS (Apple Silicon)**: Native `arm64` `.dmg`, theme-synced `hiddenInset` titlebar, live Screen Recording & Accessibility permission re-check without restart, independent left/right modifier tracking, ProMotion 120Hz + VideoToolbox hardware encoding, and experimental macOS 14.2+ desktop audio loopback.
+- **Android Phone & Tablet**: Direct touch, split touchpad (Drag Lock, vertical scroll strip, left-handed toggle), floating shortcut bar, and portrait cursor avoidance above the soft keyboard. Tablets (`≥ 720dp`) switch to two-pane Home/Settings layouts and a `388dp` floating stage drawer (falling back cleanly in narrow split-screen), with external keyboard `Esc` protection, automatic `Cmd ↔ Ctrl` remapping based on `hostPlatform`, and Pointer Capture horizontal scroll/side buttons.
+- **Everyday tools**: In-memory PNG image clipboard (8 MB cap, zero temp files on desktop), bidirectional file transfer (Android saves to `Download/AirDesk`), built-in GitHub Releases update checker, AES-256-GCM + scrypt encrypted config backup/migration, and one-click redacted diagnostics.
 
 <details>
-<summary><strong>Technical details, architecture diagram & current testing boundary</strong></summary>
+<summary><strong>Architecture diagram & real-device test record</strong></summary>
 
 ```mermaid
 flowchart LR
-    subgraph Client["Client (Desktop Viewer / Android APK / Web PWA)"]
-        UI["Canvas · Touchpad · Shortcuts · Local MCP"]
-        RTC_C["WebRTC Receiver (H.264/HEVC · Playout=0)"]
+    subgraph Client["Client (Desktop Viewer / Android Phone & Tablet / Web PWA)"]
+        V_UI["Canvas · Touchpad · WebCodecs / MediaCodec"]
+        V_MCP["Forward Desktop MCP (:47830 · 10 tools)"]
+        M_EXEC["Android Reverse Executor (Tier 1 Sandbox + Tier 2 Accessibility)"]
     end
 
-    subgraph Signaling["Signaling (Media stays end-to-end encrypted)"]
+    subgraph Signaling["Signaling (Media & control stay end-to-end encrypted)"]
         LOCAL["Built-in Local Signaling (HTTP/WS/UDP :47820)"]
-        RELAY["Built-in Managed Relay / airdesk-relay-server (WSS + ICE)"]
+        RELAY["Built-in Managed Relay (:47821) / Docker Relay (WSS + ICE)"]
     end
 
     subgraph Host["Desktop Host (airdesk-desktop-host · Electron)"]
-        CAP["desktopCapturer + Hardware Encoder"]
-        MAIN["Main Process Auth, Path & Input Policy"]
-        HELPER["Win/Mac Native Helper (Optional SYSTEM Service)"]
+        CAP["Cruise WebRTC / Mach C++20 Native Sidecar"]
+        MAIN["Main Process Policy & Desktop Agent Executor"]
+        H_MCP["Reverse Mobile MCP (:47831 · 16 tools)"]
+        HELPER["Win/Mac Native Input Helper (Optional SYSTEM Service)"]
     end
 
-    Client <-->|"Pairing / SDP / ICE / E2EE MCP Fallback"| Signaling
-    Signaling <-->|"Approval / SDP / ICE / E2EE MCP Fallback"| Host
-    CAP -->|"DTLS-SRTP Media"| RTC_C
-    UI <-->|"SCTP ctrl / input / file-transfer"| MAIN
+    Client <-->|"Pairing / SDP / ICE / E2EE WSS Fallback"| Signaling
+    Signaling <-->|"Approval / SDP / ICE / E2EE WSS Fallback"| Host
+    CAP -->|"DTLS-SRTP / mach-video AMF1"| V_UI
+    V_MCP <-->|"agent-rpc (PC -> PC)"| MAIN
+    H_MCP <-->|"agent-rpc (PC -> Android)"| M_EXEC
+    V_UI <-->|"ctrl / input / file-transfer"| MAIN
     MAIN -->|"Validated Injection"| HELPER
 ```
 
 **Verified on real hardware**:
-- LAN Wi-Fi, phone hotspot, and Tailscale connections across Windows desktop-to-desktop and Android (`v0.23.0`).
-- Driverless resolution switching with 15s rollback, fullscreen system-key lock, privacy screen, in-memory image clipboard, headless `data_only` mode with in-place video upgrade, local MCP (`confirm` approval + E2EE WSS fallback + `airdesk-mcp-stdio.mjs`), and built-in managed relay.
-- Protocol v2 contract checks, cross-platform UI static lint gate (`protocol/lint-ui.mjs`), desktop tests, and Flutter unit tests on CI.
+- **Transport**: LAN Wi-Fi, phone hotspot, USB, Tailscale, and built-in managed relay across Windows desktop-to-desktop and Android phone/tablet.
+- **Cruise & Mach (`v0.28.2` / `v0.32.0`)**: RTX 5080 2560×1600 Cruise measured at `57–61fps` and `28–32ms` E2E; Windows C++20 Mach Phase 2 sidecar frame delivery, HUD pipeline badges, and `<1s` fallback verified.
+- **Bidirectional AI MCP (`v0.30.0` / `v0.33.0`)**: Forward Desktop MCP (`:47830`, diff approval, E2EE WSS fallback, `airdesk-mcp-stdio.mjs`) verified; Reverse Mobile MCP (`:47831`) passed `13/13` wireless E2E checks on Xiaomi 13 (Android 16 / SDK 36: `mobile_info` 23ms, file R/W 28–86ms, UI tree 230ms, zero-prompt screenshot 77ms, plus all 4 security blocks).
+- **Automated CI gates**: Protocol v2 contract check (`protocol/verify-contracts.mjs`), cross-platform UI lint (`protocol/lint-ui.mjs`), Relay smoke tests (22/22), Desktop tests (20/20) + Win/macOS native helper builds, and Android `flutter analyze` + unit tests (123/123).
 
 **Community testing welcome**:
-- Self-hosted public relay (`airdesk-relay-server` + `coturn` / Cloudflare TURN) passes automated protocol smoke tests and welcomes broader real-world symmetric NAT, CGNAT, GPU driver, and Android device reports.
+- Self-hosted public relay (`airdesk-relay-server` + `coturn` / Cloudflare TURN) under symmetric NAT / CGNAT, plus broader GPU driver and Android device compatibility reports.
 
 </details>
 
 ## Quick Start
 
 ### 1. Download Prebuilt Binaries
+
 Grab the latest release from [GitHub Releases](https://github.com/andabaoyue/AirDesk/releases/latest):
 - **Windows**: `AirDesk.Host.Setup.<version>.exe` (installer) or `AirDesk.Host-<version>-win.zip` (portable)
 - **macOS (Apple Silicon)**: `AirDesk.Host-<version>-arm64.dmg`
@@ -109,10 +133,13 @@ Grab the latest release from [GitHub Releases](https://github.com/andabaoyue/Air
 
 > **Windows Hotspot / LAN tip**: Windows treats phone hotspots as a Public Network. On first launch, click **Allow Port 47820** in the app (or allow TCP/UDP `47820` in Windows Defender Firewall).
 
-### 2. Connect in Under a Minute
+### 2. Connect in Three Steps
+
 1. Open AirDesk on the host PC and start hosting.
-2. On another desktop or your Android phone, pick the discovered host on LAN/Tailscale (or import an `airdesk-relay://v1/` share link) and sign in with the 6-digit pairing code—or set an unattended password / 7-day trusted device for direct reconnection without re-entering codes.
-3. *(Optional)* To connect an AI coding tool, set MCP permission on the host (`readonly`, `confirm`, or `full`), turn on the local MCP server in the desktop viewer, and point Cursor or Claude Code at the generated local URL or `airdesk-mcp-stdio.mjs`.
+2. On another desktop or your Android phone, pick the discovered host on LAN/Tailscale (or import an `airdesk-relay://v1/` share link) and sign in with the 6-digit pairing code—or set an unattended password / 7-day trusted device for direct reconnection.
+3. *(Optional)* Connect an AI coding agent:
+   - **Control a remote PC**: Set MCP permission on the host (start with `confirm`), start the local MCP server in the desktop viewer (`:47830`), and paste the generated config into Cursor or Claude Code.
+   - **Control a connected Android phone**: Enable **Reverse Mobile MCP** in Android AirDesk Settings (start with `confirm`; enable Accessibility for Tier 2 UI tools), start **Reverse Mobile MCP** on the desktop host (`:47831`), and paste the generated HTTP or stdio config into your local coding agent.
 
 ### 3. Build from Source or Self-Host the Relay
 
@@ -151,11 +178,11 @@ See [docs/self-hosting.md](docs/self-hosting.md) for Caddy/Nginx WSS reverse pro
 
 | Directory / File | Description | Docs |
 | :--- | :--- | :--- |
-| [airdesk-desktop-host/](airdesk-desktop-host) | Electron desktop host & viewer, Win/Mac native helpers, built-in signaling, managed relay & MCP | [Desktop README](airdesk-desktop-host/README.md) |
-| [airdesk-android/](airdesk-android) | Flutter + native Kotlin Android client | [Android README](airdesk-android/README.md) |
+| [airdesk-desktop-host/](airdesk-desktop-host) | Electron desktop host & viewer, Win/Mac native helpers, C++20 Mach encoder sidecar, built-in signaling/relay & dual MCP | [Desktop README](airdesk-desktop-host/README.md) |
+| [airdesk-android/](airdesk-android) | Flutter + native Kotlin Android phone/tablet client & Reverse Mobile MCP executor | [Android README](airdesk-android/README.md) |
 | [airdesk-relay-server/](airdesk-relay-server) | Stateless WebSocket signaling and STUN/TURN credential server | [Relay README](airdesk-relay-server/README.md) |
 | [docs/](docs) | Architecture, self-hosting guide, firewall & hardware codec troubleshooting | [Architecture](docs/architecture.md) · [Troubleshooting](docs/troubleshooting.md) |
-| [SECURITY.md](SECURITY.md) | Threat model, UAC boundaries, and private vulnerability reporting | [Security Policy](SECURITY.md) |
+| [SECURITY.md](SECURITY.md) | Threat model, UAC / Android sensitive-window boundaries, and private vulnerability reporting | [Security Policy](SECURITY.md) |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Contribution guide and local verification commands | [Contributing](CONTRIBUTING.md) |
 
 ## Feedback & Contributing
