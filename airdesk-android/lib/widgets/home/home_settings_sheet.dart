@@ -161,7 +161,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '流量消耗统计',
+                                  '传输与流量统计',
                                   style: TextStyle(
                                     fontSize: 16,
                                     fontWeight: FontWeight.w600,
@@ -170,7 +170,7 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                                 ),
                                 const SizedBox(height: 2),
                                 Text(
-                                  '累计 ${formatTrafficBytes(st.lifetimeTotalBytes)}（下行 ${formatTrafficBytes(st.lifetimeRxBytes)} · 上行 ${formatTrafficBytes(st.lifetimeTxBytes)}）',
+                                  '总传输 ${formatTrafficBytes(st.lifetimeTotalBytes)} · 最近 ${st.sessions.length} 次连接',
                                   style: TextStyle(fontSize: 12, color: c.textSecondary),
                                 ),
                               ],
@@ -206,6 +206,95 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                             child: const Text('清空'),
                           ),
                         ],
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                              decoration: BoxDecoration(
+                                color: c.surfaceSubtle,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: c.divider),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '外网 / 异地流量',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: c.textSecondary,
+                                      fontWeight: FontWeight.w500,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    formatTrafficBytes(st.lifetimeWanTotalBytes),
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '↓${formatTrafficBytes(st.lifetimeWanRxBytes)} · ↑${formatTrafficBytes(st.lifetimeWanTxBytes)}',
+                                    style: TextStyle(fontSize: 10.5, color: c.textSecondary),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+                              decoration: BoxDecoration(
+                                color: c.okSoft,
+                                borderRadius: BorderRadius.circular(10),
+                                border: Border.all(color: c.ok.withValues(alpha: 0.35)),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    '本地免流传输',
+                                    style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: c.ok,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    formatTrafficBytes(st.lifetimeLocalTotalBytes),
+                                    style: TextStyle(
+                                      fontSize: 15,
+                                      fontWeight: FontWeight.w700,
+                                      color: c.textPrimary,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '↓${formatTrafficBytes(st.lifetimeLocalRxBytes)} · ↑${formatTrafficBytes(st.lifetimeLocalTxBytes)}',
+                                    style: TextStyle(fontSize: 10.5, color: c.textSecondary),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        '局域网、USB 及电脑连手机热点直连仅在本地传输，不消耗运营商手机流量。',
+                        style: TextStyle(fontSize: 11.5, color: c.textSecondary),
                       ),
                       const SizedBox(height: 10),
                       if (st.sessions.isEmpty)
@@ -270,16 +359,53 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
                                     Column(
                                       crossAxisAlignment: CrossAxisAlignment.end,
                                       children: [
-                                        Text(
-                                          formatTrafficBytes(s.totalBytes),
-                                          style: TextStyle(
-                                            fontSize: 13.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: c.textPrimary,
-                                          ),
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Container(
+                                              padding: const EdgeInsets.symmetric(
+                                                horizontal: 5,
+                                                vertical: 1.5,
+                                              ),
+                                              decoration: BoxDecoration(
+                                                color: s.isPureLocalFree
+                                                    ? c.okSoft
+                                                    : (s.isMixedTraffic || s.route == 'TURN 中继'
+                                                        ? c.warnSoft
+                                                        : c.surfaceHover),
+                                                borderRadius: BorderRadius.circular(5),
+                                              ),
+                                              child: Text(
+                                                s.isPureLocalFree
+                                                    ? '免流'
+                                                    : (s.isMixedTraffic ? '混合' : '外网'),
+                                                style: TextStyle(
+                                                  fontSize: 10,
+                                                  fontWeight: FontWeight.w600,
+                                                  color: s.isPureLocalFree
+                                                      ? c.ok
+                                                      : (s.isMixedTraffic || s.route == 'TURN 中继'
+                                                          ? c.warn
+                                                          : c.textSecondary),
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              formatTrafficBytes(s.totalBytes),
+                                              style: TextStyle(
+                                                fontSize: 13.5,
+                                                fontWeight: FontWeight.w600,
+                                                color: c.textPrimary,
+                                              ),
+                                            ),
+                                          ],
                                         ),
+                                        const SizedBox(height: 2),
                                         Text(
-                                          '↓${formatTrafficBytes(s.rxBytes)} · ↑${formatTrafficBytes(s.txBytes)}',
+                                          s.isMixedTraffic
+                                              ? '外网 ${formatTrafficBytes(s.wanTotalBytes)} · 免流 ${formatTrafficBytes(s.localTotalBytes)}'
+                                              : '↓${formatTrafficBytes(s.rxBytes)} · ↑${formatTrafficBytes(s.txBytes)}',
                                           style: TextStyle(fontSize: 11, color: c.textSecondary),
                                         ),
                                       ],
@@ -961,18 +1087,20 @@ class _HomeSettingsPageState extends State<HomeSettingsPage> {
               minTileHeight: 54,
               onTap: _showTrafficDetailsSheet,
               title: Text(
-                '累计流量消耗',
+                '传输与流量统计',
                 style: TextStyle(fontSize: 15, color: c.textPrimary),
               ),
               subtitle: Text(
-                '点击查看最近 ${_trafficStats.sessions.length} 次连接明细',
+                '本地免流 ${formatTrafficBytes(_trafficStats.lifetimeLocalTotalBytes)} · 最近 ${_trafficStats.sessions.length} 次连接',
                 style: TextStyle(fontSize: 12, color: c.textSecondary),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Text(
-                    formatTrafficBytes(_trafficStats.lifetimeTotalBytes),
+                    '外网 ${formatTrafficBytes(_trafficStats.lifetimeWanTotalBytes)}',
                     style: TextStyle(
                       fontSize: 13.5,
                       color: c.textPrimary,

@@ -744,6 +744,10 @@ class StorageService {
     final next = TrafficStatsStoreData(
       lifetimeRxBytes: cur.lifetimeRxBytes + entry.rxBytes,
       lifetimeTxBytes: cur.lifetimeTxBytes + entry.txBytes,
+      lifetimeWanRxBytes: cur.lifetimeWanRxBytes + entry.wanRxBytes,
+      lifetimeWanTxBytes: cur.lifetimeWanTxBytes + entry.wanTxBytes,
+      lifetimeLocalRxBytes: cur.lifetimeLocalRxBytes + entry.localRxBytes,
+      lifetimeLocalTxBytes: cur.lifetimeLocalTxBytes + entry.localTxBytes,
       sessions: nextSessions,
     );
     final prefs = await SharedPreferences.getInstance();

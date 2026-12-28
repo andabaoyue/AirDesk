@@ -1961,6 +1961,24 @@ class StageControlDrawer extends StatelessWidget {
           ListenableBuilder(
             listenable: session,
             builder: (context, _) {
+              final isLocalFree = session.isCurrentTrafficLocalFree;
+              final isTurn = session.telemetry.routeTransport == 'TURN 中继';
+              final wanBytes = session.sessionWanTrafficBytes;
+              final localBytes = session.sessionLocalTrafficBytes;
+              final isMixed = wanBytes > 0 && localBytes > 0;
+              final showAsLocalFree = !isMixed &&
+                  (localBytes > 0 || (wanBytes == 0 && isLocalFree));
+              final badgeText = isMixed
+                  ? '外网 ${formatTrafficBytes(wanBytes)} · 免流 ${formatTrafficBytes(localBytes)}'
+                  : (showAsLocalFree
+                      ? '免流 ${formatTrafficBytes(localBytes)}'
+                      : '外网 ${formatTrafficBytes(wanBytes)}');
+              final badgeBg = isMixed
+                  ? c.warnSoft
+                  : (showAsLocalFree ? c.okSoft : (isTurn ? c.warnSoft : c.surfaceHover));
+              final badgeFg = isMixed
+                  ? c.warn
+                  : (showAsLocalFree ? c.ok : (isTurn ? c.warn : c.textSecondary));
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
@@ -1984,12 +2002,19 @@ class StageControlDrawer extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(width: 8),
-                    Text(
-                      '本次 ${formatTrafficBytes(session.sessionTotalTrafficBytes)}',
-                      style: TextStyle(
-                        fontSize: 11.5,
-                        color: c.textSecondary,
-                        fontWeight: FontWeight.w500,
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: badgeBg,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        badgeText,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: badgeFg,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ],

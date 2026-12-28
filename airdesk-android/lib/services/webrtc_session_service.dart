@@ -119,6 +119,126 @@ bool isZeroCellularDirectHost(String? rawHost) {
   return false;
 }
 
+String _normalizeHostLiteral(String? rawHost) {
+  var s = (rawHost ?? '').trim().toLowerCase();
+  if (s.isEmpty) return '';
+  final schemeIdx = s.indexOf('://');
+  if (schemeIdx >= 0) {
+    s = s.substring(schemeIdx + 3);
+  }
+  final slashIdx = s.indexOf('/');
+  if (slashIdx >= 0) {
+    s = s.substring(0, slashIdx);
+  }
+  if (s.startsWith('[')) {
+    final endBracket = s.indexOf(']');
+    if (endBracket > 1) {
+      s = s.substring(1, endBracket);
+    }
+  } else {
+    final firstColon = s.indexOf(':');
+    final lastColon = s.lastIndexOf(':');
+    if (firstColon > 0 && firstColon == lastColon) {
+      s = s.substring(0, firstColon);
+    }
+  }
+  final pctIdx = s.indexOf('%');
+  if (pctIdx >= 0) {
+    s = s.substring(0, pctIdx);
+  }
+  if (s.startsWith('::ffff:')) {
+    s = s.substring(7);
+  }
+  return s;
+}
+
+/// Returns true when [rawHost] resolves to a loopback address (ADB reverse USB tunnel).
+bool isLoopbackDirectHost(String? rawHost) {
+  final s = _normalizeHostLiteral(rawHost);
+  if (s.isEmpty) return false;
+  if (s == 'localhost' || s == '::1' || s == '0:0:0:0:0:0:0:1') return true;
+  final parts = s.split('.');
+  if (parts.length == 4) {
+    for (final p in parts) {
+      final n = int.tryParse(p);
+      if (n == null || n < 0 || n > 255) return false;
+    }
+    return int.parse(parts[0]) == 127;
+  }
+  return false;
+}
+
+bool _isPublicNonLocalCandidateAddr(String? rawAddr) {
+  final s = _normalizeHostLiteral(rawAddr);
+  if (s.isEmpty || s.endsWith('.local')) return false;
+  return !isZeroCellularDirectHost(s);
+}
+
+/// Single source of truth for classifying WebRTC traffic into local-free vs WAN/metered.
+({String routeLabel, bool isLocalFree}) classifyTrafficRoute({
+  required bool isRelaySignaling,
+  required bool forceTurnRelay,
+  String? activeHostIp,
+  String? localCandidateType,
+  String? remoteCandidateType,
+  String? localCandidateAddr,
+  String? remoteCandidateAddr,
+}) {
+  final lType = (localCandidateType ?? '').trim().toLowerCase();
+  final rType = (remoteCandidateType ?? '').trim().toLowerCase();
+  final lAddr = (localCandidateAddr ?? '').trim();
+  final rAddr = (remoteCandidateAddr ?? '').trim();
+
+  // 1. TURN relay (always WAN)
+  if (lType == 'relay' || rType == 'relay') {
+    return (routeLabel: 'TURN 中继', isLocalFree: false);
+  }
+
+  // 2. Tailscale overlay (always WAN)
+  final normLAddr = _normalizeHostLiteral(lAddr);
+  final normRAddr = _normalizeHostLiteral(rAddr);
+  final normHostIp = _normalizeHostLiteral(activeHostIp);
+  if ((normLAddr.isNotEmpty && SdpHelper.isTailscaleAddr(normLAddr)) ||
+      (normRAddr.isNotEmpty && SdpHelper.isTailscaleAddr(normRAddr)) ||
+      (!isRelaySignaling &&
+          normHostIp.isNotEmpty &&
+          SdpHelper.isTailscaleAddr(normHostIp))) {
+    return (routeLabel: 'Tailscale', isLocalFree: false);
+  }
+
+  // 3. Pre-stats initial prediction before the first chosen candidate pair arrives
+  if (lType.isEmpty && rType.isEmpty) {
+    if (!isRelaySignaling && !forceTurnRelay && isZeroCellularDirectHost(activeHostIp)) {
+      return (
+        routeLabel: isLoopbackDirectHost(activeHostIp) ? 'USB 直连' : 'LAN 直连',
+        isLocalFree: true,
+      );
+    }
+    return (routeLabel: '', isLocalFree: false);
+  }
+
+  // 4. NAT traversal / reflexive candidates veto local-free classification
+  if (lType == 'srflx' || rType == 'srflx' || lType == 'prflx' || rType == 'prflx') {
+    return (routeLabel: isRelaySignaling ? 'P2P 直连' : '公网直连', isLocalFree: false);
+  }
+
+  // 5. Public non-.local candidate addresses veto local-free classification
+  if (_isPublicNonLocalCandidateAddr(lAddr) || _isPublicNonLocalCandidateAddr(rAddr)) {
+    return (routeLabel: isRelaySignaling ? 'P2P 直连' : '公网直连', isLocalFree: false);
+  }
+
+  // 6. Verified local-free direct connection
+  if (!isRelaySignaling && isZeroCellularDirectHost(activeHostIp)) {
+    return (
+      routeLabel: isLoopbackDirectHost(activeHostIp) ? 'USB 直连' : 'LAN 直连',
+      isLocalFree: true,
+    );
+  }
+
+  // 7. Conservative WAN fallback
+  return (routeLabel: isRelaySignaling ? 'P2P 直连' : '公网直连', isLocalFree: false);
+}
+
 class WebRtcSessionService extends ChangeNotifier {
   final StorageService storage;
   final RTCVideoRenderer remoteRenderer = RTCVideoRenderer();
@@ -202,9 +322,13 @@ class WebRtcSessionService extends ChangeNotifier {
   String remoteHostPlatform = '';
   Map<String, dynamic>? hostMachNative;
   final TrafficMeter _trafficMeter = TrafficMeter();
+  bool _currentTrafficLocalFree = false;
+  bool get isCurrentTrafficLocalFree => _currentTrafficLocalFree;
   int get sessionRxBytes => _trafficMeter.rxBytes;
   int get sessionTxBytes => _trafficMeter.txBytes;
   int get sessionTotalTrafficBytes => _trafficMeter.totalBytes;
+  int get sessionWanTrafficBytes => _trafficMeter.wanTotalBytes;
+  int get sessionLocalTrafficBytes => _trafficMeter.localTotalBytes;
   double get currentRxBytesPerSec => _trafficMeter.rxBytesPerSec;
   double get currentTxBytesPerSec => _trafficMeter.txBytesPerSec;
 
@@ -1790,12 +1914,22 @@ class WebRtcSessionService extends ChangeNotifier {
     if (isStale()) return;
     _fileTransfer.attachChannel(fileDc, isStale: isStale);
 
+    final isRelayChanInit = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
+    final initRoute = classifyTrafficRoute(
+      isRelaySignaling: isRelayChanInit,
+      forceTurnRelay: _forceTurnRelay,
+      activeHostIp: _activeHostIp,
+    );
+    _currentTrafficLocalFree = initRoute.isLocalFree;
+    final effectiveInitRoute =
+        telemetry.routeTransport.isNotEmpty ? telemetry.routeTransport : initRoute.routeLabel;
+
     if (!_trafficMeter.active) {
       _trafficMeter.startSession(
         hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
         hostId: _activeHostId ?? '',
         engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
-        route: telemetry.routeTransport,
+        route: effectiveInitRoute,
       );
     } else {
       _trafficMeter.commitSegment();
@@ -1803,6 +1937,7 @@ class WebRtcSessionService extends ChangeNotifier {
         hostLabel: hostLabel.isNotEmpty ? hostLabel : (_activeHostIp ?? '远程电脑'),
         hostId: _activeHostId ?? '',
         engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
+        route: effectiveInitRoute.isNotEmpty ? effectiveInitRoute : null,
       );
     }
 
@@ -2200,6 +2335,7 @@ class WebRtcSessionService extends ChangeNotifier {
 
       final isRelayConn = _activeSignalingUrl != null && _activeSignalingUrl!.isNotEmpty;
       String routeTransport = telemetry.routeTransport;
+      bool routeIsLocalFree = _currentTrafficLocalFree;
       if (chosenPair != null) {
         try {
           final lc = localCands[(chosenPair.values['localCandidateId'] ?? '').toString()];
@@ -2208,15 +2344,20 @@ class WebRtcSessionService extends ChangeNotifier {
           final rType = (rc?['candidateType'] ?? '').toString().toLowerCase();
           final lAddr = (lc?['address'] ?? lc?['ip'] ?? '').toString();
           final rAddr = (rc?['address'] ?? rc?['ip'] ?? '').toString();
-          if (lType == 'relay' || rType == 'relay') {
-            routeTransport = 'TURN 中继';
-          } else if (SdpHelper.isTailscaleAddr(lAddr) || SdpHelper.isTailscaleAddr(rAddr)) {
-            routeTransport = 'Tailscale';
-          } else if (!isRelayConn) {
-            routeTransport = 'LAN 直连';
-          } else {
-            routeTransport = 'P2P 直连';
+          final classified = classifyTrafficRoute(
+            isRelaySignaling: isRelayConn,
+            forceTurnRelay: _forceTurnRelay,
+            activeHostIp: _activeHostIp,
+            localCandidateType: lType,
+            remoteCandidateType: rType,
+            localCandidateAddr: lAddr,
+            remoteCandidateAddr: rAddr,
+          );
+          if (classified.routeLabel.isNotEmpty) {
+            routeTransport = classified.routeLabel;
           }
+          routeIsLocalFree = classified.isLocalFree;
+          _currentTrafficLocalFree = routeIsLocalFree;
         } catch (_) {}
 
         final pairRx = (chosenPair.values['bytesReceived'] as num?)?.toInt() ?? 0;
@@ -2226,7 +2367,12 @@ class WebRtcSessionService extends ChangeNotifier {
             engineMode: engineMode == EngineMode.mach ? 'mach' : 'cruise',
             route: routeTransport,
           );
-          _trafficMeter.updateCounters(pairRx, pairTx, pairId: chosenPair.id);
+          _trafficMeter.updateCounters(
+            pairRx,
+            pairTx,
+            pairId: chosenPair.id,
+            isLocalFree: routeIsLocalFree,
+          );
           if (inStat == null) {
             if (routeTransport == 'TURN 中继' && engineMode == EngineMode.mach) {
               unawaited(_evaluateMachTrafficGuard(routeIsRelay: true));
@@ -2798,6 +2944,7 @@ class WebRtcSessionService extends ChangeNotifier {
     }
     await _cleanupRtc();
     await _flushTrafficSession();
+    _currentTrafficLocalFree = false;
     unawaited(NativeBridge.setNetworkFilterMode(dropTailscaleTunForTurn: false));
     unawaited(NativeBridge.clearClipboardImageCache());
     if (!silent) {

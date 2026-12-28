@@ -170,9 +170,47 @@ class _StageTelemetryHudState extends State<StageTelemetryHud> {
                                 ],
                               ),
                               const SizedBox(height: 2),
-                              Text(
-                                '$line2 · ↓${formatTrafficRate(widget.session.currentRxBytesPerSec)} · 本次 ${formatTrafficBytes(widget.session.sessionTotalTrafficBytes)}',
-                                style: const TextStyle(color: Color(0xFF9CA3AF)),
+                              Builder(
+                                builder: (_) {
+                                  final isLocalFree = widget.session.isCurrentTrafficLocalFree;
+                                  final isTurn =
+                                      widget.session.telemetry.routeTransport == 'TURN 中继';
+                                  final wanBytes = widget.session.sessionWanTrafficBytes;
+                                  final localBytes = widget.session.sessionLocalTrafficBytes;
+                                  final isMixed = wanBytes > 0 && localBytes > 0;
+                                  final showAsLocalFree = !isMixed &&
+                                      (localBytes > 0 || (wanBytes == 0 && isLocalFree));
+                                  final trafficLabel = isMixed
+                                      ? '外网 ${formatTrafficBytes(wanBytes)} · 免流 ${formatTrafficBytes(localBytes)}'
+                                      : (showAsLocalFree
+                                          ? '免流 ${formatTrafficBytes(localBytes)}'
+                                          : '外网 ${formatTrafficBytes(wanBytes)}');
+                                  final trafficColor = isMixed
+                                      ? c.warn
+                                      : (showAsLocalFree
+                                          ? c.ok
+                                          : (isTurn ? c.warn : const Color(0xFF9CA3AF)));
+                                  return Text.rich(
+                                    TextSpan(
+                                      style: const TextStyle(color: Color(0xFF9CA3AF)),
+                                      children: [
+                                        TextSpan(
+                                          text:
+                                              '$line2 · ↓${formatTrafficRate(widget.session.currentRxBytesPerSec)} · ',
+                                        ),
+                                        TextSpan(
+                                          text: trafficLabel,
+                                          style: TextStyle(
+                                            color: trafficColor,
+                                            fontWeight: showAsLocalFree || isTurn || isMixed
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  );
+                                },
                               ),
                             ],
                           ),
