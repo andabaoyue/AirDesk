@@ -461,7 +461,7 @@ class StageControlDrawer extends StatelessWidget {
     required this.autoSyncClipboard,
     required this.showHud,
     required this.showVkb,
-    this.streamOrientation = 'auto',
+    this.streamOrientation = 'landscape',
     this.keyRemapMode = KeyRemapMode.auto,
     this.onChangeKeyRemapMode,
     this.touchpadSplitLayout = true,
@@ -1151,12 +1151,12 @@ class StageControlDrawer extends StatelessWidget {
           const SizedBox(height: 6),
           Row(
             children: [
-              for (final opt in const [
-                ('auto', '跟随系统'),
+              for (final (i, opt) in const [
                 ('landscape', '横屏'),
                 ('portrait', '竖屏'),
-              ]) ...[
-                if (opt.$1 != 'auto') const SizedBox(width: 8),
+                ('auto', '跟随系统'),
+              ].indexed) ...[
+                if (i > 0) const SizedBox(width: 8),
                 Expanded(
                   child: Material(
                     color: streamOrientation == opt.$1 ? c.accentSoft : c.surfaceSubtle,

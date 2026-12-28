@@ -61,7 +61,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   bool _showShortcutBar = true;
   bool _shortcutBarExpanded = true;
   List<ShortcutBarItem> _shortcutItems = List<ShortcutBarItem>.from(defaultShortcutBarItems);
-  String _streamOrientation = 'auto';
+  String _streamOrientation = 'landscape';
+  bool _orientationPrefLoaded = false;
   KeyRemapMode _keyRemapMode = KeyRemapMode.auto;
   Size? _lastStageSize;
   Size? _lastVideoFrameSize;
@@ -193,6 +194,12 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
   }
 
   Future<void> _loadPrefs() async {
+    final streamOrientation = await widget.storage.getStreamOrientation();
+    if (!mounted) return;
+    _streamOrientation = streamOrientation;
+    _orientationPrefLoaded = true;
+    unawaited(NativeBridge.enterStreamFullscreen(orientation: streamOrientation));
+
     final preset = await widget.storage.getScenePreset();
     final scale = await widget.storage.getViewScaleMode();
     final fillRatio = await widget.storage.getFillRatio();
@@ -205,10 +212,8 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
     final leftHanded = await widget.storage.getTouchpadLeftHanded();
     final showShortcut = await widget.storage.getShowShortcutBar();
     final shortcutJson = await widget.storage.getShortcutBarItemsJson();
-    final streamOrientation = await widget.storage.getStreamOrientation();
     final keyRemapRaw = await widget.storage.getKeyRemapMode();
     if (!mounted) return;
-    unawaited(NativeBridge.enterStreamFullscreen(orientation: streamOrientation));
     setState(() {
       _preset = preset;
       _scaleMode = scale;
@@ -223,7 +228,6 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       _touchpadLeftHanded = leftHanded;
       _showShortcutBar = showShortcut;
       _shortcutItems = decodeShortcutItemsJson(shortcutJson);
-      _streamOrientation = streamOrientation;
       _keyRemapMode = KeyRemapMode.fromWire(keyRemapRaw);
     });
     _syncPointerCaptureWithUi();
@@ -267,7 +271,9 @@ class _RemoteStagePageState extends State<RemoteStagePage> with WidgetsBindingOb
       return;
     }
     if (state == AppLifecycleState.resumed) {
-      NativeBridge.enterStreamFullscreen(orientation: _streamOrientation);
+      if (_orientationPrefLoaded) {
+        NativeBridge.enterStreamFullscreen(orientation: _streamOrientation);
+      }
       NativeBridge.setLowLatencyLocks(true);
       NativeBridge.setCaptureExternalInput(true);
       _syncPointerCaptureWithUi();

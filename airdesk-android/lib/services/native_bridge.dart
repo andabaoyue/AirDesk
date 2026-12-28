@@ -87,7 +87,7 @@ class NativeBridge {
     return 'Android 设备';
   }
 
-  static Future<void> enterStreamFullscreen({String orientation = 'auto'}) async {
+  static Future<void> enterStreamFullscreen({String orientation = 'landscape'}) async {
     try {
       await _method.invokeMethod('enterStreamFullscreen', {'orientation': orientation});
     } catch (_) {}

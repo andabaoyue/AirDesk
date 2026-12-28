@@ -90,6 +90,9 @@ class MainActivity : FlutterActivity() {
     private var wifiLock: WifiManager.WifiLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var lowLatencyLocksActive = false
+    private var inStreamFullscreen = false
+    private var activeStreamOrientation = "landscape"
+    private var isActivityResumed = false
     private val wakeLockHandler = Handler(Looper.getMainLooper())
     private val wakeLockRefreshRunnable = object : Runnable {
         override fun run() {
@@ -357,6 +360,24 @@ class MainActivity : FlutterActivity() {
         handleIncomingIntent(intent)
     }
 
+    override fun onResume() {
+        super.onResume()
+        isActivityResumed = true
+    }
+
+    override fun onPause() {
+        isActivityResumed = false
+        super.onPause()
+    }
+
+    @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode)
+        if (!isInMultiWindowMode && inStreamFullscreen && isActivityResumed && !isFinishing && !isDestroyed) {
+            enterFullscreenMode(activeStreamOrientation)
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         // Android's ConnectivityManager.getAllNetworks() omits SoftAP/hotspot interfaces (wlan2/ap0)
         // and VPNs interfere with NetworkMonitor binding. Enumerate real OS interfaces directly so
@@ -434,12 +455,12 @@ class MainActivity : FlutterActivity() {
                         result.success(label)
                     }
                     "enterStreamFullscreen" -> {
-                        val orientation = call.argument<String>("orientation") ?: "auto"
+                        val orientation = call.argument<String>("orientation") ?: "landscape"
                         runOnUiThread { enterFullscreenMode(orientation) }
                         result.success(true)
                     }
                     "setStreamOrientation" -> {
-                        val orientation = call.argument<String>("orientation") ?: "auto"
+                        val orientation = call.argument<String>("orientation") ?: "landscape"
                         runOnUiThread { applyStreamOrientation(orientation) }
                         result.success(true)
                     }
@@ -636,17 +657,20 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun applyStreamOrientation(mode: String) {
+        activeStreamOrientation = mode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode) {
             return
         }
         requestedOrientation = when (mode.lowercase()) {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_USER_PORTRAIT
-            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE
-            else -> ActivityInfo.SCREEN_ORIENTATION_USER
+            "auto" -> ActivityInfo.SCREEN_ORIENTATION_USER
+            else -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
     }
 
-    private fun enterFullscreenMode(orientation: String = "auto") {
+    private fun enterFullscreenMode(orientation: String = "landscape") {
+        inStreamFullscreen = true
+        activeStreamOrientation = orientation
         val inMultiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode
         if (!inMultiWindow) {
             applyStreamOrientation(orientation)
@@ -666,6 +690,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun exitFullscreenMode() {
+        inStreamFullscreen = false
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val controller = WindowInsetsControllerCompat(window, window.decorView)

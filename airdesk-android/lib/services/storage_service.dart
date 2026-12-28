@@ -438,15 +438,15 @@ class StorageService {
 
   Future<String> getStreamOrientation() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = (prefs.getString(_kStreamOrientation) ?? 'auto').trim().toLowerCase();
+    final raw = (prefs.getString(_kStreamOrientation) ?? 'landscape').trim().toLowerCase();
     if (raw == 'portrait' || raw == 'landscape' || raw == 'auto') return raw;
-    return 'auto';
+    return 'landscape';
   }
 
   Future<void> setStreamOrientation(String orientation) async {
     final prefs = await SharedPreferences.getInstance();
     final norm = orientation.trim().toLowerCase();
-    final safe = (norm == 'portrait' || norm == 'landscape' || norm == 'auto') ? norm : 'auto';
+    final safe = (norm == 'portrait' || norm == 'landscape' || norm == 'auto') ? norm : 'landscape';
     await prefs.setString(_kStreamOrientation, safe);
   }
 

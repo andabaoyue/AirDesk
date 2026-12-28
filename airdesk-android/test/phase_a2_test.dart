@@ -16,7 +16,7 @@ void main() {
       expect(await storage.getTouchpadSplitLayout(), isTrue);
       expect(await storage.getTouchpadLeftHanded(), isFalse);
       expect(await storage.getShowShortcutBar(), isTrue);
-      expect(await storage.getStreamOrientation(), 'auto');
+      expect(await storage.getStreamOrientation(), 'landscape');
 
       await storage.setTouchpadSplitLayout(false);
       await storage.setTouchpadLeftHanded(true);
@@ -28,12 +28,23 @@ void main() {
       expect(await storage.getShowShortcutBar(), isFalse);
       expect(await storage.getStreamOrientation(), 'portrait');
 
+      await storage.setStreamOrientation('auto');
+      expect(await storage.getStreamOrientation(), 'auto');
+
       await storage.setStreamOrientation('landscape');
       expect(await storage.getStreamOrientation(), 'landscape');
 
-      // Invalid orientation falls back safely to auto (respects system rotation lock)
+      // Invalid orientation falls back safely to landscape (default sensor landscape)
       await storage.setStreamOrientation('upside_down');
-      expect(await storage.getStreamOrientation(), 'auto');
+      expect(await storage.getStreamOrientation(), 'landscape');
+    });
+
+    test('falls back to landscape when persisted stream orientation is corrupted', () async {
+      SharedPreferences.setMockInitialValues({
+        'airdesk_stream_orientation_v1': 'broken',
+      });
+      final storage = StorageService();
+      expect(await storage.getStreamOrientation(), 'landscape');
     });
   });
 
