@@ -169,6 +169,7 @@ export function evaluateCruiseHevcOverload({
   overloadStreak = 0,
   txKbps = null,
   targetKbps = null,
+  txFps = null,
   scaleDownBy = null,
   frameWidth = null,
   sourceWidth = null,
@@ -186,7 +187,16 @@ export function evaluateCruiseHevcOverload({
     typeof targetKbps === 'number' &&
     Number.isFinite(targetKbps) &&
     targetKbps > 0;
-  const isBitrateRunaway = hasValidRates && txKbps > targetKbps * 2.2 && txKbps > 15000;
+  const isPerFrameRunaway =
+    hasValidRates &&
+    typeof txFps === 'number' &&
+    Number.isFinite(txFps) &&
+    txFps >= 1 &&
+    txKbps > 3000 &&
+    txKbps > targetKbps * 1.8 &&
+    txKbps / txFps > 400;
+  const isBitrateRunaway =
+    (hasValidRates && txKbps > targetKbps * 2.2 && txKbps > 6000) || isPerFrameRunaway;
   const isScaleIgnored =
     hasValidRates &&
     typeof scaleDownBy === 'number' &&

@@ -9683,6 +9683,67 @@ async function runV026CruiseQualityTests() {
   assert.equal(scSt.shouldFallbackH264, true);
   assert.equal(scSt.reason, 'hevc_bitrate_runaway');
 
+  // HEVC low-fps high-bitrate per-frame runaway (e.g. AMD MFT 7fps @ 10.5Mbps -> hevc_bitrate_runaway)
+  let lowFpsSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 14,
+    txFps: 7,
+    txKbps: 10500,
+    targetKbps: 2500,
+    overloadStreak: 0,
+  });
+  assert.equal(lowFpsSt.shouldFallbackH264, false);
+  assert.equal(lowFpsSt.nextStreak, 1);
+  lowFpsSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 14,
+    txFps: 7,
+    txKbps: 10500,
+    targetKbps: 2500,
+    overloadStreak: lowFpsSt.nextStreak,
+  });
+  assert.equal(lowFpsSt.shouldFallbackH264, false);
+  assert.equal(lowFpsSt.nextStreak, 2);
+  lowFpsSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 14,
+    txFps: 7,
+    txKbps: 10500,
+    targetKbps: 2500,
+    overloadStreak: lowFpsSt.nextStreak,
+  });
+  assert.equal(lowFpsSt.shouldFallbackH264, true);
+  assert.equal(lowFpsSt.reason, 'hevc_bitrate_runaway');
+
+  // Healthy high-fps HEVC must NOT trigger false fallback
+  const healthyHevcSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 11,
+    txFps: 30,
+    txKbps: 8000,
+    targetKbps: 6000,
+    overloadStreak: 2,
+  });
+  assert.equal(healthyHevcSt.shouldFallbackH264, false);
+  assert.equal(healthyHevcSt.nextStreak, 0);
+
+  // Idle / weak-net low-bitrate low-fps HEVC must NOT trigger false fallback
+  const idleLowRateHevcSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 10,
+    txFps: 2,
+    txKbps: 1200,
+    targetKbps: 2500,
+    overloadStreak: 2,
+  });
+  assert.equal(idleLowRateHevcSt.shouldFallbackH264, false);
+  assert.equal(idleLowRateHevcSt.nextStreak, 0);
+
   // Zero-playout clean link: nominal inflated jbTargetMs with low real jbMs <= 30ms must NOT step_down or block ramp_up
   const abrZeroPlayout = createAbrController();
   abrZeroPlayout.reset({ defaultMaxKbps: 10000, isLanLike: true });

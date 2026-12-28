@@ -2011,6 +2011,7 @@ function startRtcStatsMonitor() {
           overloadStreak: cruiseHevcOverloadStreak,
           txKbps,
           targetKbps: abr.state.currentTargetKbps,
+          txFps: fps,
           scaleDownBy: getEffectiveCruiseScaleDownBy(),
           frameWidth: frameW,
           sourceWidth,
