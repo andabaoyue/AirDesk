@@ -9612,6 +9612,112 @@ async function runV026CruiseQualityTests() {
   assert.equal(h264Guard.shouldFallbackH264, false);
   assert.equal(h264Guard.nextStreak, 0);
 
+  // HEVC bitrate runaway (3 consecutive ticks -> hevc_bitrate_runaway)
+  let brSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 12,
+    txKbps: 24000,
+    targetKbps: 6000,
+    overloadStreak: 0,
+  });
+  assert.equal(brSt.shouldFallbackH264, false);
+  assert.equal(brSt.nextStreak, 1);
+  brSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 13,
+    txKbps: 22000,
+    targetKbps: 6000,
+    overloadStreak: brSt.nextStreak,
+  });
+  assert.equal(brSt.shouldFallbackH264, false);
+  assert.equal(brSt.nextStreak, 2);
+  brSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 13,
+    txKbps: 21000,
+    targetKbps: 6000,
+    overloadStreak: brSt.nextStreak,
+  });
+  assert.equal(brSt.shouldFallbackH264, true);
+  assert.equal(brSt.reason, 'hevc_bitrate_runaway');
+
+  // HEVC scaleResolutionDownBy ignored (3 consecutive ticks -> hevc_bitrate_runaway, healthy tick resets)
+  let scSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 12,
+    txKbps: 9000,
+    targetKbps: 4000,
+    scaleDownBy: 1.5,
+    sourceWidth: 1920,
+    frameWidth: 1920,
+    overloadStreak: 0,
+  });
+  assert.equal(scSt.nextStreak, 1);
+  scSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 12,
+    txKbps: 9000,
+    targetKbps: 4000,
+    scaleDownBy: 1.5,
+    sourceWidth: 1920,
+    frameWidth: 1920,
+    overloadStreak: scSt.nextStreak,
+  });
+  assert.equal(scSt.nextStreak, 2);
+  scSt = codecMod.evaluateCruiseHevcOverload({
+    activeCodec: 'video/H265',
+    powerEfficient: true,
+    encodeMs: 12,
+    txKbps: 9000,
+    targetKbps: 4000,
+    scaleDownBy: 1.5,
+    sourceWidth: 1920,
+    frameWidth: 1920,
+    overloadStreak: scSt.nextStreak,
+  });
+  assert.equal(scSt.shouldFallbackH264, true);
+  assert.equal(scSt.reason, 'hevc_bitrate_runaway');
+
+  // Zero-playout clean link: nominal inflated jbTargetMs with low real jbMs <= 30ms must NOT step_down or block ramp_up
+  const abrZeroPlayout = createAbrController();
+  abrZeroPlayout.reset({ defaultMaxKbps: 10000, isLanLike: true });
+  abrZeroPlayout.state.currentTargetKbps = 5000;
+  abrZeroPlayout.state.state = 'throttled';
+  abrZeroPlayout.state.lastAdjustAtMs = 1000;
+  let rampRes = null;
+  for (let i = 0; i < 5; i++) {
+    const tNow = 10000 + i * 2000;
+    const adj = abrZeroPlayout.evaluate({
+      hasActivePeer: true,
+      hasPc: true,
+      hasVideoSender: true,
+      isIdleThrottled: false,
+      hostInSecureDesktop: false,
+      isLanLike: true,
+      captureMaxFps: 60,
+      sourceWidth: 1920,
+      sourceHeight: 1080,
+      limitReason: 'none',
+      encodeMs: 12,
+      rttMs: 5,
+      txFps: 45,
+      txKbps: 5000,
+      lastClientDiag: { jbMs: 18, jbTargetMs: 319, jbBloated: false, dropped: 0, freezes: 0 },
+      lastClientDiagAt: tNow - 200,
+      nowMs: tNow,
+    });
+    if (adj) {
+      assert.notEqual(adj.action, 'step_down', 'zero-playout clean link must not step_down on nominal jbTargetMs');
+      if (adj.action === 'ramp_up') rampRes = adj;
+    }
+  }
+  assert.ok(rampRes && rampRes.action === 'ramp_up', 'zero-playout clean link must allow ramp_up despite nominal jbTargetMs > 140');
+
   // 4. Redline static guard assertions
   const machEngine = createMachEngine();
   assert.equal(machEngine.hooks.renderPipeline, null, 'Mach renderPipeline must remain null');

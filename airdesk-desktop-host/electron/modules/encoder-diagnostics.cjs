@@ -121,6 +121,8 @@ function appendTelemetryRecord(snap) {
     abr: snap.abrState,
     limit: snap.qualityLimitationReason,
     pipeline: snap.pipeline,
+    codec: snap.codec || null,
+    encoder: snap.encoder || null,
     chroma: snap.chroma,
     bitDepth: snap.bitDepth,
     captureApi: snap.captureApi,

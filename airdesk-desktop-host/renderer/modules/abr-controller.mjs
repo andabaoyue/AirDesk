@@ -243,12 +243,20 @@ export function createAbrController() {
       (rttMs !== null && rttMs > freezeRttThreshold) ||
       limitCongested;
     const effectiveFreezes = !isStaticIdleStream && hasRealFreezeSignal ? deltaFreezes : 0;
+    const zeroPlayoutCleanLink =
+      clientJbMs !== null &&
+      clientJbMs <= 30 &&
+      effectiveDropped < 3 &&
+      effectiveFreezes === 0 &&
+      !clientJbBloated &&
+      !limitCongested &&
+      (rttMs === null || rttMs <= rttLimit);
     const clientCongested =
       freshClient &&
       (effectiveDropped >= 3 ||
         effectiveFreezes > 0 ||
         (!staticZeroBacklog && clientJbMs !== null && clientJbMs > 75) ||
-        (clientJbTargetMs !== null && clientJbTargetMs > 250) ||
+        (!zeroPlayoutCleanLink && clientJbTargetMs !== null && clientJbTargetMs > 250) ||
         clientJbBloated);
     // On LAN keep immediate single-tick freeze response; on WAN require either severe freeze
     // (>=2 freezes, >=3 drops, jbMs > 75, or explicit jbBloated) or 2 consecutive congested ticks
@@ -338,7 +346,7 @@ export function createAbrController() {
       (limitReason === 'none' || staleAlrBandwidth) &&
       (rttMs === null || rttMs <= rttLimit) &&
       (clientJbMs === null || clientJbMs <= 55 || staticZeroBacklog) &&
-      (clientJbTargetMs === null || clientJbTargetMs <= 140) &&
+      (clientJbTargetMs === null || clientJbTargetMs <= 140 || zeroPlayoutCleanLink) &&
       !clientJbBloated;
     if (!isHealthy) {
       state.congestedStreak = 0;

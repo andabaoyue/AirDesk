@@ -160,13 +160,18 @@ export function resolveCruiseSmartCodec({
 }
 
 /**
- * Runtime HEVC encoder software/overload circuit breaker (3 consecutive ticks = 6s).
+ * Runtime HEVC encoder software/overload/bitrate-runaway circuit breaker (3 consecutive ticks = 6s).
  */
 export function evaluateCruiseHevcOverload({
   activeCodec = '',
   powerEfficient = null,
   encodeMs = null,
   overloadStreak = 0,
+  txKbps = null,
+  targetKbps = null,
+  scaleDownBy = null,
+  frameWidth = null,
+  sourceWidth = null,
 } = {}) {
   const codecUpper = typeof activeCodec === 'string' ? activeCodec.toUpperCase() : '';
   const isHevc = codecUpper.includes('H265') || codecUpper.includes('HEVC');
@@ -175,7 +180,28 @@ export function evaluateCruiseHevcOverload({
   }
   const isSoftware = powerEfficient === false;
   const isSlowEncode = typeof encodeMs === 'number' && Number.isFinite(encodeMs) && encodeMs > 28;
-  if (!isSoftware && !isSlowEncode) {
+  const hasValidRates =
+    typeof txKbps === 'number' &&
+    Number.isFinite(txKbps) &&
+    typeof targetKbps === 'number' &&
+    Number.isFinite(targetKbps) &&
+    targetKbps > 0;
+  const isBitrateRunaway = hasValidRates && txKbps > targetKbps * 2.2 && txKbps > 15000;
+  const isScaleIgnored =
+    hasValidRates &&
+    typeof scaleDownBy === 'number' &&
+    Number.isFinite(scaleDownBy) &&
+    scaleDownBy > 1.05 &&
+    typeof sourceWidth === 'number' &&
+    Number.isFinite(sourceWidth) &&
+    sourceWidth > 0 &&
+    typeof frameWidth === 'number' &&
+    Number.isFinite(frameWidth) &&
+    frameWidth > 0 &&
+    frameWidth > Math.round(sourceWidth / scaleDownBy) + 64 &&
+    txKbps > targetKbps * 1.5;
+
+  if (!isSoftware && !isSlowEncode && !isBitrateRunaway && !isScaleIgnored) {
     return { nextStreak: 0, shouldFallbackH264: false, reason: null };
   }
   const nextStreak = Math.max(0, Number(overloadStreak) || 0) + 1;
@@ -183,7 +209,7 @@ export function evaluateCruiseHevcOverload({
     return {
       nextStreak,
       shouldFallbackH264: true,
-      reason: 'hevc_sw_or_overload',
+      reason: isSoftware || isSlowEncode ? 'hevc_sw_or_overload' : 'hevc_bitrate_runaway',
     };
   }
   return { nextStreak, shouldFallbackH264: false, reason: null };

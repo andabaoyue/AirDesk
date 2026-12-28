@@ -1586,8 +1586,11 @@ async function applyVideoParameters(maxBitrateKbps, maxFramerate, scaleDownBy = 
       fps: effectiveFps,
       scaleDownBy: effectiveScale,
     };
-  } catch {
-    // Ignore transient setParameters error
+  } catch (err) {
+    console.warn(
+      '[AirDesk] videoSender.setParameters failed:',
+      err && err.message ? err.message : err
+    );
   }
 }
 
@@ -2006,6 +2009,11 @@ function startRtcStatsMonitor() {
               : null,
           encodeMs,
           overloadStreak: cruiseHevcOverloadStreak,
+          txKbps,
+          targetKbps: abr.state.currentTargetKbps,
+          scaleDownBy: getEffectiveCruiseScaleDownBy(),
+          frameWidth: frameW,
+          sourceWidth,
         });
         cruiseHevcOverloadStreak = hevcGuard.nextStreak;
         if (hevcGuard.shouldFallbackH264 && !cruiseHevcFallbackReason) {
@@ -2185,7 +2193,24 @@ function startRtcStatsMonitor() {
           .catch(() => {});
       }
 
+      const lanDirectNow = isLanLikeConnection();
       if (
+        isIdleThrottled &&
+        hasActivePeer &&
+        videoSender &&
+        (lanDirectNow ||
+          (typeof txKbps === 'number' &&
+            Number.isFinite(txKbps) &&
+            txKbps > Math.max(1200, Math.round((abr.state.currentTargetKbps || 4000) * 0.45))))
+      ) {
+        isIdleThrottled = false;
+        applyVideoParameters(
+          abr.state.currentTargetKbps,
+          abr.state.adaptiveFpsCap || captureMaxFps(),
+          getEffectiveCruiseScaleDownBy()
+        ).catch(() => {});
+      } else if (
+        !lanDirectNow &&
         (!activeSessionEngine || activeSessionEngine.allowIdleThrottle()) &&
         enableIdleFpsSaverCheckbox &&
         enableIdleFpsSaverCheckbox.checked &&
@@ -6309,8 +6334,50 @@ async function init() {
   await refreshTrustedDevicesUi();
 
   if (window.airdeskAPI.onCursorPos) {
+    let lastHostCursorX = null;
+    let lastHostCursorY = null;
     window.airdeskAPI.onCursorPos((pos) => {
       if (!pos || typeof pos.x !== 'number' || typeof pos.y !== 'number') return;
+      const moved =
+        lastHostCursorX !== null &&
+        lastHostCursorY !== null &&
+        (Math.abs(pos.x - lastHostCursorX) > 0.002 || Math.abs(pos.y - lastHostCursorY) > 0.002);
+      lastHostCursorX = pos.x;
+      lastHostCursorY = pos.y;
+      if (moved && hasActivePeer && videoSender) {
+        const nowCursorMs = Date.now();
+        lastRemoteInputAt = nowCursorMs;
+        const sfbWakeCtrl = getCruiseStaticBoost();
+        const sfbWake = sfbWakeCtrl
+          ? sfbWakeCtrl.notifyInput(nowCursorMs, {
+              currentTargetKbps: abr.state.currentTargetKbps,
+              minFloorKbps: abr.state.minFloorKbps,
+              hadCongestion: abr.state.state === 'throttled' && abr.state.congestedStreak > 0,
+            })
+          : null;
+        if (sfbWake && sfbWake.shouldWake) {
+          stopStaticBoostMotionPoll();
+          isIdleThrottled = false;
+          const wakeScale = sfbWake.keepFullScale
+            ? 1.0
+            : sfbWake.restoreScaleDownBy !== null
+            ? sfbWake.restoreScaleDownBy
+            : abr.state.adaptiveScaleDownBy;
+          abr.state.adaptiveScaleDownBy = wakeScale;
+          applyVideoParameters(
+            abr.state.currentTargetKbps,
+            abr.state.adaptiveFpsCap || captureMaxFps(),
+            wakeScale
+          ).catch(() => {});
+        } else if (isIdleThrottled) {
+          isIdleThrottled = false;
+          applyVideoParameters(
+            abr.state.currentTargetKbps,
+            abr.state.adaptiveFpsCap || captureMaxFps(),
+            getEffectiveCruiseScaleDownBy()
+          ).catch(() => {});
+        }
+      }
       const dc = unreliableDc && unreliableDc.readyState === 'open' ? unreliableDc : reliableDc;
       if (dc && dc.readyState === 'open') {
         try {

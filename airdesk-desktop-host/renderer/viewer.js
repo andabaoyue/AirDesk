@@ -673,7 +673,11 @@ async function renegotiateCruiseCodecFallback(reason = 'hevc_sw_or_overload') {
     const tunedSdp = prioritizeOfferSdp(rawOffer.sdp);
     await pc.setLocalDescription({ type: rawOffer.type, sdp: tunedSdp });
     sendWs({ type: 'rtc:offer', sdp: pc.localDescription.sdp, renegotiate: true });
-    setViewerStatus('主机 HEVC 编码负载过高，已自动回退 H.264 硬编');
+    setViewerStatus(
+      reason === 'hevc_bitrate_runaway'
+        ? '主机 HEVC 码率/缩放失控，已自动回退 H.264 硬编'
+        : '主机 HEVC 编码负载过高，已自动回退 H.264 硬编'
+    );
     return true;
   } catch {
     if (pc && pc.signalingState === 'have-local-offer') {
@@ -3962,7 +3966,10 @@ async function startRtc(
             lastCruiseActiveCodecLabel = msg.codec.replace(/^video\//i, '').toUpperCase();
             updateCruiseCodecStatusUi();
           }
-          if (msg.codecFallbackReason === 'hevc_sw_or_overload') {
+          if (
+            msg.codecFallbackReason === 'hevc_sw_or_overload' ||
+            msg.codecFallbackReason === 'hevc_bitrate_runaway'
+          ) {
             renegotiateCruiseCodecFallback(msg.codecFallbackReason).catch(() => {});
           }
           const encDegraded =
